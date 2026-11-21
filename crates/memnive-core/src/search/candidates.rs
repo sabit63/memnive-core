@@ -79,8 +79,7 @@ impl Snapshot<'_> {
             })
             .transpose()?
             .flatten();
-        let mut candidates = self.collect_candidates(terms, expression, query, minimum)?;
-        rank::sort(&mut candidates);
+        let candidates = self.collect_candidates(terms, expression, query, minimum)?;
         let count = candidates.len() as u64;
         let mut hits = Vec::with_capacity(limit.min(candidates.len()));
         for candidate in candidates.into_iter().take(limit) {
@@ -165,7 +164,7 @@ impl Snapshot<'_> {
                 entry.fuse();
             }
             rank::sort(&mut entries);
-            self.related_claim_ranks(&entries)?
+            self.related_claim_entry_ranks(&entries)?
         } else {
             HashMap::new()
         };
@@ -175,7 +174,8 @@ impl Snapshot<'_> {
         }
 
         let filters = Filters::new(self)?;
-        let mut candidates = Vec::new();
+        let mut verified = Vec::new();
+        let mut unverified = Vec::new();
         let period = self.input.period.unwrap_or_default();
         for (key, scores) in matches {
             self.reader.check()?;
@@ -192,19 +192,30 @@ impl Snapshot<'_> {
             {
                 continue;
             }
-            let Some(unverified) = filters.unverified(self, key)? else {
+            let Some(is_unverified) = filters.unverified(self, key)? else {
                 continue;
             };
-            candidate.unverified = unverified;
+            candidate.unverified = is_unverified;
             candidate.ranks[2] = related.get(&key).copied();
-            candidates.push(candidate);
+            if is_unverified {
+                unverified.push(candidate);
+            } else {
+                verified.push(candidate);
+            }
         }
-        rank::direct_ranks(self.reader, &mut candidates, minimum)?;
-        for candidate in &mut candidates {
-            self.reader.check()?;
-            candidate.fuse();
+        for group in [&mut verified, &mut unverified] {
+            rank::direct_ranks(self.reader, group, minimum)?;
+            if !related.is_empty() {
+                rank::relation_ranks(self.reader, group)?;
+            }
+            for candidate in group.iter_mut() {
+                self.reader.check()?;
+                candidate.fuse();
+            }
+            rank::sort(group);
         }
-        Ok(candidates)
+        verified.append(&mut unverified);
+        Ok(verified)
     }
 
     fn candidate(

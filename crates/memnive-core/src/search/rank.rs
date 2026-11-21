@@ -47,11 +47,32 @@ fn compare_score(a: Option<f64>, b: Option<f64>) -> Ordering {
     }
 }
 
+pub(super) fn relation_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
+    candidates.sort_unstable_by_key(|candidate| {
+        let entry_rank = candidate.ranks[2];
+        (entry_rank.is_none(), entry_rank)
+    });
+    let mut previous_entry = None;
+    let mut rank = 0;
+    for candidate in candidates {
+        reader.check()?;
+        let Some(entry_rank) = candidate.ranks[2] else {
+            break;
+        };
+        // Claims with the same best entry share its rank within this group.
+        if previous_entry != Some(entry_rank) {
+            rank += 1;
+            previous_entry = Some(entry_rank);
+        }
+        candidate.ranks[2] = Some(rank);
+    }
+    Ok(())
+}
+
 pub(super) fn sort(candidates: &mut [Candidate]) {
     candidates.sort_unstable_by(|a, b| {
-        a.unverified
-            .cmp(&b.unverified)
-            .then_with(|| b.fused.total_cmp(&a.fused))
+        b.fused
+            .total_cmp(&a.fused)
             .then_with(|| a.tie_key().cmp(&b.tie_key()))
     });
 }

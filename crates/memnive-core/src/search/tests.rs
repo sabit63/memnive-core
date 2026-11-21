@@ -441,6 +441,7 @@ fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
         (topics[0].id, topics[0].title.as_str()),
         (other_topic, "Deployment details")
     );
+    assert_eq!(topics[0].claims, [c]);
     assert_eq!(
         (entities[0].id, entities[0].name.as_str()),
         (entity_c, "Alternate")
@@ -450,6 +451,55 @@ fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
         records(&run(&db, &request)),
         [SearchRef::Topic(topic), SearchRef::Entity(entity_a)]
     );
+}
+
+#[test]
+fn topic_hit_lists_visible_claim_ids_in_membership_order() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory(scope, "evidence");
+    let first = db.claim(scope, "first statement", &[evidence]);
+    let second = db.claim(scope, "second statement", &[evidence]);
+    let draft = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "draft statement", &[evidence])
+    });
+    let topic_id = db.topic(scope, "aurora", &[second, draft, first]);
+    let before_later_claim = last_write(&db);
+    let later = db.claim(scope, "later statement", &[evidence]);
+    db.write(&Cancel::new(), |writer| {
+        let inserted = writer.execute(
+            "INSERT INTO topic_member(topic_row_id, position, claim_row_id)
+             SELECT t.row_id, 3, c.row_id FROM topic AS t JOIN claim AS c
+             ON c.scope_id = t.scope_id AND c.section_row_id = t.section_row_id
+             WHERE t.topic_id = ? AND c.claim_id = ?",
+            params![topic_id, later],
+        )?;
+        assert_eq!(inserted, 1);
+        Ok(())
+    })
+    .expect("attach the later Claim to the existing Topic fixture");
+
+    let mut request = input(scope, "aurora");
+    request.scope.kinds = vec![RecordKind::Topic];
+    for (known_at, expected) in [
+        (Some(before_later_claim), vec![second, first]),
+        (None, vec![second, first, later]),
+    ] {
+        request.known_at = known_at;
+        let output = run(&db, &request);
+        let [hit] = output.hits.as_slice() else {
+            panic!("expected one Topic hit");
+        };
+        let SearchRecord::Topic(topic) = &hit.record else {
+            panic!("expected a Topic hit");
+        };
+        assert_eq!(topic.id, topic_id);
+        assert_eq!(topic.title, "aurora");
+        assert_eq!(topic.category, TopicCategory::Semantic);
+        assert_eq!(topic.known_from, before_later_claim);
+        assert_eq!(topic.claims, expected);
+    }
 }
 
 #[test]
@@ -633,6 +683,33 @@ fn explicit_relation_is_one_hop_and_requires_a_visible_anchor() {
 }
 
 #[test]
+fn claim_relation_returns_matching_evidence_only_when_represented_memories_are_included() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory(scope, "needle evidence");
+    let before_claim = last_write(&db);
+    let claim = db.claim(scope, "statement", &[evidence]);
+    let other_evidence = db.memory(scope, "needle other evidence");
+    let _other_claim = db.claim(scope, "other statement", &[other_evidence]);
+
+    let mut request = input(scope, "needle");
+    request.scope.kinds = vec![RecordKind::Memory];
+    request.conditions.related_to = Some(SearchRef::Claim(claim));
+    assert_eq!(run(&db, &request).candidates, 0);
+
+    request.scope.include_represented = true;
+    let output = run(&db, &request);
+    assert_eq!(output.candidates, 1);
+    assert_eq!(records(&output), [SearchRef::Memory(evidence)]);
+
+    request.known_at = Some(before_claim);
+    assert_eq!(run(&db, &request).candidates, 0);
+    request.known_at = None;
+    request.scope_ids = vec![db.scope("unreadable claim")];
+    assert_eq!(run(&db, &request).candidates, 0);
+}
+
+#[test]
 fn applies_to_checks_transitive_targets_and_distinguishes_related_entities() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -679,6 +756,93 @@ fn resolved(at: i64) -> TimeBound {
         basis: None,
         resolved_at: Some(at),
     }
+}
+
+#[test]
+fn unknown_semantic_matches_do_not_change_verified_rank_or_top_hit() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let approved = |text| {
+        db.claim_with(&TestClaim {
+            position: Some(Position::Approved),
+            ..TestClaim::new(scope, text, &[db.memory(scope, "evidence")])
+        })
+    };
+    let semantic_first = approved("aurora");
+    let middle = approved("aurora comet");
+    let lexical_first = approved("aurora comet harbor");
+    let unknown = db.claim(scope, "statement", &[db.memory(scope, "evidence")]);
+    let target = target();
+    // The unknown is second by similarity, between two of the verified Claims.
+    for (claim, embedding) in [
+        (semantic_first, [1.0, 0.0]),
+        (unknown, [10.0, 1.0]),
+        (middle, [5.0, 1.0]),
+        (lexical_first, [3.0, 1.0]),
+    ] {
+        db.vector(&target, VectorSubjectId::Claim(claim), &embedding);
+    }
+
+    let mut request = input(scope, "aurora comet harbor");
+    request.conditions.position = Some(Position::Approved);
+    request.query_vector = Some(vector(target));
+    let verified = [lexical_first, semantic_first, middle].map(SearchRef::Claim);
+    for include_unknown in [false, true] {
+        request.conditions.include_unknown = include_unknown;
+        let mut expected = verified.to_vec();
+        if include_unknown {
+            expected.push(SearchRef::Claim(unknown));
+        }
+
+        request.limit = None;
+        let output = run(&db, &request);
+        assert_eq!(records(&output), expected);
+        assert_eq!(output.candidates, expected.len() as u64);
+        assert!(output.hits[..3].iter().all(|hit| !hit.unverified));
+        if include_unknown {
+            assert!(output.hits[3].unverified);
+        }
+
+        request.limit = Some(1);
+        let limited = run(&db, &request);
+        assert_eq!(records(&limited), expected[..1]);
+        assert_eq!(limited.candidates, output.candidates);
+    }
+}
+
+#[test]
+fn relation_rank_uses_entries_that_reach_claims_in_the_same_verification_group() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let approved = |text| {
+        db.claim_with(&TestClaim {
+            position: Some(Position::Approved),
+            ..TestClaim::new(scope, text, &[db.memory(scope, "evidence")])
+        })
+    };
+    let direct = approved("comet");
+    let related = approved("statement");
+    let unknown = db.claim(scope, "statement", &[db.memory(scope, "evidence")]);
+    let _first_entry = db.topic(scope, "aurora comet", &[unknown]);
+    let _second_entry = db.topic(scope, "aurora", &[related]);
+
+    let mut request = input(scope, "aurora comet");
+    request.conditions.position = Some(Position::Approved);
+    let output = run(&db, &request);
+    // Each verified Claim has one rank of 1, so evidence time breaks the tie.
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Claim(related),
+            SearchRef::Claim(direct),
+            SearchRef::Claim(unknown),
+        ]
+    );
+    request.conditions.include_unknown = false;
+    assert_eq!(
+        records(&run(&db, &request)),
+        [SearchRef::Claim(related), SearchRef::Claim(direct)]
+    );
 }
 
 #[test]

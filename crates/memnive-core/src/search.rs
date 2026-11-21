@@ -153,7 +153,7 @@ pub struct SearchInput {
     pub limit: Option<u32>,
 }
 
-/// A published Topic heading.
+/// A published Topic heading and its visible membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchTopic {
     /// The Topic ID.
@@ -162,6 +162,8 @@ pub struct SearchTopic {
     pub title: String,
     /// What the Topic gathers.
     pub category: TopicCategory,
+    /// The member Claim IDs visible at the result's record time, in Topic order.
+    pub claims: Vec<ClaimId>,
     /// The publication time.
     pub known_from: i64,
 }
@@ -206,7 +208,7 @@ pub enum SearchRecord {
         /// The current corrections and withdrawals at the result's record time.
         changes: Vec<ClaimChange>,
     },
-    /// A Topic heading.
+    /// A Topic heading and its visible membership.
     Topic(SearchTopic),
     /// An Entity with its description and any shared profile.
     Entity {

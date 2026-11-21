@@ -3,6 +3,7 @@ use rusqlite::{OptionalExtension, named_params};
 use super::candidates::{Candidate, Key, Snapshot};
 use super::{SearchEntity, SearchHit, SearchRecord, SearchTopic};
 use crate::error::{Error, Result};
+use crate::ids::ScopeId;
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::knowledge::{ClaimView, ProfileView};
 use crate::model::{EvidenceSpan, MemoryAttributes, Position, TimeAxis, TimeBound, TopicCategory};
@@ -48,7 +49,7 @@ impl Snapshot<'_> {
                 }
             }
             Claim => self.claim_hit(&candidate)?,
-            Topic => SearchRecord::Topic(self.topic(row_id)?),
+            Topic => SearchRecord::Topic(self.topic(row_id, candidate.scope)?),
             Entity => {
                 let (entity, description, known_from) = self.reader.prepare_cached(
                     "SELECT entity_id, name, description, known_from FROM entity WHERE row_id = ?",
@@ -112,7 +113,7 @@ impl Snapshot<'_> {
         let mut topics = Vec::new();
         for topic_row in self.links(key, Topic)? {
             self.reader.check()?;
-            topics.push(self.topic(topic_row)?);
+            topics.push(self.topic(topic_row, candidate.scope)?);
         }
         let mut entities = Vec::new();
         for entity_row in self.links(key, Entity)? {
@@ -191,7 +192,7 @@ impl Snapshot<'_> {
         })
     }
 
-    fn topic(&self, row: i64) -> Result<SearchTopic> {
+    fn topic(&self, row: i64, scope: ScopeId) -> Result<SearchTopic> {
         let (id, title, category, known_from): (_, _, String, _) = self
             .reader
             .prepare_cached(
@@ -202,10 +203,21 @@ impl Snapshot<'_> {
             })?;
         let category = TopicCategory::from_stored(&category)
             .ok_or(Error::Corrupt("unknown Topic category"))?;
+        let claims = self.collect(
+            &format!(
+                "SELECT c.claim_id FROM topic_member AS m JOIN claim AS c ON c.row_id = m.claim_row_id
+                 WHERE m.topic_row_id = :row AND c.scope_id = :scope AND {}
+                 ORDER BY m.position",
+                published_at("c")
+            ),
+            named_params! {":row": row, ":scope": scope, ":known_at": self.known_at},
+            |row| row.get(0),
+        )?;
         Ok(SearchTopic {
             id,
             title,
             category,
+            claims,
             known_from,
         })
     }

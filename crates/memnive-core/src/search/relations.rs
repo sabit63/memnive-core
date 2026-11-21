@@ -32,7 +32,7 @@ impl Snapshot<'_> {
     pub(super) fn neighbors(&self, root: Key) -> Result<HashSet<Key>> {
         let kinds: &[RecordKind] = match root.kind {
             Memory => &[Claim],
-            Claim => &[Topic, Entity],
+            Claim => &[Memory, Topic, Entity],
             Topic => &[Claim, Entity],
             Entity => &[Claim, Topic],
         };
@@ -61,6 +61,10 @@ impl Snapshot<'_> {
             (Memory, Claim) => (
                 "JOIN claim_evidence AS l ON l.input_row_id = r.row_id",
                 "l.claim_row_id",
+            ),
+            (Claim, Memory) => (
+                "JOIN claim_evidence AS l ON l.claim_row_id = r.row_id",
+                "l.input_row_id",
             ),
             (Claim, Topic) => (
                 "JOIN topic_member AS l ON l.claim_row_id = r.row_id",
@@ -112,7 +116,10 @@ impl Snapshot<'_> {
         )
     }
 
-    pub(super) fn related_claim_ranks(&self, entries: &[Candidate]) -> Result<HashMap<Key, usize>> {
+    pub(super) fn related_claim_entry_ranks(
+        &self,
+        entries: &[Candidate],
+    ) -> Result<HashMap<Key, usize>> {
         let mut ranks = HashMap::new();
         let mut visited = HashSet::new();
         for (index, entry) in entries.iter().enumerate() {
