@@ -219,7 +219,8 @@ fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result
     Ok(topics)
 }
 
-/// Leaves an empty draft with a new random ID for a rebuilt group.
+/// Leaves an empty draft with a new random ID for a group whose extraction
+/// starts over: after a rebuild, or after a forget discarded its draft.
 ///
 /// A first `plan` ticket carries no draft ID, so a ticket prepared before
 /// the rebuild would otherwise match the group again once its knowledge and

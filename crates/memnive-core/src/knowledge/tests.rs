@@ -84,7 +84,16 @@ fn topic_returns_members_in_their_declared_order() {
             id,
             title: "topic heading".into(),
             category: TopicCategory::Semantic,
-            claims: vec![second, first],
+            claims: vec![
+                TopicClaim {
+                    claim_id: second,
+                    text: "second".into()
+                },
+                TopicClaim {
+                    claim_id: first,
+                    text: "first".into()
+                },
+            ],
             known_from,
         })),
     );

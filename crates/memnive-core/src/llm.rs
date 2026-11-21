@@ -238,14 +238,23 @@ impl Core {
             let Some(rebuilt) = revalidate(writer, ticket)? else {
                 return Ok(SaveLlmOutcome::Stale);
             };
-            match rebuilt.input.map(|built| built.input) {
-                Some(Built::Plan(input)) => plan::save(writer, ticket, &input, response),
-                Some(Built::Contents(input)) => contents::save(writer, ticket, input, response),
-                Some(Built::Entity(input)) => entity::save(writer, ticket, input, response),
-                Some(Built::Profile(input)) => profile::save(writer, ticket, input, response),
-                Some(Built::Claim(input)) => claim::save(writer, ticket, input, response),
-                None => Ok(SaveLlmOutcome::Invalid),
+            let outcome = match rebuilt.input.map(|built| built.input) {
+                Some(Built::Plan(input)) => plan::save(writer, ticket, &input, response)?,
+                Some(Built::Contents(input)) => contents::save(writer, ticket, input, response)?,
+                Some(Built::Entity(input)) => entity::save(writer, ticket, input, response)?,
+                Some(Built::Profile(input)) => profile::save(writer, ticket, input, response)?,
+                Some(Built::Claim(input)) => claim::save(writer, ticket, input, response)?,
+                None => SaveLlmOutcome::Invalid,
+            };
+            if matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published) {
+                // The work went through, so a mark another caller left on it
+                // must not hide what the same unit needs later.
+                writer.execute(
+                    "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
+                    params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
+                )?;
             }
+            Ok(outcome)
         })
     }
 

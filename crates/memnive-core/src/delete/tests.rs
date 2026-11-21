@@ -520,7 +520,8 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("entity_profile_member", 2),
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
-        ("extraction_draft", 0),
+        // The draft under way is gone; an empty one with a new ID replaces it.
+        ("extraction_draft", 1),
         ("extraction_carryover", 0),
         ("extraction_done", 2),
         ("memory_vector", 4),

@@ -53,10 +53,20 @@ pub struct TopicView {
     pub title: String,
     /// What the Topic gathers.
     pub category: TopicCategory,
-    /// The member Claims, in order.
-    pub claims: Vec<ClaimId>,
+    /// The member Claims with their texts, in order. Together they are the
+    /// body of the Topic.
+    pub claims: Vec<TopicClaim>,
     /// When the Topic was published, in UTC Unix milliseconds.
     pub known_from: i64,
+}
+
+/// A member Claim of a Topic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicClaim {
+    /// The Claim.
+    pub claim_id: ClaimId,
+    /// The one statement the Claim makes.
+    pub text: String,
 }
 
 /// A Claim an Entity is related to.

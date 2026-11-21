@@ -75,6 +75,14 @@ fn operations_from_many_threads_leave_a_sound_database() {
     std::thread::scope(|threads| {
         // Saves, and forgets every third Memory a little later.
         threads.spawn(|| {
+            // The other threads stop when this one ends, even by a panic.
+            struct Finished<'a>(&'a AtomicBool);
+            impl Drop for Finished<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _finished = Finished(&done);
             for index in 0..150 {
                 let id = save(&core, scope, index);
                 saved.lock().unwrap().push(id);
@@ -84,7 +92,6 @@ fn operations_from_many_threads_leave_a_sound_database() {
                     forgotten.lock().unwrap().push(victim);
                 }
             }
-            done.store(true, Ordering::SeqCst);
         });
 
         // Embeds whatever is missing, the way a Worker would.
@@ -167,7 +174,7 @@ fn operations_from_many_threads_leave_a_sound_database() {
 
         // One backup in the middle of it all.
         threads.spawn(|| {
-            while saved.lock().unwrap().len() < 40 {
+            while saved.lock().unwrap().len() < 40 && !done.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
             core.backup(directory.join("copy.db"), &cancel).unwrap();

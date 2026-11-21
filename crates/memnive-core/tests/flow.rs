@@ -327,3 +327,96 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
         SaveLlmOutcome::Stale
     );
 }
+
+#[test]
+fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
+    use memnive_core::{
+        ConversationId, GroupId, LlmInputRequest, PromptFingerprint, SaveLlmOutcome, Stage,
+    };
+
+    let db = Fixture::new("reset");
+    let cancel = Cancel::new();
+    let core = db.core();
+    let scope = core
+        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .unwrap();
+    let conversation = ConversationId::from_bytes([8; 16]);
+    let in_conversation = |text: &str| SaveInput {
+        conversation_id: Some(conversation),
+        ..input(scope, text)
+    };
+    core.save(&in_conversation("The first thing said."), &cancel)
+        .unwrap();
+
+    let prompt = PromptFingerprint::from_bytes([2; 32]);
+    let request = |stage| {
+        let work = core
+            .list_llm_work(stage, &[scope], prompt, None, 10, &cancel)
+            .unwrap();
+        assert_eq!(work.len(), 1);
+        LlmInputRequest {
+            stage,
+            scope_id: scope,
+            target_key: work[0].target_key,
+            prompt,
+            input_limit_bytes: 65_536,
+            vector_target: None,
+        }
+    };
+    let no_claims = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
+
+    // A ticket is prepared and its response is held back.
+    let early = core
+        .prepare_llm_input(&request(Stage::Plan), &cancel)
+        .unwrap()
+        .unwrap();
+
+    // The conversation is rebuilt, grows by one Memory, and loses it again.
+    // The forget throws the draft of the rebuild away; a new one takes its
+    // place, so the state never looks like it did when the ticket was made.
+    core.rebuild_conversation(scope, GroupId::from(conversation), &cancel)
+        .unwrap();
+    let later = core
+        .save(&in_conversation("Something added later."), &cancel)
+        .unwrap();
+    assert_eq!(core.forget(scope, &[later], &cancel).unwrap(), [later]);
+    assert_eq!(
+        core.save_llm_response(&early.ticket, no_claims, &cancel)
+            .unwrap(),
+        SaveLlmOutcome::Stale
+    );
+    assert!(
+        !core
+            .mark_llm_failed(&early.ticket, "late", &cancel)
+            .unwrap()
+    );
+
+    // Two callers hold the same fresh ticket. One gives up and marks the
+    // work as failed; the other stores a good response. The mark goes with
+    // the success, so the conversation is listed again when it grows.
+    let fresh = core
+        .prepare_llm_input(&request(Stage::Plan), &cancel)
+        .unwrap()
+        .unwrap();
+    assert!(
+        core.mark_llm_failed(&fresh.ticket, "timeout", &cancel)
+            .unwrap()
+    );
+    assert_eq!(
+        core.save_llm_response(&fresh.ticket, no_claims, &cancel)
+            .unwrap(),
+        SaveLlmOutcome::Published
+    );
+    core.save(
+        &in_conversation("A new turn after the extraction."),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        core.list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+            .unwrap()
+            .len(),
+        1,
+        "the old failure mark does not hide the new work"
+    );
+}

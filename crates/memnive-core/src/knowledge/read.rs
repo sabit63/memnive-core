@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, Params, Row, named_params};
 
 use super::visibility::{open_at, published_at};
-use super::{ClaimView, EntityClaim, EntityView, ProfileView, TopicView};
+use super::{ClaimView, EntityClaim, EntityView, ProfileView, TopicClaim, TopicView};
 use crate::db::Reader;
 use crate::error::{Error, Result};
 use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
@@ -142,12 +142,18 @@ pub(super) fn topic(
     let claims = collect(
         reader,
         &format!(
-            "SELECT c.claim_id FROM topic_member AS m JOIN claim AS c ON c.row_id = m.claim_row_id
+            "SELECT c.claim_id, c.text FROM topic_member AS m
+             JOIN claim AS c ON c.row_id = m.claim_row_id
              WHERE m.topic_row_id = :row AND c.scope_id = :scope AND {} ORDER BY m.position",
             published_at("c")
         ),
         named_params! { ":row": row_id, ":scope": scope, ":known_at": known_at },
-        |row| row.get(0),
+        |row| {
+            Ok(TopicClaim {
+                claim_id: row.get(0)?,
+                text: row.get(1)?,
+            })
+        },
     )?;
     Ok(Some(TopicView {
         id,
