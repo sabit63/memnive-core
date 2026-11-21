@@ -245,3 +245,84 @@ fn scopes_keep_their_records_apart_until_they_are_deleted() {
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].id, global);
 }
+
+#[test]
+fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
+    use memnive_core::{
+        ConversationId, GroupId, LlmInputRequest, PromptFingerprint, SaveLlmOutcome, Stage,
+    };
+
+    let db = Fixture::new("rebuild");
+    let cancel = Cancel::new();
+    let core = db.core();
+    let scope = core
+        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .unwrap();
+    let conversation = ConversationId::from_bytes([7; 16]);
+    core.save(
+        &SaveInput {
+            conversation_id: Some(conversation),
+            ..input(scope, "Nothing in here is worth a Claim.")
+        },
+        &cancel,
+    )
+    .unwrap();
+
+    let prompt = PromptFingerprint::from_bytes([1; 32]);
+    let prepare = || {
+        let work = core
+            .list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+            .unwrap();
+        assert_eq!(work.len(), 1, "the conversation waits for extraction");
+        core.prepare_llm_input(
+            &LlmInputRequest {
+                stage: Stage::Plan,
+                scope_id: scope,
+                target_key: work[0].target_key,
+                prompt,
+                input_limit_bytes: 65_536,
+                vector_target: None,
+            },
+            &cancel,
+        )
+        .unwrap()
+    };
+    let no_claims = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
+
+    // The first round: no Claims, so the conversation is published at once.
+    let first = prepare();
+    assert_eq!(
+        core.save_llm_response(&first.ticket, no_claims, &cancel)
+            .unwrap(),
+        SaveLlmOutcome::Published
+    );
+    assert!(
+        core.list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+
+    // After the rebuild the conversation waits again, but the old ticket and
+    // its response no longer fit: the rebuild left a draft with a new ID.
+    core.rebuild_conversation(scope, GroupId::from(conversation), &cancel)
+        .unwrap();
+    assert_eq!(
+        core.save_llm_response(&first.ticket, no_claims, &cancel)
+            .unwrap(),
+        SaveLlmOutcome::Stale
+    );
+
+    // A ticket prepared after the rebuild works, once.
+    let second = prepare();
+    assert_ne!(second.ticket, first.ticket);
+    assert_eq!(
+        core.save_llm_response(&second.ticket, no_claims, &cancel)
+            .unwrap(),
+        SaveLlmOutcome::Published
+    );
+    assert_eq!(
+        core.save_llm_response(&second.ticket, no_claims, &cancel)
+            .unwrap(),
+        SaveLlmOutcome::Stale
+    );
+}
