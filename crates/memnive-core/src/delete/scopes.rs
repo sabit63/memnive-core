@@ -193,23 +193,30 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batc
     for memory in memories {
         records::delete_memory(w, memory)?;
     }
+    // A section goes with its rebuild mark, so no batch looks at a section twice.
+    let sections = row_ids(
+        w,
+        "SELECT row_id FROM section WHERE scope_id = ? LIMIT ?",
+        params![scope, remaining],
+    )?;
+    remaining -= sections.len() as i64;
+    for section in sections {
+        delete_rows(
+            w,
+            [section],
+            &[
+                "DELETE FROM section_rebuild WHERE section_row_id = ?",
+                "DELETE FROM section WHERE row_id = ?",
+            ],
+        )?;
+    }
     remaining = delete_bounded_rows(
         w,
         scope,
         remaining,
-        &[
-            "DELETE FROM section_rebuild WHERE section_row_id IN (
-                 SELECT s.row_id FROM section AS s
-                 JOIN section_rebuild AS r ON r.section_row_id = s.row_id
-                 WHERE s.scope_id = ? LIMIT ?
-             )",
-            "DELETE FROM section WHERE row_id IN (
-                 SELECT row_id FROM section WHERE scope_id = ? LIMIT ?
-             )",
-            "DELETE FROM llm_usage WHERE row_id IN (
-                 SELECT row_id FROM llm_usage WHERE scope_id = ? LIMIT ?
-             )",
-        ],
+        &["DELETE FROM llm_usage WHERE row_id IN (
+               SELECT row_id FROM llm_usage WHERE scope_id = ? LIMIT ?
+           )"],
     )?;
     if remaining == 0 {
         return Ok(Batch::More(scope));
