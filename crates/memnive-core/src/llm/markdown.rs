@@ -144,3 +144,82 @@ pub(super) fn format(value: &Value) -> String {
     render(&mut output, value, 2);
     output
 }
+
+#[cfg(test)]
+mod tests {
+    //! The cases of memnive's own tests for these rules, without its parser.
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_source_occurrences_metadata_and_topic_context() {
+        let original = "  原文\r\n```\n# Fake heading\n```\n末尾\n";
+        let data = json!({"topic":{"id":"d1","title":"対象","body":"判断対象。","memoryIds":["m1"]},"memories":[{"id":"m1","speaker":"A\nB","observedAt":"2026-10-10T12:00:00+05:30","input":true,"text":original,"splitGroupId":"g1","splitIndex":0,"splitCount":2},{"id":"m2","speaker":"A\nB","observedAt":"2026-10-10T12:00:00+05:30","input":false,"text":original,"splitGroupId":"g1","splitIndex":1,"splitCount":2}],"chunk":{"hasMore":true},"carryoverMemoryIds":[],"rebuilding":false});
+        let rendered = format(&data);
+        assert!(rendered.starts_with("# Input data\n"));
+        assert_eq!(rendered.matches(original).count(), 2);
+        assert!(rendered.contains(&format!("````text\n{original}\n````")));
+        for expected in [
+            "A\nB",
+            "2026-10-10T12:00:00+05:30",
+            "判断対象。",
+            "` m1 `",
+            "**` input `**: true",
+            "**` input `**: false",
+            "**` hasMore `**: true",
+            "_Empty array._",
+        ] {
+            assert!(rendered.contains(expected), "{expected}");
+        }
+        assert!(!rendered.contains("\\r\\n"));
+        assert!(!rendered.contains("\"memories\":"));
+    }
+
+    #[test]
+    fn distinguishes_unknown_empty_and_false_without_losing_review_fields() {
+        let rendered = format(
+            &json!({"pairs":[{"pair":"p1","source":{"topic":"t1","position":"planned","validTime":{"from":{"kind":"unknown"},"to":{"kind":"unbounded"}}},"candidate":{"topic":"t2"},"notes":""}],"topics":[],"missing":null,"flag":false,"zero":0,"emptyObject":{}}),
+        );
+        for expected in [
+            "` p1 `",
+            "` t1 `",
+            "` t2 `",
+            "` planned `",
+            "` unknown `",
+            "` unbounded `",
+            "**` missing `**: null",
+            "**` flag `**: false",
+            "**` zero `**: 0",
+            "_Empty object._",
+            "_Empty array._",
+            "```text\n\n```",
+        ] {
+            assert!(rendered.contains(expected), "{expected}");
+        }
+        assert_eq!(
+            format(&json!("# Already Markdown\n\nOriginal.")),
+            "# Already Markdown\n\nOriginal."
+        );
+        assert_eq!(
+            format(&json!("{\"original\":true}")),
+            "# Input data\n```text\n{\"original\":true}\n```\n\n"
+        );
+    }
+
+    #[test]
+    fn an_item_measures_what_it_adds_to_its_array() {
+        let items = [
+            json!({"id":"m1","text":"one\ntwo"}),
+            json!("plain"),
+            json!(3),
+        ];
+        let whole = format(&json!({ "items": items }));
+        let empty = format(&json!({ "items": [] }));
+        let added: usize = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| array_item_len(item, index, 3))
+            .sum();
+        assert_eq!(whole.len(), empty.len() - EMPTY_ARRAY.len() + added);
+    }
+}

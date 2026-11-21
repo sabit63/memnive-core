@@ -7,11 +7,6 @@
 //! Open a database with [`Core::open`]. Every operation is a method of
 //! [`Core`] and takes a [`Cancel`] flag.
 
-#![allow(
-    dead_code,
-    reason = "shared helpers wait for the operations that use them; remove once every stream has landed"
-)]
-
 mod cancel;
 mod db;
 mod error;
