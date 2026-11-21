@@ -1,0 +1,168 @@
+//! The error type shared by every operation.
+
+use std::fmt;
+
+/// The result of a core operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a value was rejected before it reached the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidReason {
+    /// An empty value where at least one scalar is required.
+    Empty,
+    /// More scalars or bytes than the field allows.
+    TooLong,
+    /// A NUL character (U+0000) inside text.
+    ContainsNul,
+    /// A number outside the allowed range.
+    OutOfRange,
+    /// A value that names a record of the wrong kind or an existing ID.
+    Reserved,
+    /// A value whose shape is wrong (length, encoding, non-finite float).
+    Malformed,
+}
+
+/// One rejected field of an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invalid {
+    /// The field name as written in the input type (for example `body`).
+    pub field: &'static str,
+    /// Why the value was rejected.
+    pub reason: InvalidReason,
+}
+
+impl Invalid {
+    /// Pairs a field name with the reason it was rejected.
+    #[must_use]
+    pub const fn new(field: &'static str, reason: InvalidReason) -> Self {
+        Self { field, reason }
+    }
+}
+
+/// Every failure a core operation can report.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Another process holds the lock file of this database.
+    InUse,
+    /// The database path is a symbolic link.
+    SymbolicLink,
+    /// A `-wal` or `-shm` file sits beside a missing or empty database.
+    StaleWal,
+    /// The file is not a core database (`application_id` differs).
+    NotCoreDatabase,
+    /// The file is a core database of another schema version.
+    UnsupportedVersion {
+        /// The `user_version` found in the file.
+        found: i64,
+    },
+    /// The linked SQLite lacks a required capability.
+    SqliteUnsupported(&'static str),
+    /// The cancel flag was raised; nothing was written.
+    Cancelled,
+    /// A Scope ID that the database does not know.
+    UnknownScope,
+    /// The Global Scope cannot be deleted; clear it instead.
+    GlobalScopeUndeletable,
+    /// A second Global Scope, a duplicate name or a duplicate alias.
+    ScopeConflict,
+    /// A field of the input is out of range.
+    Invalid(Invalid),
+    /// The dedupe key exists in the Scope with different content.
+    Conflict,
+    /// The cursor is malformed or belongs to other conditions.
+    InvalidCursor,
+    /// The database was restored after the cursor was issued; start over.
+    CursorExpired,
+    /// A continuation passed a `known_at` that differs from its first page.
+    KnownAtMismatch,
+    /// The vector target was registered with other dimensions or chunk size.
+    VectorTargetMismatch,
+    /// The preparation ticket is malformed.
+    InvalidTicket,
+    /// The destination of a backup already exists.
+    DestinationExists,
+    /// ICU failed to segment text; carries the ICU error code.
+    Segmentation(i32),
+    /// A file-system failure.
+    Io(std::io::Error),
+    /// A SQLite failure.
+    Sqlite(rusqlite::Error),
+    /// The database violates an invariant the core maintains.
+    Corrupt(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InUse => f.write_str("the database is in use by another process"),
+            Self::SymbolicLink => f.write_str("the database path is a symbolic link"),
+            Self::StaleWal => f.write_str("a stale WAL sits beside a missing or empty database"),
+            Self::NotCoreDatabase => f.write_str("the file is not a core database"),
+            Self::UnsupportedVersion { found } => {
+                write!(f, "unsupported schema version {found}")
+            }
+            Self::SqliteUnsupported(what) => write!(f, "SQLite lacks {what}"),
+            Self::Cancelled => f.write_str("the operation was cancelled"),
+            Self::UnknownScope => f.write_str("unknown Scope"),
+            Self::GlobalScopeUndeletable => f.write_str("the Global Scope cannot be deleted"),
+            Self::ScopeConflict => f.write_str("the Scope conflicts with an existing Scope"),
+            Self::Invalid(invalid) => {
+                write!(f, "invalid {}: {:?}", invalid.field, invalid.reason)
+            }
+            Self::Conflict => f.write_str("the dedupe key was reused with different content"),
+            Self::InvalidCursor => f.write_str("invalid cursor"),
+            Self::CursorExpired => f.write_str("the cursor expired; start over"),
+            Self::KnownAtMismatch => f.write_str("known_at differs from the first page"),
+            Self::VectorTargetMismatch => {
+                f.write_str("the vector target was registered with other parameters")
+            }
+            Self::InvalidTicket => f.write_str("invalid preparation ticket"),
+            Self::DestinationExists => f.write_str("the destination already exists"),
+            Self::Segmentation(code) => write!(f, "ICU segmentation failed ({code})"),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+            Self::Sqlite(error) => write!(f, "SQLite error: {error}"),
+            Self::Corrupt(what) => write!(f, "corrupt database: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Sqlite(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<Invalid> for Error {
+    fn from(invalid: Invalid) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
+impl Error {
+    /// Whether SQLite stopped the statement because the progress handler asked.
+    pub(crate) fn is_interrupt(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::OperationInterrupted
+        )
+    }
+}

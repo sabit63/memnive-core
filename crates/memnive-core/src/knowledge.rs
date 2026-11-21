@@ -1,0 +1,121 @@
+//! Reading one Claim, Topic or Entity as it was known at a record time.
+
+use crate::cancel::Cancel;
+use crate::db::Core;
+use crate::error::Result;
+use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
+use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
+
+/// The knowledge record to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KnowledgeRef {
+    /// A Claim.
+    Claim(ClaimId),
+    /// A Topic.
+    Topic(TopicId),
+    /// An Entity.
+    Entity(EntityId),
+}
+
+/// A Claim as read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimView {
+    /// The Claim ID.
+    pub id: ClaimId,
+    /// The one statement the Claim makes.
+    pub text: String,
+    /// How the Claim is positioned, if it fits a position.
+    pub position: Option<Position>,
+    /// The start of the period the content applies to.
+    pub valid_from: TimeBound,
+    /// The end of the period the content applies to.
+    pub valid_to: TimeBound,
+    /// The start and end of the time the event happened, if it has one.
+    pub occurred: Option<(TimeBound, TimeBound)>,
+    /// The evidence, in the order it was cited.
+    pub evidence: Vec<EvidenceSpan>,
+    /// When the Claim was published, in UTC Unix milliseconds.
+    pub known_from: i64,
+}
+
+/// A Topic as read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicView {
+    /// The Topic ID.
+    pub id: TopicId,
+    /// The title.
+    pub title: String,
+    /// What the Topic gathers.
+    pub category: TopicCategory,
+    /// The member Claims, in order.
+    pub claims: Vec<ClaimId>,
+    /// When the Topic was published, in UTC Unix milliseconds.
+    pub known_from: i64,
+}
+
+/// A Claim an Entity is related to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntityClaim {
+    /// The Claim.
+    pub claim_id: ClaimId,
+    /// Whether the Claim's position and period apply to the Entity.
+    pub is_target: bool,
+}
+
+/// The shared profile of Entities judged to be the same subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileView {
+    /// The shared name.
+    pub name: String,
+    /// The shared description, if any.
+    pub description: Option<String>,
+    /// The Entities that share the profile.
+    pub members: Vec<EntityId>,
+}
+
+/// An Entity as read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityView {
+    /// The Entity ID.
+    pub id: EntityId,
+    /// The name.
+    pub name: String,
+    /// The description that identifies it, if any.
+    pub description: Option<String>,
+    /// The related Claims.
+    pub claims: Vec<EntityClaim>,
+    /// The profile open at the record time, if any.
+    pub profile: Option<ProfileView>,
+    /// When the Entity was published, in UTC Unix milliseconds.
+    pub known_from: i64,
+}
+
+/// A knowledge record as read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Knowledge {
+    /// A Claim.
+    Claim(ClaimView),
+    /// A Topic.
+    Topic(TopicView),
+    /// An Entity.
+    Entity(EntityView),
+}
+
+#[expect(unused_variables, reason = "implemented by stream D")]
+impl Core {
+    /// Reads one knowledge record as it was known at `known_at`. A record
+    /// of another Scope, a record that does not exist and a record not yet
+    /// visible at that time all give `None`.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    pub fn get_knowledge(
+        &self,
+        scope_id: ScopeId,
+        record: KnowledgeRef,
+        known_at: i64,
+        cancel: &Cancel,
+    ) -> Result<Option<Knowledge>> {
+        todo!()
+    }
+}

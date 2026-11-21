@@ -1,0 +1,478 @@
+//! The open database: its connections and the entrances every operation uses.
+//!
+//! Operations never touch a connection directly. They call [`Core::read`] or
+//! [`Core::write`], which own the transaction, the cancel flag, the write
+//! clock, the re-read after a deletion and the WAL truncation.
+
+mod backup;
+mod open;
+
+use crate::cancel::Cancel;
+use crate::error::{Error, Result};
+use crate::ids::ScopeId;
+use crate::time::system_now_ms;
+use rusqlite::{Connection, OpenFlags};
+use std::cell::Cell;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// How long a connection waits for a lock held by another connection.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// SQLite virtual-machine steps between two looks at the cancel flag.
+const CANCEL_CHECK_STEPS: i32 = 1_000;
+
+/// The number of read-only connections.
+const READERS: usize = 2;
+
+/// An open core database.
+///
+/// One process opens a database at a time. The value can be shared between
+/// threads: writes run one at a time, reads run in parallel on two
+/// connections.
+pub struct Core {
+    path: PathBuf,
+    writer: Mutex<Conn>,
+    readers: Mutex<Vec<Conn>>,
+    reader_returned: Condvar,
+    /// Odd while a deleting transaction commits; advanced twice per deletion.
+    delete_seq: AtomicU64,
+    /// Whether a deletion still waits for `wal_checkpoint(TRUNCATE)`.
+    truncate_pending: AtomicBool,
+    /// Held until the connections above are closed.
+    _lock: open::LockFile,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One SQLite connection and the slot its progress handler watches.
+struct Conn {
+    db: Connection,
+    cancel: Arc<Mutex<Option<Cancel>>>,
+}
+
+impl Conn {
+    fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
+        let mut db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let cancel = Arc::new(Mutex::new(None::<Cancel>));
+        let slot = Arc::clone(&cancel);
+        db.progress_handler(
+            CANCEL_CHECK_STEPS,
+            Some(move || {
+                slot.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(Cancel::is_cancelled)
+            }),
+        )?;
+        Ok(Self { db, cancel })
+    }
+
+    fn writer(path: &Path) -> Result<Self> {
+        let conn = Self::open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.db.pragma_update(None, "foreign_keys", true)?;
+        conn.db.pragma_update(None, "secure_delete", true)?;
+        conn.db.pragma_update(None, "synchronous", "FULL")?;
+        Ok(conn)
+    }
+
+    fn reader(path: &Path) -> Result<Self> {
+        Self::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    /// Lets the progress handler stop statements once `cancel` is raised.
+    fn arm(&self, cancel: &Cancel) {
+        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = Some(cancel.clone());
+    }
+
+    /// Stops the progress handler from interrupting statements.
+    fn disarm(&self) {
+        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Leaves no transaction behind, whatever the last operation did.
+    fn settle(&self) {
+        self.disarm();
+        if !self.db.is_autocommit() {
+            let _ = self.db.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// A read-only view inside one read transaction.
+///
+/// Dereferences to the connection. The closure given to [`Core::read`] may
+/// run more than once, so it must not keep results outside itself.
+pub(crate) struct Reader<'a> {
+    db: &'a Connection,
+    cancel: &'a Cancel,
+}
+
+impl Deref for Reader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db
+    }
+}
+
+impl Reader<'_> {
+    /// Stops with [`Error::Cancelled`] once the cancel flag is raised. Call
+    /// it inside loops over candidates.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] if the flag was raised.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.cancel.check()
+    }
+}
+
+/// A read-write view inside one write transaction.
+///
+/// Dereferences to the connection.
+pub(crate) struct Writer<'a> {
+    db: &'a Connection,
+    cancel: &'a Cancel,
+    last_write_at: i64,
+    now: Cell<Option<i64>>,
+    deleted: Cell<bool>,
+}
+
+impl Deref for Writer<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db
+    }
+}
+
+impl Writer<'_> {
+    /// The time of this write in UTC Unix milliseconds.
+    ///
+    /// Every record written by one transaction carries the same time. It is
+    /// later than every earlier write, even if the system clock went back,
+    /// and becomes the database's `last_write_at` when the transaction
+    /// commits. Call it only for a time that is stored.
+    pub(crate) fn now(&self) -> i64 {
+        if let Some(now) = self.now.get() {
+            return now;
+        }
+        let now = system_now_ms().max(self.last_write_at.saturating_add(1));
+        self.now.set(Some(now));
+        now
+    }
+
+    /// Declares that this transaction deletes Memories, knowledge or Vectors.
+    ///
+    /// Reads that overlap the commit are repeated, and the WAL is truncated
+    /// afterwards so the deleted content leaves the files.
+    pub(crate) fn mark_deleted(&self) {
+        self.deleted.set(true);
+    }
+
+    /// Stops with [`Error::Cancelled`] once the cancel flag is raised. Call
+    /// it inside loops over inputs.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] if the flag was raised.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.cancel.check()
+    }
+}
+
+/// The time of the last write and the number of restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoreState {
+    /// The time of the last write that stored a time.
+    pub(crate) last_write_at: i64,
+    /// How many times the database was restored from a backup.
+    pub(crate) restore_count: i64,
+}
+
+/// Reads the single `core_state` row.
+///
+/// # Errors
+/// Returns an error if SQLite fails.
+pub(crate) fn core_state(db: &Connection) -> Result<CoreState> {
+    Ok(db
+        .prepare_cached("SELECT last_write_at, restore_count FROM core_state WHERE id = 1")?
+        .query_row([], |row| {
+            Ok(CoreState {
+                last_write_at: row.get(0)?,
+                restore_count: row.get(1)?,
+            })
+        })?)
+}
+
+/// The record time a read uses: the requested time, cut down to the time of
+/// the last write; the time of the last write when none is requested.
+///
+/// # Errors
+/// Returns an error if SQLite fails.
+pub(crate) fn known_at(db: &Connection, requested: Option<i64>) -> Result<i64> {
+    let last = core_state(db)?.last_write_at;
+    Ok(requested.map_or(last, |requested| requested.min(last)))
+}
+
+/// Whether the database knows the Scope.
+///
+/// # Errors
+/// Returns an error if SQLite fails.
+pub(crate) fn scope_exists(db: &Connection, scope: ScopeId) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM scope WHERE scope_id = ?)")?
+        .query_row([scope], |row| row.get(0))?)
+}
+
+/// Refuses a Scope the database does not know.
+///
+/// # Errors
+/// Returns [`Error::UnknownScope`] for an unknown Scope.
+pub(crate) fn require_scope(db: &Connection, scope: ScopeId) -> Result<()> {
+    if scope_exists(db, scope)? {
+        Ok(())
+    } else {
+        Err(Error::UnknownScope)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A reader connection on loan from the pool.
+struct Lease<'a> {
+    core: &'a Core,
+    conn: Option<Conn>,
+}
+
+impl Deref for Lease<'_> {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        self.conn.as_ref().expect("the lease holds its connection")
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            conn.settle();
+            lock(&self.core.readers).push(conn);
+            self.core.reader_returned.notify_one();
+        }
+    }
+}
+
+impl Core {
+    /// The path this database was opened at.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn lease(&self) -> Lease<'_> {
+        let mut readers = lock(&self.readers);
+        loop {
+            if let Some(conn) = readers.pop() {
+                return Lease {
+                    core: self,
+                    conn: Some(conn),
+                };
+            }
+            readers = self
+                .reader_returned
+                .wait(readers)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The deletion counter once no deleting commit is in flight.
+    fn settled_delete_seq(&self) -> u64 {
+        loop {
+            let seq = self.delete_seq.load(Ordering::SeqCst);
+            if seq.is_multiple_of(2) {
+                return seq;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Runs a read in one read transaction on a read-only connection.
+    ///
+    /// Before the result is returned, the core checks whether a deletion
+    /// committed while the read ran; if so, `read` runs again on the state
+    /// after the deletion. A deletion that committed before that check is
+    /// always reflected. One that commits right after it is not.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] if the cancel flag was raised, or the
+    /// error `read` returned.
+    pub(crate) fn read<T>(
+        &self,
+        cancel: &Cancel,
+        mut read: impl FnMut(&Reader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        cancel.check()?;
+        let result = {
+            let conn = self.lease();
+            conn.arm(cancel);
+            loop {
+                let before = self.settled_delete_seq();
+                let attempt = conn
+                    .db
+                    .execute_batch("BEGIN")
+                    .map_err(Error::from)
+                    .and_then(|()| {
+                        read(&Reader {
+                            db: &conn.db,
+                            cancel,
+                        })
+                    });
+                conn.settle();
+                match attempt {
+                    Ok(value) if self.delete_seq.load(Ordering::SeqCst) == before => {
+                        break Ok(value);
+                    }
+                    Ok(_) => {
+                        if cancel.is_cancelled() {
+                            break Err(Error::Cancelled);
+                        }
+                        conn.arm(cancel);
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+        };
+        self.retry_truncate();
+        result.map_err(|error| cancelled_or(error, cancel))
+    }
+
+    /// Runs a write in one `BEGIN IMMEDIATE` transaction on the writer.
+    ///
+    /// Writes run one at a time. An error from `write`, or a cancel flag
+    /// raised before the commit starts, rolls everything back. A flag raised
+    /// after the commit started has no effect.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] if the cancel flag was raised in time, or
+    /// the error `write` or the commit returned.
+    pub(crate) fn write<T>(
+        &self,
+        cancel: &Cancel,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
+        cancel.check()?;
+        let conn = lock(&self.writer);
+        conn.settle();
+        conn.arm(cancel);
+        let result = self.write_in_transaction(&conn, cancel, write);
+        conn.settle();
+        if self.truncate_pending.load(Ordering::SeqCst) {
+            self.truncate(&conn);
+        }
+        result.map_err(|error| cancelled_or(error, cancel))
+    }
+
+    fn write_in_transaction<T>(
+        &self,
+        conn: &Conn,
+        cancel: &Cancel,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
+        conn.db.execute_batch("BEGIN IMMEDIATE")?;
+        let writer = Writer {
+            db: &conn.db,
+            cancel,
+            last_write_at: core_state(&conn.db)?.last_write_at,
+            now: Cell::new(None),
+            deleted: Cell::new(false),
+        };
+        let value = write(&writer)?;
+        if let Some(now) = writer.now.get() {
+            conn.db
+                .prepare_cached("UPDATE core_state SET last_write_at = ? WHERE id = 1")?
+                .execute([now])?;
+        }
+        cancel.check()?;
+        // From here on the cancel flag no longer applies.
+        conn.disarm();
+        let deleted = writer.deleted.get();
+        if deleted {
+            self.delete_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        let committed = conn.db.execute_batch("COMMIT");
+        if deleted {
+            self.delete_seq.fetch_add(1, Ordering::SeqCst);
+            self.truncate_pending.store(true, Ordering::SeqCst);
+        }
+        committed?;
+        Ok(value)
+    }
+
+    /// Truncates the WAL so deleted content leaves the files. A read or a
+    /// backup in flight keeps the truncation pending.
+    fn truncate(&self, conn: &Conn) {
+        let _ = conn.db.busy_timeout(Duration::ZERO);
+        let busy = conn
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+        let _ = conn.db.busy_timeout(BUSY_TIMEOUT);
+        self.truncate_pending
+            .store(!matches!(busy, Ok(0)), Ordering::SeqCst);
+    }
+
+    /// Tries a pending truncation without waiting for the writer.
+    fn retry_truncate(&self) {
+        if self.truncate_pending.load(Ordering::SeqCst)
+            && let Ok(conn) = self.writer.try_lock()
+        {
+            conn.settle();
+            self.truncate(&conn);
+        }
+    }
+
+    /// Whether a deletion still waits for its WAL truncation.
+    #[cfg(test)]
+    pub(crate) fn truncate_is_pending(&self) -> bool {
+        self.truncate_pending.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        let conn = self
+            .writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        conn.settle();
+        let _ = conn.db.busy_timeout(Duration::ZERO);
+        let _ = conn
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+}
+
+/// An interrupt asked for by the cancel flag is a cancellation.
+fn cancelled_or(error: Error, cancel: &Cancel) -> Error {
+    if error.is_interrupt() && cancel.is_cancelled() {
+        Error::Cancelled
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+mod tests;

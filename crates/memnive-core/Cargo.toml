@@ -5,9 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Exposes the fixture builders in `memnive_core::testing` to integration tests.
+testing = []
+
 [dependencies]
 memnive-icu = { path = "../memnive-icu" }
-rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup"] }
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup", "cache", "hooks"] }
+sha2 = "0.11.1"
+uuid = { version = "1.29.2", features = ["v4"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono-tz = "0.10.4"
+iana-time-zone = "0.1.65"
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
