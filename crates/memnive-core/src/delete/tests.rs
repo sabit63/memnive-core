@@ -302,6 +302,7 @@ const SCOPED: &[(&str, &str)] = &[
     ("claim_vector", "claim_row_id IN claims"),
     ("claim_vector_failure", "claim_row_id IN claims"),
     ("claim_judgment", "source_claim_row_id IN claims"),
+    ("claim_candidate", "source_claim_row_id IN claims"),
     ("topic", "scope_id = ?1"),
     ("topic_member", "topic_row_id IN topics"),
     ("entity", "scope_id = ?1"),
@@ -449,6 +450,7 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
     let db = TestDb::new();
     let f = Fixture::new(&db, db.scope("erase"));
     let foreign_before = snapshot(&db, Some(f.foreign));
+    assert_eq!(db.count("claim_candidate"), 3);
     let original_count = db.count("memory_input");
     let old_request = scalar(
         &db,
@@ -516,6 +518,7 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("claim_evidence", 3),
         ("claim_time", 6),
         ("claim_judgment", 2),
+        ("claim_candidate", 1),
         ("claim_vector", 4),
         ("claim_vector_failure", 4),
         ("topic", 1),
@@ -615,6 +618,7 @@ fn check_scope_erasure(clear: bool) {
     let cancel = Cancel::new();
     let foreign_before = snapshot(&db, Some(f.foreign));
     let own_before = snapshot(&db, Some(scope));
+    assert_eq!(scope_count(&own_before, "claim_candidate"), 3);
     if clear {
         let before = snapshot(&db, None);
         assert!(matches!(
@@ -698,7 +702,6 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
         target_key: TargetKey::of_group(group),
         prompt,
         input_limit_bytes: 65_536,
-        vector_target: None,
     };
     let ticket = db
         .prepare_llm_input(&request, &cancel)
@@ -790,7 +793,7 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     unknown(db.forget(scope, &[memory], &cancel));
     unknown(db.get_knowledge(scope, KnowledgeRef::Claim(published.claim), 0, &cancel));
     unknown(db.missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 10, &cancel));
-    unknown(db.list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel));
+    unknown(db.list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel));
     unknown(db.prepare_llm_input(&request, &cancel));
     unknown(db.rebuild_conversation(scope, group, &cancel));
     unknown(db.rebuild_topic(scope, published.topic, &cancel));
@@ -848,6 +851,7 @@ fn check_rebuild(by_topic: bool) {
     let f = Fixture::new(&db, db.scope("rebuild"));
     let cancel = Cancel::new();
     let own_before = snapshot(&db, Some(f.scope));
+    assert_eq!(scope_count(&own_before, "claim_candidate"), 3);
     let foreign_before = snapshot(&db, Some(f.foreign));
 
     if by_topic {
@@ -905,6 +909,7 @@ fn check_rebuild(by_topic: bool) {
         ("claim_evidence", 1),
         ("claim_time", 2),
         ("claim_judgment", 0),
+        ("claim_candidate", 0),
         ("claim_vector", 2),
         ("claim_vector_failure", 2),
         ("topic", 1),
@@ -1188,7 +1193,7 @@ fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
     let _ = conversation_memory(&db, scope, conversation, "said afterwards");
     let prompt = PromptFingerprint::from_bytes([1; 32]);
     let work = db
-        .list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+        .list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
         .unwrap();
     assert_eq!(work.len(), 1);
     let prepared = db
@@ -1199,12 +1204,42 @@ fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
                 target_key: work[0].target_key,
                 prompt,
                 input_limit_bytes: 65_536,
-                vector_target: None,
             },
             &cancel,
         )
         .unwrap()
         .unwrap();
     assert!(prepared.markdown.unwrap().contains("said afterwards"));
+    assert_integrity(&db);
+}
+
+#[test]
+fn deleting_one_claim_removes_its_candidates_in_both_directions() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let evidence = db.memory(scope, "evidence");
+    let [old, deleted, new] =
+        ["first", "second", "third"].map(|text| db.claim(scope, text, &[evidence]));
+    let target = VectorTarget {
+        id: TargetId::from_bytes([1; 32]),
+        dimensions: 2,
+        max_chars: 64,
+    };
+    for id in [old, deleted, new] {
+        db.vector(&target, VectorSubjectId::Claim(id), &[1.0, 0.0]);
+    }
+    assert_eq!(db.count("claim_candidate"), 3);
+    let row = scalar(
+        &db,
+        "SELECT row_id FROM claim WHERE claim_id = ?",
+        [deleted],
+    );
+    db.write(&Cancel::new(), |writer| {
+        writer.mark_deleted();
+        records::delete_claim(writer, row)
+    })
+    .unwrap();
+    assert_eq!(db.count("claim"), 2);
+    assert_eq!(db.count("claim_candidate"), 1);
     assert_integrity(&db);
 }

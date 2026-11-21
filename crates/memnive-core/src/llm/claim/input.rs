@@ -1,7 +1,6 @@
-//! The model-facing input of a single full Claim comparison.
+//! The model-facing input of a batch of Claim comparisons.
 
 use super::super::ReadView;
-use super::Pair;
 use crate::error::{Error, Result};
 use crate::ids::{ClaimId, ScopeId};
 use crate::model::{Position, TimeAxis, TimeBound};
@@ -9,25 +8,30 @@ use chrono::{DateTime, SecondsFormat};
 use rusqlite::{OptionalExtension, params};
 use serde::{Serialize, Serializer};
 
-/// The structured input for a directed Claim judgment.
+/// The structured input for judgments from one source Claim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ClaimInput {
-    /// The single call-local pair ID.
-    pub pair: &'static str,
-    /// The Claim that might correct or withdraw the other.
+    /// The Claim that might correct or withdraw the candidates.
     pub source: ComparedClaim,
-    /// The Claim that might be corrected or withdrawn.
-    pub candidate: ComparedClaim,
-    /// The notes field of the model input, empty for a full comparison.
-    pub notes: &'static str,
+    /// The candidates included in this request, oldest first.
+    pub candidates: Vec<ClaimCandidate>,
 }
 
-/// One of the two Claims and its validity bounds.
+/// One candidate and the ID the response uses for its comparison with the source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClaimCandidate {
+    /// The call-local pair ID, starting with `p1`.
+    pub pair: String,
+    /// The Claim that might be corrected or withdrawn.
+    pub claim: ComparedClaim,
+}
+
+/// A Claim and its validity bounds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComparedClaim {
     /// The call-local Claim ID.
-    pub id: &'static str,
+    pub id: String,
     /// The full original Claim text.
     pub text: String,
     /// Whether the text is complete. The core always sends the full Claim.
@@ -55,54 +59,27 @@ fn serialize_position<S: Serializer>(
     position.map(Position::as_str).serialize(serializer)
 }
 
-pub(super) fn load(
-    db: &ReadView<'_>,
-    scope: ScopeId,
-    at: i64,
-    pair: Pair,
-) -> Result<Option<(ClaimInput, [ClaimId; 2])>> {
-    let Some((source_id, source)) = comparison(db, scope, at, pair.first, "c1")? else {
-        return Ok(None);
-    };
-    let Some((candidate_id, candidate)) = comparison(db, scope, at, pair.second, "c2")? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        ClaimInput {
-            pair: "p1",
-            source,
-            candidate,
-            notes: "",
-        },
-        [source_id, candidate_id],
-    )))
-}
-
-fn comparison(
+pub(super) fn comparison(
     db: &ReadView<'_>,
     scope: ScopeId,
     at: i64,
     row: i64,
-    id: &'static str,
-) -> Result<Option<(ClaimId, ComparedClaim)>> {
+    id: String,
+) -> Result<(ClaimId, ComparedClaim)> {
     db.check()?;
-    let Some((claim_id, text, position)) = db
+    let (claim_id, text, position) = db
         .prepare_cached(
             "SELECT claim_id, text, position FROM claim
              WHERE row_id = ? AND scope_id = ? AND known_from <= ?",
         )?
         .query_row(params![row, scope, at], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?))
-        })
-        .optional()?
-    else {
-        return Ok(None);
-    };
+        })?;
     let position = position
         .as_deref()
         .map(|stored| Position::from_stored(stored).ok_or(Error::Corrupt("Claim position")))
         .transpose()?;
-    Ok(Some((
+    Ok((
         claim_id,
         ComparedClaim {
             id,
@@ -114,7 +91,7 @@ fn comparison(
                 to: boundary(db, scope, row, TimeAxis::ValidTo)?,
             },
         },
-    )))
+    ))
 }
 
 fn boundary(db: &ReadView<'_>, scope: ScopeId, row: i64, axis: TimeAxis) -> Result<Option<String>> {

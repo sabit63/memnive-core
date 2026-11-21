@@ -30,7 +30,7 @@ fn memory(
 }
 
 fn list(db: &TestDb, stage: Stage, scopes: &[ScopeId], limit: u32) -> Vec<LlmWork> {
-    db.list_llm_work(stage, scopes, PROMPT, None, limit, &Cancel::new())
+    db.list_llm_work(stage, scopes, PROMPT, limit, &Cancel::new())
         .unwrap()
 }
 
@@ -41,7 +41,6 @@ fn request(stage: Stage, scope_id: ScopeId, target_key: TargetKey, limit: u32) -
         target_key,
         prompt: PROMPT,
         input_limit_bytes: limit,
-        vector_target: None,
     }
 }
 
@@ -125,7 +124,7 @@ fn list_is_scope_qualified_ordered_limited_and_uses_standalone_groups() {
     assert_eq!(alpha[0].first_pending_saved_at, Some(saved_at));
     assert!(list(&db, Stage::Contents, &[a, b], 100).is_empty());
     assert!(matches!(
-        db.list_llm_work(Stage::Plan, &[a], PROMPT, None, 0, &Cancel::new()),
+        db.list_llm_work(Stage::Plan, &[a], PROMPT, 0, &Cancel::new()),
         Err(Error::Invalid(_)),
     ));
     assert!(matches!(
@@ -133,7 +132,6 @@ fn list_is_scope_qualified_ordered_limited_and_uses_standalone_groups() {
             Stage::Plan,
             &[ScopeId::from_bytes([0; 16])],
             PROMPT,
-            None,
             100,
             &Cancel::new()
         ),
@@ -1259,12 +1257,12 @@ fn plan_and_contents_accept_markdown_that_fits_when_json_does_not() {
 
 #[test]
 fn all_judgment_stages_return_the_measured_markdown() {
-    use super::entity::judge::fixtures::entity;
+    use super::entity::judge::fixtures::{entity, target};
 
     let db = TestDb::new();
     let scope = db.scope("scope");
-    let (_, _, a) = entity(&db, scope, "Beacon", Some("A service"));
-    let (_, _, b) = entity(&db, scope, "Beacon", None);
+    let (_, older, a) = entity(&db, scope, "Beacon", Some("A service"));
+    let (_, newer, b) = entity(&db, scope, "Beacon", None);
     let work = list(&db, Stage::Entity, &[scope], 1);
     assert_exact_markdown(&db, Stage::Entity, scope, work[0].target_key, "A service");
 
@@ -1277,6 +1275,10 @@ fn all_judgment_stages_return_the_measured_markdown() {
         work[0].target_key,
         "## ` entities `",
     );
+    let target = target(1);
+    for claim in [older, newer] {
+        db.vector(&target, crate::VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    }
     let work = list(&db, Stage::Claim, &[scope], 1);
     assert_exact_markdown(&db, Stage::Claim, scope, work[0].target_key, "Beacon claim");
 }

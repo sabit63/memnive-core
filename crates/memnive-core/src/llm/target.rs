@@ -15,6 +15,9 @@ const GROUP: u8 = 1;
 /// rebuild).
 const SECTION: u8 = 2;
 
+/// A key that names the source of Claim correction and withdrawal work.
+const CLAIM_SOURCE: u8 = 6;
+
 impl TargetKey {
     /// The key of an extraction group.
     #[must_use]
@@ -32,6 +35,25 @@ impl TargetKey {
         bytes[0] = SECTION;
         bytes[1..9].copy_from_slice(&section_row_id.to_le_bytes());
         Self::from_bytes(bytes)
+    }
+
+    /// The key of the Claim whose candidates are being judged.
+    #[must_use]
+    pub(crate) fn of_claim_source(claim_row_id: i64) -> Self {
+        let mut bytes = [0; 32];
+        bytes[0] = CLAIM_SOURCE;
+        bytes[1..9].copy_from_slice(&claim_row_id.to_le_bytes());
+        Self::from_bytes(bytes)
+    }
+
+    /// The `row_id` of the Claim this key names, if it names a Claim source.
+    #[must_use]
+    pub(crate) fn claim_source(&self) -> Option<i64> {
+        let (&tag, rest) = self.as_bytes().split_first()?;
+        let (row_id, padding) = rest.split_first_chunk::<8>()?;
+        let row_id = i64::from_le_bytes(*row_id);
+        (tag == CLAIM_SOURCE && row_id > 0 && padding.iter().all(|&byte| byte == 0))
+            .then_some(row_id)
     }
 
     /// The extraction group this key names, if it names one.
@@ -72,6 +94,15 @@ mod tests {
             None,
             "padding must be zero"
         );
+        let source = TargetKey::of_claim_source(42);
+        assert_eq!(source.claim_source(), Some(42));
+        assert_eq!(source.section(), None);
+        assert_eq!(key.claim_source(), None);
+
+        let mut old_pair = *source.as_bytes();
+        old_pair[0] = 4;
+        old_pair[9..17].copy_from_slice(&7_i64.to_le_bytes());
+        assert_eq!(TargetKey::from_bytes(old_pair).claim_source(), None);
         assert_ne!(TargetKey::of_section(1), TargetKey::of_section(257));
     }
 }

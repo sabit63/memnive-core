@@ -19,14 +19,13 @@ mod ticket;
 #[cfg(test)]
 mod tests;
 
-pub use claim::ClaimInput;
+pub use claim::{ClaimCandidate, ClaimInput, ClaimValidity, ComparedClaim};
 pub use contents::{ContentsClaim, ContentsInput};
 pub use entity::EntityInput;
 pub use plan::{PlanFragment, PlanInput, PlanMemory};
 pub use profile::ProfileInput;
 pub use ticket::Ticket;
 
-pub(crate) use entity::VectorCandidates;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use entity::write_name_candidates;
 
@@ -36,7 +35,7 @@ use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{PromptFingerprint, ScopeId, TargetKey};
 use crate::text::validate_text;
-use crate::types::{LIMIT_RANGE, Stage, VectorTarget};
+use crate::types::{LIMIT_RANGE, Stage};
 
 use rusqlite::{Connection, params};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
@@ -72,8 +71,6 @@ pub struct LlmInputRequest {
     pub prompt: PromptFingerprint,
     /// The most UTF-8 bytes the Markdown body may take.
     pub input_limit_bytes: u32,
-    /// The optional Vector target for ranking Claim candidates.
-    pub vector_target: Option<VectorTarget>,
 }
 
 /// The structured input of one LLM call.
@@ -164,7 +161,6 @@ impl Core {
         stage: Stage,
         scope_ids: &[ScopeId],
         prompt: PromptFingerprint,
-        vector_target: Option<&VectorTarget>,
         limit: u32,
         cancel: &Cancel,
     ) -> Result<Vec<LlmWork>> {
@@ -182,8 +178,8 @@ impl Core {
             match stage {
                 Stage::Plan | Stage::Contents => extraction::list(reader, stage, &scopes, limit),
                 Stage::Entity => entity::list(reader, &scopes, prompt, limit),
-                Stage::Profile => profile::list(reader, &scopes, prompt, vector_target, limit),
-                Stage::Claim => claim::list(reader, &scopes, prompt, vector_target, limit),
+                Stage::Profile => profile::list(reader, &scopes, prompt, limit),
+                Stage::Claim => claim::list(reader, &scopes, prompt, limit),
             }
         })
     }
@@ -206,9 +202,6 @@ impl Core {
                 target_key: request.target_key,
                 prompt: request.prompt,
                 input_limit_bytes: request.input_limit_bytes,
-                vector_target: request
-                    .vector_target
-                    .filter(|_| request.stage != Stage::Entity),
                 input_fingerprint: [0; 32],
                 max_input_row_id: None,
             };
@@ -420,22 +413,12 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
 
 fn input_hasher(ticket: &Ticket) -> FieldHasher {
     let mut hasher = FieldHasher::new("llm-input");
-    let vector_target = ticket
-        .vector_target
-        .filter(|_| ticket.stage != Stage::Entity);
     hasher
         .text(ticket.stage.as_str())
         .bytes(ticket.scope_id.as_bytes())
         .bytes(ticket.target_key.as_bytes())
         .bytes(ticket.prompt.as_bytes())
-        .int(i64::from(ticket.input_limit_bytes))
-        .int(i64::from(vector_target.is_some()));
-    if let Some(target) = vector_target {
-        hasher
-            .bytes(target.id.as_bytes())
-            .int(i64::from(target.dimensions))
-            .int(i64::from(target.max_chars));
-    }
+        .int(i64::from(ticket.input_limit_bytes));
     hasher
 }
 

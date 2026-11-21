@@ -11,9 +11,9 @@
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
     Cancel, ClaimId, ConversationId, EntityId, FindInput, FindTargets, GroupId, InputId,
-    KnowledgeRef, LlmInputRequest, Period, PromptFingerprint, QueryVector, SaveInput,
+    KnowledgeRef, LlmInput, LlmInputRequest, Period, PromptFingerprint, QueryVector, SaveInput,
     SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, VectorSubject,
-    VectorSubjectId, VectorTarget,
+    VectorTarget,
 };
 use std::time::{Duration, Instant};
 
@@ -188,7 +188,7 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
     // Published knowledge, straight into the tables.
     let mut claims = Vec::with_capacity(count / 2);
     let mut entities = Vec::with_capacity(count / 10);
-    let (entity_vector_times, time) = timed(|| {
+    let (vector_times, time) = timed(|| {
         db.mark_extracted(&memories);
         for index in 0..count / 2 {
             let evidence = [memories[index * 2], memories[index * 2 + 1]];
@@ -197,11 +197,6 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                 new_section: index % 10 == 0,
                 ..TestClaim::new(scope, &text, &evidence)
             });
-            db.vector(
-                &target,
-                VectorSubjectId::Claim(claim),
-                &random.vector(dimensions),
-            );
             claims.push(claim);
         }
         for chunk in claims.chunks(10) {
@@ -222,12 +217,17 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
             let entity = db.entity(scope, &name, Some(&description), &[(claim, true)]);
             entities.push(entity);
         }
-        [VectorSubject::EntityName, VectorSubject::EntityDescription].map(|field| {
+        [
+            VectorSubject::Claim,
+            VectorSubject::EntityName,
+            VectorSubject::EntityDescription,
+        ]
+        .map(|field| {
             let mut times = Vec::new();
             loop {
                 let missing = db
                     .missing_vector_chunks(&target, field, &[scope], 100, &cancel)
-                    .expect("list the missing Entity Vectors");
+                    .expect("list the missing knowledge Vectors");
                 if missing.is_empty() {
                     break;
                 }
@@ -244,13 +244,13 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                     .collect::<Vec<_>>();
                 let (outcomes, saved) = timed(|| {
                     db.save_vectors(&target, &vectors, &cancel)
-                        .expect("save the Entity Vectors")
+                        .expect("save the knowledge Vectors")
                 });
                 assert!(
                     outcomes
                         .iter()
                         .all(|outcome| *outcome == SaveVectorsOutcome::Saved),
-                    "Entity Vectors did not all save: {outcomes:?}"
+                    "{field:?} Vectors did not all save: {outcomes:?}"
                 );
                 times.push(saved);
             }
@@ -266,7 +266,7 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
         time,
     );
 
-    for (field, times) in entity_vector_times {
+    for (field, times) in vector_times {
         if let (Some(&first), Some(&last)) = (times.first(), times.last()) {
             report(&format!("  {field:?}: first save_vectors(100)"), first);
             report(&format!("  {field:?}: last save_vectors(100)"), last);
@@ -397,7 +397,7 @@ fn llm(db: &TestDb, data: &Data) {
     let scope = data.scope;
     let prompt = PromptFingerprint::from_bytes([3; 32]);
     let list = |stage, limit| {
-        db.list_llm_work(stage, &[scope], prompt, Some(&data.target), limit, &cancel)
+        db.list_llm_work(stage, &[scope], prompt, limit, &cancel)
             .expect("list the work")
     };
     let request = |stage, work: &memnive_core::LlmWork| LlmInputRequest {
@@ -406,7 +406,6 @@ fn llm(db: &TestDb, data: &Data) {
         target_key: work.target_key,
         prompt,
         input_limit_bytes: 65_536,
-        vector_target: Some(data.target),
     };
 
     for stage in [Stage::Plan, Stage::Contents] {
@@ -464,11 +463,36 @@ fn llm(db: &TestDb, data: &Data) {
 
     let work = measure("list_llm_work: Claim, 10", 3, || list(Stage::Claim, 10));
     println!("    listed: {}", work.len());
-    if let Some(first) = work.first() {
-        measure("prepare_llm_input: Claim", 3, || {
-            db.prepare_llm_input(&request(Stage::Claim, first), &cancel)
+    if let Some(work) = work.last() {
+        let prepared = measure("prepare_llm_input: Claim", 3, || {
+            db.prepare_llm_input(&request(Stage::Claim, work), &cancel)
                 .expect("prepare")
+                .expect("Claim work is pending")
         });
+        let Some(LlmInput::Claim(input)) = prepared.input else {
+            panic!("the Claim comparisons should fit in the request");
+        };
+        println!("    pairs: {}", input.candidates.len());
+        let response = input
+            .candidates
+            .iter()
+            .map(|candidate| {
+                serde_json::json!({
+                    "pair": candidate.pair,
+                    "decision": "outside",
+                    "notes": "",
+                    "supportClaims": [input.source.id.as_str(), candidate.claim.id.as_str()],
+                })
+            })
+            .collect::<Vec<_>>();
+        let response = serde_json::to_string(&response).expect("encode the Claim judgments");
+        let (outcome, time) = timed(|| {
+            db.save_llm_response(&prepared.ticket, &response, &cancel)
+                .expect("save the Claim judgments")
+        });
+        report("save_llm_response: Claim", time);
+        println!("    outcome: {outcome:?}");
+        assert_eq!(outcome, memnive_core::SaveLlmOutcome::Published);
     }
 }
 

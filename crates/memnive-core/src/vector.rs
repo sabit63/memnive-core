@@ -16,7 +16,6 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId};
-use crate::llm::VectorCandidates;
 use crate::text::{
     scalar_len,
     split::{SplitError, split},
@@ -27,7 +26,9 @@ use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
 use self::storage::{
     SubjectStorage, clear_failures, delete_embeddings, register_target, target_registered,
 };
+#[cfg(any(test, feature = "testing"))]
 pub(crate) use storage::EntityField;
+pub(crate) use storage::VectorCandidates;
 
 /// The record a Vector is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -361,9 +362,13 @@ fn save_subject(
     writer
         .prepare_cached(&storage.clear_failure_sql())?
         .execute(params![target.id, row_id])?;
-    if let Some(field) = storage.entity_field() {
-        candidates.record(writer, target.id, field, row_id, &input.vectors)?;
-    }
+    candidates.record(
+        writer,
+        target.id,
+        input.subject.subject(),
+        row_id,
+        &input.vectors,
+    )?;
     Ok(Saved)
 }
 

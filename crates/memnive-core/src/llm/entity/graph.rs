@@ -100,8 +100,4 @@ impl Graph {
             .and_then(|row| self.groups.get(row))
             .is_some_and(|group| group == members)
     }
-
-    pub(in crate::llm) fn identity(&self, row: i64) -> i64 {
-        self.anchors.get(&row).copied().unwrap_or(row)
-    }
 }

@@ -1,10 +1,13 @@
 //! Storage shared by the four Vector subjects.
 
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+
+use super::math;
 
 use crate::db::Writer;
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::TargetId;
+use crate::ids::{ScopeId, TargetId};
 use crate::types::{VectorSubject, VectorTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,10 +84,6 @@ impl SubjectStorage {
             VectorSubject::EntityName => ENTITY_NAME,
             VectorSubject::EntityDescription => ENTITY_DESCRIPTION,
         }
-    }
-
-    pub(super) fn entity_field(&self) -> Option<EntityField> {
-        self.field
     }
 
     // These fragments interpolate only schema identifiers and fixed field values.
@@ -231,4 +230,122 @@ fn delete_rows(writer: &Writer<'_>, target: TargetId, tables: [&str; 3]) -> Resu
             .execute([target])? as u64;
     }
     Ok(count)
+}
+
+const INSERT_CLAIM_PAIR: &str =
+    "INSERT INTO claim_candidate(source_claim_row_id, candidate_claim_row_id) VALUES (?, ?)
+     ON CONFLICT(source_claim_row_id, candidate_claim_row_id) DO NOTHING";
+
+const INSERT_ENTITY_PAIR: &str =
+    "INSERT INTO entity_candidate(left_entity_row_id, right_entity_row_id) VALUES (?, ?)
+     ON CONFLICT(left_entity_row_id, right_entity_row_id) DO NOTHING";
+
+type PeerVectors = BTreeMap<i64, Vec<Vec<u8>>>;
+
+/// Caches the published peer embeddings read by one save call.
+#[derive(Default)]
+pub(crate) struct VectorCandidates(HashMap<(ScopeId, TargetId, VectorSubject), PeerVectors>);
+
+impl VectorCandidates {
+    /// Records neighbors for a newly saved Vector and makes it available to later saves.
+    pub(crate) fn record(
+        &mut self,
+        writer: &Writer<'_>,
+        target: TargetId,
+        subject: VectorSubject,
+        row_id: i64,
+        query: &[impl AsRef<[f32]>],
+    ) -> Result<()> {
+        let (limit, insert_sql) = match subject {
+            VectorSubject::Memory => return Ok(()),
+            VectorSubject::Claim => (10, INSERT_CLAIM_PAIR),
+            VectorSubject::EntityName | VectorSubject::EntityDescription => (5, INSERT_ENTITY_PAIR),
+        };
+        let storage = SubjectStorage::for_subject(subject);
+        let scope: Option<ScopeId> = writer
+            .prepare_cached(&format!(
+                "SELECT scope_id FROM {} WHERE row_id = ? AND known_from IS NOT NULL",
+                storage.table
+            ))?
+            .query_row([row_id], |row| row.get(0))
+            .optional()?;
+        let Some(scope) = scope else {
+            return Ok(());
+        };
+
+        let peers = match self.0.entry((scope, target, subject)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(load_peers(writer, &storage, scope, target, row_id)?)
+            }
+        };
+        let mut nearest: Vec<(f64, i64)> = Vec::with_capacity(limit);
+        for (&peer, chunks) in peers.iter() {
+            writer.check()?;
+            let mut best = None;
+            for vector in query {
+                for embedding in chunks {
+                    writer.check()?;
+                    if let Some(score) = math::similarity(vector.as_ref(), embedding) {
+                        best = Some(best.map_or(score, |current: f64| current.max(score)));
+                    }
+                }
+            }
+            if let Some(score) = best {
+                let index = nearest.partition_point(|&(prior, row)| {
+                    prior.total_cmp(&score).is_gt() || (prior == score && row < peer)
+                });
+                if index < limit {
+                    if nearest.len() == limit {
+                        nearest.pop();
+                    }
+                    nearest.insert(index, (score, peer));
+                }
+            }
+        }
+
+        let mut insert = writer.prepare_cached(insert_sql)?;
+        for (_, peer) in nearest {
+            writer.check()?;
+            let (older, newer) = (row_id.min(peer), row_id.max(peer));
+            let (first, second) = match subject {
+                VectorSubject::Claim => (newer, older),
+                _ => (older, newer),
+            };
+            insert.execute(params![first, second])?;
+        }
+        let mut chunks = Vec::with_capacity(query.len());
+        for vector in query {
+            writer.check()?;
+            chunks.push(math::encode(vector.as_ref()));
+        }
+        peers.insert(row_id, chunks);
+        Ok(())
+    }
+}
+
+fn load_peers(
+    writer: &Writer<'_>,
+    storage: &SubjectStorage,
+    scope: ScopeId,
+    target: TargetId,
+    saved_row: i64,
+) -> Result<PeerVectors> {
+    let field_filter = storage.field.map_or_else(String::new, |field| {
+        format!(" AND v.field = '{}'", field.as_str())
+    });
+    let mut select = writer.prepare_cached(&format!(
+        "SELECT s.row_id, v.embedding FROM {} AS v
+         JOIN {} AS s ON s.row_id = v.{}
+         WHERE v.target_id = ? AND s.scope_id = ? AND s.known_from IS NOT NULL
+           AND s.row_id <> ?{field_filter}",
+        storage.vectors, storage.table, storage.foreign_key
+    ))?;
+    let mut rows = select.query(params![target, scope, saved_row])?;
+    let mut peers = PeerVectors::new();
+    while let Some(row) = rows.next()? {
+        writer.check()?;
+        peers.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(peers)
 }

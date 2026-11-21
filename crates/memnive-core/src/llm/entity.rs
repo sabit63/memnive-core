@@ -9,7 +9,7 @@ mod graph;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use candidates::{VectorCandidates, write_name_candidates};
+pub(crate) use candidates::write_name_candidates;
 pub(super) use graph::Graph;
 
 use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket};
@@ -19,10 +19,9 @@ use crate::hash::FieldHasher;
 use crate::ids::{ClaimId, EntityId, PromptFingerprint, ScopeId};
 use crate::model::EntityDecision;
 use crate::types::Stage;
-use judge::{Pair, PairKind};
+use judge::Pair;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 const PUBLISHED_CANDIDATES: &str =
     "SELECT c.left_entity_row_id, c.right_entity_row_id FROM entity_candidate AS c
@@ -99,7 +98,7 @@ pub(super) fn list(
                 first: row.get(0)?,
                 second: row.get(1)?,
             };
-            let key = pair.key(PairKind::Entity);
+            let key = pair.key();
             if !failed.contains(&key) {
                 pending.push(judge::work(scope, key));
                 if pending.len() == limit as usize {
@@ -109,63 +108,6 @@ pub(super) fn list(
         }
     }
     Ok(pending)
-}
-
-/// Entities on either side of any pair still awaiting its first judgment.
-pub(super) fn pending_entities(
-    db: &ReadView<'_>,
-    scope: ScopeId,
-    at: i64,
-) -> Result<BTreeSet<i64>> {
-    let failed = judge::failures(db, scope, Stage::Entity)?;
-    let mut pending = BTreeSet::new();
-    let mut select = db.prepare_cached(&format!(
-        "{PUBLISHED_CANDIDATES} AND NOT EXISTS ({JUDGMENT_EXISTS})"
-    ))?;
-    let mut rows = select.query(params![scope, at])?;
-    while let Some(row) = rows.next()? {
-        db.check()?;
-        let pair = Pair {
-            first: row.get(0)?,
-            second: row.get(1)?,
-        };
-        if !failed.contains(&pair.key(PairKind::Entity)) {
-            pending.extend([pair.first, pair.second]);
-        }
-    }
-    Ok(pending)
-}
-
-pub(super) fn has_pending_entity(
-    db: &ReadView<'_>,
-    scope: ScopeId,
-    at: i64,
-    entities: &BTreeSet<i64>,
-) -> Result<bool> {
-    if entities.is_empty() {
-        return Ok(false);
-    }
-    let failed = judge::failures(db, scope, Stage::Entity)?;
-    for endpoint in ["left_entity_row_id", "right_entity_row_id"] {
-        let mut select = db.prepare_cached(&format!(
-            "{PUBLISHED_CANDIDATES} AND c.{endpoint} = ?3 AND NOT EXISTS ({JUDGMENT_EXISTS})"
-        ))?;
-        for &entity in entities {
-            db.check()?;
-            let mut rows = select.query(params![scope, at, entity])?;
-            while let Some(row) = rows.next()? {
-                db.check()?;
-                let pair = Pair {
-                    first: row.get(0)?,
-                    second: row.get(1)?,
-                };
-                if !failed.contains(&pair.key(PairKind::Entity)) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
 }
 
 fn current(db: &ReadView<'_>, pair: Pair) -> Result<Option<(i64, PromptFingerprint)>> {
@@ -181,7 +123,7 @@ fn current(db: &ReadView<'_>, pair: Pair) -> Result<Option<(i64, PromptFingerpri
 }
 
 pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Prepared>>> {
-    let Some(pair) = Pair::from_key(ticket.target_key, PairKind::Entity) else {
+    let Some(pair) = Pair::from_key(ticket.target_key) else {
         return Ok(None);
     };
     let prior = current(db, pair)?;

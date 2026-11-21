@@ -763,3 +763,182 @@ fn entity_vector_batches_use_previous_saves_and_the_best_pair_of_chunks() {
     assert!(entity_peers(&db, rejected).is_empty());
     assert!(entity_peers(&db, wrong_length).is_empty());
 }
+
+fn claim_candidates(db: &TestDb, source: crate::ClaimId) -> Vec<crate::ClaimId> {
+    db.read(&Cancel::new(), |reader| {
+        let mut select = reader.prepare(
+            "SELECT candidate.claim_id FROM claim AS source
+             JOIN claim_candidate AS c ON source.row_id = c.source_claim_row_id
+             JOIN claim AS candidate ON candidate.row_id = c.candidate_claim_row_id
+             WHERE source.claim_id = ? ORDER BY candidate.row_id",
+        )?;
+        Ok(select
+            .query_map([source], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn claim_vectors_record_ten_nearest_eligible_peers_without_recalculating_old_sets() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let foreign = db.scope("foreign");
+    let cancel = Cancel::new();
+    let primary = VectorTarget {
+        max_chars: 64,
+        ..target(1)
+    };
+    let secondary = VectorTarget {
+        max_chars: 64,
+        ..target(2)
+    };
+    let claim = VectorSubjectId::Claim;
+    let make_claim = |scope, text: &str| {
+        let memory = db.memory(scope, text);
+        (db.claim(scope, text, &[memory]), memory)
+    };
+    let peers: Vec<_> = (0..12)
+        .map(|i| {
+            let (id, memory) = make_claim(scope, &format!("peer {i}"));
+            let vector = if i == 0 { [0.0, -1.0] } else { [1.0, 1.0] };
+            db.vector(&primary, claim(id), &vector);
+            (id, memory)
+        })
+        .collect();
+    let foreign = make_claim(foreign, "foreign").0;
+    let other_target = make_claim(scope, "other target").0;
+    let draft = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "draft", &[db.memory(scope, "draft evidence")])
+    });
+    for (target, id) in [
+        (primary, foreign),
+        (secondary, other_target),
+        (primary, draft),
+    ] {
+        db.vector(&target, claim(id), &[1.0, 0.0]);
+    }
+
+    let source = make_claim(scope, "new source").0;
+    let source_vectors = input(claim(source), &[&[1.0, 0.0]]);
+    assert_eq!(
+        db.save_vectors(&primary, std::slice::from_ref(&source_vectors), &cancel)
+            .unwrap(),
+        [SaveVectorsOutcome::Saved],
+    );
+    let nearest = peers[1..11].iter().map(|&(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(claim_candidates(&db, source), nearest);
+    assert_eq!(
+        db.forget(scope, &[peers[1].1], &cancel).unwrap(),
+        [peers[1].1]
+    );
+    assert_eq!(claim_candidates(&db, source), nearest[1..]);
+
+    assert_eq!(
+        db.save_vectors(
+            &primary,
+            &[
+                source_vectors.clone(),
+                input(claim(peers[0].0), &[&[0.0, -1.0]])
+            ],
+            &cancel
+        )
+        .unwrap(),
+        [
+            SaveVectorsOutcome::AlreadySaved,
+            SaveVectorsOutcome::AlreadySaved
+        ],
+    );
+    assert_eq!(claim_candidates(&db, source), nearest[1..]);
+
+    // A different target can add a pair to the same source.
+    assert_eq!(
+        db.save_vectors(&secondary, &[source_vectors], &cancel)
+            .unwrap(),
+        [SaveVectorsOutcome::Saved],
+    );
+    let mut augmented = nearest[1..].to_vec();
+    augmented.push(other_target);
+    assert_eq!(claim_candidates(&db, source), augmented);
+}
+
+#[test]
+fn claim_vector_batches_use_earlier_saves_and_the_best_comparable_chunk_pair() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let memory = db.memory(scope, "evidence");
+    let make_claim = |text: &str| db.claim(scope, text, &[memory]);
+    let subject = VectorSubjectId::Claim;
+    let existing: Vec<_> = (0..10)
+        .map(|_| {
+            let id = make_claim("one");
+            db.vector(&target, subject(id), &[1.0, 1.0]);
+            id
+        })
+        .collect();
+    let incomparable = make_claim("one");
+    db.vector(&target, subject(incomparable), &[1.0]);
+    let peer = make_claim("one two");
+    let query = make_claim("two one");
+    let rejected = make_claim("one");
+    assert_eq!(
+        db.save_vectors(
+            &target,
+            &[
+                input(subject(peer), &[&[-1.0, 0.0], &[0.0, -1.0]]),
+                input(subject(rejected), &[&[0.0, 0.0]]),
+                input(subject(query), &[&[-1.0, 1.0], &[0.0, -1.0]]),
+            ],
+            &Cancel::new()
+        )
+        .unwrap(),
+        [
+            SaveVectorsOutcome::Saved,
+            SaveVectorsOutcome::Rejected(VectorRejection::NotComparable),
+            SaveVectorsOutcome::Saved
+        ]
+    );
+    assert_eq!(
+        claim_candidates(&db, query),
+        existing[..9]
+            .iter()
+            .copied()
+            .chain([peer])
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn a_late_vector_for_an_old_claim_can_add_an_eleventh_candidate_to_a_newer_source() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let memory = db.memory(scope, "evidence");
+    let oldest = db.claim(scope, "old", &[memory]);
+    let peers: Vec<_> = (0..10)
+        .map(|_| {
+            let id = db.claim(scope, "peer", &[memory]);
+            db.vector(&target, VectorSubjectId::Claim(id), &[0.0, 1.0]);
+            id
+        })
+        .collect();
+    let newest = db.claim(scope, "new", &[memory]);
+    db.vector(&target, VectorSubjectId::Claim(newest), &[1.0, 0.0]);
+    assert_eq!(claim_candidates(&db, newest), peers);
+    assert_eq!(
+        db.save_vectors(
+            &target,
+            &[input(VectorSubjectId::Claim(oldest), &[&[1.0, 0.0]])],
+            &Cancel::new()
+        )
+        .unwrap(),
+        [SaveVectorsOutcome::Saved],
+    );
+    assert!(claim_candidates(&db, oldest).is_empty());
+    assert_eq!(
+        claim_candidates(&db, newest),
+        std::iter::once(oldest).chain(peers).collect::<Vec<_>>(),
+    );
+}

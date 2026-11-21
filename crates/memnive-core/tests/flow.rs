@@ -385,7 +385,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     let prompt = PromptFingerprint::from_bytes([1; 32]);
     let prepare = || {
         let work = core
-            .list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+            .list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
             .unwrap();
         assert_eq!(work.len(), 1, "the conversation waits for extraction");
         core.prepare_llm_input(
@@ -395,7 +395,6 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
                 target_key: work[0].target_key,
                 prompt,
                 input_limit_bytes: 65_536,
-                vector_target: None,
             },
             &cancel,
         )
@@ -412,7 +411,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
         SaveLlmOutcome::Published
     );
     assert!(
-        core.list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+        core.list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
             .unwrap()
             .is_empty()
     );
@@ -465,7 +464,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     let prompt = PromptFingerprint::from_bytes([2; 32]);
     let request = |stage| {
         let work = core
-            .list_llm_work(stage, &[scope], prompt, None, 10, &cancel)
+            .list_llm_work(stage, &[scope], prompt, 10, &cancel)
             .unwrap();
         assert_eq!(work.len(), 1);
         LlmInputRequest {
@@ -474,7 +473,6 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
             target_key: work[0].target_key,
             prompt,
             input_limit_bytes: 65_536,
-            vector_target: None,
         }
     };
     let no_claims = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
@@ -527,7 +525,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     )
     .unwrap();
     assert_eq!(
-        core.list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+        core.list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
             .unwrap()
             .len(),
         1,

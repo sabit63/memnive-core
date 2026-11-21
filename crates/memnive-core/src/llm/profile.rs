@@ -11,7 +11,7 @@ use crate::hash::FieldHasher;
 use crate::ids::{EntityId, PromptFingerprint, ScopeId};
 use crate::text::index::{KnowledgeText, index_knowledge};
 use crate::text::validate_text;
-use crate::types::{Stage, VectorTarget};
+use crate::types::Stage;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,7 +64,6 @@ pub(super) fn list(
     reader: &Reader<'_>,
     scopes: &[ScopeId],
     prompt: PromptFingerprint,
-    _vector_target: Option<&VectorTarget>,
     limit: u32,
 ) -> Result<Vec<LlmWork>> {
     let db = ReadView::Reader(reader);

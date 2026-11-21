@@ -245,6 +245,15 @@ CREATE UNIQUE INDEX claim_judgment_current
 CREATE INDEX claim_judgment_by_source ON claim_judgment(source_claim_row_id);
 CREATE INDEX claim_judgment_by_candidate ON claim_judgment(candidate_claim_row_id);
 
+CREATE TABLE claim_candidate (
+    source_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
+    candidate_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
+    PRIMARY KEY (source_claim_row_id, candidate_claim_row_id),
+    CHECK (source_claim_row_id > candidate_claim_row_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX claim_candidate_by_candidate ON claim_candidate(candidate_claim_row_id);
+
 CREATE TABLE entity_profile (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),

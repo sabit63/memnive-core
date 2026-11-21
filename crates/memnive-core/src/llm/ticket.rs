@@ -6,11 +6,11 @@
 //! the ticket is stale. A ticket grants nothing, so it is not signed.
 
 use crate::error::{Error, Result};
-use crate::ids::{PromptFingerprint, ScopeId, TargetId, TargetKey};
-use crate::types::{Stage, VectorTarget};
+use crate::ids::{PromptFingerprint, ScopeId, TargetKey};
+use crate::types::Stage;
 
 /// The layout version of an encoded ticket.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// What one prepared LLM input was built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,8 +20,6 @@ pub struct Ticket {
     pub(crate) target_key: TargetKey,
     pub(crate) prompt: PromptFingerprint,
     pub(crate) input_limit_bytes: u32,
-    /// The target used to choose candidates, for the stages that choose any.
-    pub(crate) vector_target: Option<VectorTarget>,
     /// The fingerprint of the input: the IDs and content hashes of what was
     /// read, the read position, the draft's ID and revision, and the prompt.
     pub(crate) input_fingerprint: [u8; 32],
@@ -58,15 +56,6 @@ impl Ticket {
         out.extend_from_slice(self.target_key.as_bytes());
         out.extend_from_slice(self.prompt.as_bytes());
         out.extend_from_slice(&self.input_limit_bytes.to_le_bytes());
-        match &self.vector_target {
-            Some(target) => {
-                out.push(1);
-                out.extend_from_slice(target.id.as_bytes());
-                out.extend_from_slice(&target.dimensions.to_le_bytes());
-                out.extend_from_slice(&target.max_chars.to_le_bytes());
-            }
-            None => out.push(0),
-        }
         out.extend_from_slice(&self.input_fingerprint);
         match self.max_input_row_id {
             Some(row_id) => {
@@ -96,13 +85,6 @@ impl Ticket {
             target_key: TargetKey::from_bytes(input.array()?),
             prompt: PromptFingerprint::from_bytes(input.array()?),
             input_limit_bytes: u32::from_le_bytes(input.array()?),
-            vector_target: input.optional(|input| {
-                Ok(VectorTarget {
-                    id: TargetId::from_bytes(input.array()?),
-                    dimensions: u32::from_le_bytes(input.array()?),
-                    max_chars: u32::from_le_bytes(input.array()?),
-                })
-            })?,
             input_fingerprint: input.array()?,
             max_input_row_id: input.optional(|input| Ok(i64::from_le_bytes(input.array()?)))?,
         };
@@ -143,14 +125,13 @@ impl Input<'_> {
 mod tests {
     use super::*;
 
-    fn ticket(vector_target: Option<VectorTarget>, max_input_row_id: Option<i64>) -> Ticket {
+    fn ticket(max_input_row_id: Option<i64>) -> Ticket {
         Ticket {
             stage: Stage::Contents,
             scope_id: ScopeId::from_bytes([1; 16]),
             target_key: TargetKey::from_bytes([2; 32]),
             prompt: PromptFingerprint::from_bytes([3; 32]),
             input_limit_bytes: 65_536,
-            vector_target,
             input_fingerprint: [4; 32],
             max_input_row_id,
         }
@@ -158,23 +139,18 @@ mod tests {
 
     #[test]
     fn tickets_round_trip_through_bytes() {
-        let target = VectorTarget {
-            id: TargetId::from_bytes([5; 32]),
-            dimensions: 1_536,
-            max_chars: 2_000,
-        };
-        for ticket in [ticket(None, None), ticket(Some(target), Some(42))] {
+        for ticket in [ticket(None), ticket(Some(42))] {
             assert_eq!(Ticket::from_bytes(&ticket.to_bytes()).unwrap(), ticket);
         }
     }
 
     #[test]
     fn other_bytes_are_refused() {
-        let bytes = ticket(None, None).to_bytes();
+        let bytes = ticket(None).to_bytes();
         let mut longer = bytes.clone();
         longer.push(0);
         let mut versioned = bytes.clone();
-        versioned[0] = 9;
+        versioned[0] = 1;
         let mut staged = bytes.clone();
         staged[1] = 5;
         for bad in [&bytes[..bytes.len() - 1], &longer, &versioned, &staged, &[]] {

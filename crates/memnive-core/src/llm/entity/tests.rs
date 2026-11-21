@@ -1,7 +1,7 @@
+use super::judge::Pair;
 use super::judge::fixtures::{
     NEW_PROMPT, PROMPT, entity, list, prepare, request, row, save, target,
 };
-use super::judge::{Pair, PairKind};
 use crate::llm::{LlmInput, SaveLlmOutcome::*};
 use crate::testing::TestDb;
 use crate::{Cancel, EntityId, Stage, VectorSubjectId};
@@ -41,27 +41,15 @@ fn stored_pairs_are_ordered_limited_and_require_two_published_endpoints_in_scope
     })
     .unwrap();
 
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
-    let expected = [(a, c), (b, c), (b, d)].map(|(left, right)| {
-        Pair::ordered(entity_row(&db, left), entity_row(&db, right)).key(PairKind::Entity)
-    });
+    let work = list(&db, Stage::Entity, scope, PROMPT);
+    let expected = [(a, c), (b, c), (b, d)]
+        .map(|(left, right)| Pair::ordered(entity_row(&db, left), entity_row(&db, right)).key());
     assert_eq!(
         work.iter().map(|item| item.target_key).collect::<Vec<_>>(),
         expected
     );
-    let invalid_target = crate::VectorTarget {
-        dimensions: 0,
-        ..target
-    };
     let limited = db
-        .list_llm_work(
-            Stage::Entity,
-            &[scope, scope],
-            PROMPT,
-            Some(&invalid_target),
-            2,
-            &cancel,
-        )
+        .list_llm_work(Stage::Entity, &[scope, scope], PROMPT, 2, &cancel)
         .unwrap();
     assert_eq!(limited, work[..2]);
     assert!(
@@ -69,8 +57,7 @@ fn stored_pairs_are_ordered_limited_and_require_two_published_endpoints_in_scope
             .iter()
             .all(|work| work.scope_id == scope && work.first_pending_saved_at.is_none())
     );
-    let unpublished_pair =
-        Pair::ordered(entity_row(&db, c), entity_row(&db, unpublished)).key(PairKind::Entity);
+    let unpublished_pair = Pair::ordered(entity_row(&db, c), entity_row(&db, unpublished)).key();
     let request = request(
         Stage::Entity,
         &crate::llm::LlmWork {
@@ -78,7 +65,6 @@ fn stored_pairs_are_ordered_limited_and_require_two_published_endpoints_in_scope
             ..work[0].clone()
         },
         PROMPT,
-        None,
     );
     assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
 }
@@ -94,9 +80,9 @@ fn name_matches_normalize_unicode_whitespace_without_rewriting_input() {
     }
     entity(&db, scope, "béaconservice", None);
 
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
+    let work = list(&db, Stage::Entity, scope, PROMPT);
     assert_eq!(work.len(), 21);
-    let prepared = prepare(&db, &request(Stage::Entity, &work[0], PROMPT, None));
+    let prepared = prepare(&db, &request(Stage::Entity, &work[0], PROMPT));
     let Some(LlmInput::Entity(input)) = prepared.input else {
         panic!("expected an Entity comparison");
     };
@@ -110,8 +96,8 @@ fn preparation_supplies_related_claims_and_rejects_invalid_responses() {
     let scope = db.scope("scope");
     entity(&db, scope, "Beacon", Some("Service"));
     entity(&db, scope, "Beacon", None);
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
-    let request = request(Stage::Entity, &work[0], PROMPT, None);
+    let work = list(&db, Stage::Entity, scope, PROMPT);
+    let request = request(Stage::Entity, &work[0], PROMPT);
     let prepared = prepare(&db, &request);
     assert_eq!(prepared, prepare(&db, &request));
     assert_eq!(db.count("entity_judgment"), 0);
@@ -151,16 +137,16 @@ fn prompt_change_versions_the_ordered_pair_and_competing_tickets_go_stale() {
     let scope = db.scope("scope");
     let (_, _, a) = entity(&db, scope, "Beacon", Some("A"));
     let (_, _, b) = entity(&db, scope, "Beacon", Some("B"));
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
+    let work = list(&db, Stage::Entity, scope, PROMPT);
     assert_eq!(work.len(), 1);
-    let first = prepare(&db, &request(Stage::Entity, &work[0], PROMPT, None));
-    let competing = prepare(&db, &request(Stage::Entity, &work[0], NEW_PROMPT, None));
+    let first = prepare(&db, &request(Stage::Entity, &work[0], PROMPT));
+    let competing = prepare(&db, &request(Stage::Entity, &work[0], NEW_PROMPT));
     assert_eq!(save(&db, &first.ticket, SAME), Published);
     assert_eq!(save(&db, &first.ticket, SAME), Stale);
     assert_eq!(save(&db, &competing.ticket, DIFFERENT), Stale);
-    assert!(list(&db, Stage::Entity, scope, PROMPT, None).is_empty());
-    assert_eq!(list(&db, Stage::Entity, scope, NEW_PROMPT, None), work);
-    let replacement = prepare(&db, &request(Stage::Entity, &work[0], NEW_PROMPT, None));
+    assert!(list(&db, Stage::Entity, scope, PROMPT).is_empty());
+    assert_eq!(list(&db, Stage::Entity, scope, NEW_PROMPT), work);
+    let replacement = prepare(&db, &request(Stage::Entity, &work[0], NEW_PROMPT));
     assert_eq!(save(&db, &replacement.ticket, DIFFERENT), Published);
 
     let (left, right) = (entity_row(&db, a), entity_row(&db, b));
@@ -203,14 +189,14 @@ fn failure_marks_are_scoped_and_forgotten_endpoints_make_tickets_stale() {
     let other = db.scope("other");
     let (memory, _, _) = entity(&db, scope, "Beacon", None);
     entity(&db, scope, "Beacon", None);
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
-    let prepared = prepare(&db, &request(Stage::Entity, &work[0], PROMPT, None));
+    let work = list(&db, Stage::Entity, scope, PROMPT);
+    let prepared = prepare(&db, &request(Stage::Entity, &work[0], PROMPT));
     let cancel = Cancel::new();
     assert!(
         db.mark_llm_failed(&prepared.ticket, "invalid-response", &cancel)
             .unwrap()
     );
-    assert!(list(&db, Stage::Entity, scope, NEW_PROMPT, None).is_empty());
+    assert!(list(&db, Stage::Entity, scope, NEW_PROMPT).is_empty());
     assert_eq!(
         db.clear_llm_failures(Stage::Entity, other, &cancel)
             .unwrap(),
@@ -221,7 +207,7 @@ fn failure_marks_are_scoped_and_forgotten_endpoints_make_tickets_stale() {
             .unwrap(),
         1
     );
-    assert_eq!(list(&db, Stage::Entity, scope, PROMPT, None), work);
+    assert_eq!(list(&db, Stage::Entity, scope, PROMPT), work);
     assert_eq!(db.forget(scope, &[memory], &cancel).unwrap(), [memory]);
     assert_eq!(save(&db, &prepared.ticket, SAME), Stale);
     assert!(
@@ -238,43 +224,22 @@ fn failure_marks_are_scoped_and_forgotten_endpoints_make_tickets_stale() {
 }
 
 #[test]
-fn vector_only_pairs_survive_target_deletion_and_entity_work_ignores_targets() {
+fn vector_only_pairs_and_their_tickets_survive_target_deletion() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let (_, _, a) = entity(&db, scope, "A", None);
     let (_, _, b) = entity(&db, scope, "B", None);
     let target = target(8);
-    let mismatched = crate::VectorTarget {
-        dimensions: 3,
-        ..target
-    };
     for id in [a, b] {
         db.vector(&target, VectorSubjectId::EntityName(id), &[1.0, 0.0]);
     }
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
+    let work = list(&db, Stage::Entity, scope, PROMPT);
     assert_eq!(work.len(), 1);
-    assert_eq!(
-        list(&db, Stage::Entity, scope, PROMPT, Some(&mismatched)),
-        work
-    );
-    let without_target = request(Stage::Entity, &work[0], PROMPT, None);
-    let ready = prepare(&db, &without_target);
-    assert_eq!(
-        prepare(
-            &db,
-            &request(Stage::Entity, &work[0], PROMPT, Some(mismatched))
-        ),
-        ready
-    );
+    let ready = prepare(&db, &request(Stage::Entity, &work[0], PROMPT));
     let cancel = Cancel::new();
     db.delete_vectors(target.id, &cancel).unwrap();
-    assert_eq!(list(&db, Stage::Entity, scope, PROMPT, None), work);
-    let mut ticket = ready.ticket;
-    ticket.vector_target = Some(crate::VectorTarget {
-        max_chars: 0,
-        ..target
-    });
-    assert_eq!(save(&db, &ticket, SAME), Published);
+    assert_eq!(list(&db, Stage::Entity, scope, PROMPT), work);
+    assert_eq!(save(&db, &ready.ticket, SAME), Published);
 }
 
 #[test]
@@ -283,8 +248,8 @@ fn a_pair_with_both_entities_but_without_a_candidate_row_is_stale() {
     let scope = db.scope("scope");
     entity(&db, scope, "match", None);
     entity(&db, scope, "match", None);
-    let work = list(&db, Stage::Entity, scope, PROMPT, None);
-    let request = request(Stage::Entity, &work[0], PROMPT, None);
+    let work = list(&db, Stage::Entity, scope, PROMPT);
+    let request = request(Stage::Entity, &work[0], PROMPT);
     let ready = prepare(&db, &request);
     let cancel = Cancel::new();
     db.write(&cancel, |writer| {

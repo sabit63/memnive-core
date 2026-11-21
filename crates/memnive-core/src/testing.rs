@@ -9,11 +9,12 @@
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
 use crate::ids::{ClaimId, ConversationId, EntityId, GroupId, InputId, ScopeId, TopicId};
-use crate::llm::{VectorCandidates, write_name_candidates};
+use crate::llm::write_name_candidates;
 use crate::model::{ClaimDecision, EntityDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::types::VectorTarget;
+use crate::vector::VectorCandidates;
 use crate::vector::math::encode;
 use crate::vector::{EntityField, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -594,7 +595,7 @@ impl TestDb {
     }
 
     /// Stores one Vector that covers the whole text of a subject, registering
-    /// the target if it is new and recording candidate pairs for Entity Vectors.
+    /// the target if it is new and recording candidate pairs for Claim and Entity Vectors.
     pub fn vector(&self, target: &VectorTarget, subject: VectorSubjectId, vector: &[f32]) {
         self.write(&Cancel::new(), |w| {
             w.execute(
@@ -608,7 +609,7 @@ impl TestDb {
                     w.query_row(sql, [id.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 Ok((row, scalar_len(&text) as i64))
             };
-            match subject {
+            let row = match subject {
                 VectorSubjectId::Memory(id) => {
                     let (row, end) = length(
                         "SELECT row_id, body FROM memory_input WHERE input_id = ?",
@@ -619,6 +620,7 @@ impl TestDb {
                          start_char, end_char, embedding) VALUES (?, ?, 0, 0, ?, ?)",
                         params![target.id, row, end, embedding],
                     )?;
+                    row
                 }
                 VectorSubjectId::Claim(id) => {
                     let (row, end) = length(
@@ -630,6 +632,7 @@ impl TestDb {
                          start_char, end_char, embedding) VALUES (?, ?, 0, 0, ?, ?)",
                         params![target.id, row, end, embedding],
                     )?;
+                    row
                 }
                 VectorSubjectId::EntityName(id) | VectorSubjectId::EntityDescription(id) => {
                     let (field, sql) = if matches!(subject, VectorSubjectId::EntityName(_)) {
@@ -650,9 +653,10 @@ impl TestDb {
                          VALUES (?, ?, ?, 0, 0, ?, ?)",
                         params![target.id, row, field.as_str(), end, embedding],
                     )?;
-                    VectorCandidates::default().record(w, target.id, field, row, &[vector])?;
+                    row
                 }
-            }
+            };
+            VectorCandidates::default().record(w, target.id, subject.subject(), row, &[vector])?;
             Ok(())
         })
         .expect("write the Vector fixture");

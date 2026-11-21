@@ -1,15 +1,15 @@
 //! Work keys, ticket fingerprints and data shared by the judgment stages.
 
 use super::super::{LlmWork, ReadView, Rebuilt, Rendered, Ticket, input_hasher, markdown};
-use crate::error::{Error, Invalid, InvalidReason, Result};
+use crate::error::Result;
 use crate::hash::FieldHasher;
 use crate::ids::{ScopeId, TargetKey};
-use crate::types::{Stage, VectorTarget};
-use crate::vector::math::similarity;
-
-use rusqlite::{OptionalExtension, Params, params};
+use crate::types::Stage;
+use rusqlite::params;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+const ENTITY_PAIR: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::llm) struct Pair {
@@ -25,34 +25,23 @@ impl Pair {
         }
     }
 
-    pub(in crate::llm) fn key(self, kind: PairKind) -> TargetKey {
+    pub(in crate::llm) fn key(self) -> TargetKey {
         let mut bytes = [0; 32];
-        bytes[0] = kind as u8;
+        bytes[0] = ENTITY_PAIR;
         bytes[1..9].copy_from_slice(&self.first.to_le_bytes());
         bytes[9..17].copy_from_slice(&self.second.to_le_bytes());
         TargetKey::from_bytes(bytes)
     }
 
-    pub(in crate::llm) fn from_key(key: TargetKey, kind: PairKind) -> Option<Self> {
+    pub(in crate::llm) fn from_key(key: TargetKey) -> Option<Self> {
         let [tag, rest @ ..] = *key.as_bytes();
         let (first, rest) = rest.split_first_chunk::<8>()?;
         let (second, padding) = rest.split_first_chunk::<8>()?;
         let first = i64::from_le_bytes(*first);
         let second = i64::from_le_bytes(*second);
-        (tag == kind as u8
-            && padding.iter().all(|&byte| byte == 0)
-            && first > 0
-            && second > 0
-            && first != second
-            && (kind == PairKind::Claim || first < second))
+        (tag == ENTITY_PAIR && padding.iter().all(|&byte| byte == 0) && first > 0 && first < second)
             .then_some(Self { first, second })
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::llm) enum PairKind {
-    Entity = 3,
-    Claim = 4,
 }
 
 pub(in crate::llm) fn profile_key(db: &ReadView<'_>, members: &[i64]) -> Result<TargetKey> {
@@ -113,107 +102,10 @@ pub(in crate::llm) fn rebuilt<I: Serialize, T>(
     }))
 }
 
-/// A missing registration has no vectors. A changed registration invalidates a ticket
-/// that was issued before the target was deleted and registered again.
-pub(in crate::llm) fn validate_target(
-    db: &ReadView<'_>,
-    target: Option<&VectorTarget>,
-) -> Result<bool> {
-    let Some(target) = target else {
-        return Ok(true);
-    };
-    for (field, value) in [
-        ("dimensions", target.dimensions),
-        ("max_chars", target.max_chars),
-    ] {
-        if value == 0 {
-            return Err(Invalid::new(field, InvalidReason::OutOfRange).into());
-        }
-    }
-    let stored = db
-        .prepare_cached("SELECT dimensions, max_chars FROM vector_target WHERE target_id = ?")?
-        .query_row([target.id], |row| {
-            Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
-        })
-        .optional()?;
-    if stored.is_some_and(|params| params != (target.dimensions, target.max_chars)) {
-        return match db {
-            ReadView::Reader(_) => Err(Error::VectorTargetMismatch),
-            ReadView::Writer(_) => Ok(false),
-        };
-    }
-    Ok(true)
-}
-
-type Chunks = Vec<Vec<u8>>;
-
-#[derive(Default)]
-pub(in crate::llm) struct Vectors(BTreeMap<i64, Chunks>);
-
-impl Vectors {
-    pub(in crate::llm) fn load(
-        db: &ReadView<'_>,
-        sql: &str,
-        bindings: impl Params,
-    ) -> Result<Self> {
-        let mut statement = db.prepare_cached(sql)?;
-        let mut rows = statement.query(bindings)?;
-        let mut vectors = Self::default();
-        while let Some(row) = rows.next()? {
-            db.check()?;
-            vectors.0.entry(row.get(0)?).or_default().push(row.get(1)?);
-        }
-        Ok(vectors)
-    }
-
-    pub(in crate::llm) fn query(&self, db: &ReadView<'_>, row: i64) -> Result<Vec<Vec<f32>>> {
-        let mut query = Vec::new();
-        for chunk in self.0.get(&row).into_iter().flatten() {
-            db.check()?;
-            query.push(
-                chunk
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&value| f32::from_le_bytes(value))
-                    .collect(),
-            );
-        }
-        Ok(query)
-    }
-
-    pub(in crate::llm) fn insert(&mut self, row: i64, chunks: Chunks) {
-        self.0.insert(row, chunks);
-    }
-
-    pub(in crate::llm) fn rows(&self) -> impl Iterator<Item = i64> + '_ {
-        self.0.keys().copied()
-    }
-
-    pub(in crate::llm) fn score(
-        &self,
-        db: &ReadView<'_>,
-        query: &[impl AsRef<[f32]>],
-        candidate: i64,
-    ) -> Result<Option<f64>> {
-        let mut best = None;
-        if let Some(chunks) = self.0.get(&candidate) {
-            for vector in query {
-                for embedding in chunks {
-                    db.check()?;
-                    if let Some(score) = similarity(vector.as_ref(), embedding) {
-                        best = Some(best.map_or(score, |current: f64| current.max(score)));
-                    }
-                }
-            }
-        }
-        Ok(best)
-    }
-}
-
 #[cfg(test)]
 pub(in crate::llm) mod fixtures {
-    use super::{LlmWork, ScopeId, Stage, VectorTarget};
+    use super::{LlmWork, ScopeId, Stage};
+    use crate::VectorTarget;
     use crate::llm::{LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket};
     use crate::testing::TestDb;
     use crate::{Cancel, ClaimId, EntityId, InputId, PromptFingerprint, TargetId};
@@ -258,9 +150,8 @@ pub(in crate::llm) mod fixtures {
         stage: Stage,
         scope: ScopeId,
         prompt: PromptFingerprint,
-        target: Option<&VectorTarget>,
     ) -> Vec<LlmWork> {
-        db.list_llm_work(stage, &[scope], prompt, target, 100, &Cancel::new())
+        db.list_llm_work(stage, &[scope], prompt, 100, &Cancel::new())
             .unwrap()
     }
 
@@ -268,7 +159,6 @@ pub(in crate::llm) mod fixtures {
         stage: Stage,
         work: &LlmWork,
         prompt: PromptFingerprint,
-        vector_target: Option<VectorTarget>,
     ) -> LlmInputRequest {
         LlmInputRequest {
             stage,
@@ -276,7 +166,6 @@ pub(in crate::llm) mod fixtures {
             target_key: work.target_key,
             prompt,
             input_limit_bytes: LIMIT,
-            vector_target,
         }
     }
 
