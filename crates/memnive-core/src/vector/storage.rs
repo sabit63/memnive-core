@@ -11,13 +11,13 @@ use crate::ids::{ScopeId, TargetId};
 use crate::types::{VectorSubject, VectorTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum EntityField {
+enum EntityField {
     Name,
     Description,
 }
 
 impl EntityField {
-    pub(crate) const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Name => "name",
             Self::Description => "description",
@@ -257,11 +257,11 @@ type PeerVectors = BTreeMap<i64, Vec<Vec<u8>>>;
 
 /// Caches the published peer embeddings read by one save call.
 #[derive(Default)]
-pub(crate) struct VectorCandidates(HashMap<(ScopeId, TargetId, VectorSubject), PeerVectors>);
+pub(super) struct VectorCandidates(HashMap<(ScopeId, TargetId, VectorSubject), PeerVectors>);
 
 impl VectorCandidates {
     /// Selects the nearest peers and includes this subject in later comparisons.
-    pub(crate) fn select(
+    pub(super) fn select(
         &mut self,
         db: &Connection,
         target: TargetId,
@@ -328,7 +328,7 @@ impl VectorCandidates {
     }
 }
 
-pub(crate) fn write_candidate_pairs(
+pub(super) fn write_candidate_pairs(
     writer: &Writer<'_>,
     target: TargetId,
     subject: VectorSubject,

@@ -6,6 +6,7 @@ use crate::llm::{LlmInput, PreparedLlmInput, SaveLlmOutcome::*};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::{
     Cancel, ClaimId, Position, ScopeId, Stage, TargetKey, TimeAxis, TimeBound, VectorSubjectId,
+    VectorTarget,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -24,8 +25,12 @@ fn source_key(db: &TestDb, id: ClaimId) -> TargetKey {
 }
 
 fn embed(db: &TestDb, claims: &[ClaimId]) {
+    let target = VectorTarget {
+        max_chars: 16 * 1024,
+        ..target(1)
+    };
     for &claim in claims {
-        db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+        db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
     }
 }
 

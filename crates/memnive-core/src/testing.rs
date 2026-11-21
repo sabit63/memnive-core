@@ -14,9 +14,7 @@ use crate::model::{ClaimDecision, EntityDecision, Position, TimeAxis, TimeBound,
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::types::VectorTarget;
-use crate::vector::math::encode;
-use crate::vector::{EntityField, VectorSubjectId};
-use crate::vector::{VectorCandidates, write_candidate_pairs};
+use crate::vector::{SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -594,76 +592,24 @@ impl TestDb {
         });
     }
 
-    /// Stores one Vector that covers the whole text of a subject, registering
-    /// the target if it is new and recording candidate pairs for Claim and Entity Vectors.
+    /// Stores one Vector for a subject whose text fits in a single chunk.
+    ///
+    /// # Panics
+    /// Panics unless [`Core::save_vectors`] saves the subject.
+    #[track_caller]
     pub fn vector(&self, target: &VectorTarget, subject: VectorSubjectId, vector: &[f32]) {
-        self.write(&Cancel::new(), |w| {
-            w.execute(
-                "INSERT OR IGNORE INTO vector_target(target_id, dimensions, max_chars) \
-                 VALUES (?, ?, ?)",
-                params![target.id, target.dimensions, target.max_chars],
-            )?;
-            let embedding = encode(vector);
-            let length = |sql: &str, id: &[u8; 16]| -> rusqlite::Result<(i64, i64)> {
-                let (row, text): (i64, String) =
-                    w.query_row(sql, [id.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                Ok((row, scalar_len(&text) as i64))
-            };
-            let row = match subject {
-                VectorSubjectId::Memory(id) => {
-                    let (row, end) = length(
-                        "SELECT row_id, body FROM memory_input WHERE input_id = ?",
-                        id.as_bytes(),
-                    )?;
-                    w.execute(
-                        "INSERT INTO memory_vector(target_id, input_row_id, chunk_index, \
-                         start_char, end_char, embedding) VALUES (?, ?, 0, 0, ?, ?)",
-                        params![target.id, row, end, embedding],
-                    )?;
-                    row
-                }
-                VectorSubjectId::Claim(id) => {
-                    let (row, end) = length(
-                        "SELECT row_id, text FROM claim WHERE claim_id = ?",
-                        id.as_bytes(),
-                    )?;
-                    w.execute(
-                        "INSERT INTO claim_vector(target_id, claim_row_id, chunk_index, \
-                         start_char, end_char, embedding) VALUES (?, ?, 0, 0, ?, ?)",
-                        params![target.id, row, end, embedding],
-                    )?;
-                    row
-                }
-                VectorSubjectId::EntityName(id) | VectorSubjectId::EntityDescription(id) => {
-                    let (field, sql) = if matches!(subject, VectorSubjectId::EntityName(_)) {
-                        (
-                            EntityField::Name,
-                            "SELECT row_id, name FROM entity WHERE entity_id = ?",
-                        )
-                    } else {
-                        (
-                            EntityField::Description,
-                            "SELECT row_id, description FROM entity WHERE entity_id = ?",
-                        )
-                    };
-                    let (row, end) = length(sql, id.as_bytes())?;
-                    w.execute(
-                        "INSERT INTO entity_vector(target_id, entity_row_id, field, \
-                         chunk_index, start_char, end_char, embedding) \
-                         VALUES (?, ?, ?, 0, 0, ?, ?)",
-                        params![target.id, row, field.as_str(), end, embedding],
-                    )?;
-                    row
-                }
-            };
-            let kind = subject.subject();
-            let peers =
-                VectorCandidates::default()
-                    .select(w, target.id, kind, row, &[vector], || w.check())?;
-            write_candidate_pairs(w, target.id, kind, row, &peers)?;
-            Ok(())
-        })
-        .expect("write the Vector fixture");
+        let input = SubjectVectors {
+            subject,
+            vectors: vec![vector.to_vec()],
+        };
+        let outcomes = self
+            .save_vectors(target, &[input], &Cancel::new())
+            .unwrap_or_else(|error| panic!("save the Vector fixture for {subject:?}: {error}"));
+        assert_eq!(
+            outcomes,
+            [SaveVectorsOutcome::Saved],
+            "save the Vector fixture for {subject:?}",
+        );
     }
 
     /// The `row_id` of a Memory, for assertions on tables keyed by it.

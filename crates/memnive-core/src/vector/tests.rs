@@ -4,6 +4,7 @@ use std::sync::Barrier;
 use crate::SaveInput;
 use crate::testing::{TestClaim, TestDb};
 
+use super::math::encode;
 use super::{
     Cancel, EntityId, Error, Invalid, InvalidReason, MissingVectors, SaveVectorsOutcome, ScopeId,
     SubjectVectors, TargetId, VectorChunk, VectorRejection, VectorSubject, VectorSubjectId,
@@ -174,10 +175,39 @@ fn missing_limits_subjects_in_row_order_across_scopes_and_skips_saved_or_failed(
         assert_eq!(pending(&db, &target_a, first, &[other_scope], 1), [outside]);
         assert!(pending(&db, &target_a, first, &[], 1).is_empty());
 
-        // One stored row is enough to exclude a subject with two chunks.
-        db.vector(&target_a, second, &[1.0, 0.0]);
         db.mark_vector_failed(&target_a, first, "cannot embed", &cancel)
             .unwrap();
+        // Inject the first chunk alone because saving a subject requires all of its chunks.
+        let sql = match second {
+            VectorSubjectId::Memory(_) => {
+                "INSERT INTO memory_vector(target_id, input_row_id, chunk_index, start_char, end_char, embedding)
+                 SELECT ?1, row_id, 0, 0, 4, ?2 FROM memory_input WHERE input_id = ?3"
+            }
+            VectorSubjectId::Claim(_) => {
+                "INSERT INTO claim_vector(target_id, claim_row_id, chunk_index, start_char, end_char, embedding)
+                 SELECT ?1, row_id, 0, 0, 4, ?2 FROM claim WHERE claim_id = ?3"
+            }
+            VectorSubjectId::EntityName(_) => {
+                "INSERT INTO entity_vector(target_id, entity_row_id, field, chunk_index, start_char, end_char, embedding)
+                 SELECT ?1, row_id, 'name', 0, 0, 4, ?2 FROM entity WHERE entity_id = ?3"
+            }
+            VectorSubjectId::EntityDescription(_) => {
+                "INSERT INTO entity_vector(target_id, entity_row_id, field, chunk_index, start_char, end_char, embedding)
+                 SELECT ?1, row_id, 'description', 0, 0, 4, ?2 FROM entity WHERE entity_id = ?3"
+            }
+        };
+        db.write(&cancel, |writer| {
+            writer.execute(
+                sql,
+                params![
+                    target_a.id,
+                    encode(&[1.0, 0.0]),
+                    second.as_bytes().as_slice()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(pending(&db, &target_a, first, &selected, 2), [third]);
         assert_eq!(
             pending(&db, &target_b, first, &selected, 3),
@@ -498,7 +528,10 @@ fn delete_counts_vector_rows_in_every_scope_and_allows_registration_again() {
     let first = subjects(&db, first_scope, ["Ab\n\ncd"; 4]);
     let second = subjects(&db, second_scope, ["Ab\n\ncd"; 4]);
     let target_a = target(1);
-    let target_b = target(2);
+    let target_b = VectorTarget {
+        max_chars: 6,
+        ..target(2)
+    };
     let cancel = Cancel::new();
 
     for subject in first.into_iter().chain(second) {
@@ -649,22 +682,28 @@ fn entity_vectors_store_only_the_new_subjects_five_nearest_eligible_peers() {
     let (other_target, _) = make_entity(scope, "other target");
     let (other_field, _) = make_entity(scope, "other field");
     let (draft, _) = make_entity(scope, "draft");
+    for (target, subject) in [
+        (primary, VectorSubjectId::EntityName(other_scope)),
+        (secondary, VectorSubjectId::EntityName(other_target)),
+        (primary, VectorSubjectId::EntityDescription(other_field)),
+    ] {
+        db.vector(&target, subject, &[1.0, 0.0]);
+    }
     db.write(&cancel, |writer| {
         writer.execute(
             "UPDATE entity SET known_from = NULL WHERE entity_id = ?",
             [draft],
         )?;
+        // Seed a draft peer with a Vector because saving Vectors requires published Entities.
+        let inserted = writer.execute(
+            "INSERT INTO entity_vector(target_id, entity_row_id, field, chunk_index, start_char, end_char, embedding)
+             SELECT ?1, row_id, 'name', 0, 0, length(name), ?2 FROM entity WHERE entity_id = ?3",
+            params![primary.id, encode(&[1.0, 0.0]), draft],
+        )?;
+        assert_eq!(inserted, 1);
         Ok(())
     })
     .unwrap();
-    for (target, subject) in [
-        (primary, VectorSubjectId::EntityName(other_scope)),
-        (secondary, VectorSubjectId::EntityName(other_target)),
-        (primary, VectorSubjectId::EntityDescription(other_field)),
-        (primary, VectorSubjectId::EntityName(draft)),
-    ] {
-        db.vector(&target, subject, &[1.0, 0.0]);
-    }
 
     let (fresh, _) = make_entity(scope, "new entity");
     let fresh_name = VectorSubjectId::EntityName(fresh);
@@ -728,11 +767,17 @@ fn entity_vector_batches_use_previous_saves_and_the_best_pair_of_chunks() {
         })
         .collect::<Vec<_>>();
     let wrong_length = make_entity("wrong vector length", "one");
-    db.vector(
-        &target,
-        VectorSubjectId::EntityDescription(wrong_length),
-        &[1.0],
-    );
+    // Seed a stored peer whose dimensions would be rejected by save_vectors.
+    db.write(&cancel, |writer| {
+        let inserted = writer.execute(
+            "INSERT INTO entity_vector(target_id, entity_row_id, field, chunk_index, start_char, end_char, embedding)
+             SELECT ?1, row_id, 'description', 0, 0, length(description), ?2 FROM entity WHERE entity_id = ?3",
+            params![target.id, encode(&[1.0]), wrong_length],
+        )?;
+        assert_eq!(inserted, 1);
+        Ok(())
+    })
+    .unwrap();
     let query = make_entity("query", "one two");
     let peer = make_entity("peer", "two one");
     let rejected = make_entity("rejected", "one");
@@ -1079,13 +1124,20 @@ fn claim_vectors_record_ten_nearest_eligible_peers_without_recalculating_old_set
         published: false,
         ..TestClaim::new(scope, "draft", &[db.memory(scope, "draft evidence")])
     });
-    for (target, id) in [
-        (primary, foreign),
-        (secondary, other_target),
-        (primary, draft),
-    ] {
+    for (target, id) in [(primary, foreign), (secondary, other_target)] {
         db.vector(&target, claim(id), &[1.0, 0.0]);
     }
+    // Seed a draft peer with a Vector because saving Vectors requires published Claims.
+    db.write(&cancel, |writer| {
+        let inserted = writer.execute(
+            "INSERT INTO claim_vector(target_id, claim_row_id, chunk_index, start_char, end_char, embedding)
+             SELECT ?1, row_id, 0, 0, length(text), ?2 FROM claim WHERE claim_id = ?3",
+            params![primary.id, encode(&[1.0, 0.0]), draft],
+        )?;
+        assert_eq!(inserted, 1);
+        Ok(())
+    })
+    .unwrap();
 
     let source = make_claim(scope, "new source").0;
     let source_vectors = input(claim(source), &[&[1.0, 0.0]]);
@@ -1134,6 +1186,7 @@ fn claim_vectors_record_ten_nearest_eligible_peers_without_recalculating_old_set
 fn claim_vector_batches_use_earlier_saves_and_the_best_comparable_chunk_pair() {
     let db = TestDb::new();
     let scope = db.scope("local");
+    let cancel = Cancel::new();
     let target = target(1);
     let memory = db.memory(scope, "evidence");
     let make_claim = |text: &str| db.claim(scope, text, &[memory]);
@@ -1146,7 +1199,17 @@ fn claim_vector_batches_use_earlier_saves_and_the_best_comparable_chunk_pair() {
         })
         .collect();
     let incomparable = make_claim("one");
-    db.vector(&target, subject(incomparable), &[1.0]);
+    // Seed a stored peer whose dimensions would be rejected by save_vectors.
+    db.write(&cancel, |writer| {
+        let inserted = writer.execute(
+            "INSERT INTO claim_vector(target_id, claim_row_id, chunk_index, start_char, end_char, embedding)
+             SELECT ?1, row_id, 0, 0, length(text), ?2 FROM claim WHERE claim_id = ?3",
+            params![target.id, encode(&[1.0]), incomparable],
+        )?;
+        assert_eq!(inserted, 1);
+        Ok(())
+    })
+    .unwrap();
     let peer = make_claim("one two");
     let query = make_claim("two one");
     let rejected = make_claim("one");
@@ -1158,7 +1221,7 @@ fn claim_vector_batches_use_earlier_saves_and_the_best_comparable_chunk_pair() {
                 input(subject(rejected), &[&[0.0, 0.0]]),
                 input(subject(query), &[&[-1.0, 1.0], &[0.0, -1.0]]),
             ],
-            &Cancel::new()
+            &cancel
         )
         .unwrap(),
         [

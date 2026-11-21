@@ -25,11 +25,9 @@ use crate::text::{
 use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
 
 use self::storage::{
-    SubjectStorage, clear_failures, delete_embeddings, register_target, target_registered,
+    SubjectStorage, VectorCandidates, clear_failures, delete_embeddings, register_target,
+    target_registered, write_candidate_pairs,
 };
-#[cfg(any(test, feature = "testing"))]
-pub(crate) use storage::EntityField;
-pub(crate) use storage::{VectorCandidates, write_candidate_pairs};
 
 /// The record a Vector is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
