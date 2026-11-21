@@ -1,0 +1,559 @@
+use rusqlite::params;
+
+use crate::testing::{TestClaim, TestDb};
+
+use super::{
+    Cancel, EntityId, Error, Invalid, InvalidReason, MissingVectors, SaveVectorsOutcome, ScopeId,
+    SubjectVectors, TargetId, VectorChunk, VectorRejection, VectorSubject, VectorSubjectId,
+    VectorTarget,
+};
+
+fn target(value: u8) -> VectorTarget {
+    VectorTarget {
+        id: TargetId::from_bytes([value; 32]),
+        dimensions: 2,
+        max_chars: 4,
+    }
+}
+
+fn subjects(
+    db: &TestDb,
+    scope: ScopeId,
+    [body, text, name, description]: [&str; 4],
+) -> [VectorSubjectId; 4] {
+    let memory = db.memory(scope, body);
+    let claim = db.claim(scope, text, &[memory]);
+    let entity = db.entity(scope, name, Some(description), &[(claim, true)]);
+    [
+        VectorSubjectId::Memory(memory),
+        VectorSubjectId::Claim(claim),
+        VectorSubjectId::EntityName(entity),
+        VectorSubjectId::EntityDescription(entity),
+    ]
+}
+
+fn input(subject: VectorSubjectId, vectors: &[&[f32]]) -> SubjectVectors {
+    SubjectVectors {
+        subject,
+        vectors: vectors.iter().map(|vector| vector.to_vec()).collect(),
+    }
+}
+
+fn pending(
+    db: &TestDb,
+    target: &VectorTarget,
+    subject: VectorSubjectId,
+    scopes: &[ScopeId],
+    limit: u32,
+) -> Vec<VectorSubjectId> {
+    db.missing_vector_chunks(target, subject.subject(), scopes, limit, &Cancel::new())
+        .unwrap()
+        .into_iter()
+        .map(|row| row.subject)
+        .collect()
+}
+
+fn stored_chunks(
+    db: &TestDb,
+    target: TargetId,
+    subject: VectorSubject,
+) -> Vec<(u32, u32, u32, Vec<u8>)> {
+    let table = match subject {
+        VectorSubject::Memory => "memory_vector WHERE target_id = ?",
+        VectorSubject::Claim => "claim_vector WHERE target_id = ?",
+        VectorSubject::EntityName => "entity_vector WHERE target_id = ? AND field = 'name'",
+        VectorSubject::EntityDescription => {
+            "entity_vector WHERE target_id = ? AND field = 'description'"
+        }
+    };
+    db.read(&Cancel::new(), |reader| {
+        let mut statement = reader.prepare(&format!(
+            "SELECT chunk_index, start_char, end_char, embedding FROM {table} ORDER BY chunk_index"
+        ))?;
+        let rows = statement.query_map([target], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn missing_and_save_agree_on_lossless_scalar_ranges_and_save_never_rewrites() {
+    let db = TestDb::new();
+    let scope = db.scope("selected");
+    let target = target(1);
+    let cancel = Cancel::new();
+    let texts = ["😀\n\nabc", "界。次の文", "one two", "abca\u{301}d"];
+    let subjects = subjects(&db, scope, texts);
+    let expected_pieces = [
+        ("😀\n\n", "abc", 3, 6),
+        ("界。", "次の文", 2, 5),
+        ("one ", "two", 4, 7),
+        ("abc", "a\u{301}d", 3, 6),
+    ];
+    for ((subject, text), (first, last, middle, end)) in
+        subjects.into_iter().zip(texts).zip(expected_pieces)
+    {
+        let expected = vec![MissingVectors {
+            subject,
+            chunks: vec![
+                VectorChunk {
+                    index: 0,
+                    start_char: 0,
+                    end_char: middle,
+                    text: first.to_owned(),
+                },
+                VectorChunk {
+                    index: 1,
+                    start_char: middle,
+                    end_char: end,
+                    text: last.to_owned(),
+                },
+            ],
+        }];
+        assert_eq!(format!("{first}{last}"), text);
+        for _ in 0..2 {
+            assert_eq!(
+                db.missing_vector_chunks(&target, subject.subject(), &[scope], 1, &cancel)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+    assert_eq!(db.count("vector_target"), 0);
+
+    let batch = subjects.map(|subject| input(subject, &[&[1.0, -2.0], &[0.5, 0.0]]));
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::Saved; 4]
+    );
+    assert_eq!(db.count("vector_target"), 1);
+    let replay = subjects.map(|subject| input(subject, &[]));
+    assert_eq!(
+        db.save_vectors(&target, &replay, &cancel).unwrap(),
+        [SaveVectorsOutcome::AlreadySaved; 4]
+    );
+
+    for (subject, (_, _, middle, end)) in subjects.into_iter().zip(expected_pieces) {
+        assert!(pending(&db, &target, subject, &[scope], 1).is_empty());
+        assert_eq!(
+            stored_chunks(&db, target.id, subject.subject()),
+            [
+                (0, 0, middle, vec![0, 0, 128, 63, 0, 0, 0, 192]),
+                (1, middle, end, vec![0, 0, 0, 63, 0, 0, 0, 0]),
+            ]
+        );
+    }
+}
+
+#[test]
+fn missing_limits_subjects_in_row_order_across_scopes_and_skips_saved_or_failed() {
+    let db = TestDb::new();
+    let earlier_scope = db.scope("earlier");
+    let later_scope = db.scope("later");
+    let other_scope = db.scope("outside");
+    let first = subjects(&db, earlier_scope, ["Ab\n\ncd"; 4]);
+    let outside = subjects(&db, other_scope, ["Ab\n\ncd"; 4]);
+    let second = subjects(&db, later_scope, ["Ab\n\ncd"; 4]);
+    let third = subjects(&db, earlier_scope, ["Ab\n\ncd"; 4]);
+    let selected = [later_scope, earlier_scope, later_scope];
+    let target_a = target(1);
+    let target_b = target(2);
+    let cancel = Cancel::new();
+
+    for (((first, second), third), outside) in first.into_iter().zip(second).zip(third).zip(outside)
+    {
+        assert_eq!(
+            pending(&db, &target_a, first, &selected, 2),
+            [first, second]
+        );
+        assert_eq!(pending(&db, &target_a, first, &[other_scope], 1), [outside]);
+        assert!(pending(&db, &target_a, first, &[], 1).is_empty());
+
+        // One stored row is enough to exclude a subject with two chunks.
+        db.vector(&target_a, second, &[1.0, 0.0]);
+        db.mark_vector_failed(&target_a, first, "cannot embed", &cancel)
+            .unwrap();
+        assert_eq!(pending(&db, &target_a, first, &selected, 2), [third]);
+        assert_eq!(
+            pending(&db, &target_b, first, &selected, 3),
+            [first, second, third]
+        );
+
+        let unknown = ScopeId::random();
+        assert!(matches!(
+            db.missing_vector_chunks(
+                &target_a,
+                first.subject(),
+                &[earlier_scope, unknown],
+                1,
+                &cancel
+            ),
+            Err(Error::UnknownScope)
+        ));
+    }
+}
+
+#[test]
+fn draft_knowledge_and_absent_descriptions_are_ineligible_for_all_operations() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let memory = db.memory(scope, "body");
+    let claim = db.claim(scope, "claim", &[memory]);
+    let draft_claim = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "draft", &[memory])
+    });
+    let no_description = db.entity(scope, "name", None, &[(claim, true)]);
+    let draft_entity = EntityId::random();
+    let cancel = Cancel::new();
+    db.write(&cancel, |writer| {
+        // The Entity fixture always publishes. Reuse the published Claim's section for a draft.
+        assert_eq!(
+            writer.execute(
+                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, description)
+                 SELECT ?, scope_id, section_row_id, ?, ? FROM claim WHERE claim_id = ?",
+                params![draft_entity, "draft name", "draft description", claim],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let target = target(1);
+    let ineligible = [
+        VectorSubjectId::Claim(draft_claim),
+        VectorSubjectId::EntityName(draft_entity),
+        VectorSubjectId::EntityDescription(draft_entity),
+        VectorSubjectId::EntityDescription(no_description),
+    ];
+    assert_eq!(
+        pending(&db, &target, ineligible[0], &[scope], 10),
+        [VectorSubjectId::Claim(claim)]
+    );
+    assert_eq!(
+        pending(&db, &target, ineligible[1], &[scope], 10),
+        [VectorSubjectId::EntityName(no_description)]
+    );
+    assert!(pending(&db, &target, ineligible[2], &[scope], 10).is_empty());
+    let batch = ineligible.map(|subject| input(subject, &[&[1.0, 0.0]]));
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing); 4]
+    );
+    for subject in ineligible {
+        db.mark_vector_failed(&target, subject, "unused", &cancel)
+            .unwrap();
+    }
+    assert_eq!(db.count("vector_target"), 0);
+}
+
+#[test]
+fn save_rejects_each_invalid_subject_without_partial_rows_and_keeps_input_order() {
+    use SaveVectorsOutcome::{Rejected, Saved};
+    use VectorRejection::{ChunkCountMismatch, DimensionMismatch, NotComparable, SubjectMissing};
+
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let invalid = subjects(&db, scope, ["Ab\n\ncd"; 4]);
+    let valid = subjects(&db, scope, ["Ef\n\ngh"; 4]);
+    let missing = [
+        VectorSubjectId::Memory(crate::InputId::random()),
+        VectorSubjectId::Claim(crate::ClaimId::random()),
+        VectorSubjectId::EntityName(EntityId::random()),
+        VectorSubjectId::EntityDescription(EntityId::random()),
+    ];
+    let target = target(1);
+    let cancel = Cancel::new();
+    let vector = [1.0, 0.0];
+
+    for ((invalid, valid), missing) in invalid.into_iter().zip(valid).zip(missing) {
+        let rejected_only = input(invalid, &[&vector, &[0.0, 0.0]]);
+        if invalid.subject() == VectorSubject::Memory {
+            assert_eq!(
+                db.save_vectors(&target, std::slice::from_ref(&rejected_only), &cancel)
+                    .unwrap(),
+                [Rejected(NotComparable)]
+            );
+            assert_eq!(db.count("vector_target"), 0);
+        }
+        db.mark_vector_failed(&target, missing, "unused", &cancel)
+            .unwrap();
+        let batch = [
+            input(missing, &[&vector, &vector]),
+            input(invalid, &[&vector]),
+            input(invalid, &[&vector, &[1.0]]),
+            input(valid, &[&vector, &vector]),
+            rejected_only,
+            input(invalid, &[&vector, &[f32::NAN, 1.0]]),
+            input(invalid, &[&vector, &[1.0, f32::INFINITY]]),
+        ];
+        assert_eq!(
+            db.save_vectors(&target, &batch, &cancel).unwrap(),
+            [
+                Rejected(SubjectMissing),
+                Rejected(ChunkCountMismatch),
+                Rejected(DimensionMismatch),
+                Saved,
+                Rejected(NotComparable),
+                Rejected(NotComparable),
+                Rejected(NotComparable),
+            ]
+        );
+        assert_eq!(pending(&db, &target, invalid, &[scope], 10), [invalid]);
+        assert_eq!(stored_chunks(&db, target.id, invalid.subject()).len(), 2);
+    }
+    assert_eq!(db.clear_vector_failures(target.id, &cancel).unwrap(), 0);
+}
+
+#[test]
+fn a_chunk_that_cannot_fit_is_reported_without_saving_the_subject() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let indivisible = subjects(&db, scope, ["a\u{301}"; 4]);
+    let fits = subjects(&db, scope, ["x"; 4]);
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    let cancel = Cancel::new();
+
+    for (indivisible, fits) in indivisible.into_iter().zip(fits) {
+        assert!(matches!(
+            db.missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel),
+            Err(Error::Invalid(Invalid {
+                field: "max_chars",
+                reason: InvalidReason::OutOfRange
+            }))
+        ));
+        let batch = [
+            input(indivisible, &[&[1.0, 0.0]]),
+            input(fits, &[&[1.0, 0.0]]),
+        ];
+        assert_eq!(
+            db.save_vectors(&target, &batch, &cancel).unwrap(),
+            [
+                SaveVectorsOutcome::Rejected(VectorRejection::ChunkDoesNotFit),
+                SaveVectorsOutcome::Saved,
+            ]
+        );
+    }
+}
+
+#[test]
+fn first_failure_registers_target_and_all_uses_detect_parameter_mismatches() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let subjects = subjects(&db, scope, ["text"; 4]);
+    let cancel = Cancel::new();
+
+    for (value, subject) in (1..).zip(subjects) {
+        let target = target(value);
+        assert_eq!(db.count("vector_target"), i64::from(value - 1));
+        db.mark_vector_failed(&target, subject, "x", &cancel)
+            .unwrap();
+        assert_eq!(db.count("vector_target"), i64::from(value));
+        assert!(pending(&db, &target, subject, &[scope], 1).is_empty());
+        for changed in [
+            VectorTarget {
+                dimensions: 3,
+                ..target
+            },
+            VectorTarget {
+                max_chars: 5,
+                ..target
+            },
+        ] {
+            assert!(matches!(
+                db.missing_vector_chunks(&changed, subject.subject(), &[scope], 1, &cancel),
+                Err(Error::VectorTargetMismatch)
+            ));
+            assert!(matches!(
+                db.save_vectors(&changed, &[input(subject, &[&[1.0, 0.0]])], &cancel),
+                Err(Error::VectorTargetMismatch)
+            ));
+            assert!(matches!(
+                db.mark_vector_failed(&changed, subject, "x", &cancel),
+                Err(Error::VectorTargetMismatch)
+            ));
+        }
+    }
+}
+
+#[test]
+fn failure_codes_use_scalar_limits_upsert_per_field_and_clear_by_target() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let subjects = subjects(&db, scope, ["text"; 4]);
+    let target_a = target(1);
+    let target_b = target(2);
+    let cancel = Cancel::new();
+    let max_reason = "😀".repeat(64);
+    let too_long = "😀".repeat(65);
+
+    for subject in subjects {
+        for (reason, expected) in [
+            ("", InvalidReason::Empty),
+            ("a\0b", InvalidReason::ContainsNul),
+            (too_long.as_str(), InvalidReason::TooLong),
+        ] {
+            assert!(matches!(
+                db.mark_vector_failed(&target_a, subject, reason, &cancel),
+                Err(Error::Invalid(Invalid { field: "reason", reason })) if reason == expected
+            ));
+        }
+    }
+    assert_eq!(db.count("vector_target"), 0);
+
+    for subject in subjects {
+        db.mark_vector_failed(&target_a, subject, "a", &cancel)
+            .unwrap();
+        if let VectorSubjectId::EntityName(id) = subject {
+            assert_eq!(
+                pending(
+                    &db,
+                    &target_a,
+                    VectorSubjectId::EntityDescription(id),
+                    &[scope],
+                    1
+                ),
+                [VectorSubjectId::EntityDescription(id)]
+            );
+        }
+        db.mark_vector_failed(&target_a, subject, &max_reason, &cancel)
+            .unwrap();
+        db.mark_vector_failed(&target_b, subject, "b", &cancel)
+            .unwrap();
+        assert!(pending(&db, &target_a, subject, &[scope], 1).is_empty());
+    }
+    let reasons = db
+        .read(&cancel, |reader| {
+            let mut statement = reader.prepare(
+                "SELECT reason FROM vector_failure WHERE target_id = ?1
+             UNION ALL SELECT reason FROM claim_vector_failure WHERE target_id = ?1
+             UNION ALL SELECT reason FROM entity_vector_failure WHERE target_id = ?1",
+            )?;
+            let rows = statement.query_map([target_a.id], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(reasons, vec![max_reason; 4]);
+
+    assert_eq!(db.clear_vector_failures(target_a.id, &cancel).unwrap(), 4);
+    assert_eq!(db.clear_vector_failures(target_a.id, &cancel).unwrap(), 0);
+    assert_eq!(db.clear_vector_failures(target(3).id, &cancel).unwrap(), 0);
+    assert_eq!(db.count("vector_target"), 2);
+    for subject in subjects {
+        assert_eq!(pending(&db, &target_a, subject, &[scope], 1), [subject]);
+        assert!(pending(&db, &target_b, subject, &[scope], 1).is_empty());
+    }
+}
+
+#[test]
+fn delete_counts_vector_rows_in_every_scope_and_allows_registration_again() {
+    let db = TestDb::new();
+    let first_scope = db.scope("first");
+    let second_scope = db.scope("second");
+    let first = subjects(&db, first_scope, ["Ab\n\ncd"; 4]);
+    let second = subjects(&db, second_scope, ["Ab\n\ncd"; 4]);
+    let target_a = target(1);
+    let target_b = target(2);
+    let cancel = Cancel::new();
+
+    for subject in first.into_iter().chain(second) {
+        let batch = [input(subject, &[&[1.0, 0.0], &[0.0, 1.0]])];
+        assert_eq!(
+            db.save_vectors(&target_a, &batch, &cancel).unwrap(),
+            [SaveVectorsOutcome::Saved]
+        );
+        db.mark_vector_failed(&target_a, subject, "remove", &cancel)
+            .unwrap();
+    }
+    for subject in first {
+        db.vector(&target_b, subject, &[1.0, 0.0]);
+    }
+    for subject in second {
+        db.mark_vector_failed(&target_b, subject, "keep", &cancel)
+            .unwrap();
+    }
+
+    let wal = db.db_path().with_extension("db-wal");
+    assert!(wal.metadata().unwrap().len() > 0);
+    assert_eq!(db.delete_vectors(target_a.id, &cancel).unwrap(), 16);
+    assert_eq!(wal.metadata().unwrap().len(), 0);
+    assert_eq!(db.delete_vectors(target_a.id, &cancel).unwrap(), 0);
+    assert_eq!(db.clear_vector_failures(target_a.id, &cancel).unwrap(), 0);
+    assert_eq!(db.count("vector_target"), 1);
+
+    let changed = VectorTarget {
+        dimensions: 1,
+        max_chars: 6,
+        ..target_a
+    };
+    let scopes = [second_scope, first_scope];
+    for (first, second) in first.into_iter().zip(second) {
+        assert!(pending(&db, &target_b, first, &scopes, 2).is_empty());
+        assert_eq!(stored_chunks(&db, target_b.id, first.subject()).len(), 1);
+        assert_eq!(pending(&db, &changed, first, &scopes, 2), [first, second]);
+        let batch = [input(first, &[&[2.0]])];
+        assert_eq!(
+            db.save_vectors(&changed, &batch, &cancel).unwrap(),
+            [SaveVectorsOutcome::Saved]
+        );
+        assert_eq!(pending(&db, &changed, first, &scopes, 2), [second]);
+    }
+    assert_eq!(db.clear_vector_failures(target_b.id, &cancel).unwrap(), 4);
+}
+
+#[test]
+fn invalid_parameters_and_cancelled_writes_leave_no_target() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let subject = VectorSubjectId::Memory(db.memory(scope, "text"));
+    let cancel = Cancel::new();
+    let valid = target(1);
+    let batch = [input(subject, &[&[1.0, 0.0]])];
+    for (invalid, expected) in [
+        (
+            VectorTarget {
+                dimensions: 0,
+                ..valid
+            },
+            "dimensions",
+        ),
+        (
+            VectorTarget {
+                max_chars: 0,
+                ..valid
+            },
+            "max_chars",
+        ),
+    ] {
+        assert!(matches!(
+            db.missing_vector_chunks(&invalid, subject.subject(), &[scope], 1, &cancel),
+            Err(Error::Invalid(Invalid { field, reason: InvalidReason::OutOfRange })) if field == expected
+        ));
+        assert!(matches!(
+            db.save_vectors(&invalid, &batch, &cancel),
+            Err(Error::Invalid(Invalid { field, reason: InvalidReason::OutOfRange })) if field == expected
+        ));
+    }
+    for invalid in [0, 101] {
+        assert!(matches!(
+            db.missing_vector_chunks(&valid, subject.subject(), &[scope], invalid, &cancel),
+            Err(Error::Invalid(Invalid {
+                field: "limit",
+                reason: InvalidReason::OutOfRange
+            }))
+        ));
+    }
+    cancel.cancel();
+    assert!(matches!(
+        db.save_vectors(&valid, &batch, &cancel),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(db.count("vector_target"), 0);
+    assert_eq!(db.count("memory_vector"), 0);
+}
