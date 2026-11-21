@@ -1,39 +1,287 @@
-//! Stage entity will be implemented by stream F.
+//! Identity judgments between published Entities.
 
-use super::{LlmWork, ReadView, Rebuilt, SaveLlmOutcome, Ticket};
-use crate::db::{Reader, Writer};
+#[path = "judge.rs"]
+pub(super) mod judge;
+
+mod candidates;
+mod graph;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) use graph::Graph;
+
+use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket};
+use crate::db::{Reader, Writer, known_at};
 use crate::error::Result;
-use crate::ids::{PromptFingerprint, ScopeId};
-use crate::types::VectorTarget;
-use serde::Serialize;
+use crate::hash::FieldHasher;
+use crate::ids::{ClaimId, EntityId, PromptFingerprint, ScopeId};
+use crate::model::EntityDecision;
+use crate::types::{Stage, VectorTarget};
+use candidates::Candidates;
+use judge::{Pair, PairKind};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
-/// The structured input for the entity stage.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct EntityInput {}
+const JUDGMENT_EXISTS: &str =
+    "SELECT 1 FROM entity_judgment WHERE left_entity_row_id = ? AND right_entity_row_id = ?";
+
+/// An Entity and the published Claim texts that provide its context.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityComparison {
+    /// The call-local Entity ID.
+    pub id: &'static str,
+    /// The original name.
+    pub name: String,
+    /// The original description.
+    pub description: Option<String>,
+    /// The related Claim texts in row order.
+    pub context_texts: Vec<String>,
+}
+
+/// The structured input for one Entity identity judgment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EntityInput {
+    /// The first Entity in the pair.
+    pub source: EntityComparison,
+    /// The other Entity in the pair.
+    pub candidates: [EntityComparison; 1],
+}
 
 pub(super) struct Prepared {
     pub(super) input: EntityInput,
+    pair: Pair,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntityResponse {
+    judgments: Vec<Object<EntityJudgment>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EntityJudgment {
+    entity_ids: [String; 2],
+    decision: String,
 }
 
 pub(super) fn list(
-    _reader: &Reader<'_>,
-    _scopes: &[ScopeId],
-    _prompt: PromptFingerprint,
-    _vector_target: Option<&VectorTarget>,
-    _limit: u32,
+    reader: &Reader<'_>,
+    scopes: &[ScopeId],
+    prompt: PromptFingerprint,
+    vector_target: Option<&VectorTarget>,
+    limit: u32,
 ) -> Result<Vec<LlmWork>> {
-    todo!()
+    let db = ReadView::Reader(reader);
+    judge::validate_target(&db, vector_target)?;
+    let at = known_at(reader, None)?;
+    let mut pending = Vec::new();
+
+    for &scope in scopes {
+        reader.check()?;
+        let candidates = Candidates::load(&db, scope, at, vector_target)?;
+        let failed = judge::failures(&db, scope, Stage::Entity)?;
+        let mut seen = BTreeSet::new();
+        for source in candidates.rows() {
+            reader.check()?;
+            for candidate in candidates.for_entity(&db, source)? {
+                reader.check()?;
+                let pair = Pair::ordered(source, candidate);
+                let key = pair.key(PairKind::Entity);
+                if (!candidates.same_name(source, candidate) && !seen.insert(pair))
+                    || failed.contains(&key)
+                {
+                    continue;
+                }
+                if current(&db, pair)?.is_none_or(|(_, prior)| prior != prompt) {
+                    pending.push(judge::work(scope, key));
+                    if pending.len() == limit as usize {
+                        return Ok(pending);
+                    }
+                }
+            }
+        }
+    }
+    Ok(pending)
 }
 
-pub(super) fn prepare(_db: &ReadView<'_>, _ticket: &Ticket) -> Result<Option<Rebuilt<Prepared>>> {
-    todo!()
+/// Entities on either side of any pair still awaiting its first judgment.
+pub(super) fn pending_entities(
+    db: &ReadView<'_>,
+    scope: ScopeId,
+    at: i64,
+    vector_target: Option<&VectorTarget>,
+) -> Result<BTreeSet<i64>> {
+    let candidates = Candidates::load(db, scope, at, vector_target)?;
+    let mut pending = BTreeSet::new();
+    let mut judged = db.prepare_cached(JUDGMENT_EXISTS)?;
+    for source in candidates.rows() {
+        db.check()?;
+        for candidate in candidates.for_entity(db, source)? {
+            db.check()?;
+            let pair = Pair::ordered(source, candidate);
+            if !(pending.contains(&source) && pending.contains(&candidate))
+                && !judged.exists(params![pair.first, pair.second])?
+            {
+                pending.extend([source, candidate]);
+            }
+        }
+    }
+    Ok(pending)
+}
+
+pub(super) fn has_pending_entity(
+    db: &ReadView<'_>,
+    scope: ScopeId,
+    at: i64,
+    vector_target: Option<&VectorTarget>,
+    entities: &BTreeSet<i64>,
+) -> Result<bool> {
+    if entities.is_empty() {
+        return Ok(false);
+    }
+    let candidates = Candidates::load(db, scope, at, vector_target)?;
+    let mut judged = db.prepare_cached(JUDGMENT_EXISTS)?;
+    for &entity in entities {
+        db.check()?;
+        for peer in candidates.possible_peers(db, entity)? {
+            db.check()?;
+            let pair = Pair::ordered(entity, peer);
+            if !judged.exists(params![pair.first, pair.second])? && candidates.contains(db, pair)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn current(db: &ReadView<'_>, pair: Pair) -> Result<Option<(i64, PromptFingerprint)>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT row_id, prompt_fingerprint FROM entity_judgment
+             WHERE left_entity_row_id = ? AND right_entity_row_id = ? AND known_to IS NULL",
+        )?
+        .query_row(params![pair.first, pair.second], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?)
+}
+
+pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Prepared>>> {
+    let Some(pair) = Pair::from_key(ticket.target_key, PairKind::Entity) else {
+        return Ok(None);
+    };
+    if !judge::validate_target(db, ticket.vector_target.as_ref())? {
+        return Ok(None);
+    }
+    let prior = current(db, pair)?;
+    if prior.is_some_and(|(_, prompt)| prompt == ticket.prompt) {
+        return Ok(None);
+    }
+    let at = known_at(db, None)?;
+    let candidates = Candidates::load(db, ticket.scope_id, at, ticket.vector_target.as_ref())?;
+    if !candidates.contains(db, pair)? {
+        return Ok(None);
+    }
+
+    let mut records = FieldHasher::new("entity-judgment-records");
+    let input = EntityInput {
+        source: comparison(db, ticket.scope_id, at, pair.first, "e1", &mut records)?,
+        candidates: [comparison(
+            db,
+            ticket.scope_id,
+            at,
+            pair.second,
+            "e2",
+            &mut records,
+        )?],
+    };
+    judge::rebuilt(
+        ticket,
+        input,
+        &mut records,
+        prior.map(|(row, _)| row),
+        |input| Prepared { input, pair },
+    )
+}
+
+fn comparison(
+    db: &ReadView<'_>,
+    scope: ScopeId,
+    at: i64,
+    row: i64,
+    id: &'static str,
+    records: &mut FieldHasher,
+) -> Result<EntityComparison> {
+    let (entity_id, name, description): (EntityId, _, _) = db
+        .prepare_cached(
+            "SELECT entity_id, name, description FROM entity
+             WHERE row_id = ? AND scope_id = ? AND known_from <= ?",
+        )?
+        .query_row(params![row, scope, at], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    let mut statement = db.prepare_cached(
+        "SELECT c.claim_id, c.text FROM entity_claim AS ec
+         JOIN claim AS c ON c.row_id = ec.claim_row_id
+         WHERE ec.entity_row_id = ? AND c.scope_id = ? AND c.known_from <= ?
+         ORDER BY c.row_id",
+    )?;
+    let mut rows = statement.query(params![row, scope, at])?;
+    let mut context_texts = Vec::new();
+    records.text(id).bytes(entity_id.as_bytes());
+    while let Some(row) = rows.next()? {
+        db.check()?;
+        records.bytes(row.get::<_, ClaimId>(0)?.as_bytes());
+        context_texts.push(row.get(1)?);
+    }
+    Ok(EntityComparison {
+        id,
+        name,
+        description,
+        context_texts,
+    })
+}
+
+fn decision(response: &str, input: &EntityInput) -> Option<EntityDecision> {
+    let Object(response) = serde_json::from_str::<Object<EntityResponse>>(response).ok()?;
+    let [candidate] = &input.candidates;
+    match response.judgments.as_slice() {
+        [] => Some(EntityDecision::Indeterminate),
+        [Object(judgment)] if judgment.entity_ids == [input.source.id, candidate.id] => {
+            EntityDecision::from_stored(&judgment.decision)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn save(
-    _writer: &Writer<'_>,
-    _ticket: &Ticket,
-    _prepared: Prepared,
-    _response: &str,
+    writer: &Writer<'_>,
+    ticket: &Ticket,
+    prepared: Prepared,
+    response: &str,
 ) -> Result<SaveLlmOutcome> {
-    todo!()
+    let Prepared {
+        input,
+        pair: Pair { first, second },
+    } = prepared;
+    let Some(decision) = decision(response, &input) else {
+        return Ok(SaveLlmOutcome::Invalid);
+    };
+    let now = writer.now();
+    writer.execute(
+        "UPDATE entity_judgment SET known_to = ?1
+         WHERE left_entity_row_id = ?2 AND right_entity_row_id = ?3 AND known_to IS NULL",
+        params![now, first, second],
+    )?;
+    writer.execute(
+        "INSERT INTO entity_judgment(left_entity_row_id, right_entity_row_id, decision,
+            prompt_fingerprint, known_from) VALUES (?, ?, ?, ?, ?)",
+        params![first, second, decision.as_str(), ticket.prompt, now],
+    )?;
+    super::profile::close_invalid(writer, ticket.scope_id, known_at(writer, None)?, now)?;
+    Ok(SaveLlmOutcome::Published)
 }
