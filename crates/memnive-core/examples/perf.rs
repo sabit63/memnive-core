@@ -225,7 +225,7 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
             let claim = claims[(index * 5).min(claims.len() - 1)];
             let twin = (index % 10 == 9).then(|| index - 9);
             let name = format!("entity {}", twin.unwrap_or(index));
-            let description = random.sentence(12);
+            let description = format!("{COMMON} {}", random.sentence(12));
             let entity = db.entity(scope, &name, Some(&description), &[(claim, true)]);
             let base = match twin {
                 Some(twin) => random.near(&bases[twin]),

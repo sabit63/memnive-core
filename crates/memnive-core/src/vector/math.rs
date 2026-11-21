@@ -21,15 +21,18 @@ pub(crate) fn encode(vector: &[f32]) -> Vec<u8> {
 /// How many partial sums a similarity keeps. Each element goes to the sum of
 /// its position modulo this, so the sums do not wait for one another and the
 /// compiler can compute them side by side.
-const LANES: usize = 16;
+const LANES: usize = 8;
 
 /// The partial sums of `a·b`, `a·a` and `b·b`.
-type Sums = [[f32; LANES]; 3];
+type Sums = [[f64; LANES]; 3];
 
 /// Adds one block of each vector to the sums. One plain loop per sum is the
-/// shape the compiler turns into vector instructions.
+/// shape the compiler turns into vector instructions. The products are
+/// float64, so no finite float32 value overflows or vanishes.
 #[inline(always)]
 fn add_block(sums: &mut Sums, a: &[f32; LANES], b: &[f32; LANES]) {
+    let a: [f64; LANES] = std::array::from_fn(|lane| f64::from(a[lane]));
+    let b: [f64; LANES] = std::array::from_fn(|lane| f64::from(b[lane]));
     for lane in 0..LANES {
         sums[0][lane] += a[lane] * b[lane];
     }
@@ -43,9 +46,6 @@ fn add_block(sums: &mut Sums, a: &[f32; LANES], b: &[f32; LANES]) {
 
 /// The similarity (0..=1) of a query vector and a stored embedding, or
 /// `None` when the lengths differ or either cannot be compared.
-///
-/// The sums are float32. A value so large that its square is not a finite
-/// float32 makes the vector incomparable, like an infinite one.
 pub(crate) fn similarity(query: &[f32], embedding: &[u8]) -> Option<f64> {
     if embedding.len() != query.len() * 4 {
         return None;
@@ -67,7 +67,7 @@ pub(crate) fn similarity(query: &[f32], embedding: &[u8]) -> Option<f64> {
         }
         add_block(&mut sums, &a, &b);
     }
-    let [dot, aa, bb] = sums.map(|lanes| lanes.iter().map(|&lane| f64::from(lane)).sum::<f64>());
+    let [dot, aa, bb] = sums.map(|lanes| lanes.iter().sum::<f64>());
     // A NaN or an infinity anywhere in either vector ends up in its own sum.
     if !aa.is_finite() || !bb.is_finite() || aa == 0.0 || bb == 0.0 {
         return None;
@@ -104,9 +104,18 @@ mod tests {
     }
 
     #[test]
+    fn very_large_and_very_small_values_stay_comparable() {
+        // Their squares are outside float32 but inside float64.
+        assert_eq!(similarity(&[1e20, 0.0], &encode(&[1e20, 0.0])), Some(1.0));
+        assert_eq!(similarity(&[1e-30, 0.0], &encode(&[1e-30, 0.0])), Some(1.0));
+        // Parallel vectors reach the highest similarity exactly.
+        assert_eq!(similarity(&[0.1, 0.2], &encode(&[0.3, 0.6])), Some(1.0));
+    }
+
+    #[test]
     fn similarity_is_the_same_for_every_length() {
         // Lengths below, at and above the number of partial sums.
-        for length in [1, 15, 16, 17, 33, 1_024] {
+        for length in [1, 7, 8, 9, 17, 1_024] {
             let a = (0..length)
                 .map(|i| (i as f32 * 0.37).sin() + 0.5)
                 .collect::<Vec<_>>();
