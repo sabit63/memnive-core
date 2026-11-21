@@ -1,8 +1,8 @@
-//! Opening a database: the lock file, a new database, and the marks.
+//! Opening a database: the lock file, a new database, and the application ID.
 
 use super::{Conn, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
-use crate::schema::{APPLICATION_ID, SCHEMA, SCHEMA_VERSION};
+use crate::schema::{APPLICATION_ID, SCHEMA};
 use rusqlite::Connection;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -101,36 +101,29 @@ pub(super) fn require_sqlite_features() -> Result<()> {
 /// A file SQLite cannot read as a database is not a core database.
 pub(super) fn not_a_database(error: Error) -> Error {
     match error {
-        Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
-            if failure.code == rusqlite::ErrorCode::NotADatabase =>
-        {
+        Error::Sqlite(error) if error.code() == Some(rusqlite::ErrorCode::NotADatabase) => {
             Error::NotCoreDatabase
         }
         error => error,
     }
 }
 
-/// Refuses a file that is not a core database of this schema version.
-pub(super) fn require_marks(db: &Connection) -> Result<()> {
-    let pragma = |name: &str| -> Result<i64> {
-        db.pragma_query_value(None, name, |row| row.get(0))
-            .map_err(|error| not_a_database(error.into()))
-    };
-    if pragma("application_id")? != APPLICATION_ID {
+/// Refuses a file whose application ID does not identify a core database.
+pub(super) fn require_application_id(db: &Connection) -> Result<()> {
+    let application_id: i64 = db
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(|error| not_a_database(error.into()))?;
+    if application_id != APPLICATION_ID {
         return Err(Error::NotCoreDatabase);
     }
-    match pragma("user_version")? {
-        SCHEMA_VERSION => Ok(()),
-        found => Err(Error::UnsupportedVersion { found }),
-    }
+    Ok(())
 }
 
-/// Writes the schema and both marks in one transaction, before WAL is on.
+/// Writes the schema and the application ID in one transaction, before WAL is on.
 /// If this stops midway the file stays empty and the next open starts over.
 fn create_schema(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
-        "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA application_id = {APPLICATION_ID};\n\
-         PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+        "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA application_id = {APPLICATION_ID};\nCOMMIT;"
     ))?;
     Ok(())
 }
@@ -144,8 +137,7 @@ impl Core {
     /// - [`Error::SymbolicLink`] if the path is a symbolic link.
     /// - [`Error::StaleWal`] if a `-wal` or `-shm` file sits beside a missing
     ///   or empty database.
-    /// - [`Error::NotCoreDatabase`] or [`Error::UnsupportedVersion`] if the
-    ///   file is not a core database of this version.
+    /// - [`Error::NotCoreDatabase`] if the file is not a core database.
     /// - [`Error::SqliteUnsupported`] if SQLite lacks FTS5 `secure-delete`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref();
@@ -183,7 +175,7 @@ impl Core {
         if new {
             create_schema(&writer.db)?;
         } else {
-            require_marks(&writer.db)?;
+            require_application_id(&writer.db)?;
         }
         let mode: String =
             writer

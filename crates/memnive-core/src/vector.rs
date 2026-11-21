@@ -20,7 +20,6 @@ use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId};
 use crate::text::{
     scalar_len,
     split::{SplitError, split},
-    validate_text,
 };
 use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
 
@@ -89,13 +88,22 @@ pub struct MissingVectors {
     pub unsplittable: bool,
 }
 
-/// The Vectors of every chunk of one subject, in chunk order.
+/// The Vector for one numbered chunk of a subject.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkVector {
+    /// The chunk number returned in [`VectorChunk::index`].
+    pub index: u32,
+    /// The embedding of the chunk.
+    pub vector: Vec<f32>,
+}
+
+/// The Vectors of every chunk of one subject. Chunks may arrive in any order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubjectVectors {
     /// The subject.
     pub subject: VectorSubjectId,
-    /// One Vector per chunk.
-    pub vectors: Vec<Vec<f32>>,
+    /// Exactly one Vector for each chunk index.
+    pub vectors: Vec<ChunkVector>,
 }
 
 /// What `save_vectors` did with one subject.
@@ -114,8 +122,8 @@ pub enum SaveVectorsOutcome {
 pub enum VectorRejection {
     /// No published text exists for the subject.
     SubjectMissing,
-    /// The number of Vectors differs from the number of chunks.
-    ChunkCountMismatch,
+    /// The chunk indices do not match the target's chunking.
+    ChunkMismatch,
     /// A grapheme or other indivisible piece exceeds the target's chunk size.
     ChunkDoesNotFit,
     /// A Vector's length differs from the target's dimensions.
@@ -204,7 +212,8 @@ impl Core {
     }
 
     /// Stores the Vectors of whole subjects. A subject is stored only when
-    /// it still exists and its chunks and dimensions match the target.
+    /// it still exists, each chunk index occurs exactly once, and its
+    /// dimensions match the target.
     ///
     /// # Errors
     /// Returns [`crate::Error::VectorTargetMismatch`] if the target is
@@ -237,15 +246,13 @@ impl Core {
     /// # Errors
     /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
     ///   with other parameters.
-    /// - [`crate::Error::Invalid`] for an invalid reason code or target.
+    /// - [`crate::Error::Invalid`] for a target with zero dimensions or chunk size.
     pub fn mark_vector_failed(
         &self,
         target: &VectorTarget,
         subject: VectorSubjectId,
-        reason: &str,
         cancel: &Cancel,
     ) -> Result<()> {
-        validate_text("reason", reason, 64)?;
         self.write(cancel, |writer| {
             let registered = target_registered(writer, target)?;
             let storage = SubjectStorage::for_subject(subject.subject());
@@ -261,7 +268,7 @@ impl Core {
             }
             writer
                 .prepare_cached(&storage.mark_failure_sql())?
-                .execute(params![target.id, row_id, reason])?;
+                .execute(params![target.id, row_id])?;
             Ok(())
         })
     }
@@ -294,16 +301,17 @@ impl Core {
     }
 }
 
-enum PreparedSave {
+enum PreparedSave<'a> {
     Rejected(VectorRejection),
     AlreadySaved,
     Repeat(usize),
-    Ready(PreparedSubject),
+    Ready(PreparedSubject<'a>),
 }
 
-struct PreparedSubject {
+struct PreparedSubject<'a> {
     row_id: i64,
     chunks: Vec<ChunkSpan>,
+    vectors: Vec<&'a ChunkVector>,
     peers: Vec<i64>,
 }
 
@@ -313,11 +321,11 @@ struct ChunkSpan {
     end: u32,
 }
 
-fn prepare_save(
+fn prepare_save<'a>(
     reader: &Reader<'_>,
     target: &VectorTarget,
-    subjects: &[SubjectVectors],
-) -> Result<Vec<PreparedSave>> {
+    subjects: &'a [SubjectVectors],
+) -> Result<Vec<PreparedSave<'a>>> {
     target_registered(reader, target)?;
     let mut candidates = VectorCandidates::default();
     let mut earlier_saves = HashMap::new();
@@ -338,15 +346,15 @@ fn prepare_save(
     Ok(prepared)
 }
 
-fn prepare_subject(
+fn prepare_subject<'a>(
     reader: &Reader<'_>,
     target: &VectorTarget,
-    input: &SubjectVectors,
+    input: &'a SubjectVectors,
     candidates: &mut VectorCandidates,
-) -> Result<PreparedSave> {
+) -> Result<PreparedSave<'a>> {
     use PreparedSave::{AlreadySaved, Rejected};
     use VectorRejection::{
-        ChunkCountMismatch, ChunkDoesNotFit, DimensionMismatch, NotComparable, SubjectMissing,
+        ChunkDoesNotFit, ChunkMismatch, DimensionMismatch, NotComparable, SubjectMissing,
     };
 
     let storage = SubjectStorage::for_subject(input.subject.subject());
@@ -367,10 +375,20 @@ fn prepare_subject(
         return Ok(Rejected(ChunkDoesNotFit));
     };
     if input.vectors.len() != pieces.len() {
-        return Ok(Rejected(ChunkCountMismatch));
+        return Ok(Rejected(ChunkMismatch));
     }
-    for vector in &input.vectors {
+    let mut vectors: Vec<_> = input.vectors.iter().collect();
+    vectors.sort_unstable_by_key(|chunk| chunk.index);
+    if vectors
+        .iter()
+        .enumerate()
+        .any(|(index, chunk)| chunk.index as usize != index)
+    {
+        return Ok(Rejected(ChunkMismatch));
+    }
+    for chunk in &vectors {
         reader.check()?;
+        let vector = chunk.vector.as_slice();
         if vector.len() != target.dimensions as usize {
             return Ok(Rejected(DimensionMismatch));
         }
@@ -389,12 +407,13 @@ fn prepare_subject(
         target.id,
         input.subject.subject(),
         row_id,
-        &input.vectors,
+        &vectors,
         || reader.check(),
     )?;
     Ok(PreparedSave::Ready(PreparedSubject {
         row_id,
         chunks,
+        vectors,
         peers,
     }))
 }
@@ -403,7 +422,7 @@ fn write_prepared(
     writer: &Writer<'_>,
     target: &VectorTarget,
     subjects: &[SubjectVectors],
-    mut prepared: Vec<PreparedSave>,
+    mut prepared: Vec<PreparedSave<'_>>,
 ) -> Result<Option<Vec<SaveVectorsOutcome>>> {
     let mut registered = target_registered(writer, target)?;
     // Redo preparation if a subject now needs chunks and peer comparisons.
@@ -453,7 +472,7 @@ fn write_subject(
     writer: &Writer<'_>,
     target: &VectorTarget,
     input: &SubjectVectors,
-    prepared: PreparedSubject,
+    prepared: PreparedSubject<'_>,
     registered: &mut bool,
 ) -> Result<SaveVectorsOutcome> {
     use SaveVectorsOutcome::{AlreadySaved, Rejected, Saved};
@@ -473,7 +492,7 @@ fn write_subject(
         *registered = true;
     }
     let mut insert = writer.prepare_cached(&storage.insert_vector_sql())?;
-    for (span, vector) in prepared.chunks.into_iter().zip(&input.vectors) {
+    for (span, chunk) in prepared.chunks.into_iter().zip(prepared.vectors) {
         writer.check()?;
         insert.execute(params![
             target.id,
@@ -481,7 +500,7 @@ fn write_subject(
             span.index,
             span.start,
             span.end,
-            math::encode(vector)
+            math::encode(&chunk.vector)
         ])?;
     }
     // A failure mark names a subject that has no Vectors; this one has them now.

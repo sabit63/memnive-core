@@ -270,25 +270,17 @@ impl Core {
     /// matches the data.
     ///
     /// # Errors
-    /// Returns [`crate::Error::Invalid`] if the reason code is empty, contains
-    /// a NUL, or exceeds 64 Unicode scalars. Returns [`crate::Error::Cancelled`]
-    /// if cancelled before commit, or an error if rebuilding the input or
-    /// storing the failure mark fails.
-    pub fn mark_llm_failed(&self, ticket: &Ticket, reason: &str, cancel: &Cancel) -> Result<bool> {
-        validate_text("reason", reason, 64)?;
+    /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
+    /// error if rebuilding the input or storing the failure mark fails.
+    pub fn mark_llm_failed(&self, ticket: &Ticket, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |writer| {
             if revalidate(writer, ticket)?.is_none() {
                 return Ok(false);
             }
             writer.execute(
-                "INSERT INTO llm_failure(stage, scope_id, target_key, reason) VALUES (?, ?, ?, ?)
-                 ON CONFLICT(stage, scope_id, target_key) DO UPDATE SET reason = excluded.reason",
-                params![
-                    ticket.stage.as_str(),
-                    ticket.scope_id,
-                    ticket.target_key,
-                    reason
-                ],
+                "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
+                 ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
+                params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
             )?;
             Ok(true)
         })

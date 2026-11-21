@@ -31,20 +31,18 @@ CREATE TABLE vector_target (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE memory_vector (
-    vector_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     start_char INTEGER NOT NULL CHECK (start_char >= 0),
     end_char INTEGER NOT NULL CHECK (end_char > start_char),
     embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
-    UNIQUE (target_id, input_row_id, chunk_index)
+    PRIMARY KEY (target_id, input_row_id, chunk_index)
 ) STRICT;
 
 CREATE TABLE vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (target_id, input_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -303,31 +301,27 @@ CREATE TABLE extraction_carryover (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE section_rebuild (
-    section_row_id INTEGER PRIMARY KEY REFERENCES section(row_id),
-    requested_at INTEGER NOT NULL CHECK (requested_at >= 0)
+    section_row_id INTEGER PRIMARY KEY REFERENCES section(row_id)
 ) STRICT;
 
 CREATE TABLE llm_failure (
     stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'profile', 'claim')),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (stage, scope_id, target_key)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE claim_vector (
-    vector_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     start_char INTEGER NOT NULL CHECK (start_char >= 0),
     end_char INTEGER NOT NULL CHECK (end_char > start_char),
     embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
-    UNIQUE (target_id, claim_row_id, chunk_index)
+    PRIMARY KEY (target_id, claim_row_id, chunk_index)
 ) STRICT;
 
 CREATE TABLE entity_vector (
-    vector_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     field TEXT NOT NULL CHECK (field IN ('name', 'description')),
@@ -335,13 +329,12 @@ CREATE TABLE entity_vector (
     start_char INTEGER NOT NULL CHECK (start_char >= 0),
     end_char INTEGER NOT NULL CHECK (end_char > start_char),
     embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
-    UNIQUE (target_id, entity_row_id, field, chunk_index)
+    PRIMARY KEY (target_id, entity_row_id, field, chunk_index)
 ) STRICT;
 
 CREATE TABLE claim_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (target_id, claim_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -349,7 +342,6 @@ CREATE TABLE entity_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     field TEXT NOT NULL CHECK (field IN ('name', 'description')),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (target_id, entity_row_id, field)
 ) STRICT, WITHOUT ROWID;
 

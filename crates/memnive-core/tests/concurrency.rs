@@ -2,8 +2,8 @@
 //! public API, on a real file.
 
 use memnive_core::{
-    Cancel, Core, FindInput, InputId, SaveInput, SaveVectorsOutcome, ScopeId, ScopeKind,
-    SearchInput, SubjectVectors, TargetId, VectorSubject, VectorTarget,
+    Cancel, ChunkVector, Core, FindInput, InputId, SaveInput, SaveVectorsOutcome, ScopeId,
+    ScopeKind, SearchInput, SubjectVectors, TargetId, VectorSubject, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -105,7 +105,14 @@ fn operations_from_many_threads_leave_a_sound_database() {
                     .iter()
                     .map(|subject| SubjectVectors {
                         subject: subject.subject,
-                        vectors: subject.chunks.iter().map(|_| vec![1.0, 0.5]).collect(),
+                        vectors: subject
+                            .chunks
+                            .iter()
+                            .map(|chunk| ChunkVector {
+                                index: chunk.index,
+                                vector: vec![1.0, 0.5],
+                            })
+                            .collect(),
                     })
                     .collect::<Vec<_>>();
                 for outcome in core.save_vectors(&target, &vectors, &cancel).unwrap() {

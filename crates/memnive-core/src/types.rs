@@ -74,7 +74,7 @@ impl Stage {
         Self::Claim,
     ];
 
-    /// The value stored in the `stage` columns.
+    /// The name of this stage.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -88,7 +88,7 @@ impl Stage {
 
     /// The stage stored as `value`, if any.
     #[must_use]
-    pub fn from_stored(value: &str) -> Option<Self> {
+    pub(crate) fn from_stored(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|stage| stage.as_str() == value)
     }
 }

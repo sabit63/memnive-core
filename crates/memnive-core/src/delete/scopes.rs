@@ -8,7 +8,7 @@ use crate::ids::ScopeId;
 use crate::scope::ScopeKind;
 use rusqlite::{OptionalExtension, params};
 
-const BATCH_SIZE: i64 = 100;
+pub(super) const BATCH_SIZE: i64 = 100;
 
 impl Core {
     /// Hides a project Scope and schedules removal of its records and LLM usage.
@@ -150,11 +150,30 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batc
         let Some(scope) = next else {
             return Ok(Batch::Idle);
         };
-        delete_extraction_state(w, scope)?;
         scope
     };
 
-    let mut remaining = BATCH_SIZE;
+    // Drafts point at Claims and Memories, and carryover points at drafts.
+    let mut remaining = delete_bounded_rows(
+        w,
+        scope,
+        BATCH_SIZE,
+        &[
+            "DELETE FROM extraction_carryover WHERE (scope_id, group_id, position) IN (
+                 SELECT scope_id, group_id, position FROM extraction_carryover
+                 WHERE scope_id = ? LIMIT ?
+             )",
+            "DELETE FROM extraction_draft WHERE (scope_id, group_id) IN (
+                 SELECT scope_id, group_id FROM extraction_draft WHERE scope_id = ? LIMIT ?
+             )",
+            "DELETE FROM llm_failure WHERE (stage, scope_id, target_key) IN (
+                 SELECT stage, scope_id, target_key FROM llm_failure WHERE scope_id = ? LIMIT ?
+             )",
+        ],
+    )?;
+    if remaining == 0 {
+        return Ok(Batch::More(scope));
+    }
     for (sql, delete) in KNOWLEDGE {
         let ids = row_ids(w, sql, params![scope, remaining])?;
         remaining -= ids.len() as i64;
@@ -165,34 +184,56 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batc
             return Ok(Batch::More(scope));
         }
     }
-    delete_rows(
-        w,
-        [scope],
-        &[
-            "DELETE FROM section_rebuild WHERE section_row_id IN \
-             (SELECT row_id FROM section WHERE scope_id = ?)",
-            "DELETE FROM section WHERE scope_id = ?",
-        ],
-    )?;
     let memories = row_ids(
         w,
         "SELECT row_id FROM memory_input WHERE scope_id = ? LIMIT ?",
         params![scope, remaining],
     )?;
-    let full = memories.len() as i64 == remaining;
+    remaining -= memories.len() as i64;
     for memory in memories {
         records::delete_memory(w, memory)?;
     }
-    if full {
-        return Ok(Batch::More(scope));
-    }
-    delete_rows(
+    remaining = delete_bounded_rows(
         w,
-        [scope],
+        scope,
+        remaining,
         &[
-            "DELETE FROM llm_usage WHERE scope_id = ?",
-            "DELETE FROM scope WHERE scope_id = ?",
+            "DELETE FROM section_rebuild WHERE section_row_id IN (
+                 SELECT s.row_id FROM section AS s
+                 JOIN section_rebuild AS r ON r.section_row_id = s.row_id
+                 WHERE s.scope_id = ? LIMIT ?
+             )",
+            "DELETE FROM section WHERE row_id IN (
+                 SELECT row_id FROM section WHERE scope_id = ? LIMIT ?
+             )",
+            "DELETE FROM llm_usage WHERE row_id IN (
+                 SELECT row_id FROM llm_usage WHERE scope_id = ? LIMIT ?
+             )",
         ],
     )?;
+    if remaining == 0 {
+        return Ok(Batch::More(scope));
+    }
+    delete_rows(w, [scope], &["DELETE FROM scope WHERE scope_id = ?"])?;
     Ok(Batch::Finished)
+}
+
+fn delete_bounded_rows(
+    w: &Writer<'_>,
+    scope: ScopeId,
+    mut remaining: i64,
+    statements: &[&str],
+) -> Result<i64> {
+    for sql in statements {
+        if remaining == 0 {
+            break;
+        }
+        w.check()?;
+        let deleted = w.prepare_cached(sql)?.execute(params![scope, remaining])?;
+        if deleted != 0 {
+            w.mark_deleted();
+            remaining -= deleted as i64;
+        }
+    }
+    Ok(remaining)
 }

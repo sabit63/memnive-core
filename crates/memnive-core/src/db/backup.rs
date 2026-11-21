@@ -1,7 +1,7 @@
 //! Backup of an open database and restore into a closed one.
 
 use super::open::{
-    LockFile, beside, is_new, private_options, refuse_symbolic_link, require_marks,
+    LockFile, beside, is_new, private_options, refuse_symbolic_link, require_application_id,
     require_sqlite_features, temporary_beside,
 };
 use super::{Core, CoreState, core_state, truncate_wal};
@@ -110,8 +110,7 @@ impl Core {
     /// SQLite's backup mechanism. The database stays open and usable.
     ///
     /// The copy holds Memories, knowledge and Vectors. It is one file,
-    /// created for the owner only, complete from the moment it appears, and
-    /// opens only with the same schema version.
+    /// created for the owner only and complete from the moment it appears.
     ///
     /// # Errors
     /// - [`Error::DestinationExists`] if `destination` already exists.
@@ -176,9 +175,8 @@ impl Core {
     /// # Errors
     /// - [`Error::InUse`] if a process has the database open.
     /// - [`Error::SymbolicLink`] if `db_path` is a symbolic link.
-    /// - [`Error::NotCoreDatabase`] or [`Error::UnsupportedVersion`] if the
-    ///   backup, or the file it would replace, is not a core database of
-    ///   this version.
+    /// - [`Error::NotCoreDatabase`] if the backup or the file it would
+    ///   replace is not a core database.
     /// - [`Error::Corrupt`] if the backup fails SQLite's integrity check.
     pub fn restore(db_path: impl AsRef<Path>, backup_path: impl AsRef<Path>) -> Result<()> {
         let path = db_path.as_ref();
@@ -222,7 +220,7 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
     drop(copy);
 
     let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    require_marks(&copy)?;
+    require_application_id(&copy)?;
     require_integrity(&copy)?;
     leave_wal(&copy)?;
     let new = core_state(&copy)?;
@@ -233,7 +231,7 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // Closing the old connection after a failed rewrite must not checkpoint it.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        require_marks(&db)?;
+        require_application_id(&db)?;
         Some(db)
     };
     let old = match &old_db {

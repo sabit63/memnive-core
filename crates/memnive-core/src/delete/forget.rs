@@ -144,9 +144,9 @@ fn finish_section(w: &Writer<'_>, scope_id: ScopeId, section: i64) -> Result<()>
 
     clear_section_failure(w, scope_id, section)?;
     w.prepare_cached(
-        "INSERT INTO section_rebuild(section_row_id, requested_at) VALUES (?, ?)
-         ON CONFLICT(section_row_id) DO UPDATE SET requested_at = excluded.requested_at",
+        "INSERT INTO section_rebuild(section_row_id) VALUES (?)
+         ON CONFLICT(section_row_id) DO NOTHING",
     )?
-    .execute(params![section, w.now()])?;
+    .execute([section])?;
     Ok(())
 }

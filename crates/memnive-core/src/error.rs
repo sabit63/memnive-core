@@ -42,6 +42,29 @@ impl Invalid {
     }
 }
 
+/// A failure reported by the SQLite database.
+#[derive(Debug)]
+pub struct SqliteError(rusqlite::Error);
+
+impl fmt::Display for SqliteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SqliteError {}
+
+impl SqliteError {
+    pub(crate) fn code(&self) -> Option<rusqlite::ErrorCode> {
+        self.0.sqlite_error_code()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extended_code(&self) -> Option<i32> {
+        self.0.sqlite_extended_error_code()
+    }
+}
+
 /// Every failure a core operation can report.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -54,11 +77,6 @@ pub enum Error {
     StaleWal,
     /// The file is not a core database (`application_id` differs).
     NotCoreDatabase,
-    /// The file is a core database of another schema version.
-    UnsupportedVersion {
-        /// The `user_version` found in the file.
-        found: i64,
-    },
     /// The linked SQLite lacks a required capability.
     SqliteUnsupported(&'static str),
     /// The cancel flag was raised; nothing was written.
@@ -88,7 +106,7 @@ pub enum Error {
     /// A file-system failure.
     Io(std::io::Error),
     /// A SQLite failure.
-    Sqlite(rusqlite::Error),
+    Sqlite(SqliteError),
     /// The database violates an invariant the core maintains.
     Corrupt(&'static str),
 }
@@ -100,9 +118,6 @@ impl fmt::Display for Error {
             Self::SymbolicLink => f.write_str("the database path is a symbolic link"),
             Self::StaleWal => f.write_str("a stale WAL sits beside a missing or empty database"),
             Self::NotCoreDatabase => f.write_str("the file is not a core database"),
-            Self::UnsupportedVersion { found } => {
-                write!(f, "unsupported schema version {found}")
-            }
             Self::SqliteUnsupported(what) => write!(f, "SQLite lacks {what}"),
             Self::Cancelled => f.write_str("the operation was cancelled"),
             Self::UnknownScope => f.write_str("unknown Scope"),
@@ -145,7 +160,7 @@ impl From<std::io::Error> for Error {
 
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
+        Self::Sqlite(SqliteError(error))
     }
 }
 
@@ -160,8 +175,7 @@ impl Error {
     pub(crate) fn is_interrupt(&self) -> bool {
         matches!(
             self,
-            Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-                if error.code == rusqlite::ErrorCode::OperationInterrupted
+            Self::Sqlite(error) if error.code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         )
     }
 }

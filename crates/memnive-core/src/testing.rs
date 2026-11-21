@@ -14,7 +14,7 @@ use crate::model::{ClaimDecision, EntityDecision, Position, TimeAxis, TimeBound,
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::types::VectorTarget;
-use crate::vector::{SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
+use crate::vector::{ChunkVector, SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -600,7 +600,10 @@ impl TestDb {
     pub fn vector(&self, target: &VectorTarget, subject: VectorSubjectId, vector: &[f32]) {
         let input = SubjectVectors {
             subject,
-            vectors: vec![vector.to_vec()],
+            vectors: vec![ChunkVector {
+                index: 0,
+                vector: vector.to_vec(),
+            }],
         };
         let outcomes = self
             .save_vectors(target, &[input], &Cancel::new())

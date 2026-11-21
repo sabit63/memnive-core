@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 /// The first matching token in the best-scoring passage, in Unicode scalars.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LexicalMatch {
+pub(crate) struct LexicalMatch {
     /// The term coverage score of the selected passage.
     pub score: f64,
     /// The inclusive token offset in the full text.

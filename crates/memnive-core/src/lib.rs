@@ -34,7 +34,7 @@ pub mod testing;
 
 pub use cancel::Cancel;
 pub use db::Core;
-pub use error::{Error, Invalid, InvalidReason, Result};
+pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
 pub use ids::{
     CallId, ClaimId, ConversationId, EntityId, GroupId, InputId, InvalidId, PromptFingerprint,
     ScopeId, TargetId, TargetKey, TopicId,
@@ -43,7 +43,7 @@ pub use model::{
     ClaimDecision, EntityDecision, EvidenceSpan, MemoryAttributes, Position, TimeAxis, TimeBound,
     TopicCategory,
 };
-pub use text::{Excerpt, LexicalMatch};
+pub use text::Excerpt;
 pub use types::{
     DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, Stage, VectorSubject, VectorTarget,
 };

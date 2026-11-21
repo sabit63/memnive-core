@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
-use super::math;
+use super::{ChunkVector, math};
 
 use crate::db::Writer;
 use crate::error::{Error, Invalid, InvalidReason, Result};
@@ -186,10 +186,9 @@ impl SubjectStorage {
     pub(super) fn mark_failure_sql(&self) -> String {
         let (field_column, field_value) = self.field_columns();
         format!(
-            "INSERT INTO {table}(target_id, {foreign_key}{field_column}, reason) \
-             VALUES (?, ?{field_value}, ?) \
-             ON CONFLICT(target_id, {foreign_key}{field_column}) \
-             DO UPDATE SET reason = excluded.reason",
+            "INSERT INTO {table}(target_id, {foreign_key}{field_column}) \
+             VALUES (?, ?{field_value}) \
+             ON CONFLICT(target_id, {foreign_key}{field_column}) DO NOTHING",
             table = self.failures,
             foreign_key = self.foreign_key,
         )
@@ -267,7 +266,7 @@ impl VectorCandidates {
         target: TargetId,
         subject: VectorSubject,
         row_id: i64,
-        query: &[impl AsRef<[f32]>],
+        query: &[&ChunkVector],
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<i64>> {
         let limit = match subject {
@@ -297,10 +296,10 @@ impl VectorCandidates {
         for (&peer, chunks) in peers.iter() {
             check()?;
             let mut best = None;
-            for vector in query {
+            for chunk in query {
                 for embedding in chunks {
                     check()?;
-                    if let Some(score) = math::similarity(vector.as_ref(), embedding) {
+                    if let Some(score) = math::similarity(&chunk.vector, embedding) {
                         best = Some(best.map_or(score, |current: f64| current.max(score)));
                     }
                 }
@@ -319,9 +318,9 @@ impl VectorCandidates {
         }
 
         let mut chunks = Vec::with_capacity(query.len());
-        for vector in query {
+        for chunk in query {
             check()?;
-            chunks.push(math::encode(vector.as_ref()));
+            chunks.push(math::encode(&chunk.vector));
         }
         peers.insert(row_id, chunks);
         Ok(nearest.into_iter().map(|(_, peer)| peer).collect())

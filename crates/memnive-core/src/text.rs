@@ -6,7 +6,7 @@ pub(crate) mod lexical;
 pub(crate) mod split;
 pub(crate) mod words;
 
-pub use lexical::{Excerpt, LexicalMatch};
+pub use lexical::Excerpt;
 
 use crate::error::{Invalid, InvalidReason};
 

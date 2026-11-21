@@ -10,10 +10,10 @@
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
-    Cancel, ClaimId, ConversationId, EntityId, FindInput, FindTargets, GroupId, InputId,
-    KnowledgeRef, LlmInput, LlmInputRequest, Period, PromptFingerprint, QueryVector, SaveInput,
-    SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, VectorSubject,
-    VectorTarget,
+    CallId, Cancel, ChunkVector, ClaimId, ConversationId, EntityId, FindInput, FindTargets,
+    GroupId, InputId, KnowledgeRef, LlmCallResult, LlmInput, LlmInputRequest, LlmUsageRecord,
+    Period, PromptFingerprint, QueryVector, SaveInput, SaveVectorsOutcome, ScopeId, SearchInput,
+    Stage, SubjectVectors, TargetId, TargetKey, VectorSubject, VectorTarget,
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -175,6 +175,28 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
         time,
     );
 
+    for index in 0..count {
+        let mut target_key = [0; 32];
+        target_key[..16].copy_from_slice(conversations[index / 20].as_bytes());
+        let usage = LlmUsageRecord {
+            call_id: CallId::from_bytes((index as u128 + 1).to_be_bytes()),
+            stage: Stage::Plan,
+            scope_id: scope,
+            target_key: TargetKey::from_bytes(target_key),
+            provider_id: "bench-provider".into(),
+            model_id: "bench-model".into(),
+            started_at: 1_700_000_000_000 + index as i64 * 60_000,
+            duration_ms: 100,
+            result: LlmCallResult::Completed,
+            input_tokens: Some(60),
+            output_tokens: Some(20),
+            cached_input_tokens: None,
+            reasoning_output_tokens: None,
+        };
+        db.record_llm_usage(&usage, &cancel)
+            .expect("record synthetic LLM usage");
+    }
+
     // Memory Vectors, the way a Worker fills them in.
     let mut calls = Vec::new();
     let (_, time) = timed(|| {
@@ -193,7 +215,10 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                     vectors: subject
                         .chunks
                         .iter()
-                        .map(|_| random.vector(dimensions))
+                        .map(|chunk| ChunkVector {
+                            index: chunk.index,
+                            vector: random.vector(dimensions),
+                        })
                         .collect(),
                 })
                 .collect::<Vec<_>>();
@@ -273,7 +298,10 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                             vectors: subject
                                 .chunks
                                 .iter()
-                                .map(|_| random.vector(dimensions))
+                                .map(|chunk| ChunkVector {
+                                    index: chunk.index,
+                                    vector: random.vector(dimensions),
+                                })
                                 .collect(),
                         })
                         .collect::<Vec<_>>();

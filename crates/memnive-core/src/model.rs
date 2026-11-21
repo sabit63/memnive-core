@@ -17,7 +17,7 @@ macro_rules! stored_enum {
             /// Every value, in declaration order.
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
-            /// The text stored in the database.
+            /// The name of this value.
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self {
@@ -27,7 +27,7 @@ macro_rules! stored_enum {
 
             /// The value stored as `text`, if any.
             #[must_use]
-            pub fn from_stored(text: &str) -> Option<Self> {
+            pub(crate) fn from_stored(text: &str) -> Option<Self> {
                 Self::ALL.iter().copied().find(|value| value.as_str() == text)
             }
         }
@@ -137,7 +137,7 @@ pub enum TimeBound {
 impl TimeBound {
     /// The value stored in `claim_time.kind`.
     #[must_use]
-    pub const fn kind(&self) -> &'static str {
+    pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
             Self::Unbounded => "unbounded",
