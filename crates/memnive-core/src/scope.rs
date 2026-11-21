@@ -1,9 +1,11 @@
 //! The list of Scopes.
 
 use crate::cancel::Cancel;
-use crate::db::Core;
-use crate::error::Result;
+use crate::db::{Core, Writer, require_scope};
+use crate::error::{Error, Result};
 use crate::ids::ScopeId;
+use crate::memory::validate_text;
+use rusqlite::{ffi, params, types::Type};
 
 /// The kind of a Scope. A database has at most one Global Scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -12,6 +14,21 @@ pub enum ScopeKind {
     Global,
     /// One project.
     Project,
+}
+
+impl ScopeKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+
+    fn from_stored(kind: &str) -> Option<Self> {
+        [Self::Global, Self::Project]
+            .into_iter()
+            .find(|value| value.as_str() == kind)
+    }
 }
 
 /// What an alias of a Scope names.
@@ -25,6 +42,28 @@ pub enum AliasKind {
     DisplayName,
     /// A label used by imports.
     ImportLabel,
+}
+
+impl AliasKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectPath => "project_path",
+            Self::GitRemote => "git_remote",
+            Self::DisplayName => "display_name",
+            Self::ImportLabel => "import_label",
+        }
+    }
+
+    fn from_stored(kind: &str) -> Option<Self> {
+        [
+            Self::ProjectPath,
+            Self::GitRemote,
+            Self::DisplayName,
+            Self::ImportLabel,
+        ]
+        .into_iter()
+        .find(|value| value.as_str() == kind)
+    }
 }
 
 /// One alias of a Scope, stored exactly as given. No two Scopes share one.
@@ -58,7 +97,6 @@ pub struct ScopeUpdate {
     pub aliases: Option<Vec<ScopeAlias>>,
 }
 
-#[expect(unused_variables, reason = "implemented by stream A")]
 impl Core {
     /// Creates a Scope and returns its ID.
     ///
@@ -73,7 +111,18 @@ impl Core {
         aliases: &[ScopeAlias],
         cancel: &Cancel,
     ) -> Result<ScopeId> {
-        todo!()
+        self.write(cancel, |writer| {
+            validate_text("name", name, 64)?;
+            let id = ScopeId::random();
+            writer
+                .prepare_cached(
+                    "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, ?, ?)",
+                )?
+                .execute(params![id, kind.as_str(), name, writer.now()])
+                .map_err(scope_name_or_kind_conflict)?;
+            insert_aliases(writer, id, aliases)?;
+            Ok(id)
+        })
     }
 
     /// Changes the name or the aliases of a Scope.
@@ -88,7 +137,23 @@ impl Core {
         update: &ScopeUpdate,
         cancel: &Cancel,
     ) -> Result<()> {
-        todo!()
+        self.write(cancel, |writer| {
+            require_scope(writer, scope_id)?;
+            if let Some(name) = &update.name {
+                validate_text("name", name, 64)?;
+                writer
+                    .prepare_cached("UPDATE scope SET name = ? WHERE scope_id = ?")?
+                    .execute(params![name, scope_id])
+                    .map_err(scope_name_or_kind_conflict)?;
+            }
+            if let Some(aliases) = &update.aliases {
+                writer
+                    .prepare_cached("DELETE FROM scope_alias WHERE scope_id = ?")?
+                    .execute([scope_id])?;
+                insert_aliases(writer, scope_id, aliases)?;
+            }
+            Ok(())
+        })
     }
 
     /// Lists every Scope with its aliases.
@@ -96,6 +161,75 @@ impl Core {
     /// # Errors
     /// Returns an error if the read fails.
     pub fn list_scopes(&self, cancel: &Cancel) -> Result<Vec<Scope>> {
-        todo!()
+        self.read(cancel, |reader| {
+            let mut statement = reader.prepare_cached(
+                "SELECT s.scope_id, s.kind, s.name, a.kind, a.value FROM scope AS s \
+                 LEFT JOIN scope_alias AS a ON a.scope_id = s.scope_id \
+                 ORDER BY s.name, a.kind, a.value",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut scopes: Vec<Scope> = Vec::new();
+            while let Some(row) = rows.next()? {
+                reader.check()?;
+                let id = row.get(0)?;
+                if scopes.last().is_none_or(|scope| scope.id != id) {
+                    let kind: String = row.get(1)?;
+                    scopes.push(Scope {
+                        id,
+                        kind: ScopeKind::from_stored(&kind)
+                            .ok_or_else(|| unknown_kind(1, &kind))?,
+                        name: row.get(2)?,
+                        aliases: Vec::new(),
+                    });
+                }
+                if let (Some(scope), Some(kind)) =
+                    (scopes.last_mut(), row.get::<_, Option<String>>(3)?)
+                {
+                    scope.aliases.push(ScopeAlias {
+                        kind: AliasKind::from_stored(&kind)
+                            .ok_or_else(|| unknown_kind(3, &kind))?,
+                        value: row.get(4)?,
+                    });
+                }
+            }
+            Ok(scopes)
+        })
     }
 }
+
+fn insert_aliases(writer: &Writer<'_>, scope_id: ScopeId, aliases: &[ScopeAlias]) -> Result<()> {
+    let mut insert = writer.prepare_cached(
+        "INSERT INTO scope_alias(scope_id, kind, value) VALUES (?, ?, ?) \
+         ON CONFLICT(kind, value) DO NOTHING",
+    )?;
+    for alias in aliases {
+        writer.check()?;
+        validate_text("value", &alias.value, 4_096)?;
+        if insert.execute(params![scope_id, alias.kind.as_str(), alias.value])? == 0 {
+            return Err(Error::ScopeConflict);
+        }
+    }
+    Ok(())
+}
+
+fn scope_name_or_kind_conflict(error: rusqlite::Error) -> Error {
+    if error
+        .sqlite_error()
+        .is_some_and(|error| error.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE)
+    {
+        Error::ScopeConflict
+    } else {
+        error.into()
+    }
+}
+
+fn unknown_kind(column: usize, kind: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column,
+        Type::Text,
+        format!("unknown Scope or alias kind: {kind}").into(),
+    )
+}
+
+#[cfg(test)]
+mod tests;

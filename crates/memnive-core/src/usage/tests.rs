@@ -1,0 +1,428 @@
+use super::{LlmCallResult, LlmUsageRecord, LlmUsageSummary};
+use crate::testing::{TestDb, TestMemory};
+use crate::{
+    CallId, Cancel, Error, GroupId, Invalid, InvalidReason, Period, ScopeId, Stage, TargetKey,
+};
+
+fn record(scope_id: ScopeId, started_at: i64) -> LlmUsageRecord {
+    LlmUsageRecord {
+        call_id: CallId::random(),
+        stage: Stage::Plan,
+        scope_id,
+        target_key: TargetKey::of_group(GroupId::from_bytes([4; 16])),
+        provider_id: "provider".into(),
+        model_id: "model".into(),
+        started_at,
+        duration_ms: 4,
+        result: LlmCallResult::Completed,
+        input_tokens: Some(10),
+        output_tokens: Some(2),
+        cached_input_tokens: None,
+        reasoning_output_tokens: None,
+    }
+}
+
+#[test]
+fn usage_records_the_call_once_and_keeps_unreported_counts_null() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let memory = db.memory_with(&TestMemory::new(scope, "the text is not usage data"));
+    let call = LlmUsageRecord {
+        target_key: TargetKey::of_group(db.group_of(memory)),
+        result: LlmCallResult::Failed {
+            reason: "timeout".into(),
+        },
+        cached_input_tokens: Some(0),
+        ..record(scope, 0)
+    };
+    db.record_llm_usage(&call, &cancel).unwrap();
+    db.record_llm_usage(&call, &cancel).unwrap();
+    db.record_llm_usage(
+        &LlmUsageRecord {
+            scope_id: other,
+            provider_id: String::new(),
+            result: LlmCallResult::Completed,
+            ..call.clone()
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(matches!(
+        db.record_llm_usage(
+            &LlmUsageRecord {
+                scope_id: ScopeId::random(),
+                ..call.clone()
+            },
+            &cancel
+        ),
+        Err(Error::UnknownScope)
+    ));
+    assert_eq!(db.count("llm_usage"), 1);
+    assert_eq!(
+        db.query_i64("SELECT seq FROM sqlite_sequence WHERE name = 'llm_usage'"),
+        1
+    );
+    db.read(&cancel, |reader| {
+        reader.query_row(
+            "SELECT scope_id, stage, target_key, provider_id, model_id, started_at, duration_ms, \
+             result, failure_reason, input_tokens, output_tokens, cached_input_tokens, \
+             reasoning_output_tokens FROM llm_usage WHERE call_id = ?",
+            [call.call_id],
+            |row| {
+                assert_eq!(row.get::<_, ScopeId>(0)?, scope);
+                assert_eq!(row.get::<_, String>(1)?, call.stage.as_str());
+                assert_eq!(row.get::<_, TargetKey>(2)?, call.target_key);
+                assert_eq!(row.get::<_, String>(3)?, call.provider_id);
+                assert_eq!(row.get::<_, String>(4)?, call.model_id);
+                assert_eq!(row.get::<_, i64>(5)?, call.started_at);
+                assert_eq!(
+                    row.get::<_, i64>(6)?,
+                    i64::try_from(call.duration_ms).unwrap()
+                );
+                assert_eq!(row.get::<_, String>(7)?, "failed");
+                assert_eq!(row.get::<_, String>(8)?, "timeout");
+                assert_eq!(row.get::<_, Option<i64>>(9)?, Some(10));
+                assert_eq!(row.get::<_, Option<i64>>(10)?, Some(2));
+                assert_eq!(row.get::<_, Option<i64>>(11)?, Some(0));
+                assert_eq!(row.get::<_, Option<i64>>(12)?, None);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn usage_validates_text_times_and_sqlite_integer_ranges() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let base = record(scope, 0);
+    for reason in [
+        InvalidReason::Empty,
+        InvalidReason::ContainsNul,
+        InvalidReason::TooLong,
+    ] {
+        let text = |max| match reason {
+            InvalidReason::Empty => String::new(),
+            InvalidReason::ContainsNul => "a\0b".into(),
+            InvalidReason::TooLong => "😀".repeat(max),
+            _ => unreachable!("the test only enumerates text validation errors"),
+        };
+        for (field, invalid) in [
+            (
+                "provider_id",
+                LlmUsageRecord {
+                    provider_id: text(257),
+                    ..base.clone()
+                },
+            ),
+            (
+                "model_id",
+                LlmUsageRecord {
+                    model_id: text(257),
+                    ..base.clone()
+                },
+            ),
+            (
+                "reason",
+                LlmUsageRecord {
+                    result: LlmCallResult::Failed { reason: text(65) },
+                    ..base.clone()
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    db.record_llm_usage(&invalid, &cancel),
+                    Err(Error::Invalid(got)) if got == Invalid::new(field, reason)
+                ),
+                "{field} {reason:?}"
+            );
+        }
+    }
+    let overflow = Some(u64::MAX);
+    for (field, invalid) in [
+        (
+            "started_at",
+            LlmUsageRecord {
+                started_at: -1,
+                ..base.clone()
+            },
+        ),
+        (
+            "duration_ms",
+            LlmUsageRecord {
+                duration_ms: u64::MAX,
+                ..base.clone()
+            },
+        ),
+        (
+            "input_tokens",
+            LlmUsageRecord {
+                input_tokens: overflow,
+                ..base.clone()
+            },
+        ),
+        (
+            "output_tokens",
+            LlmUsageRecord {
+                output_tokens: overflow,
+                ..base.clone()
+            },
+        ),
+        (
+            "cached_input_tokens",
+            LlmUsageRecord {
+                cached_input_tokens: overflow,
+                ..base.clone()
+            },
+        ),
+        (
+            "reasoning_output_tokens",
+            LlmUsageRecord {
+                reasoning_output_tokens: overflow,
+                ..base.clone()
+            },
+        ),
+    ] {
+        assert!(
+            matches!(
+                db.record_llm_usage(&invalid, &cancel),
+                Err(Error::Invalid(got)) if got == Invalid::new(field, InvalidReason::OutOfRange)
+            ),
+            "{field}"
+        );
+    }
+    assert!(matches!(
+        db.record_llm_usage(&record(ScopeId::random(), 0), &cancel),
+        Err(Error::UnknownScope)
+    ));
+    assert_eq!(db.count("llm_usage"), 0);
+
+    db.record_llm_usage(
+        &LlmUsageRecord {
+            provider_id: "😀".repeat(256),
+            model_id: "界".repeat(256),
+            result: LlmCallResult::Failed {
+                reason: "界".repeat(64),
+            },
+            duration_ms: 0,
+            ..base
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(db.count("llm_usage"), 1);
+}
+
+#[test]
+fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let from = LlmUsageRecord {
+        cached_input_tokens: Some(3),
+        ..record(scope, 10)
+    };
+    let until = LlmUsageRecord {
+        provider_id: "another provider".into(),
+        duration_ms: 100,
+        input_tokens: None,
+        output_tokens: Some(8),
+        reasoning_output_tokens: Some(5),
+        ..record(scope, 19)
+    };
+    for call in [
+        from,
+        until,
+        LlmUsageRecord {
+            result: LlmCallResult::Failed {
+                reason: "timeout".into(),
+            },
+            ..record(scope, 10)
+        },
+        LlmUsageRecord {
+            model_id: "another model".into(),
+            ..record(scope, 10)
+        },
+        LlmUsageRecord {
+            stage: Stage::Contents,
+            ..record(scope, 10)
+        },
+        LlmUsageRecord {
+            stage: Stage::Entity,
+            ..record(scope, 10)
+        },
+        LlmUsageRecord {
+            stage: Stage::Profile,
+            ..record(scope, 10)
+        },
+        LlmUsageRecord {
+            stage: Stage::Claim,
+            ..record(scope, 10)
+        },
+        LlmUsageRecord {
+            duration_ms: 20,
+            ..record(scope, 9)
+        },
+        record(scope, 20),
+        record(other, 10),
+    ] {
+        db.record_llm_usage(&call, &cancel).unwrap();
+    }
+    let summaries = db
+        .llm_usage(
+            scope,
+            Period {
+                from: Some(10),
+                to: Some(20),
+            },
+            &cancel,
+        )
+        .unwrap();
+    let grouped = LlmUsageSummary {
+        stage: Stage::Plan,
+        model_id: "model".into(),
+        completed: true,
+        calls: 2,
+        duration_ms: 104,
+        input_tokens: 10,
+        output_tokens: 10,
+        cached_input_tokens: 3,
+        reasoning_output_tokens: 5,
+    };
+    let single = LlmUsageSummary {
+        stage: Stage::Plan,
+        model_id: "model".into(),
+        completed: true,
+        calls: 1,
+        duration_ms: 4,
+        input_tokens: 10,
+        output_tokens: 2,
+        cached_input_tokens: 0,
+        reasoning_output_tokens: 0,
+    };
+    assert_eq!(
+        summaries,
+        [
+            LlmUsageSummary {
+                model_id: "another model".into(),
+                ..single.clone()
+            },
+            LlmUsageSummary {
+                completed: false,
+                ..single.clone()
+            },
+            grouped,
+            LlmUsageSummary {
+                stage: Stage::Contents,
+                ..single.clone()
+            },
+            LlmUsageSummary {
+                stage: Stage::Entity,
+                ..single.clone()
+            },
+            LlmUsageSummary {
+                stage: Stage::Profile,
+                ..single.clone()
+            },
+            LlmUsageSummary {
+                stage: Stage::Claim,
+                ..single
+            },
+        ]
+    );
+    for (period, calls) in [
+        (Period::default(), 10),
+        (
+            Period {
+                from: None,
+                to: Some(10),
+            },
+            1,
+        ),
+        (
+            Period {
+                from: Some(20),
+                to: None,
+            },
+            1,
+        ),
+        (
+            Period {
+                from: Some(10),
+                to: Some(10),
+            },
+            0,
+        ),
+        (
+            Period {
+                from: None,
+                to: Some(i64::MIN),
+            },
+            0,
+        ),
+    ] {
+        assert_eq!(
+            db.llm_usage(scope, period, &cancel)
+                .unwrap()
+                .iter()
+                .map(|item| item.calls)
+                .sum::<u64>(),
+            calls,
+            "{period:?}"
+        );
+    }
+    assert!(matches!(
+        db.llm_usage(ScopeId::random(), Period::default(), &cancel),
+        Err(Error::UnknownScope)
+    ));
+}
+
+#[test]
+fn usage_totals_preserve_unsigned_precision_and_detect_overflow() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let max = i64::MAX as u64;
+    for started_at in [1, i64::MAX] {
+        db.record_llm_usage(
+            &LlmUsageRecord {
+                duration_ms: max,
+                output_tokens: Some(max),
+                ..record(scope, started_at)
+            },
+            &cancel,
+        )
+        .unwrap();
+    }
+    let summary = db.llm_usage(scope, Period::default(), &cancel).unwrap();
+    assert_eq!(summary[0].duration_ms, u64::MAX - 1);
+    assert_eq!(summary[0].output_tokens, u64::MAX - 1);
+    assert_eq!(
+        db.llm_usage(
+            scope,
+            Period {
+                from: None,
+                to: Some(i64::MAX)
+            },
+            &cancel
+        )
+        .unwrap()[0]
+            .calls,
+        1
+    );
+    db.record_llm_usage(&record(scope, 2), &cancel).unwrap();
+    assert!(matches!(
+        db.llm_usage(scope, Period::default(), &cancel),
+        Err(Error::Invalid(Invalid {
+            field: "duration_ms",
+            reason: InvalidReason::OutOfRange
+        }))
+    ));
+}

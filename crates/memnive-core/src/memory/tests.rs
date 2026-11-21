@@ -1,0 +1,373 @@
+use super::{ExportPage, ExportPosition, ExportedMemory, SaveInput, SaveManyOutcome, content_hash};
+use crate::db::known_at;
+use crate::testing::{TestDb, TestMemory};
+use crate::time::zone::system_time_zone;
+use crate::{Cancel, ConversationId, Error, InputId, Invalid, InvalidReason, ScopeId};
+
+fn input(scope_id: ScopeId, body: impl Into<String>) -> SaveInput {
+    SaveInput {
+        scope_id,
+        speaker: None,
+        body: body.into(),
+        occurred_at: None,
+        source_tag: None,
+        conversation_id: None,
+        dedupe_key: None,
+    }
+}
+
+#[test]
+fn save_commits_the_verbatim_body_attributes_and_fts_row() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let input = SaveInput {
+        speaker: Some(" 葵 ".into()),
+        occurred_at: Some(0),
+        source_tag: Some(" capture ".into()),
+        conversation_id: Some(ConversationId::random()),
+        ..input(scope, "  lighthouse 🌊\r\n\n終わり\n ")
+    };
+    let id = db.save(&input, &cancel).unwrap();
+    db.reopen();
+
+    let memory = db.get(scope, id, &cancel).unwrap().unwrap();
+    assert_eq!(memory.scope_id, scope);
+    assert_eq!(memory.body, input.body);
+    assert_eq!(memory.attributes.input_id, id);
+    assert_eq!(memory.attributes.speaker, input.speaker);
+    assert_eq!(memory.attributes.occurred_at, Some(0));
+    assert_eq!(memory.attributes.source_tag, input.source_tag);
+    assert_eq!(memory.attributes.saved_time_zone, system_time_zone());
+    let (write_time, conversation) = db
+        .read(&cancel, |reader| {
+            let conversation = reader.query_row(
+                "SELECT conversation_id FROM memory_input WHERE input_id = ?",
+                [id],
+                |row| row.get::<_, Option<ConversationId>>(0),
+            )?;
+            Ok((known_at(reader, None)?, conversation))
+        })
+        .unwrap();
+    assert_eq!(memory.attributes.saved_at, write_time);
+    assert_eq!(conversation, input.conversation_id);
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM memory_input AS m JOIN memory_fts ON m.row_id = memory_fts.rowid
+             WHERE memory_fts MATCH 'lighthouse'"
+        ),
+        1
+    );
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM memory_input WHERE dedupe_key IS NULL AND content_hash IS NULL"
+        ),
+        1
+    );
+}
+
+#[test]
+fn save_accepts_scalar_limits_whitespace_and_reads_the_whole_body() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let max_body = format!("{}😀", " ".repeat(1_048_575));
+    let input = SaveInput {
+        speaker: Some("😀".repeat(128)),
+        source_tag: Some("界".repeat(500)),
+        ..input(scope, max_body)
+    };
+    let id = db.save(&input, &cancel).unwrap();
+    let memory = db.get(scope, id, &cancel).unwrap().unwrap();
+    assert_eq!(memory.body, input.body);
+    assert_eq!(memory.attributes.speaker, input.speaker);
+    assert_eq!(memory.attributes.source_tag, input.source_tag);
+
+    let whitespace = SaveInput {
+        body: " \n\t".into(),
+        ..input
+    };
+    let whitespace_id = db.save(&whitespace, &cancel).unwrap();
+    assert_ne!(id, whitespace_id);
+    assert_eq!(
+        db.get(scope, whitespace_id, &cancel).unwrap().unwrap().body,
+        whitespace.body
+    );
+    assert_eq!(db.count("memory_fts"), 2);
+}
+
+#[test]
+fn save_rejects_each_invalid_field_and_unknown_scope() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let valid = input(scope, "x");
+    for (field, max) in [("body", 1_048_576), ("speaker", 128), ("source_tag", 500)] {
+        for (text, reason) in [
+            (String::new(), InvalidReason::Empty),
+            ("x\0y".into(), InvalidReason::ContainsNul),
+            ("😀".repeat(max + 1), InvalidReason::TooLong),
+        ] {
+            let mut invalid = valid.clone();
+            match field {
+                "body" => invalid.body = text,
+                "speaker" => invalid.speaker = Some(text),
+                "source_tag" => invalid.source_tag = Some(text),
+                _ => unreachable!("the test only enumerates text fields"),
+            }
+            assert!(
+                matches!(
+                    db.save(&invalid, &cancel),
+                    Err(Error::Invalid(got)) if got == Invalid::new(field, reason)
+                ),
+                "{field} {reason:?}"
+            );
+        }
+    }
+    let negative_time = SaveInput {
+        occurred_at: Some(-1),
+        ..valid.clone()
+    };
+    assert!(matches!(
+        db.save(&negative_time, &cancel),
+        Err(Error::Invalid(Invalid {
+            field: "occurred_at",
+            reason: InvalidReason::OutOfRange
+        }))
+    ));
+    assert!(matches!(
+        db.save(&input(ScopeId::random(), "unknown"), &cancel),
+        Err(Error::UnknownScope)
+    ));
+    assert_eq!(db.count("memory_input"), 0);
+    assert_eq!(db.count("memory_fts"), 0);
+
+    let other_scope = db.scope("other");
+    let existing = db.memory_with(&TestMemory::new(other_scope, "existing input"));
+    let reserved = SaveInput {
+        conversation_id: Some(ConversationId::from_bytes(*existing.as_bytes())),
+        ..valid
+    };
+    assert!(matches!(
+        db.save(&reserved, &cancel),
+        Err(Error::Invalid(Invalid {
+            field: "conversation_id",
+            reason: InvalidReason::Reserved
+        }))
+    ));
+    assert_eq!(db.count("memory_input"), 1);
+}
+
+#[test]
+fn save_dedupes_by_scope_and_hashes_every_content_field() {
+    use sha2::{Digest, Sha256};
+
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let first = SaveInput {
+        dedupe_key: Some(b"request-A".to_vec()),
+        ..input(scope, "note")
+    };
+    let id = db.save(&first, &cancel).unwrap();
+    assert_eq!(db.save(&first, &cancel).unwrap(), id);
+
+    let stored = db
+        .read(&cancel, |reader| {
+            Ok(reader.query_row(
+                "SELECT dedupe_key, content_hash FROM memory_input WHERE input_id = ?",
+                [id],
+                |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
+            )?)
+        })
+        .unwrap();
+    let key_hash: [u8; 32] = Sha256::digest(b"request-A").into();
+    assert_eq!(stored, (key_hash, content_hash(&first)));
+    assert_ne!(
+        stored.1,
+        content_hash(&SaveInput {
+            speaker: Some(String::new()),
+            ..first.clone()
+        })
+    );
+
+    for different in [
+        SaveInput {
+            speaker: Some("Aoi".into()),
+            ..first.clone()
+        },
+        SaveInput {
+            body: "note\n".into(),
+            ..first.clone()
+        },
+        SaveInput {
+            occurred_at: Some(0),
+            ..first.clone()
+        },
+        SaveInput {
+            source_tag: Some("capture".into()),
+            ..first.clone()
+        },
+        SaveInput {
+            conversation_id: Some(ConversationId::random()),
+            ..first.clone()
+        },
+    ] {
+        assert!(matches!(db.save(&different, &cancel), Err(Error::Conflict)));
+    }
+    let cross_scope = SaveInput {
+        scope_id: other,
+        body: "other content".into(),
+        ..first
+    };
+    assert_ne!(db.save(&cross_scope, &cancel).unwrap(), id);
+    assert_eq!(db.count("memory_input"), 2);
+    assert_eq!(db.count("memory_fts"), 2);
+}
+
+#[test]
+fn save_many_returns_input_order_and_shares_one_commit() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let first = SaveInput {
+        dedupe_key: Some(vec![]),
+        ..input(scope, "first")
+    };
+    let different = SaveInput {
+        body: "different".into(),
+        ..first.clone()
+    };
+    let outcomes = db
+        .save_many(
+            &[
+                input(scope, ""),
+                first.clone(),
+                different,
+                first,
+                input(scope, "last"),
+            ],
+            &cancel,
+        )
+        .unwrap();
+    let [
+        SaveManyOutcome::Invalid(invalid),
+        SaveManyOutcome::Saved(first),
+        SaveManyOutcome::Conflict,
+        SaveManyOutcome::Duplicate(duplicate),
+        SaveManyOutcome::Saved(last),
+    ] = outcomes.as_slice()
+    else {
+        panic!("unexpected save_many result {outcomes:?}");
+    };
+    assert_eq!(*invalid, Invalid::new("body", InvalidReason::Empty));
+    assert_eq!(first, duplicate);
+    assert_ne!(first, last);
+    let first = db.get(scope, *first, &cancel).unwrap().unwrap();
+    let last = db.get(scope, *last, &cancel).unwrap().unwrap();
+    assert_eq!(first.body, "first");
+    assert_eq!(last.body, "last");
+    assert_eq!(first.attributes.saved_at, last.attributes.saved_at);
+    assert_eq!(db.count("memory_input"), 2);
+    assert_eq!(db.count("memory_fts"), 2);
+}
+
+#[test]
+fn save_many_rolls_back_rows_and_index_on_unknown_scope() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let known = input(scope, "first");
+    let unknown = input(ScopeId::random(), "unknown");
+    assert!(matches!(
+        db.save_many(&[known, unknown], &cancel),
+        Err(Error::UnknownScope)
+    ));
+    assert_eq!(db.count("memory_input"), 0);
+    assert_eq!(db.count("memory_fts"), 0);
+}
+
+#[test]
+fn get_checks_both_scope_and_id() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let id = db.memory_with(&TestMemory::new(scope, "only in project"));
+    let cancel = Cancel::new();
+    assert_eq!(db.get(other, id, &cancel).unwrap(), None);
+    assert_eq!(db.get(scope, InputId::random(), &cancel).unwrap(), None);
+    assert!(matches!(
+        db.get(ScopeId::random(), id, &cancel),
+        Err(Error::UnknownScope)
+    ));
+}
+
+#[test]
+fn export_pages_in_row_order_with_full_attributes() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let saved = TestMemory {
+        speaker: Some("葵"),
+        occurred_at: Some(100),
+        source_tag: Some(" capture "),
+        conversation_id: Some(ConversationId::random()),
+        saved_time_zone: "Asia/Tokyo",
+        ..TestMemory::new(scope, " first\r\n ")
+    };
+    let first = db.memory_with(&saved);
+    let _ = db.memory_with(&TestMemory::new(other, "other"));
+    let second = db.memory_with(&TestMemory {
+        occurred_at: Some(0),
+        ..TestMemory::new(scope, "second")
+    });
+    let third = db.memory_with(&TestMemory::new(scope, "third"));
+    let page = db.export_memories(scope, 1, None, &cancel).unwrap();
+    assert_eq!(
+        page.memories,
+        [ExportedMemory {
+            attributes: db.get(scope, first, &cancel).unwrap().unwrap().attributes,
+            body: saved.body.into(),
+            conversation_id: saved.conversation_id,
+        }]
+    );
+    let next = page.next.unwrap();
+    assert_eq!(Some(next.to_i64()), db.memory_row(first));
+    let page = db
+        .export_memories(
+            scope,
+            2,
+            Some(ExportPosition::from_i64(next.to_i64())),
+            &cancel,
+        )
+        .unwrap();
+    let ids: Vec<_> = page
+        .memories
+        .iter()
+        .map(|memory| memory.attributes.input_id)
+        .collect();
+    assert_eq!(ids, [second, third]);
+    assert_eq!(page.next, None);
+
+    let empty = db.scope("empty");
+    assert_eq!(
+        db.export_memories(empty, u32::MAX, None, &cancel).unwrap(),
+        ExportPage {
+            memories: vec![],
+            next: None
+        }
+    );
+    assert!(matches!(
+        db.export_memories(scope, 0, None, &cancel),
+        Err(Error::Invalid(Invalid {
+            field: "limit",
+            reason: InvalidReason::OutOfRange
+        }))
+    ));
+    assert!(matches!(
+        db.export_memories(ScopeId::random(), 1, None, &cancel),
+        Err(Error::UnknownScope)
+    ));
+}

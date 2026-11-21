@@ -1,10 +1,14 @@
 //! Saving, reading and exporting Memories.
 
 use crate::cancel::Cancel;
-use crate::db::Core;
-use crate::error::{Invalid, Result};
+use crate::db::{Core, Writer, require_scope};
+use crate::error::{Error, Invalid, InvalidReason, Result};
+use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ConversationId, InputId, ScopeId};
 use crate::model::MemoryAttributes;
+use crate::text::{index::index_memory, scalar_len};
+use crate::time::zone::system_time_zone;
+use rusqlite::{OptionalExtension, Row, params};
 
 /// One input to save. Only `scope_id` and `body` are required.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +64,7 @@ pub struct ExportedMemory {
     pub conversation_id: Option<ConversationId>,
 }
 
-/// Where the next page of an export starts.
+/// The exclusive row position after which an export continues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportPosition(pub(crate) i64);
 
@@ -87,7 +91,6 @@ pub struct ExportPage {
     pub next: Option<ExportPosition>,
 }
 
-#[expect(unused_variables, reason = "implemented by stream A")]
 impl Core {
     /// Saves one input and returns its input ID after the commit.
     ///
@@ -99,16 +102,30 @@ impl Core {
     /// - [`crate::Error::Invalid`] for a field out of range.
     /// - [`crate::Error::Conflict`] if the dedupe key exists with other content.
     pub fn save(&self, input: &SaveInput, cancel: &Cancel) -> Result<InputId> {
-        todo!()
+        let zone = system_time_zone();
+        self.write(cancel, |writer| match save_one(writer, input, &zone)? {
+            SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(id),
+            SaveManyOutcome::Conflict => Err(Error::Conflict),
+            SaveManyOutcome::Invalid(invalid) => Err(invalid.into()),
+        })
     }
 
     /// Saves many inputs in one transaction, skipping the ones that are
     /// duplicates, conflicts or invalid.
     ///
     /// # Errors
-    /// Returns an error only when the whole call fails.
+    /// An unknown Scope or an operational error rolls back the whole batch.
     pub fn save_many(&self, inputs: &[SaveInput], cancel: &Cancel) -> Result<Vec<SaveManyOutcome>> {
-        todo!()
+        // One lookup for the batch: every input is saved at the same moment.
+        let zone = system_time_zone();
+        self.write(cancel, |writer| {
+            let mut outcomes = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                writer.check()?;
+                outcomes.push(save_one(writer, input, &zone)?);
+            }
+            Ok(outcomes)
+        })
     }
 
     /// Reads one Memory with its whole body. A Memory in another Scope and a
@@ -122,14 +139,30 @@ impl Core {
         input_id: InputId,
         cancel: &Cancel,
     ) -> Result<Option<Memory>> {
-        todo!()
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            Ok(reader
+                .prepare_cached(
+                    "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, \
+                     source_tag, body FROM memory_input WHERE scope_id = ? AND input_id = ?",
+                )?
+                .query_row(params![scope_id, input_id], |row| {
+                    Ok(Memory {
+                        scope_id,
+                        attributes: read_attributes(row)?,
+                        body: row.get(6)?,
+                    })
+                })
+                .optional()?)
+        })
     }
 
     /// Reads the Memories of a Scope page by page, in the order they were
     /// saved, with every attribute and the whole body.
     ///
     /// # Errors
-    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or
+    /// [`crate::Error::Invalid`] if the limit is zero.
     pub fn export_memories(
         &self,
         scope_id: ScopeId,
@@ -137,6 +170,164 @@ impl Core {
         after: Option<ExportPosition>,
         cancel: &Cancel,
     ) -> Result<ExportPage> {
-        todo!()
+        if limit == 0 {
+            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
+        }
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            let mut statement = reader.prepare_cached(
+                "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, \
+                 source_tag, body, conversation_id, row_id FROM memory_input \
+                 WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?",
+            )?;
+            let mut last = after.map_or(0, ExportPosition::to_i64);
+            let mut rows = statement.query(params![scope_id, last, i64::from(limit) + 1])?;
+            let mut memories = Vec::new();
+            while let Some(row) = rows.next()? {
+                reader.check()?;
+                if memories.len() == limit as usize {
+                    return Ok(ExportPage {
+                        memories,
+                        next: Some(ExportPosition(last)),
+                    });
+                }
+                memories.push(ExportedMemory {
+                    attributes: read_attributes(row)?,
+                    body: row.get(6)?,
+                    conversation_id: row.get(7)?,
+                });
+                last = row.get(8)?;
+            }
+            Ok(ExportPage {
+                memories,
+                next: None,
+            })
+        })
     }
 }
+
+fn read_attributes(row: &Row<'_>) -> rusqlite::Result<MemoryAttributes> {
+    Ok(MemoryAttributes {
+        input_id: row.get(0)?,
+        speaker: row.get(1)?,
+        occurred_at: row.get(2)?,
+        saved_at: row.get(3)?,
+        saved_time_zone: row.get(4)?,
+        source_tag: row.get(5)?,
+    })
+}
+
+pub(crate) fn validate_text(
+    field: &'static str,
+    value: &str,
+    max_scalars: usize,
+) -> std::result::Result<(), Invalid> {
+    let reason = if value.is_empty() {
+        InvalidReason::Empty
+    } else if value.contains('\0') {
+        InvalidReason::ContainsNul
+    } else if scalar_len(value) > max_scalars {
+        InvalidReason::TooLong
+    } else {
+        return Ok(());
+    };
+    Err(Invalid::new(field, reason))
+}
+
+fn validate_input(input: &SaveInput) -> std::result::Result<(), Invalid> {
+    validate_text("body", &input.body, 1_048_576)?;
+    if let Some(speaker) = &input.speaker {
+        validate_text("speaker", speaker, 128)?;
+    }
+    if let Some(source_tag) = &input.source_tag {
+        validate_text("source_tag", source_tag, 500)?;
+    }
+    if input.occurred_at.is_some_and(|at| at < 0) {
+        return Err(Invalid::new("occurred_at", InvalidReason::OutOfRange));
+    }
+    Ok(())
+}
+
+fn content_hash(input: &SaveInput) -> [u8; 32] {
+    FieldHasher::new("memory-input")
+        .optional(input.speaker.as_deref().map(str::as_bytes))
+        .text(&input.body)
+        .optional_int(input.occurred_at)
+        .optional(input.source_tag.as_deref().map(str::as_bytes))
+        .optional(
+            input
+                .conversation_id
+                .as_ref()
+                .map(|id| id.as_bytes().as_slice()),
+        )
+        .finish()
+}
+
+fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveManyOutcome> {
+    require_scope(writer, input.scope_id)?;
+    if let Err(invalid) = validate_input(input) {
+        return Ok(SaveManyOutcome::Invalid(invalid));
+    }
+    if let Some(conversation) = input.conversation_id {
+        let exists: bool = writer
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM memory_input WHERE input_id = ?)")?
+            .query_row([conversation], |row| row.get(0))?;
+        if exists {
+            return Ok(SaveManyOutcome::Invalid(Invalid::new(
+                "conversation_id",
+                InvalidReason::Reserved,
+            )));
+        }
+    }
+    let mut dedupe_key = None;
+    let mut hash = None;
+    if let Some(key) = &input.dedupe_key {
+        let key = sha256(key);
+        let content = content_hash(input);
+        let existing: Option<(InputId, [u8; 32])> = writer
+            .prepare_cached(
+                "SELECT input_id, content_hash FROM memory_input \
+                 WHERE scope_id = ? AND dedupe_key = ?",
+            )?
+            .query_row(params![input.scope_id, key], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((id, stored)) = existing {
+            return Ok(if stored == content {
+                SaveManyOutcome::Duplicate(id)
+            } else {
+                SaveManyOutcome::Conflict
+            });
+        }
+        dedupe_key = Some(key);
+        hash = Some(content);
+    }
+
+    writer.check()?;
+    let id = InputId::random();
+    writer
+        .prepare_cached(
+            "INSERT INTO memory_input(input_id, scope_id, speaker, body, occurred_at, \
+             saved_at, saved_time_zone, source_tag, conversation_id, dedupe_key, content_hash) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?
+        .execute(params![
+            id,
+            input.scope_id,
+            input.speaker,
+            input.body,
+            input.occurred_at,
+            writer.now(),
+            zone,
+            input.source_tag,
+            input.conversation_id,
+            dedupe_key,
+            hash,
+        ])?;
+    index_memory(writer, writer.last_insert_rowid(), &input.body)?;
+    Ok(SaveManyOutcome::Saved(id))
+}
+
+#[cfg(test)]
+mod tests;
