@@ -1,9 +1,10 @@
 //! Flows across operations, through the public API only.
 
 use memnive_core::{
-    AliasKind, CallId, Cancel, Core, Error, FindInput, InputId, LlmCallResult, LlmUsageRecord,
-    Period, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeAlias, ScopeId, ScopeKind, Stage,
-    SubjectVectors, TargetId, TargetKey, VectorSubject, VectorSubjectId, VectorTarget,
+    AliasKind, CallId, Cancel, ChunkVector, Core, Error, FindInput, InputId, LlmCallResult,
+    LlmUsageRecord, Period, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeAlias, ScopeId,
+    ScopeKind, Stage, SubjectVectors, TargetId, TargetKey, VectorSubject, VectorSubjectId,
+    VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -99,7 +100,10 @@ fn embed_missing(core: &Core, scope: ScopeId) -> Vec<InputId> {
             vectors: subject
                 .chunks
                 .iter()
-                .map(|chunk| vec![1.0, chunk.text.chars().count() as f32])
+                .map(|chunk| ChunkVector {
+                    index: chunk.index,
+                    vector: vec![1.0, chunk.text.chars().count() as f32],
+                })
                 .collect(),
         })
         .collect::<Vec<_>>();
@@ -487,11 +491,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
             .unwrap(),
         SaveLlmOutcome::Stale
     );
-    assert!(
-        !core
-            .mark_llm_failed(&early.ticket, "late", &cancel)
-            .unwrap()
-    );
+    assert!(!core.mark_llm_failed(&early.ticket, &cancel).unwrap());
 
     // Two callers hold the same fresh ticket. One gives up and marks the
     // work as failed; the other stores a good response. The mark goes with
@@ -500,10 +500,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         .prepare_llm_input(&request(Stage::Plan), &cancel)
         .unwrap()
         .unwrap();
-    assert!(
-        core.mark_llm_failed(&fresh.ticket, "timeout", &cancel)
-            .unwrap()
-    );
+    assert!(core.mark_llm_failed(&fresh.ticket, &cancel).unwrap());
     assert_eq!(
         core.save_llm_response(&fresh.ticket, no_claims, &cancel)
             .unwrap(),

@@ -6,8 +6,7 @@
         "pattern": "^m[1-9][0-9]*$",
         "type": "string"
       },
-      "type": "array",
-      "uniqueItems": true
+      "type": "array"
     },
     "claims": {
       "items": {
@@ -23,8 +22,7 @@
               "type": "string"
             },
             "minItems": 1,
-            "type": "array",
-            "uniqueItems": true
+            "type": "array"
           },
           "occurredTime": {
             "anyOf": [

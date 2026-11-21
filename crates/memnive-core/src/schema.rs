@@ -1,13 +1,10 @@
-//! The schema of a new database and the marks that identify it.
+//! The schema of a new database and the mark that identifies it.
 
 /// Every table and index, in the order the design document defines them.
 pub(crate) const SCHEMA: &str = include_str!("schema.sql");
 
 /// `PRAGMA application_id` of a core database ("MNVC").
 pub(crate) const APPLICATION_ID: i64 = 0x4D4E_5643;
-
-/// `PRAGMA user_version` of this schema. Other versions are refused.
-pub(crate) const SCHEMA_VERSION: i64 = 1;
 
 #[cfg(test)]
 mod tests {

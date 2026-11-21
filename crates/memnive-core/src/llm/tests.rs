@@ -914,10 +914,7 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
     );
     let too_small = prepare(&db, Stage::Contents, scope, key, 124);
     assert!(too_small.request.is_none());
-    assert!(
-        db.mark_llm_failed(&too_small.ticket, "INPUT_LIMIT_EXCEEDED", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&too_small.ticket, &cancel).unwrap());
     assert!(list(&db, Stage::Contents, &[scope], 100).is_empty());
     assert_eq!(
         db.clear_llm_failures(Stage::Contents, scope, &cancel)
@@ -935,10 +932,7 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
     assert_eq!(db.count("knowledge_fts"), 2);
     assert_eq!(db.forget(scope, &[b], &cancel).unwrap(), [b]);
     assert_eq!(save(&db, &prepared.ticket, EMPTY_CONTENTS), Stale);
-    assert!(
-        !db.mark_llm_failed(&prepared.ticket, "outdated", &cancel)
-            .unwrap()
-    );
+    assert!(!db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
     assert_eq!(list(&db, Stage::Contents, &[scope], 100), [mark]);
     let next = prepare(&db, Stage::Contents, scope, key, LIMIT);
     let model = model_value(&db, &next);
@@ -1034,29 +1028,17 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
     assert_eq!(prepared, prepare(&db, Stage::Plan, a, alpha, 1));
     assert!(prepared.request.is_none());
     assert_eq!(save(&db, &prepared.ticket, EMPTY_PLAN), Invalid);
-    for reason in ["", "invalid\0reason", &"界".repeat(65)] {
-        assert!(matches!(
-            db.mark_llm_failed(&prepared.ticket, reason, &cancel),
-            Err(Error::Invalid(_))
-        ));
-    }
     assert_eq!(db.count("llm_failure"), 0);
     let mut wrong_fingerprint = prepared.ticket.clone();
     wrong_fingerprint.input_fingerprint = [0; 32];
-    assert!(
-        !db.mark_llm_failed(&wrong_fingerprint, "stale input", &cancel)
-            .unwrap()
-    );
+    assert!(!db.mark_llm_failed(&wrong_fingerprint, &cancel).unwrap());
     assert_eq!(save(&db, &wrong_fingerprint, EMPTY_PLAN), Stale);
-    assert!(
-        db.mark_llm_failed(&prepared.ticket, &"界".repeat(64), &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
+    // Marking the same unit again keeps the one mark.
+    assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
+    assert_eq!(db.count("llm_failure"), 1);
     let beta = prepare(&db, Stage::Plan, b, beta, 1);
-    assert!(
-        db.mark_llm_failed(&beta.ticket, "INPUT_LIMIT_EXCEEDED", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&beta.ticket, &cancel).unwrap());
     let other_alpha = prepare(&db, Stage::Plan, a, other_alpha, LIMIT);
     assert_eq!(
         save(
@@ -1067,10 +1049,7 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
         Saved
     );
     let contents = prepare(&db, Stage::Contents, a, other_alpha.ticket.target_key(), 1);
-    assert!(
-        db.mark_llm_failed(&contents.ticket, "INPUT_LIMIT_EXCEEDED", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&contents.ticket, &cancel).unwrap());
     assert!(list(&db, Stage::Plan, &[a, b], 100).is_empty());
     assert!(list(&db, Stage::Contents, &[a, b], 100).is_empty());
     assert_eq!(db.clear_llm_failures(Stage::Plan, a, &cancel).unwrap(), 1);
@@ -1105,7 +1084,7 @@ fn first_plan_ticket_stales_when_a_later_memory_in_its_range_is_forgotten() {
     assert_eq!(db.forget(scope, &[third], &Cancel::new()).unwrap(), [third]);
     assert_eq!(save(&db, &prepared.ticket, EMPTY_PLAN), Stale);
     assert!(
-        !db.mark_llm_failed(&prepared.ticket, "stale", &Cancel::new())
+        !db.mark_llm_failed(&prepared.ticket, &Cancel::new())
             .unwrap()
     );
     assert_eq!(db.count("extraction_draft"), 0);

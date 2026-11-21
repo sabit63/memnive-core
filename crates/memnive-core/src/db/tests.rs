@@ -1,6 +1,6 @@
 use super::open::beside;
 use super::*;
-use crate::schema::{APPLICATION_ID, SCHEMA_VERSION};
+use crate::schema::APPLICATION_ID;
 use crate::testing::TestDb;
 use std::fs;
 use std::sync::atomic::AtomicUsize;
@@ -42,10 +42,9 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[test]
-fn a_new_database_has_the_schema_the_marks_and_wal() {
+fn a_new_database_has_the_schema_application_id_and_wal() {
     let db = TestDb::new();
     assert_eq!(db.query_i64("PRAGMA application_id"), APPLICATION_ID);
-    assert_eq!(db.query_i64("PRAGMA user_version"), SCHEMA_VERSION);
     assert_eq!(db.count("core_state"), 1);
     let mode_name = db
         .read(&Cancel::new(), |reader| {
@@ -101,15 +100,6 @@ fn files_that_are_not_this_core_database_are_refused() {
     let garbage = db.directory().join("garbage.db");
     fs::write(&garbage, vec![b'x'; 4096]).unwrap();
     assert!(matches!(Core::open(&garbage), Err(Error::NotCoreDatabase)));
-
-    rusqlite::Connection::open(db.db_path())
-        .unwrap()
-        .pragma_update(None, "user_version", 2)
-        .unwrap();
-    assert!(matches!(
-        Core::open(db.db_path()),
-        Err(Error::UnsupportedVersion { found: 2 })
-    ));
 }
 
 #[cfg(unix)]
@@ -545,8 +535,7 @@ fn a_restore_that_cannot_update_the_copy_leaves_the_old_wal_untouched() {
     assert!(!before.is_empty());
     assert!(matches!(
         Core::restore(db.db_path(), &copy),
-        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
-            if message == "cannot update the copy"
+        Err(Error::Sqlite(error)) if error.to_string() == "cannot update the copy"
     ));
     assert!(fs::read(wal).unwrap() == before, "the old WAL was modified");
     assert_eq!(restore_leftovers(&db), 0);

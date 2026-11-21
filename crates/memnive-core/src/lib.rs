@@ -34,16 +34,16 @@ pub mod testing;
 
 pub use cancel::Cancel;
 pub use db::Core;
-pub use error::{Error, Invalid, InvalidReason, Result};
+pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
 pub use ids::{
     CallId, ClaimId, ConversationId, EntityId, GroupId, InputId, InvalidId, ScopeId, TargetId,
     TargetKey, TopicId,
 };
-pub use model::{
-    ClaimDecision, EntityDecision, EvidenceSpan, MemoryAttributes, Position, TimeAxis, TimeBound,
-    TopicCategory,
-};
-pub use text::{Excerpt, LexicalMatch};
+// The fixture builders in `testing` take these; no operation does.
+#[cfg(any(test, feature = "testing"))]
+pub use model::{ClaimDecision, EntityDecision, TimeAxis};
+pub use model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
+pub use text::Excerpt;
 pub use types::{
     DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, Stage, VectorSubject, VectorTarget,
 };

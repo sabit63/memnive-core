@@ -30,7 +30,6 @@
             },
             "minItems": 2,
             "maxItems": 2,
-            "uniqueItems": true,
             "type": "array"
           }
         },

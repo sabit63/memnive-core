@@ -212,10 +212,7 @@ fn failure_marks_are_scoped_and_forgotten_endpoints_make_tickets_stale() {
     let work = list(&db, Stage::Entity, scope);
     let prepared = prepare(&db, &request(Stage::Entity, &work[0]));
     let cancel = Cancel::new();
-    assert!(
-        db.mark_llm_failed(&prepared.ticket, "invalid-response", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
     assert!(list(&db, Stage::Entity, scope).is_empty());
     assert_eq!(
         db.clear_llm_failures(Stage::Entity, other, &cancel)
@@ -230,10 +227,7 @@ fn failure_marks_are_scoped_and_forgotten_endpoints_make_tickets_stale() {
     assert_eq!(list(&db, Stage::Entity, scope), work);
     assert_eq!(db.forget(scope, &[memory], &cancel).unwrap(), [memory]);
     assert_eq!(save(&db, &prepared.ticket, SAME), Stale);
-    assert!(
-        !db.mark_llm_failed(&prepared.ticket, "forgotten", &cancel)
-            .unwrap()
-    );
+    assert!(!db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
     assert_eq!(db.count("entity_judgment"), 0);
     assert_eq!(db.count("entity_candidate"), 0);
     assert_eq!(

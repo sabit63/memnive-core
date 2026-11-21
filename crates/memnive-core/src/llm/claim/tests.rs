@@ -95,10 +95,7 @@ fn listing_requires_vectors_and_pending_candidates_but_ignores_pending_entity_wo
     let request = request(Stage::Claim, &work[1]);
     let prepared = prepare(&db, &request);
     assert_eq!(input(&db, &prepared).candidates.len(), 2);
-    assert!(
-        db.mark_llm_failed(&prepared.ticket, "provider", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
     assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
     let response = response(outside(&input(&db, &prepared)));
     assert_eq!(save(&db, &prepared.ticket, &response), Published);
@@ -108,10 +105,7 @@ fn listing_requires_vectors_and_pending_candidates_but_ignores_pending_entity_wo
     age_judgments(&db, "claim_judgment");
     assert_eq!(list(&db, Stage::Claim, scope), work);
     let pending = prepare(&db, &request);
-    assert!(
-        db.mark_llm_failed(&pending.ticket, "provider", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&pending.ticket, &cancel).unwrap());
     assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
     assert_eq!(
         db.clear_llm_failures(Stage::Claim, scope, &cancel).unwrap(),
@@ -193,10 +187,7 @@ fn preparation_packs_a_row_ordered_prefix_and_the_rest_moves_to_the_next_call() 
     assert!(oversized.request.is_none());
     assert_eq!(oversized, prepare(&db, &request));
     let cancel = Cancel::new();
-    assert!(
-        db.mark_llm_failed(&oversized.ticket, "input-limit", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&oversized.ticket, &cancel).unwrap());
     let first_response = response(outside(&prefix));
     assert_eq!(save(&db, &oversized.ticket, &first_response), Invalid);
     assert_eq!(save(&db, &first.ticket, &first_response), Published);
@@ -206,10 +197,7 @@ fn preparation_packs_a_row_ordered_prefix_and_the_rest_moves_to_the_next_call() 
         save(&db, &all.ticket, &response(outside(&all_input))),
         Stale
     );
-    assert!(
-        !db.mark_llm_failed(&oversized.ticket, "input-limit", &cancel)
-            .unwrap()
-    );
+    assert!(!db.mark_llm_failed(&oversized.ticket, &cancel).unwrap());
 
     request.input_limit_bytes = total_limit(Stage::Claim, LIMIT);
     let remaining = prepare(&db, &request);

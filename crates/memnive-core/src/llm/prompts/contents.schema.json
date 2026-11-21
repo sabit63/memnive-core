@@ -11,8 +11,7 @@
               "type": "string"
             },
             "minItems": 1,
-            "type": "array",
-            "uniqueItems": true
+            "type": "array"
           },
           "description": {
             "anyOf": [
@@ -42,8 +41,7 @@
               "pattern": "^c[1-9][0-9]*$",
               "type": "string"
             },
-            "type": "array",
-            "uniqueItems": true
+            "type": "array"
           }
         },
         "required": [
@@ -75,8 +73,7 @@
               "type": "string"
             },
             "minItems": 1,
-            "type": "array",
-            "uniqueItems": true
+            "type": "array"
           },
           "id": {
             "pattern": "^d[1-9][0-9]*$",

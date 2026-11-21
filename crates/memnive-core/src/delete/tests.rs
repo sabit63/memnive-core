@@ -5,7 +5,7 @@ use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::text::index::KnowledgeText;
 use crate::vector::VectorSubjectId;
 use crate::{
-    AliasKind, ClaimDecision, EntityDecision, FindInput, KnowledgeRef, LlmCallResult,
+    AliasKind, ChunkVector, ClaimDecision, EntityDecision, FindInput, KnowledgeRef, LlmCallResult,
     LlmInputRequest, LlmUsageRecord, Period, SaveInput, SaveLlmOutcome, SaveVectorsOutcome,
     ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis, TimeBound,
     TopicCategory, VectorRejection, VectorSubject, VectorTarget,
@@ -68,21 +68,21 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
             let target_id = TargetId::from_bytes([byte; 32]);
             w.execute("INSERT OR IGNORE INTO vector_target VALUES (?, 2, 64)", [target_id])?;
             w.execute(
-                "INSERT INTO vector_failure SELECT ?1, row_id, 'failed' FROM memory_input WHERE input_id = ?2",
+                "INSERT INTO vector_failure SELECT ?1, row_id FROM memory_input WHERE input_id = ?2",
                 params![target_id, memory],
             )?;
             w.execute(
-                "INSERT INTO claim_vector_failure SELECT ?1, row_id, 'failed' FROM claim WHERE claim_id = ?2",
+                "INSERT INTO claim_vector_failure SELECT ?1, row_id FROM claim WHERE claim_id = ?2",
                 params![target_id, claim],
             )?;
             for field in ["name", "description"] {
                 w.execute(
-                    "INSERT INTO entity_vector_failure SELECT ?1, row_id, ?2, 'failed' FROM entity WHERE entity_id = ?3",
+                    "INSERT INTO entity_vector_failure SELECT ?1, row_id, ?2 FROM entity WHERE entity_id = ?3",
                     params![target_id, field, entity],
                 )?;
             }
         }
-        w.execute("INSERT INTO section_rebuild VALUES (?, ?)", params![section, w.now()])?;
+        w.execute("INSERT INTO section_rebuild(section_row_id) VALUES (?)", [section])?;
         Ok(())
     })
     .unwrap();
@@ -111,7 +111,7 @@ fn conversation_memory(
 fn llm_failure(db: &TestDb, scope: ScopeId, stage: Stage, key: TargetKey) {
     db.write(&Cancel::new(), |w| {
         w.execute(
-            "INSERT INTO llm_failure VALUES (?, ?, ?, 'failed')",
+            "INSERT INTO llm_failure VALUES (?, ?, ?)",
             params![stage.as_str(), scope, key],
         )?;
         Ok(())
@@ -170,7 +170,7 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, carryover: InputId) {
         )?;
         w.execute("INSERT INTO entity_claim VALUES (?, ?, 1)", params![w.last_insert_rowid(), claim])?;
         w.execute(
-            "INSERT INTO llm_failure VALUES (?, ?, ?, 'failed')",
+            "INSERT INTO llm_failure VALUES (?, ?, ?)",
             params![Stage::Contents.as_str(), scope, TargetKey::of_section(section)],
         )?;
         w.execute(
@@ -452,10 +452,13 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
     let foreign_before = snapshot(&db, Some(f.foreign));
     assert_eq!(db.count("claim_candidate"), 3);
     let original_count = db.count("memory_input");
-    let old_request = scalar(
-        &db,
-        "SELECT requested_at FROM section_rebuild WHERE section_row_id = ?",
-        [f.main.section],
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM section_rebuild WHERE section_row_id = ?",
+            [f.main.section],
+        ),
+        1
     );
     let cancel = Cancel::new();
     let ids = [InputId::random(), f.erased, f.foreign_input, f.erased];
@@ -559,15 +562,13 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ),
         0
     );
-    let requested = scalar(
-        &db,
-        "SELECT requested_at FROM section_rebuild WHERE section_row_id = ?",
-        [f.main.section],
-    );
-    assert!(requested > old_request);
     assert_eq!(
-        requested,
-        db.query_i64("SELECT last_write_at FROM core_state")
+        scalar(
+            &db,
+            "SELECT count(*) FROM section_rebuild WHERE section_row_id = ?",
+            [f.main.section],
+        ),
+        1
     );
     assert_eq!(snapshot(&db, Some(f.foreign)), foreign_before);
     assert_integrity(&db);
@@ -600,8 +601,8 @@ fn a_foreign_key_error_rolls_back_the_entire_forget() {
     let result = db.forget(f.scope, &[f.erased], &cancel);
     assert!(matches!(
         result,
-        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        Err(Error::Sqlite(error))
+            if error.extended_code() == Some(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
     ));
     assert_eq!(snapshot(&db, None), before);
     assert_integrity(&db);
@@ -735,7 +736,14 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
         .into_iter()
         .map(|subject| SubjectVectors {
             subject: subject.subject,
-            vectors: subject.chunks.iter().map(|_| vec![1.0, 0.0]).collect(),
+            vectors: subject
+                .chunks
+                .iter()
+                .map(|chunk| ChunkVector {
+                    index: chunk.index,
+                    vector: vec![1.0, 0.0],
+                })
+                .collect(),
         })
         .collect();
     for subject in [
@@ -745,7 +753,10 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     ] {
         vectors.push(SubjectVectors {
             subject,
-            vectors: vec![vec![1.0, 0.0]],
+            vectors: vec![ChunkVector {
+                index: 0,
+                vector: vec![1.0, 0.0],
+            }],
         });
     }
 
@@ -806,16 +817,71 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
         db.save_llm_response(&ticket, "{}", &cancel).unwrap(),
         SaveLlmOutcome::Stale
     );
-    assert!(!db.mark_llm_failed(&ticket, "failed", &cancel).unwrap());
+    assert!(!db.mark_llm_failed(&ticket, &cancel).unwrap());
     assert_eq!(
         db.save_vectors(&target, &vectors, &cancel).unwrap(),
         vec![SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing); vectors.len()]
     );
     for vector in vectors {
-        db.mark_vector_failed(&target, vector.subject, "failed", &cancel)
+        db.mark_vector_failed(&target, vector.subject, &cancel)
             .unwrap();
     }
     assert_eq!(snapshot(&db, None), before);
+}
+
+#[test]
+fn hidden_scope_usage_is_purged_in_bounded_writes_before_removing_the_scope() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let scope = db.scope("usage to purge");
+    let mut usage = LlmUsageRecord {
+        call_id: CallId::random(),
+        stage: Stage::Plan,
+        scope_id: scope,
+        target_key: TargetKey::of_group(GroupId::random()),
+        provider_id: "provider".into(),
+        model_id: "model".into(),
+        started_at: 0,
+        duration_ms: 1,
+        result: LlmCallResult::Completed,
+        input_tokens: None,
+        output_tokens: None,
+        cached_input_tokens: None,
+        reasoning_output_tokens: None,
+    };
+    let batch_size = scopes::BATCH_SIZE;
+    for _ in 0..3 * batch_size + 1 {
+        usage.call_id = CallId::random();
+        db.record_llm_usage(&usage, &cancel).unwrap();
+    }
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 0);
+    for (previous, remaining) in [
+        (None, 2 * batch_size + 1),
+        (Some(scope), batch_size + 1),
+        (Some(scope), 1),
+    ] {
+        db.write(&cancel, |w| {
+            assert!(
+                matches!(scopes::purge_batch(w, previous)?, scopes::Batch::More(id) if id == scope)
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.count("llm_usage"), remaining);
+        assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    }
+    db.write(&cancel, |w| {
+        assert!(matches!(
+            scopes::purge_batch(w, Some(scope))?,
+            scopes::Batch::Finished
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.count("llm_usage"), 0);
+    assert_eq!(db.count("scope"), 0);
+    assert_integrity(&db);
 }
 
 #[test]

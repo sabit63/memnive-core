@@ -84,7 +84,7 @@ pub(super) struct Prepared {
 
 enum Context {
     Draft { group: GroupId, draft: Draft },
-    Section { row: i64, requested_at: i64 },
+    Section { row: i64 },
 }
 
 impl Context {
@@ -99,13 +99,13 @@ impl Context {
         };
         Ok(db
             .query_row(
-                "SELECT r.requested_at FROM section_rebuild r JOIN section s ON s.row_id = r.section_row_id
+                "SELECT r.section_row_id FROM section_rebuild r JOIN section s ON s.row_id = r.section_row_id
                  WHERE s.row_id = ? AND s.scope_id = ?",
                 params![row, ticket.scope_id],
                 |r| r.get(0),
             )
             .optional()?
-            .map(|requested_at| Self::Section { row, requested_at }))
+            .map(|row| Self::Section { row }))
     }
 }
 
@@ -135,8 +135,8 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
                 draft.organized_row.unwrap_or(0),
             )
         }
-        Context::Section { row, requested_at } => {
-            hasher.int(*requested_at);
+        Context::Section { row } => {
+            // The remaining Claims below carry the rebuild fingerprint.
             (
                 "SELECT c.row_id, c.claim_id, c.text, c.position FROM claim c
                  JOIN section s ON s.row_id = c.section_row_id

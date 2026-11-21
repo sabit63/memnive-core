@@ -4,7 +4,8 @@ use super::*;
 use crate::model::{ClaimDecision, EntityDecision, TimeAxis, TimeBound};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::{
-    ConversationId, SaveVectorsOutcome, SubjectVectors, TargetId, VectorSubject, VectorSubjectId,
+    ChunkVector, ConversationId, SaveVectorsOutcome, SubjectVectors, TargetId, VectorSubject,
+    VectorSubjectId,
 };
 
 fn input(scope: ScopeId, query: &str) -> SearchInput {
@@ -268,8 +269,14 @@ fn excerpts_use_scalar_offsets_at_lexical_match_or_strongest_vector_chunk() {
     let chunks = &missing[0].chunks;
     let last_start = chunks.last().unwrap().start_char as usize;
     assert!(last_start > 2_000);
-    let mut vectors = vec![vec![0.0, 1.0]; chunks.len()];
-    *vectors.last_mut().unwrap() = vec![1.0, 0.0];
+    let mut vectors: Vec<_> = chunks
+        .iter()
+        .map(|chunk| ChunkVector {
+            index: chunk.index,
+            vector: vec![0.0, 1.0],
+        })
+        .collect();
+    vectors.last_mut().unwrap().vector = vec![1.0, 0.0];
     assert_eq!(
         db.save_vectors(
             &target,

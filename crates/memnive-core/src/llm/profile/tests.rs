@@ -236,10 +236,7 @@ fn failure_clearing_and_forgetting_members_keep_the_profile_ticket_contract() {
     let prepared = prepare(&db, &request(Stage::Profile, &work[0]));
     let cancel = Cancel::new();
     assert_eq!(save(&db, &prepared.ticket, PROFILE), Invalid);
-    assert!(
-        db.mark_llm_failed(&prepared.ticket, "invalid-response", &cancel)
-            .unwrap()
-    );
+    assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
     assert!(list(&db, Stage::Profile, scope).is_empty());
     assert_eq!(
         db.clear_llm_failures(Stage::Profile, scope, &cancel)
@@ -257,8 +254,5 @@ fn failure_clearing_and_forgetting_members_keep_the_profile_ticket_contract() {
         Stale
     );
     assert_eq!(db.count("entity_profile"), 0);
-    assert!(
-        !db.mark_llm_failed(&prepared.ticket, "forgotten", &cancel)
-            .unwrap()
-    );
+    assert!(!db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
 }
