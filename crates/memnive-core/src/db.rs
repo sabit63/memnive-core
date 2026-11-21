@@ -8,7 +8,7 @@ mod backup;
 mod open;
 
 use crate::cancel::Cancel;
-use crate::error::{Error, Result};
+use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::ScopeId;
 use crate::time::system_now_ms;
 use rusqlite::{Connection, OpenFlags};
@@ -218,8 +218,11 @@ pub(crate) fn core_state(db: &Connection) -> Result<CoreState> {
 /// the last write; the time of the last write when none is requested.
 ///
 /// # Errors
-/// Returns an error if SQLite fails.
+/// Returns [`Error::Invalid`] for a negative time, or an error if SQLite fails.
 pub(crate) fn known_at(db: &Connection, requested: Option<i64>) -> Result<i64> {
+    if requested.is_some_and(|requested| requested < 0) {
+        return Err(Invalid::new("known_at", InvalidReason::OutOfRange).into());
+    }
     let last = core_state(db)?.last_write_at;
     Ok(requested.map_or(last, |requested| requested.min(last)))
 }

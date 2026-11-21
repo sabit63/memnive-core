@@ -135,6 +135,13 @@ fn write_times_never_go_back_and_survive_a_reopen() {
     assert_eq!(known_at_of(&db, None), future + 2);
     assert_eq!(known_at_of(&db, Some(future + 99)), future + 2);
     assert_eq!(known_at_of(&db, Some(5)), 5);
+    assert!(matches!(
+        db.read(&Cancel::new(), |reader| known_at(reader, Some(-1))),
+        Err(Error::Invalid(Invalid {
+            field: "known_at",
+            reason: InvalidReason::OutOfRange
+        }))
+    ));
 }
 
 fn known_at_of(db: &TestDb, requested: Option<i64>) -> i64 {
