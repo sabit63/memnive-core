@@ -19,6 +19,7 @@ use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId};
 use crate::text::{
     scalar_len,
     split::{SplitError, split},
+    validate_text,
 };
 use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
 
@@ -225,19 +226,7 @@ impl Core {
         reason: &str,
         cancel: &Cancel,
     ) -> Result<()> {
-        let invalid = if reason.contains('\0') {
-            Some(InvalidReason::ContainsNul)
-        } else if reason.is_empty() {
-            Some(InvalidReason::Empty)
-        } else if scalar_len(reason) > 64 {
-            Some(InvalidReason::TooLong)
-        } else {
-            None
-        };
-        if let Some(invalid) = invalid {
-            return Err(Invalid::new("reason", invalid).into());
-        }
-
+        validate_text("reason", reason, 64)?;
         self.write(cancel, |writer| {
             let registered = target_registered(writer, target)?;
             let storage = SubjectStorage::for_subject(subject.subject());

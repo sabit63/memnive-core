@@ -4,7 +4,7 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
-use crate::memory::validate_text;
+use crate::text::validate_text;
 use rusqlite::{ffi, params, types::Type};
 
 /// The kind of a Scope. A database has at most one Global Scope.

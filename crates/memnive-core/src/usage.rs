@@ -6,7 +6,7 @@ use crate::cancel::Cancel;
 use crate::db::{Core, require_scope};
 use crate::error::{Invalid, InvalidReason, Result};
 use crate::ids::{CallId, ScopeId, TargetKey};
-use crate::memory::validate_text;
+use crate::text::validate_text;
 use crate::types::{Period, Stage};
 use rusqlite::{params, types::Type};
 

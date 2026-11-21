@@ -8,9 +8,36 @@ pub(crate) mod words;
 
 pub use lexical::{Excerpt, LexicalMatch};
 
+use crate::error::{Invalid, InvalidReason};
+
 /// The number of Unicode scalars in `text`, the unit of every length limit.
 pub(crate) fn scalar_len(text: &str) -> usize {
     text.chars().count()
+}
+
+/// Checks a text field: not empty, no NUL character (U+0000) and at most
+/// `max_scalars` Unicode scalars.
+///
+/// SQLite's `length()` stops at a NUL character, so refusing it keeps this
+/// count and the `CHECK` of the column in agreement.
+///
+/// # Errors
+/// Returns which rule the value breaks, with the name of the field.
+pub(crate) fn validate_text(
+    field: &'static str,
+    value: &str,
+    max_scalars: usize,
+) -> Result<(), Invalid> {
+    let reason = if value.is_empty() {
+        InvalidReason::Empty
+    } else if value.contains('\0') {
+        InvalidReason::ContainsNul
+    } else if scalar_len(value) > max_scalars {
+        InvalidReason::TooLong
+    } else {
+        return Ok(());
+    };
+    Err(Invalid::new(field, reason))
 }
 
 /// The byte range of the scalar range `start..end` in `text`, or `None` when

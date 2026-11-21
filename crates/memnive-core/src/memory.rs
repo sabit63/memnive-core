@@ -6,7 +6,7 @@ use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ConversationId, InputId, ScopeId};
 use crate::model::MemoryAttributes;
-use crate::text::{index::index_memory, scalar_len};
+use crate::text::{index::index_memory, validate_text};
 use crate::time::zone::system_time_zone;
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -215,23 +215,6 @@ fn read_attributes(row: &Row<'_>) -> rusqlite::Result<MemoryAttributes> {
         saved_time_zone: row.get(4)?,
         source_tag: row.get(5)?,
     })
-}
-
-pub(crate) fn validate_text(
-    field: &'static str,
-    value: &str,
-    max_scalars: usize,
-) -> std::result::Result<(), Invalid> {
-    let reason = if value.is_empty() {
-        InvalidReason::Empty
-    } else if value.contains('\0') {
-        InvalidReason::ContainsNul
-    } else if scalar_len(value) > max_scalars {
-        InvalidReason::TooLong
-    } else {
-        return Ok(());
-    };
-    Err(Invalid::new(field, reason))
 }
 
 fn validate_input(input: &SaveInput) -> std::result::Result<(), Invalid> {
