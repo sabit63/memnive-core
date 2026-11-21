@@ -274,18 +274,33 @@ fn save_many_returns_input_order_and_shares_one_commit() {
 }
 
 #[test]
-fn save_many_rolls_back_rows_and_index_on_unknown_scope() {
+fn save_many_skips_only_the_input_with_an_unknown_scope() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let cancel = Cancel::new();
     let known = input(scope, "first");
     let unknown = input(ScopeId::random(), "unknown");
+    let outcomes = db
+        .save_many(&[known.clone(), unknown.clone(), known], &cancel)
+        .unwrap();
     assert!(matches!(
-        db.save_many(&[known, unknown], &cancel),
+        outcomes[..],
+        [
+            SaveManyOutcome::Saved(_),
+            SaveManyOutcome::Invalid(Invalid {
+                field: "scope_id",
+                reason: InvalidReason::Unknown
+            }),
+            SaveManyOutcome::Saved(_),
+        ]
+    ));
+    assert_eq!(db.count("memory_input"), 2);
+    assert_eq!(db.count("memory_fts"), 2);
+    // `save` still reports it as an unknown Scope.
+    assert!(matches!(
+        db.save(&unknown, &cancel),
         Err(Error::UnknownScope)
     ));
-    assert_eq!(db.count("memory_input"), 0);
-    assert_eq!(db.count("memory_fts"), 0);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Saving, reading and exporting Memories.
 
 use crate::cancel::Cancel;
-use crate::db::{Core, Writer, require_scope};
+use crate::db::{Core, Writer, require_scope, scope_exists};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ConversationId, InputId, ScopeId};
@@ -106,6 +106,9 @@ impl Core {
         self.write(cancel, |writer| match save_one(writer, input, &zone)? {
             SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(id),
             SaveManyOutcome::Conflict => Err(Error::Conflict),
+            SaveManyOutcome::Invalid(invalid) if invalid == UNKNOWN_SCOPE => {
+                Err(Error::UnknownScope)
+            }
             SaveManyOutcome::Invalid(invalid) => Err(invalid.into()),
         })
     }
@@ -113,8 +116,11 @@ impl Core {
     /// Saves many inputs in one transaction, skipping the ones that are
     /// duplicates, conflicts or invalid.
     ///
+    /// An input with an unknown Scope is skipped as invalid, like any other
+    /// input `save` would refuse.
+    ///
     /// # Errors
-    /// An unknown Scope or an operational error rolls back the whole batch.
+    /// Returns an error only when the whole call fails; nothing is saved then.
     pub fn save_many(&self, inputs: &[SaveInput], cancel: &Cancel) -> Result<Vec<SaveManyOutcome>> {
         // One lookup for the batch: every input is saved at the same moment.
         let zone = system_time_zone();
@@ -206,6 +212,9 @@ impl Core {
     }
 }
 
+/// How `save_many` reports an input whose Scope the database does not know.
+const UNKNOWN_SCOPE: Invalid = Invalid::new("scope_id", InvalidReason::Unknown);
+
 fn read_attributes(row: &Row<'_>) -> rusqlite::Result<MemoryAttributes> {
     Ok(MemoryAttributes {
         input_id: row.get(0)?,
@@ -247,7 +256,9 @@ fn content_hash(input: &SaveInput) -> [u8; 32] {
 }
 
 fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveManyOutcome> {
-    require_scope(writer, input.scope_id)?;
+    if !scope_exists(writer, input.scope_id)? {
+        return Ok(SaveManyOutcome::Invalid(UNKNOWN_SCOPE));
+    }
     if let Err(invalid) = validate_input(input) {
         return Ok(SaveManyOutcome::Invalid(invalid));
     }

@@ -111,6 +111,7 @@ fn missing_and_save_agree_on_lossless_scalar_ranges_and_save_never_rewrites() {
                     text: last.to_owned(),
                 },
             ],
+            unsplittable: false,
         }];
         assert_eq!(format!("{first}{last}"), text);
         for _ in 0..2 {
@@ -321,13 +322,18 @@ fn a_chunk_that_cannot_fit_is_reported_without_saving_the_subject() {
     let cancel = Cancel::new();
 
     for (indivisible, fits) in indivisible.into_iter().zip(fits) {
-        assert!(matches!(
-            db.missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel),
-            Err(Error::Invalid(Invalid {
-                field: "max_chars",
-                reason: InvalidReason::OutOfRange
-            }))
-        ));
+        // The list goes on: the subject comes back marked, with no chunks,
+        // next to the one that can be split.
+        let listed = db
+            .missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel)
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|missing| (missing.subject, missing.unsplittable, missing.chunks.len()))
+                .collect::<Vec<_>>(),
+            [(indivisible, true, 0), (fits, false, 1)]
+        );
         let batch = [
             input(indivisible, &[&[1.0, 0.0]]),
             input(fits, &[&[1.0, 0.0]]),
@@ -339,7 +345,38 @@ fn a_chunk_that_cannot_fit_is_reported_without_saving_the_subject() {
                 SaveVectorsOutcome::Saved,
             ]
         );
+        // Marked as failed, it leaves the list.
+        db.mark_vector_failed(&target, indivisible, "unsplittable", &cancel)
+            .unwrap();
+        assert!(
+            db.missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel)
+                .unwrap()
+                .is_empty()
+        );
     }
+}
+
+#[test]
+fn saving_vectors_clears_the_failure_mark_of_that_subject_only() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let marked = subjects(&db, scope, ["one"; 4]);
+    let other = subjects(&db, scope, ["two"; 4]);
+    let target = target(1);
+    let cancel = Cancel::new();
+    for (marked, other) in marked.into_iter().zip(other) {
+        db.mark_vector_failed(&target, marked, "timeout", &cancel)
+            .unwrap();
+        db.mark_vector_failed(&target, other, "timeout", &cancel)
+            .unwrap();
+        assert_eq!(
+            db.save_vectors(&target, &[input(marked, &[&[1.0, 0.0]])], &cancel)
+                .unwrap(),
+            [SaveVectorsOutcome::Saved]
+        );
+    }
+    // One mark per subject kind is left: the subjects that still have no Vectors.
+    assert_eq!(db.clear_vector_failures(target.id, &cancel).unwrap(), 4);
 }
 
 #[test]

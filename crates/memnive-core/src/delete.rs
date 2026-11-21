@@ -177,16 +177,23 @@ fn clear_scope_contents(w: &Writer<'_>, scope_id: ScopeId) -> Result<u64> {
 }
 
 fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<u64> {
+    // Only Topics that were visible count; drafts of an extraction under way do not.
+    let topics: u64 = w
+        .prepare_cached(
+            "SELECT count(*) FROM topic JOIN section ON section.row_id = topic.section_row_id
+             WHERE section.scope_id = ? AND section.group_id = ? AND topic.known_from IS NOT NULL",
+        )?
+        .query_row(params![scope_id, group_id], |row| row.get::<_, i64>(0))?
+        .unsigned_abs();
     delete_draft(w, scope_id, group_id)?;
     clear_group_failures(w, scope_id, group_id)?;
-    let mut topics = 0;
     let sections = row_ids(
         w,
         "SELECT row_id FROM section WHERE scope_id = ? AND group_id = ?",
         params![scope_id, group_id],
     )?;
     for &section in &sections {
-        topics += records::delete_section_contents(w, section)?;
+        records::delete_section_contents(w, section)?;
     }
     for claim in row_ids(
         w,

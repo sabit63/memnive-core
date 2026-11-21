@@ -417,9 +417,18 @@ fn cursor_reports_invalid_conditions_known_at_mismatch_and_restore_separately() 
     };
     input.cursor = db.find(&input, &cancel).unwrap().next_cursor;
     assert!(input.cursor.is_some());
+    // The Scopes are a set: another order, or a repeat, continues the same find.
+    let reordered = FindInput {
+        scope_ids: vec![other, scope, other],
+        ..input.clone()
+    };
+    assert_eq!(
+        db.find(&reordered, &cancel).unwrap().hits,
+        db.find(&input, &cancel).unwrap().hits
+    );
     for changed in [
         FindInput {
-            scope_ids: vec![other, scope],
+            scope_ids: vec![scope],
             ..input.clone()
         },
         FindInput {

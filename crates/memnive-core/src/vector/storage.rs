@@ -147,6 +147,16 @@ impl SubjectStorage {
         )
     }
 
+    pub(super) fn clear_failure_sql(&self) -> String {
+        let field_filter = self.field.map_or_else(String::new, |field| {
+            format!(" AND field = '{}'", field.as_str())
+        });
+        format!(
+            "DELETE FROM {} WHERE target_id = ? AND {} = ?{field_filter}",
+            self.failures, self.foreign_key
+        )
+    }
+
     pub(super) fn mark_failure_sql(&self) -> String {
         let (field_column, field_value) = self.field_columns();
         format!(

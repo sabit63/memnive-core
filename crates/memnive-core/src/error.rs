@@ -21,6 +21,8 @@ pub enum InvalidReason {
     Reserved,
     /// A value whose shape is wrong (length, encoding, non-finite float).
     Malformed,
+    /// A value that names a record the database does not know.
+    Unknown,
 }
 
 /// One rejected field of an input.

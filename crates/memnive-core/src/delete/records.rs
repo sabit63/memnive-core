@@ -90,13 +90,12 @@ pub(super) fn delete_profile(w: &Writer<'_>, profile: i64) -> Result<()> {
     )
 }
 
-pub(super) fn delete_section_contents(w: &Writer<'_>, section: i64) -> Result<u64> {
-    let topics = row_ids(
+pub(super) fn delete_section_contents(w: &Writer<'_>, section: i64) -> Result<()> {
+    for topic in row_ids(
         w,
         "SELECT row_id FROM topic WHERE section_row_id = ?",
         [section],
-    )?;
-    for &topic in &topics {
+    )? {
         delete_topic(w, topic)?;
     }
     for entity in row_ids(
@@ -106,5 +105,5 @@ pub(super) fn delete_section_contents(w: &Writer<'_>, section: i64) -> Result<u6
     )? {
         delete_entity(w, entity)?;
     }
-    Ok(topics.len() as u64)
+    Ok(())
 }

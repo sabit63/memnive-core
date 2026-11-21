@@ -69,8 +69,12 @@ impl Cursor {
 pub(super) fn fingerprint(input: &FindInput, cancel: &Cancel) -> Result<[u8; 32]> {
     cancel.check()?;
     let mut hash = FieldHasher::new("find-v1");
-    hash.bytes(&(input.scope_ids.len() as u64).to_le_bytes());
-    for scope in &input.scope_ids {
+    // The Scopes are a set: their order and repeats do not change the conditions.
+    let mut scopes = input.scope_ids.clone();
+    scopes.sort_unstable();
+    scopes.dedup();
+    hash.bytes(&(scopes.len() as u64).to_le_bytes());
+    for scope in &scopes {
         cancel.check()?;
         hash.bytes(scope.as_bytes());
     }

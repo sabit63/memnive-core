@@ -79,8 +79,12 @@ pub struct VectorChunk {
 pub struct MissingVectors {
     /// The subject.
     pub subject: VectorSubjectId,
-    /// Every chunk, in order.
+    /// Every chunk, in order. Empty when the subject cannot be split.
     pub chunks: Vec<VectorChunk>,
+    /// Whether a single grapheme of the text exceeds the target's chunk
+    /// size, so the subject has no chunks. Mark it as failed to take it off
+    /// the list.
+    pub unsplittable: bool,
 }
 
 /// The Vectors of every chunk of one subject, in chunk order.
@@ -168,8 +172,14 @@ impl Core {
                     }
                 };
                 let body: String = row.get(1)?;
-                let pieces = split_body(&body, target, || reader.check())?
-                    .ok_or_else(|| Invalid::new("max_chars", InvalidReason::OutOfRange))?;
+                let Some(pieces) = split_body(&body, target, || reader.check())? else {
+                    missing.push(MissingVectors {
+                        subject,
+                        chunks: Vec::new(),
+                        unsplittable: true,
+                    });
+                    continue;
+                };
                 let mut chunks = Vec::with_capacity(pieces.len());
                 for span in chunk_spans(&pieces) {
                     reader.check()?;
@@ -181,7 +191,11 @@ impl Core {
                         text: piece.to_owned(),
                     });
                 }
-                missing.push(MissingVectors { subject, chunks });
+                missing.push(MissingVectors {
+                    subject,
+                    chunks,
+                    unsplittable: false,
+                });
             }
             Ok(missing)
         })
@@ -333,6 +347,10 @@ fn save_subject(
             math::encode(vector)
         ])?;
     }
+    // A failure mark names a subject that has no Vectors; this one has them now.
+    writer
+        .prepare_cached(&storage.clear_failure_sql())?
+        .execute(params![target.id, row_id])?;
     Ok(Saved)
 }
 

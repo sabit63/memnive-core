@@ -663,7 +663,8 @@ fn check_rebuild(by_topic: bool) {
         assert_eq!(snapshot(&db, None), before);
         assert_eq!(
             db.rebuild_topic(f.scope, f.main.topic, &cancel).unwrap(),
-            Some(3)
+            Some(2),
+            "the Topic of the draft is deleted but not counted"
         );
         assert_eq!(
             db.rebuild_topic(f.scope, f.main.topic, &cancel).unwrap(),
@@ -672,7 +673,8 @@ fn check_rebuild(by_topic: bool) {
     } else {
         assert_eq!(
             db.rebuild_conversation(f.scope, f.group, &cancel).unwrap(),
-            3
+            2,
+            "the Topic of the draft is deleted but not counted"
         );
         assert_eq!(
             db.rebuild_conversation(f.scope, f.group, &cancel).unwrap(),
