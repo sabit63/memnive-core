@@ -2,7 +2,7 @@
 
 Memniveの `core` です。SQLiteのDBの唯一の持ち主として、会話記録と、そこから作った知識（Claim・Topic・Entity）を保存し、字句検索（FTS5）・意味検索（Vector）・取得・削除を提供します。Workerと組み込み側はSQLiteに触れず、`core` の操作だけを使います。
 
-設計書は、memniveのリポジトリの `docs/sqlite-fts5-core-design.md` にあります。
+設計書は [docs/design.md](docs/design.md) です。
 
 ## 構成
 
