@@ -471,7 +471,7 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
     report("save (one Memory)", time);
 
     // One unbroken run of letters: the splitter has no word boundary to cut at.
-    for length in [20_000, 80_000] {
+    for length in [20_000, 80_000, 1_000_000] {
         let unbroken = db.memory_with(&TestMemory::new(scope, &"a".repeat(length)));
         let (missing, time) = timed(|| {
             db.missing_vector_chunks(&data.target, VectorSubject::Memory, &[scope], 100, &cancel)
