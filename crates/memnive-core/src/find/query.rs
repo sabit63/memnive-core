@@ -70,10 +70,12 @@ impl Query<'_> {
     ) -> Result<()> {
         let (table, at) = match kind {
             RecordKind::Memory => ("memory_input", "coalesce(r.occurred_at, r.saved_at)"),
+            // CROSS JOIN fixes the order: the evidence of the Claim first. Left
+            // to choose, SQLite walks every Memory of the Scope for each Claim.
             RecordKind::Claim => (
                 "claim",
                 "(SELECT max(coalesce(m.occurred_at, m.saved_at))
-                FROM claim_evidence AS e JOIN memory_input AS m ON m.row_id = e.input_row_id
+                FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
                 WHERE e.claim_row_id = r.row_id AND m.scope_id = r.scope_id)",
             ),
             RecordKind::Topic => ("topic", "r.known_from"),

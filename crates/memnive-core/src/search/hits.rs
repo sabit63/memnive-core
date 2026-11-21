@@ -87,7 +87,7 @@ impl Snapshot<'_> {
         let times = self.claim_times(row_id)?;
         let evidence = self.collect(
             "SELECT m.input_id, e.start_char, e.end_char
-             FROM claim_evidence AS e JOIN memory_input AS m ON m.row_id = e.input_row_id
+             FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
              WHERE e.claim_row_id = :row AND m.scope_id = :scope AND m.saved_at <= :known_at
              ORDER BY e.position",
             named_params! { ":row": row_id, ":scope": candidate.scope, ":known_at": self.known_at },

@@ -43,7 +43,7 @@ pub(super) fn claim(
     let evidence = collect(
         reader,
         "SELECT m.input_id, e.start_char, e.end_char FROM claim_evidence AS e
-         JOIN memory_input AS m ON m.row_id = e.input_row_id
+         CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
          WHERE e.claim_row_id = :row AND m.scope_id = :scope ORDER BY e.position",
         named_params! { ":row": row_id, ":scope": scope },
         |row| {
