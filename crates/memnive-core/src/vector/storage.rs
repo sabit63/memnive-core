@@ -131,8 +131,19 @@ impl SubjectStorage {
         ))
     }
 
-    pub(super) fn subject_status_sql(&self) -> String {
-        self.subject_lookup_sql(&self.exists_sql(self.vectors, "s.row_id"))
+    pub(super) fn subject_status(
+        &self,
+        db: &Connection,
+        target: TargetId,
+        subject: &[u8; 16],
+    ) -> Result<Option<(i64, bool)>> {
+        let has_vector = self.exists_sql(self.vectors, "s.row_id");
+        Ok(db
+            .prepare_cached(&self.subject_lookup_sql(&has_vector))?
+            .query_row(params![target, subject.as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?)
     }
 
     fn subject_lookup_sql(&self, value: &str) -> String {

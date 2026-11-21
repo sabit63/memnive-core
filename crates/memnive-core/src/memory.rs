@@ -8,6 +8,7 @@ use crate::ids::{ConversationId, InputId, ScopeId};
 use crate::model::MemoryAttributes;
 use crate::text::{index::index_memory, validate_text};
 use crate::time::zone::system_time_zone;
+use crate::types::LIMIT_RANGE;
 use rusqlite::{OptionalExtension, Row, params};
 
 /// One input to save. Only `scope_id` and `body` are required.
@@ -168,7 +169,7 @@ impl Core {
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or
-    /// [`crate::Error::Invalid`] if the limit is zero.
+    /// [`crate::Error::Invalid`] if the limit is outside 1 through 100.
     pub fn export_memories(
         &self,
         scope_id: ScopeId,
@@ -176,7 +177,7 @@ impl Core {
         after: Option<ExportPosition>,
         cancel: &Cancel,
     ) -> Result<ExportPage> {
-        if limit == 0 {
+        if !LIMIT_RANGE.contains(&limit) {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
         }
         self.read(cancel, |reader| {
@@ -264,8 +265,10 @@ fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveMa
     }
     if let Some(conversation) = input.conversation_id {
         let exists: bool = writer
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM memory_input WHERE input_id = ?)")?
-            .query_row([conversation], |row| row.get(0))?;
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM memory_input WHERE input_id = ? AND scope_id = ?)",
+            )?
+            .query_row(params![conversation, input.scope_id], |row| row.get(0))?;
         if exists {
             return Ok(SaveManyOutcome::Invalid(Invalid::new(
                 "conversation_id",

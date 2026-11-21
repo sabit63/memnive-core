@@ -123,7 +123,8 @@ impl Core {
     /// visible at that time all give `None`.
     ///
     /// # Errors
-    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or
+    /// [`crate::Error::Invalid`] for a negative `known_at`.
     pub fn get_knowledge(
         &self,
         scope_id: ScopeId,

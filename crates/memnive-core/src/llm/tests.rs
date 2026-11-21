@@ -1322,3 +1322,36 @@ fn preparation_returns_none_for_forgotten_published_rebuilt_and_malformed_target
         assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
     }
 }
+
+#[test]
+fn plan_omits_utterance_times_out_of_range_in_the_saved_zone() {
+    const MAX_UTC: i64 = 8_210_266_876_799_999;
+    let db = TestDb::new();
+    let scope = db.scope("time boundaries");
+    for (at, fits) in [
+        (MAX_UTC, [false, false, true, true]),
+        (MAX_UTC - 3_600_000, [false, false, true, true]),
+        (i64::MAX, [false; 4]),
+        (0, [true; 4]),
+    ] {
+        for (zone, fits) in ["Asia/Tokyo", "+14:00", "-12:00", "UTC"]
+            .into_iter()
+            .zip(fits)
+        {
+            let conversation = ConversationId::random();
+            let _ = db.memory_with(&TestMemory {
+                conversation_id: Some(conversation),
+                occurred_at: Some(at),
+                saved_time_zone: zone,
+                ..TestMemory::new(scope, "utterance")
+            });
+            let key = TargetKey::of_group(conversation.into());
+            let prepared = prepare(&db, Stage::Plan, scope, key, LIMIT);
+            assert_eq!(
+                plan(&prepared).memories[0].observed_at.is_some(),
+                fits,
+                "{at} in {zone}"
+            );
+        }
+    }
+}

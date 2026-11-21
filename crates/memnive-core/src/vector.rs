@@ -128,14 +128,14 @@ pub enum VectorRejection {
 
 impl Core {
     /// Lists subjects that have no Vectors for the target and no failure
-    /// mark, each with all of its chunks.
+    /// mark, each with all of its chunks. A subject that cannot be split is
+    /// returned with `unsplittable` set and no chunks.
     ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
     /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
     ///   with other parameters.
-    /// - [`crate::Error::Invalid`] for an out-of-range limit or target, or
-    ///   when a subject cannot be split at the target's chunk size.
+    /// - [`crate::Error::Invalid`] for an out-of-range limit or target.
     /// - [`crate::Error::Segmentation`] if ICU fails to split a subject's text.
     pub fn missing_vector_chunks(
         &self,
@@ -220,40 +220,17 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<Vec<SaveVectorsOutcome>> {
         let _save = self.lock_vector_save();
-        let prepared = self.read(cancel, |reader| prepare_save(reader, target, subjects))?;
-        #[cfg(test)]
-        self.run_before_vector_write();
+        loop {
+            let prepared = self.read(cancel, |reader| prepare_save(reader, target, subjects))?;
+            #[cfg(test)]
+            self.run_before_vector_write();
 
-        self.write(cancel, |writer| {
-            let mut registered = target_registered(writer, target)?;
-            let mut skipped = HashSet::new();
-            let mut outcomes = Vec::with_capacity(subjects.len());
-            for (subject, prepared) in subjects.iter().zip(prepared) {
-                writer.check()?;
-                let outcome = match prepared {
-                    PreparedSave::Finished(outcome) => outcome,
-                    PreparedSave::Repeat(earlier) => match outcomes[earlier] {
-                        SaveVectorsOutcome::Saved => SaveVectorsOutcome::AlreadySaved,
-                        outcome => outcome,
-                    },
-                    PreparedSave::Ready(mut prepared) => {
-                        let kind = subject.subject.subject();
-                        let key = (kind, prepared.row_id);
-                        prepared
-                            .peers
-                            .retain(|&peer| !skipped.contains(&(kind, peer)));
-                        let outcome =
-                            write_subject(writer, target, subject, prepared, &mut registered)?;
-                        if outcome != SaveVectorsOutcome::Saved {
-                            skipped.insert(key);
-                        }
-                        outcome
-                    }
-                };
-                outcomes.push(outcome);
+            if let Some(outcomes) = self.write(cancel, |writer| {
+                write_prepared(writer, target, subjects, prepared)
+            })? {
+                return Ok(outcomes);
             }
-            Ok(outcomes)
-        })
+        }
     }
 
     /// Marks a subject the caller cannot embed, so it leaves the list of
@@ -320,7 +297,8 @@ impl Core {
 }
 
 enum PreparedSave {
-    Finished(SaveVectorsOutcome),
+    Rejected(VectorRejection),
+    AlreadySaved,
     Repeat(usize),
     Ready(PreparedSubject),
 }
@@ -368,8 +346,7 @@ fn prepare_subject(
     input: &SubjectVectors,
     candidates: &mut VectorCandidates,
 ) -> Result<PreparedSave> {
-    use PreparedSave::Finished;
-    use SaveVectorsOutcome::{AlreadySaved, Rejected};
+    use PreparedSave::{AlreadySaved, Rejected};
     use VectorRejection::{
         ChunkCountMismatch, ChunkDoesNotFit, DimensionMismatch, NotComparable, SubjectMissing,
     };
@@ -383,24 +360,24 @@ fn prepare_subject(
         )
         .optional()?;
     let Some((row_id, body)) = subject else {
-        return Ok(Finished(Rejected(SubjectMissing)));
+        return Ok(Rejected(SubjectMissing));
     };
     let Some(body) = body else {
-        return Ok(Finished(AlreadySaved));
+        return Ok(AlreadySaved);
     };
     let Some(pieces) = split_body(&body, target, || reader.check())? else {
-        return Ok(Finished(Rejected(ChunkDoesNotFit)));
+        return Ok(Rejected(ChunkDoesNotFit));
     };
     if input.vectors.len() != pieces.len() {
-        return Ok(Finished(Rejected(ChunkCountMismatch)));
+        return Ok(Rejected(ChunkCountMismatch));
     }
     for vector in &input.vectors {
         reader.check()?;
         if vector.len() != target.dimensions as usize {
-            return Ok(Finished(Rejected(DimensionMismatch)));
+            return Ok(Rejected(DimensionMismatch));
         }
         if !math::is_comparable(vector) {
-            return Ok(Finished(Rejected(NotComparable)));
+            return Ok(Rejected(NotComparable));
         }
     }
 
@@ -424,6 +401,56 @@ fn prepare_subject(
     }))
 }
 
+fn write_prepared(
+    writer: &Writer<'_>,
+    target: &VectorTarget,
+    subjects: &[SubjectVectors],
+    mut prepared: Vec<PreparedSave>,
+) -> Result<Option<Vec<SaveVectorsOutcome>>> {
+    let mut registered = target_registered(writer, target)?;
+    // Redo preparation if a subject now needs chunks and peer comparisons.
+    // Check every pre-existing Vector before any subject can be written.
+    for (input, entry) in subjects.iter().zip(&mut prepared) {
+        writer.check()?;
+        if matches!(entry, PreparedSave::AlreadySaved) {
+            let storage = SubjectStorage::for_subject(input.subject.subject());
+            match storage.subject_status(writer, target.id, input.subject.as_bytes())? {
+                None => *entry = PreparedSave::Rejected(VectorRejection::SubjectMissing),
+                Some((_, false)) => return Ok(None),
+                Some((_, true)) => {}
+            }
+        }
+    }
+
+    let mut skipped = HashSet::new();
+    let mut outcomes = Vec::with_capacity(subjects.len());
+    for (subject, prepared) in subjects.iter().zip(prepared) {
+        writer.check()?;
+        let outcome = match prepared {
+            PreparedSave::Rejected(reason) => SaveVectorsOutcome::Rejected(reason),
+            PreparedSave::AlreadySaved => SaveVectorsOutcome::AlreadySaved,
+            PreparedSave::Repeat(earlier) => match outcomes[earlier] {
+                SaveVectorsOutcome::Saved => SaveVectorsOutcome::AlreadySaved,
+                outcome => outcome,
+            },
+            PreparedSave::Ready(mut prepared) => {
+                let kind = subject.subject.subject();
+                let key = (kind, prepared.row_id);
+                prepared
+                    .peers
+                    .retain(|&peer| !skipped.contains(&(kind, peer)));
+                let outcome = write_subject(writer, target, subject, prepared, &mut registered)?;
+                if outcome != SaveVectorsOutcome::Saved {
+                    skipped.insert(key);
+                }
+                outcome
+            }
+        };
+        outcomes.push(outcome);
+    }
+    Ok(Some(outcomes))
+}
+
 fn write_subject(
     writer: &Writer<'_>,
     target: &VectorTarget,
@@ -435,13 +462,7 @@ fn write_subject(
 
     let subject = input.subject.subject();
     let storage = SubjectStorage::for_subject(subject);
-    let status: Option<(i64, bool)> = writer
-        .prepare_cached(&storage.subject_status_sql())?
-        .query_row(
-            params![target.id, input.subject.as_bytes().as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+    let status = storage.subject_status(writer, target.id, input.subject.as_bytes())?;
     let Some((row_id, saved)) = status.filter(|(row_id, _)| *row_id == prepared.row_id) else {
         return Ok(Rejected(VectorRejection::SubjectMissing));
     };

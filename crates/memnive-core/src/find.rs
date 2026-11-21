@@ -130,13 +130,22 @@ impl Core {
     ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope on a first page.
-    /// - [`crate::Error::Invalid`] for an input out of range.
+    /// - [`crate::Error::Invalid`] for an input out of range, including a
+    ///   period whose start is at or after its end.
     /// - [`crate::Error::InvalidCursor`], [`crate::Error::CursorExpired`] or
     ///   [`crate::Error::KnownAtMismatch`] for a cursor that cannot continue.
     pub fn find(&self, input: &FindInput, cancel: &Cancel) -> Result<FindOutput> {
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
         if !LIMIT_RANGE.contains(&limit) {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
+        }
+        let period = input.period.unwrap_or_default();
+        if period
+            .from
+            .zip(period.to)
+            .is_some_and(|(from, to)| from >= to)
+        {
+            return Err(Invalid::new("period", InvalidReason::OutOfRange).into());
         }
         let cursor = input
             .cursor
@@ -201,7 +210,7 @@ impl Core {
             }
             let query = query::Query {
                 scopes: &scopes,
-                period: input.period.unwrap_or_default(),
+                period,
                 known_at,
                 memory_max,
                 after: cursor.as_ref().map(|cursor| cursor.last),

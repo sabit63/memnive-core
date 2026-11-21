@@ -68,6 +68,61 @@ fn input_requires_words_or_period_and_limit_is_one_through_one_hundred() {
 }
 
 #[test]
+fn find_validates_period_on_first_page_and_continuation() {
+    let db = TestDb::new();
+    let scope = db.scope("period validation");
+    let older = memory_at(&db, scope, "older", 10);
+    let newer = memory_at(&db, scope, "newer", 11);
+    let cancel = Cancel::new();
+    for period in [
+        Period {
+            from: Some(10),
+            to: Some(12),
+        },
+        Period {
+            from: Some(10),
+            to: None,
+        },
+        Period {
+            from: None,
+            to: Some(12),
+        },
+    ] {
+        let mut input = FindInput {
+            scope_ids: vec![scope],
+            period: Some(period),
+            limit: Some(1),
+            ..FindInput::default()
+        };
+        let first = db.find(&input, &cancel).unwrap();
+        assert_eq!(memory_ids(&first), [newer]);
+        input.cursor = Some(first.next_cursor.unwrap());
+        assert_eq!(memory_ids(&db.find(&input, &cancel).unwrap()), [older]);
+
+        for cursor in [input.cursor.take(), None] {
+            input.cursor = cursor;
+            for from in [12, 13] {
+                input.period = Some(Period {
+                    from: Some(from),
+                    to: Some(12),
+                });
+                assert!(
+                    matches!(
+                        db.find(&input, &cancel),
+                        Err(Error::Invalid(Invalid {
+                            field: "period",
+                            reason: InvalidReason::OutOfRange
+                        }))
+                    ),
+                    "from={from}, continuation={}",
+                    input.cursor.is_some()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn all_words_and_whole_tokens_are_required_and_represented_memories_are_kept() {
     let db = TestDb::new();
     let scope = db.scope("lexical");

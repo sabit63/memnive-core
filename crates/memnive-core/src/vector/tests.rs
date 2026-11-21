@@ -931,6 +931,67 @@ fn forgetting_a_prepared_subject_leaves_no_vector_or_pair_for_it() {
 }
 
 #[test]
+fn deleting_saved_vectors_between_read_and_write_retries_the_whole_batch() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let saved = db.memory(scope, "old");
+    let missing = db.memory(scope, "new");
+    let a = input(VectorSubjectId::Memory(saved), &[&[1.0, 0.0]]);
+    let b = input(VectorSubjectId::Memory(missing), &[&[0.0, 1.0]]);
+    let cancel = Cancel::new();
+    assert_eq!(
+        db.save_vectors(&target, std::slice::from_ref(&a), &cancel)
+            .unwrap(),
+        [SaveVectorsOutcome::Saved]
+    );
+    db.before_vector_write(move |core| {
+        assert_eq!(core.delete_vectors(target.id, &Cancel::new()).unwrap(), 1);
+    });
+
+    // B comes first so a retry after writing B would report it as AlreadySaved.
+    let batch = [b, a];
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::Saved; 2]
+    );
+    assert_eq!(db.count("vector_target"), 1);
+    assert_eq!(db.count("memory_vector"), 2);
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::AlreadySaved; 2]
+    );
+}
+
+#[test]
+fn forgetting_an_already_saved_subject_between_read_and_write_rejects_it() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let memory = db.memory(scope, "text");
+    let batch = [input(VectorSubjectId::Memory(memory), &[&[1.0, 0.0]])];
+    let cancel = Cancel::new();
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::Saved]
+    );
+    db.before_vector_write(move |core| {
+        assert_eq!(
+            core.forget(scope, &[memory], &Cancel::new()).unwrap(),
+            [memory]
+        );
+    });
+
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::Rejected(
+            VectorRejection::SubjectMissing
+        )]
+    );
+    assert_eq!(db.count("memory_vector"), 0);
+}
+
+#[test]
 fn repeated_subjects_see_only_successful_earlier_saves() {
     let db = TestDb::new();
     let scope = db.scope("local");

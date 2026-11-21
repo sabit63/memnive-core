@@ -8,6 +8,7 @@ use super::{Core, CoreState, core_state, truncate_wal};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
 use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File};
 use std::io;
@@ -220,42 +221,46 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
     copy.sync_all()?;
     drop(copy);
 
-    let new = {
-        let db = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        require_marks(&db)?;
-        require_integrity(&db)?;
-        leave_wal(&db)?;
-        core_state(&db)?
-    };
+    let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    require_marks(&copy)?;
+    require_integrity(&copy)?;
+    leave_wal(&copy)?;
+    let new = core_state(&copy)?;
 
-    let old = if is_new(path)? {
-        CoreState {
-            last_write_at: 0,
-            restore_count: 0,
-        }
+    let old_db = if is_new(path)? {
+        None
     } else {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // Closing the old connection after a failed rewrite must not checkpoint it.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         require_marks(&db)?;
-        let state = core_state(&db)?;
+        Some(db)
+    };
+    let old = match &old_db {
+        Some(db) => core_state(db)?,
+        None => CoreState {
+            last_write_at: 0,
+            restore_count: 0,
+        },
+    };
+
+    copy.pragma_update(None, "synchronous", "FULL")?;
+    copy.execute(
+        "UPDATE core_state SET last_write_at = ?, restore_count = ? WHERE id = 1",
+        [
+            old.last_write_at.max(new.last_write_at),
+            old.restore_count.max(new.restore_count).saturating_add(1),
+        ],
+    )?;
+    drop(copy);
+
+    if let Some(db) = old_db {
         // Everything the old database committed must be in its main file
         // before its WAL goes away; a connection the lock file does not know
         // about can keep that from happening.
         if !truncate_wal(&db)? {
             return Err(Error::InUse);
         }
-        state
-    };
-
-    {
-        let db = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.execute(
-            "UPDATE core_state SET last_write_at = ?, restore_count = ? WHERE id = 1",
-            [
-                old.last_write_at.max(new.last_write_at),
-                old.restore_count.max(new.restore_count).saturating_add(1),
-            ],
-        )?;
     }
 
     // The old WAL is fully checkpointed, so nothing is lost with it. Neither

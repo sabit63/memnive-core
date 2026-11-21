@@ -16,6 +16,7 @@ use crate::text::{
     validate_text,
 };
 use crate::time::bounds::{resolve_absolute, resolve_relative};
+use crate::time::checked_naive_local;
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
@@ -160,17 +161,15 @@ impl Memory {
 
     fn observed_at(&self) -> Option<String> {
         let instant = DateTime::<Utc>::from_timestamp_millis(self.occurred_at?)?;
-        Some(if let Ok(zone) = self.zone.parse::<chrono_tz::Tz>() {
-            instant
-                .with_timezone(&zone)
-                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+        let local = if let Ok(zone) = self.zone.parse::<chrono_tz::Tz>() {
+            instant.with_timezone(&zone).fixed_offset()
         } else if let Ok(zone) = self.zone.parse::<FixedOffset>() {
-            instant
-                .with_timezone(&zone)
-                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+            instant.with_timezone(&zone)
         } else {
-            instant.to_rfc3339_opts(SecondsFormat::AutoSi, true)
-        })
+            instant.fixed_offset()
+        };
+        checked_naive_local(&local)?;
+        Some(local.to_rfc3339_opts(SecondsFormat::AutoSi, true))
     }
 }
 

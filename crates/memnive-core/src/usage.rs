@@ -153,13 +153,21 @@ impl Core {
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or
-    /// [`crate::Error::Invalid`] if a total exceeds the range of `u64`.
+    /// [`crate::Error::Invalid`] if the period starts at or after its end or
+    /// a total exceeds the range of `u64`.
     pub fn llm_usage(
         &self,
         scope_id: ScopeId,
         period: Period,
         cancel: &Cancel,
     ) -> Result<Vec<LlmUsageSummary>> {
+        if period
+            .from
+            .zip(period.to)
+            .is_some_and(|(from, to)| from >= to)
+        {
+            return Err(Invalid::new("period", InvalidReason::OutOfRange).into());
+        }
         self.read(cancel, |reader| {
             require_scope(reader, scope_id)?;
             let mut statement = reader.prepare_cached(

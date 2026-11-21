@@ -505,6 +505,57 @@ fn a_restore_refuses_a_damaged_copy_and_keeps_the_old_database() {
 }
 
 #[test]
+fn a_restore_that_cannot_update_the_copy_leaves_the_old_wal_untouched() {
+    let mut db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "before the copy");
+    let cancel = Cancel::new();
+    db.write(&cancel, |writer| {
+        writer.execute_batch(
+            "CREATE TRIGGER abort_state_update BEFORE UPDATE ON core_state
+             BEGIN SELECT RAISE(ABORT, 'cannot update the copy'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &cancel).unwrap();
+    db.write(&cancel, |writer| {
+        writer.execute_batch("DROP TRIGGER abort_state_update")?;
+        Ok(())
+    })
+    .unwrap();
+    let kept = db.memory(scope, "after the copy");
+    db.close();
+
+    // Leave a checkpointable WAL with no other connections to hold it open.
+    let stranger = Connection::open(db.db_path()).unwrap();
+    stranger
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    stranger
+        .execute(
+            "UPDATE core_state SET last_write_at = last_write_at + 1",
+            [],
+        )
+        .unwrap();
+    drop(stranger);
+    let wal = beside(&db.db_path(), "-wal");
+    let before = fs::read(&wal).unwrap();
+    assert!(!before.is_empty());
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
+            if message == "cannot update the copy"
+    ));
+    assert!(fs::read(wal).unwrap() == before, "the old WAL was modified");
+    assert_eq!(restore_leftovers(&db), 0);
+    db.reopen();
+    assert!(db.memory_row(kept).is_some());
+    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+}
+
+#[test]
 fn a_restore_stops_when_a_stranger_keeps_the_old_wal_alive() {
     let mut db = TestDb::new();
     let scope = db.scope("p");

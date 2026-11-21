@@ -141,12 +141,17 @@ fn save_rejects_each_invalid_field_and_unknown_scope() {
     ));
     assert_eq!(db.count("memory_input"), 0);
     assert_eq!(db.count("memory_fts"), 0);
+}
 
-    let other_scope = db.scope("other");
-    let existing = db.memory_with(&TestMemory::new(other_scope, "existing input"));
+#[test]
+fn save_rejects_a_conversation_id_used_as_an_input_id_in_the_same_scope() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let existing = db.memory(scope, "existing input");
     let reserved = SaveInput {
         conversation_id: Some(ConversationId::from_bytes(*existing.as_bytes())),
-        ..valid
+        ..input(scope, "new input")
     };
     assert!(matches!(
         db.save(&reserved, &cancel),
@@ -156,6 +161,24 @@ fn save_rejects_each_invalid_field_and_unknown_scope() {
         }))
     ));
     assert_eq!(db.count("memory_input"), 1);
+}
+
+#[test]
+fn save_accepts_a_conversation_id_used_as_an_input_id_in_another_scope() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let existing = db.memory(scope, "existing input");
+    let conversation = ConversationId::from_bytes(*existing.as_bytes());
+    let new = SaveInput {
+        conversation_id: Some(conversation),
+        ..input(other, "new input")
+    };
+    let id = db.save(&new, &cancel).unwrap();
+    let page = db.export_memories(other, 1, None, &cancel).unwrap();
+    assert_eq!(page.memories[0].attributes.input_id, id);
+    assert_eq!(page.memories[0].conversation_id, Some(conversation));
 }
 
 #[test]
@@ -368,19 +391,24 @@ fn export_pages_in_row_order_with_full_attributes() {
 
     let empty = db.scope("empty");
     assert_eq!(
-        db.export_memories(empty, u32::MAX, None, &cancel).unwrap(),
+        db.export_memories(empty, 100, None, &cancel).unwrap(),
         ExportPage {
             memories: vec![],
             next: None
         }
     );
-    assert!(matches!(
-        db.export_memories(scope, 0, None, &cancel),
-        Err(Error::Invalid(Invalid {
-            field: "limit",
-            reason: InvalidReason::OutOfRange
-        }))
-    ));
+    for limit in [0, 101] {
+        assert!(
+            matches!(
+                db.export_memories(scope, limit, None, &cancel),
+                Err(Error::Invalid(Invalid {
+                    field: "limit",
+                    reason: InvalidReason::OutOfRange
+                }))
+            ),
+            "limit {limit}"
+        );
+    }
     assert!(matches!(
         db.export_memories(ScopeId::random(), 1, None, &cancel),
         Err(Error::UnknownScope)

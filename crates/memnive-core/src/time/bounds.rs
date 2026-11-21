@@ -3,6 +3,7 @@
 //! A boundary written as a date resolves to local midnight in a time zone.
 //! A relative boundary counts calendar days from the local date of its basis.
 
+use super::checked_naive_local;
 use chrono::{DateTime, FixedOffset, NaiveDate, Offset, TimeZone};
 
 /// Why a boundary could not be resolved.
@@ -85,8 +86,9 @@ pub(crate) fn resolve_absolute(value: &str, zone: Option<&str>) -> Result<Option
 /// basis. Stays unresolved (`None`) when the basis has no time or no zone.
 ///
 /// # Errors
-/// Returns [`TimeError::InvalidTime`] when the basis time or the offset is
-/// out of range, or [`TimeError::InvalidTimeZone`] for an invalid time zone.
+/// Returns [`TimeError::InvalidTime`] when the basis time (UTC or local) or
+/// the offset is out of range, or [`TimeError::InvalidTimeZone`] for an
+/// invalid time zone.
 pub(crate) fn resolve_relative(
     basis_at: Option<i64>,
     zone: Option<&str>,
@@ -96,13 +98,17 @@ pub(crate) fn resolve_relative(
         return Ok(None);
     };
     let base = DateTime::from_timestamp_millis(basis_at).ok_or(TimeError::InvalidTime)?;
-    let day = match parse_zone(zone)? {
-        Zone::Named(zone) => base.with_timezone(&zone).date_naive(),
-        Zone::Fixed(offset) => base.with_timezone(&offset).date_naive(),
-    };
+    let local = match parse_zone(zone)? {
+        Zone::Named(zone) => checked_naive_local(&base.with_timezone(&zone)),
+        Zone::Fixed(offset) => checked_naive_local(&base.with_timezone(&offset)),
+    }
+    .ok_or(TimeError::InvalidTime)?;
     let days = chrono::Duration::try_days(offset_days).ok_or(TimeError::InvalidTime)?;
     date_in_zone(
-        day.checked_add_signed(days).ok_or(TimeError::InvalidTime)?,
+        local
+            .date()
+            .checked_add_signed(days)
+            .ok_or(TimeError::InvalidTime)?,
         zone,
     )
 }
@@ -183,5 +189,31 @@ mod tests {
             resolve_absolute("2024-05-01T00:00:00+09:00", None),
             resolve_absolute("2024-05-01", Some("Asia/Tokyo"))
         );
+    }
+
+    #[test]
+    fn relative_boundary_checks_the_basis_in_its_local_zone() {
+        const MAX_UTC: i64 = 8_210_266_876_799_999;
+        for (at, fits) in [
+            (MAX_UTC, [false, false, true, true]),
+            (MAX_UTC - 3_600_000, [false, false, true, true]),
+            (i64::MAX, [false; 4]),
+            (0, [true; 4]),
+        ] {
+            for (zone, fits) in ["Asia/Tokyo", "+14:00", "-12:00", "UTC"]
+                .into_iter()
+                .zip(fits)
+            {
+                let resolved = resolve_relative(Some(at), Some(zone), 0);
+                if fits {
+                    assert!(
+                        matches!(resolved, Ok(Some(_))),
+                        "{at} in {zone}: {resolved:?}"
+                    );
+                } else {
+                    assert_eq!(resolved, Err(TimeError::InvalidTime), "{at} in {zone}");
+                }
+            }
+        }
     }
 }

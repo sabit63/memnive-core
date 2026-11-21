@@ -355,13 +355,6 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
         ),
         (
             Period {
-                from: Some(10),
-                to: Some(10),
-            },
-            0,
-        ),
-        (
-            Period {
                 from: None,
                 to: Some(i64::MIN),
             },
@@ -382,6 +375,35 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
         db.llm_usage(ScopeId::random(), Period::default(), &cancel),
         Err(Error::UnknownScope)
     ));
+}
+
+#[test]
+fn usage_rejects_periods_with_start_at_or_after_end() {
+    let db = TestDb::new();
+    let scope = db.scope("period validation");
+    let cancel = Cancel::new();
+    db.record_llm_usage(&record(scope, 10), &cancel).unwrap();
+    let valid = Period {
+        from: Some(10),
+        to: Some(11),
+    };
+    assert_eq!(db.llm_usage(scope, valid, &cancel).unwrap()[0].calls, 1);
+    for to in [10, 9] {
+        let period = Period {
+            to: Some(to),
+            ..valid
+        };
+        assert!(
+            matches!(
+                db.llm_usage(scope, period, &cancel),
+                Err(Error::Invalid(Invalid {
+                    field: "period",
+                    reason: InvalidReason::OutOfRange
+                }))
+            ),
+            "{period:?}"
+        );
+    }
 }
 
 #[test]
