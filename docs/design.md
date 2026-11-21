@@ -10,7 +10,7 @@
 
 伏字化は `core` に入れません。APIキーのような秘密は、Workerが保存の前に今の規則で伏字にしてから `core` に渡します。そのため、今の規則が見つけた本文とSourceの秘密は、DB・索引・Vector・LLM・MCPの応答・バックアップのどこにも出ません。伏字化の鍵はWorkerが持ちます。組み込み側が `core` に直接保存するときは、組み込み側が自分で伏字化します。 [現行の伏字化の規則](../../memnive/crates/memnive-core/src/redaction.rs#L39)
 
-`core` はDBの唯一の持ち主です。Workerと組み込み側はSQLiteに触れず、`core` の操作だけを使います。この設計は最初の版で、会話記録・字句検索・Vector・Claim・Topic・Entityを、同じ `core` の同じDBで扱います。原文の消去と、その原文から作った知識の消去を、同じトランザクションで行うためです。memniveは、この最初の版で `core` に切り替えます。Jobの考え方は `core` に持ち込みません。
+`core` はDBの唯一の持ち主です。Workerと組み込み側はSQLiteに触れず、`core` の操作だけを使います。`core` のエラーも、SQLiteのライブラリの型を外に出さず、SQLiteの失敗は `core` の型に包んで返します。この設計は最初の版で、会話記録・字句検索・Vector・Claim・Topic・Entityを、同じ `core` の同じDBで扱います。原文の消去と、その原文から作った知識の消去を、同じトランザクションで行うためです。memniveは、この最初の版で `core` に切り替えます。Jobの考え方は `core` に持ち込みません。
 
 ## 新規DBのスキーマ
 
@@ -48,20 +48,18 @@ CREATE TABLE vector_target (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE memory_vector (
-    vector_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     start_char INTEGER NOT NULL CHECK (start_char >= 0),
     end_char INTEGER NOT NULL CHECK (end_char > start_char),
     embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
-    UNIQUE (target_id, input_row_id, chunk_index)
+    PRIMARY KEY (target_id, input_row_id, chunk_index)
 ) STRICT;
 
 CREATE TABLE vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (target_id, input_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -89,9 +87,9 @@ CREATE INDEX vector_failure_by_input ON vector_failure(input_row_id);
 
 `Core::open` は最初に、DBの隣のロックファイル（`<DB>.lock`）を排他でロックし、閉じるまで持ち続けます。同じDBを開けるのは1つのプロセスだけで、別のプロセスが開いているときは、すぐに「使用中」の専用のエラーを返します。ロックファイルも、DBのファイルと同じく本人だけの権限で作ります。
 
-ファイルがないときと0バイトのときは、新しいDBを作ります。どちらの場合も、`-wal`・`-shm` が残っていれば、古いWALを新しいDBに当てはめないように、作らずに拒みます。スキーマと、DBの種類と版の印は、1つのトランザクションで書きます。このトランザクションは、WALに切り替える前に確定します。途中で止まるとファイルは0バイトのままなので、次に開くときに作り直せます。印を書き終えてから、WALに切り替えます。種類の印は `PRAGMA application_id` に入れる `core` 固有の値、版の印は `PRAGMA user_version` に入れるスキーマの版で、版は1から始めます。
+ファイルがないときと0バイトのときは、新しいDBを作ります。どちらの場合も、`-wal`・`-shm` が残っていれば、古いWALを新しいDBに当てはめないように、作らずに拒みます。スキーマと、DBの種類の印は、1つのトランザクションで書きます。このトランザクションは、WALに切り替える前に確定します。途中で止まるとファイルは0バイトのままなので、次に開くときに作り直せます。印を書き終えてから、WALに切り替えます。種類の印は、`PRAGMA application_id` に入れる `core` 固有の値です。スキーマの版の印は持ちません。まだリリースしていないので、形の違うDBを見分ける必要がないためです。リリースした後にスキーマを変えるときに、版の印を足します。
 
-既にあるファイルは、開くときに2つの印を確かめ、どちらかが違えば専用のエラーで拒みます。古い版も移行せずに拒みます。今のmemniveのDBは `application_id` が0なので、取り違えて開いても拒めます。
+既にあるファイルは、開くときに種類の印を確かめ、違えば専用のエラーで拒みます。今のmemniveのDBは `application_id` が0なので、取り違えて開いても拒めます。
 
 `core` は開くときに、SQLiteでFTS5と `secure-delete`（SQLite 3.42.0以降）が使えることを確かめ、使えなければ専用のエラーで拒みます。 [現行のFTS5の確認](../../memnive/crates/memnive/src/sqlite/layer.rs#L239)
 
@@ -144,10 +142,10 @@ Scopeは、種類・名前・作った時刻だけを持ち、親子・識別だ
 | `delete_scope`            | 書込みScope ID                                                                                                                                               | 消すMemoryの件数                                                                                                                                                                   |
 | `clear_scope`             | 書込みScope ID                                                                                                                                               | 消すMemoryの件数                                                                                                                                                                   |
 | `delete_vectors`          | 接続先の識別子                                                                                                                                               | 消したVectorの件数                                                                                                                                                                 |
-| `mark_vector_failed`      | 接続先（識別子・次元・最大の字数）、対象の種類、対象のID、理由のコード                                                                                       | なし                                                                                                                                                                               |
+| `mark_vector_failed`      | 接続先（識別子・次元・最大の字数）、対象の種類、対象のID                                                                                                     | なし                                                                                                                                                                               |
 | `clear_vector_failures`   | 接続先の識別子                                                                                                                                               | 外した印の件数                                                                                                                                                                     |
 | `missing_vector_chunks`   | 接続先（識別子・次元・最大の字数）、対象の種類、Scope ID一覧、件数上限                                                                                       | Vectorのない対象ごとの、すべての片（対象のID・片の番号・片の範囲・片の本文）。区切れない対象は、片を付けずに「区切れない」の印                                                     |
-| `save_vectors`            | 接続先（識別子・次元・最大の字数）、対象の種類、対象ごとのすべての片のVector                                                                                 | 対象ごとの結果（保存した・保存済み・拒んだ）                                                                                                                                       |
+| `save_vectors`            | 接続先（識別子・次元・最大の字数）、対象の種類、対象ごとのすべての片の番号とVector                                                                           | 対象ごとの結果（保存した・保存済み・拒んだ）                                                                                                                                       |
 | `rebuild_topic`           | 書込みScope ID、Topic ID                                                                                                                                     | 消した公開済みのTopicの件数。指定したTopicがなければ未取得                                                                                                                         |
 | `rebuild_conversation`    | 書込みScope ID、会話ID（会話IDのないMemoryは入力ID）                                                                                                         | 消した公開済みのTopicの件数                                                                                                                                                        |
 | `export_memories`         | 読取りScope ID、件数上限、継続の位置                                                                                                                         | Memoryの一覧（すべての属性と全文）と、続きがある場合は次の位置                                                                                                                     |
@@ -157,10 +155,10 @@ Scopeは、種類・名前・作った時刻だけを持ち、親子・識別だ
 | `update_scope`            | Scope ID、新しい名前か別名の一覧                                                                                                                             | なし                                                                                                                                                                               |
 | `list_scopes`             | なし                                                                                                                                                         | Scopeの一覧（ID・種類・名前・別名）                                                                                                                                                |
 | `pending_scope_deletions` | なし                                                                                                                                                         | 消している途中のScopeの数                                                                                                                                                          |
-| `list_llm_work`           | 作業の段階、Scope ID一覧、プロンプトの指紋、件数上限                                                                                                         | 未処理の対象の一覧（Scope IDと対象の鍵。`plan` では、最初の未処理のMemoryの保存時刻も。`contents` の対象は、読み終えた会話か、作り直しの印が付いた組）。失敗の印の付いた対象は除く |
-| `prepare_llm_input`       | 作業の段階、Scope ID、対象の鍵、プロンプトの指紋、入力の上限                                                                                                 | 簡易IDを付けた入力とそのMarkdownの本文、準備の札。入力の上限に収まらないときは、入力を作らず、収まらないことと札を返す。対象がもうないときは「対象なし」                           |
+| `list_llm_work`           | 作業の段階、Scope ID一覧、件数上限                                                                                                                           | 未処理の対象の一覧（Scope IDと対象の鍵。`plan` では、最初の未処理のMemoryの保存時刻も。`contents` の対象は、読み終えた会話か、作り直しの印が付いた組）。失敗の印の付いた対象は除く |
+| `prepare_llm_input`       | 作業の段階、Scope ID、対象の鍵、入力の上限                                                                                                                   | 指示文、簡易IDを付けた入力の本文（Markdown）、応答のSchema、準備の札。入力の上限に収まらないときは、この3つを作らず、収まらないことと札を返す。対象がもうないときは「対象なし」    |
 | `save_llm_response`       | 準備の札、応答                                                                                                                                               | 結果（保存した・公開した・古くなった・不正）                                                                                                                                       |
-| `mark_llm_failed`         | 準備の札、理由のコード                                                                                                                                       | 印を付けたかどうか（札が今のデータと合わなければ、付けずに「付けていない」を返す）                                                                                                 |
+| `mark_llm_failed`         | 準備の札                                                                                                                                                     | 印を付けたかどうか（札が今のデータと合わなければ、付けずに「付けていない」を返す）                                                                                                 |
 | `clear_llm_failures`      | 作業の段階、Scope ID                                                                                                                                         | 外した印の件数                                                                                                                                                                     |
 | `record_llm_usage`        | 呼出しID、作業の段階、Scope ID、まとまり、Provider、モデル、開始時刻、かかった時間、入力と出力の量、結果、失敗の理由（失敗のとき）                           | なし                                                                                                                                                                               |
 | `llm_usage`               | Scope IDと期間                                                                                                                                               | 作業の段階・モデル・結果ごとの集計                                                                                                                                                 |
@@ -293,7 +291,7 @@ TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見�
 
 ### バックアップ
 
-`backup` は、SQLiteのバックアップの仕組みで、DB全体の写しを指定したパスに作ります。開いたまま作れ、写しのファイルも本人だけの権限で作ります。写しは、WALを伴わない1つのファイルです。一時の名前で作り終えてから、ハードリンクで宛先の名前を付けるので、書きかけのファイルは、宛先の名前では見えません。宛先に既にファイルがあるときと、宛先の隣にSQLiteの残り（`-journal`・`-wal`・`-shm`）があるときは、専用のエラーで拒みます。ハードリンクを使えないファイルシステムには、直接は作れません。復元は、`Core::restore(db_path, backup_path)` で行い、DBを開いていないときに呼びます。ロックを取り、写しを、DBと同じフォルダの一時ファイルに、本人だけの権限で写します。一時ファイルで、2つの印とSQLiteの整合性の検査を確かめ、復元の回数と最後の記録の時刻を書き換えます。それが済んでから、古いDBのWALを切り詰めます。ロックを知らない接続が読んでいて切り詰めきれないときは、何も変えずに「使用中」で中止します。切り詰めた後に、残った `-journal`・`-wal`・`-shm` を消してから、一時ファイルを古いDBと入れ替えます。古いWALを、復元したDBに当てはめないためです。入れ替える前に失敗しても、元のDBが残ります。復元の回数は、元のDBと写しの大きい方より1つ進めます。復元の前に配った `find` のcursorを、復元の後に使えないようにするためです。古い写しに戻すと `row_id` が巻き戻り、復元の後に保存した行が、古いcursorの範囲に入るためです。最後の記録の時刻も、元のDBと写しの大きい方にします。復元の後の書込みが、復元の前に固定した記録時点より後の時刻になるようにするためです。その後、`Core::open` で開きます。知識とVectorも一緒に戻ります。忘却の記録を残さないので、復元すると、バックアップの後に忘却したものも戻ります。写しは、同じ版の `core` でしか開けません。
+`backup` は、SQLiteのバックアップの仕組みで、DB全体の写しを指定したパスに作ります。開いたまま作れ、写しのファイルも本人だけの権限で作ります。写しは、WALを伴わない1つのファイルです。一時の名前で作り終えてから、ハードリンクで宛先の名前を付けるので、書きかけのファイルは、宛先の名前では見えません。宛先に既にファイルがあるときと、宛先の隣にSQLiteの残り（`-journal`・`-wal`・`-shm`）があるときは、専用のエラーで拒みます。ハードリンクを使えないファイルシステムには、直接は作れません。復元は、`Core::restore(db_path, backup_path)` で行い、DBを開いていないときに呼びます。ロックを取り、写しを、DBと同じフォルダの一時ファイルに、本人だけの権限で写します。一時ファイルで、種類の印とSQLiteの整合性の検査を確かめ、復元の回数と最後の記録の時刻を書き換えます。それが済んでから、古いDBのWALを切り詰めます。ロックを知らない接続が読んでいて切り詰めきれないときは、何も変えずに「使用中」で中止します。切り詰めた後に、残った `-journal`・`-wal`・`-shm` を消してから、一時ファイルを古いDBと入れ替えます。古いWALを、復元したDBに当てはめないためです。入れ替える前に失敗しても、元のDBが残ります。復元の回数は、元のDBと写しの大きい方より1つ進めます。復元の前に配った `find` のcursorを、復元の後に使えないようにするためです。古い写しに戻すと `row_id` が巻き戻り、復元の後に保存した行が、古いcursorの範囲に入るためです。最後の記録の時刻も、元のDBと写しの大きい方にします。復元の後の書込みが、復元の前に固定した記録時点より後の時刻になるようにするためです。その後、`Core::open` で開きます。知識とVectorも一緒に戻ります。忘却の記録を残さないので、復元すると、バックアップの後に忘却したものも戻ります。写しは、作ったときと同じスキーマの `core` でしか使えません。
 
 ## Vector
 
@@ -301,7 +299,7 @@ TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見�
 
 Vectorは、片ごとに `memory_vector` の1行に、float32（リトルエンディアン）のBLOBで保存します。SQLiteの拡張は読み込みません。接続先の次元と最大の字数は `vector_target` に、失敗の印は `vector_failure` に持ちます。検索では、候補のVectorを読んで、Rustでcosineを計算します。 [現行の似ている度合いの計算](../../memnive/crates/memnive/src/application/memory/vector.rs#L11)
 
-`core` は、今の接続先でVectorのないMemoryを数件ずつ選び、そのすべての片を、入力ID・片の番号・片の範囲・片の本文で返します。一度に返す件数の上限は1〜100です。1つの書記素が接続先の最大の字数を超えていて区切れないMemoryは、片を付けずに、「区切れない」の印を付けて返します。一覧は止めません。Workerは、そのMemoryに失敗の印を付けて、一覧から外します。EmbeddingのAPIは、呼び出し側（Workerや組み込み側）が呼び、1つのMemoryのすべての片のVectorを、まとめて `core` に渡します。`core` は、そのMemoryがまだあり、片の数と番号がその接続先の区切りと合い、どのVectorの長さも接続先の次元と合うときだけ、まとめて保存します。1つでも合わなければ、そのMemoryの片は保存しません。有限でない値を含むVectorと、長さ（ノルム）が0のVectorは、cosineを計算できないので拒みます。保存済みのMemoryのVectorは書き換えません。もう一度届いたら、保存せずに「保存済み」を返します。Vectorを保存できたMemoryに失敗の印が付いていたら、同じトランザクションで外します。作り直すときは、`delete_vectors` で消してから保存し直します。`core` はネットワークと認証情報を持ちません。
+`core` は、今の接続先でVectorのないMemoryを数件ずつ選び、そのすべての片を、入力ID・片の番号・片の範囲・片の本文で返します。一度に返す件数の上限は1〜100です。1つの書記素が接続先の最大の字数を超えていて区切れないMemoryは、片を付けずに、「区切れない」の印を付けて返します。一覧は止めません。Workerは、そのMemoryに失敗の印を付けて、一覧から外します。EmbeddingのAPIは、呼び出し側（Workerや組み込み側）が呼び、1つのMemoryのすべての片のVectorを、片の番号を付けて、まとめて `core` に渡します。渡す順は問いません。`core` は、そのMemoryがまだあり、渡された片の番号が、その接続先の区切りの番号と、抜けも重なりもなく合い、どのVectorの長さも接続先の次元と合うときだけ、まとめて保存します。1つでも合わなければ、そのMemoryの片は保存しません。有限でない値を含むVectorと、長さ（ノルム）が0のVectorは、cosineを計算できないので拒みます。保存済みのMemoryのVectorは書き換えません。もう一度届いたら、保存せずに「保存済み」を返します。Vectorを保存できたMemoryに失敗の印が付いていたら、同じトランザクションで外します。作り直すときは、`delete_vectors` で消してから保存し直します。`core` はネットワークと認証情報を持ちません。
 
 接続先は、呼び出し側が作る32バイトの識別子と、次元と、1つのVectorに入れる最大の字数で表します。識別子に何を含めるか（たとえば、エンドポイント・モデル・次元・前処理の版のSHA-256）はWorkerが決め、`core` は中身を解釈しません。最大の字数は、モデルの入力の上限を知っているWorkerが決めます。次元と最大の字数は、その識別子が最初に使われたときに固定し、違う値で渡されたら拒みます。片の境目が変わらないので、作ったVectorと片が食い違いません。似ているかの計算は、常にcosineです。検索では、その入力の片のうち一番似ている片の値を使い、その片を抜粋の場所にも使えます。
 
@@ -309,19 +307,19 @@ Vectorは、片ごとに `memory_vector` の1行に、float32（リトルエン�
 
 接続先を変えても、前の接続先のVectorは残します。同じ接続先に戻せば、そのまま使えます。`delete_vectors` は、指定した接続先のVectorを、すべてのScopeから消します。接続先の登録（`vector_target`）も消すので、同じ識別子を次に使うときは、次元と最大の字数を新しく登録し直します。いつ消すかはWorkerが決めます。消したVectorの跡は、本文と同じく `secure_delete` で上書きします。Memoryを `forget`・`delete_scope`・`clear_scope` で消すときは、すべての接続先のVectorと失敗の印を一緒に消します。
 
-特定のMemoryだけEmbeddingを作れないときは、Workerがそう判断して、`mark_vector_failed` で接続先・入力ID・理由のコードの印を付けます。接続先がまだ登録されていなければ、このときに登録します。接続先は、最初のVectorの保存か、最初の失敗の印で登録されます。足りないMemoryの一覧は、その接続先で印の付いたMemoryを除きます。`clear_vector_failures` は、指定した接続先の印をすべて外し、それらのMemoryを再び一覧に戻します。`core` は失敗の回数や次に試す時刻を持ちません。通信の失敗や混雑のような一時的な失敗には印を付けず、呼び出し側が時間を置いて試し直します。`delete_vectors` で接続先のVectorを消すときは、その接続先の印も一緒に消します。
+特定のMemoryだけEmbeddingを作れないときは、Workerがそう判断して、`mark_vector_failed` で接続先・入力IDの印を付けます。理由は保存しません。なぜ諦めたかは、Workerが自分の記録に残します。接続先がまだ登録されていなければ、このときに登録します。接続先は、最初のVectorの保存か、最初の失敗の印で登録されます。足りないMemoryの一覧は、その接続先で印の付いたMemoryを除きます。`clear_vector_failures` は、指定した接続先の印をすべて外し、それらのMemoryを再び一覧に戻します。`core` は失敗の回数や次に試す時刻を持ちません。通信の失敗や混雑のような一時的な失敗には印を付けず、呼び出し側が時間を置いて試し直します。`delete_vectors` で接続先のVectorを消すときは、その接続先の印も一緒に消します。
 
 ## LLM
 
 Claim・Topic・Entityを作るときの生成LLMのAPIは、Vectorと同じく呼び出し側（Workerや組み込み側）が呼びます。`core` は、ネットワーク・認証情報・CLIの子プロセスを持ちません。
 
-`core` は、段階ごとに、まだ処理していないものをデータから判定し、簡易IDを付けた構造のある入力を返します。応答を受け取ると、Schemaと参照を検証し、簡易IDを永続IDに戻して保存します。入力は、今と同じ規則で整形したMarkdownの本文でも返します。入力が上限に収まるかは、このMarkdownの本文のUTF-8のバイト数で判定します。プロンプトの文と、Providerごとの要求の組み立ては、呼び出し側の役目です。呼び出し側は、指示・応答Schema・Providerの包みの分を引いた上限を渡します。Jobの表は持ちません。
+`core` は、段階ごとに、まだ処理していないものをデータから判定し、LLMに渡すものをすべて返します。段階ごとの指示文（プロンプト）、簡易IDを付けた入力の本文（今と同じ規則で整形したMarkdown）、応答のSchema（JSON Schema）の3つです。プロンプトと応答のSchemaは `core` が持ち、呼び出し側は差し替えられません。プロンプトは、入力のどのIDを使って、どの項目を返すかを指示する文なので、入力の形・応答の形・検証と、必ず一緒に変わるためです。応答の形は、`core` が持つ段階ごとのSchemaが正で、5つの段階のどれも、根はオブジェクトです。応答を受け取ると、`core` がSchemaと参照を検証し、簡易IDを永続IDに戻して保存します。構造のある入力は `core` の中だけで使い、外には返しません。入力が上限に収まるかは、指示文・入力の本文・応答のSchemaの、UTF-8のバイト数の合計で判定します。Providerごとの要求の組み立て・呼出し・やり直しの判断は、呼び出し側の役目です。呼び出し側は、Providerの包み（JSONの枠など）の分を引いた上限を渡し、`core` が返した3つをProviderの形に包んで送り、返ってきた文字列を、そのまま `core` に渡します。今は、プロンプトと応答のSchemaをWorkerが持つので、ここは今と変わります。Jobの表は持ちません。 [現行のプロンプト](../../memnive/crates/memnive/assets/prompts) · [現行の応答のSchema](../../memnive/contracts/src/temporal-topics.ts)
 
-作業の段階は、Claim抽出（`plan`）・Topic・Entity作成（`contents`）・同一性判断（`entity`）・共通プロフィール（`profile`）・訂正と撤回の調査（`claim`）の5つです。今の計測の名前と同じで、段階ごとにプロンプトが1つ決まります。`list_llm_work` が、その段階のプロンプトの指紋を受け取って、未処理の対象を返し、`prepare_llm_input` が入力と準備の札を返し、`save_llm_response` が札と応答を受け取って、検証して保存します。会話は、途中の状態が示す段階の一覧に出ます。途中の状態がない会話と、読んでいる途中の会話は、未抽出のMemoryがあれば `plan` の一覧に出ます。読み終えた会話は、公開するまで `contents` の一覧に出ます。`contents` の一覧は、忘却の後に作り直しの印が付いた組も返します。一覧が返す対象の鍵は、そのまま `prepare_llm_input` と `record_llm_usage` に渡せます。一度に返す件数の上限は1〜100です。`plan` の一覧は、渡されたScopeをまたいで、最初の未処理のMemoryが古い会話から返します。待つ長さを過ぎた会話が、先に並びます。失敗の印と使用量の記録も、同じ5つの段階で持ちます。 [現行のLLMの呼出し](../../memnive/docs/knowledge-graph-llm-execution.md)
+作業の段階は、Claim抽出（`plan`）・Topic・Entity作成（`contents`）・同一性判断（`entity`）・共通プロフィール（`profile`）・訂正と撤回の調査（`claim`）の5つです。今の計測の名前と同じで、段階ごとにプロンプトが1つ決まります。`list_llm_work` が未処理の対象を返し、`prepare_llm_input` が指示文・入力の本文・応答のSchema・準備の札を返し、`save_llm_response` が札と応答を受け取って、検証して保存します。会話は、途中の状態が示す段階の一覧に出ます。途中の状態がない会話と、読んでいる途中の会話は、未抽出のMemoryがあれば `plan` の一覧に出ます。読み終えた会話は、公開するまで `contents` の一覧に出ます。`contents` の一覧は、忘却の後に作り直しの印が付いた組も返します。一覧が返す対象の鍵は、そのまま `prepare_llm_input` と `record_llm_usage` に渡せます。一度に返す件数の上限は1〜100です。`plan` の一覧は、渡されたScopeをまたいで、最初の未処理のMemoryが古い会話から返します。待つ長さを過ぎた会話が、先に並びます。失敗の印と使用量の記録も、同じ5つの段階で持ちます。 [現行のLLMの呼出し](../../memnive/docs/knowledge-graph-llm-execution.md)
 
 Claim抽出が済んだかどうかは、Memoryごとの「済んだ」の印（`extraction_done`）で決めます。印は、まとまりを公開するときに、その回に読んだMemoryのすべてに付けます。Claimが0件でも同じです。保存を分けないので、長いMemoryは何回かに分けて抽出します。途中の読んだ位置（Memoryと文字の位置）は、公開前の途中の状態が持ちます。モデルやプロンプトを変えても、済んだMemoryは作り直しません。作り直したいときは、明示の作り直しで読み直します（「作り直し」の小節）。 [再設計で決めた抽出の完了の記録](../../memnive/docs/issues/write-read-redesign.md#cの処理の記録の細部)
 
-Claim抽出より後の段階も、今と同じ考え方にします。Topic・Entity作成は、抽出と同じく作り直しません。同一性判断と、訂正と撤回の調査は、比べた組ごとにプロンプトの指紋を持ち、指紋が変われば、比べ直します。比べるClaimとEntityは、公開した後に変わらないので、入力の指紋は持ちません。共通プロフィールは、メンバーが変わるので、入力の指紋を持ち、プロンプトの指紋もそこに含めます。未処理の一覧には、今のプロンプトの指紋を渡します。Vectorの接続先は渡しません。候補は、Vectorを保存したときに決まっているからです。`core` は、指紋の違う判断も、未処理として返します。印は、知識グラフの「判断」の小節にある判断の記録です。 [現行のプロンプトを変えたときの動作](../../memnive/docs/knowledge-graph-llm-execution.md#プロンプトschemaを変えたとき)
+Claim抽出より後の段階も、今と同じ考え方にします。Topic・Entity作成は、抽出と同じく作り直しません。同一性判断と、訂正と撤回の調査は、比べた組ごとにプロンプトの指紋を持ち、指紋が変われば、比べ直します。比べるClaimとEntityは、公開した後に変わらないので、入力の指紋は持ちません。共通プロフィールは、メンバーが変わるので、入力の指紋を持ち、プロンプトの指紋もそこに含めます。プロンプトの指紋は、`core` が、その段階の指示文と応答のSchemaから作ります。`core` を新しくしてプロンプトが変わると、指紋も変わります。未処理の一覧には、プロンプトの指紋もVectorの接続先も渡しません。候補は、Vectorを保存したときに決まっているからです。`core` は、指紋の違う判断も、未処理として返します。印は、知識グラフの「判断」の小節にある判断の記録です。 [現行のプロンプトを変えたときの動作](../../memnive/docs/knowledge-graph-llm-execution.md#プロンプトschemaを変えたとき)
 
 Claim抽出は、同じScope・同じ会話のMemoryを1つのまとまりとし、発言日時（なければ保存時刻）と `row_id` の順に読みます。会話IDは保存の任意の項目で、抽出のまとまりにだけ使い、前後の発言を読む操作には使いません。会話IDに、同じScopeの既存の入力IDと同じ値を渡した保存は拒みます。会話のまとまりと、会話IDのないMemoryのまとまりが、同じIDで重ならないようにするためです。会話IDのないMemoryは、1件で1つのまとまりです。
 
@@ -331,9 +329,9 @@ Claim抽出は、同じScope・同じ会話のMemoryを1つのまとまりとし
 
 `core` は、抽出を始める時機を期限として保存しません。未処理のまとまりごとに、最初の未処理のMemoryの保存時刻を返します。Workerは、待つ長さ（今は24時間）や、待たずに始めるかを決めて、準備を頼みます。 [現行の生成の期限](../../memnive/docs/memory-knowledge-graph-architecture.md)
 
-`core` は準備した入力を記録せず、入力と一緒に準備の札を返します。札は、作業の段階・対象・プロンプトの指紋・入力の上限・入力の指紋を持ちます。最初の `plan` の札は、読む範囲も持ちます。`core` は、札だけで同じ入力を作り直せます。入力が、渡された入力の上限に収まらないときは、`prepare_llm_input` は入力を作らず、収まらないことと準備の札を返します。Workerは、上限を大きくして呼び直すか、その札で失敗の印を付けます。一覧を取った後に対象がなくなっていたとき（忘却された、もう公開された、など）は、エラーにせず、「対象なし」を返します。応答の保存と失敗の印は、この札を受け取ります。札が今のデータと合わなければ、応答を保存せず、失敗の印も付けません。指紋には、MemoryのIDと内容のハッシュ、読む位置、途中の状態のIDと版、呼び出し側が渡したプロンプトの指紋を含めます。応答は指紋と一緒に渡してもらい、`core` が今のデータから指紋を作り直して比べます。違えば「古くなった」として何も保存せず、呼び出し側は準備し直します。準備から応答までの間にMemoryが忘却されれば指紋が変わるので、そのMemoryから作った知識は公開されません。同じまとまりに2つの応答が届いても、最初の保存で途中の状態の版が進むので、後の方は拒まれます。途中の状態には、作るたびに乱数のIDを付けます。消して作り直すとIDが変わるので、前の状態に対する応答も拒まれます。簡易IDの対応は、同じ入力から同じ規則で作り直せるので、記録しません。Memoryを消すときは、そのMemoryを含む途中の状態も、同じトランザクションで消します。 [現行の準備後の照合](../../memnive/docs/knowledge-graph-llm-execution.md#入力上限と理由コード)
+`core` は準備した入力を記録せず、入力と一緒に準備の札を返します。札は、作業の段階・対象・入力の上限・入力の指紋を持ちます。最初の `plan` の札は、読む範囲も持ちます。`core` は、札だけで同じ入力を作り直せます。入力が、渡された入力の上限に収まらないときは、`prepare_llm_input` は入力を作らず、収まらないことと準備の札を返します。Workerは、上限を大きくして呼び直すか、その札で失敗の印を付けます。一覧を取った後に対象がなくなっていたとき（忘却された、もう公開された、など）は、エラーにせず、「対象なし」を返します。応答の保存と失敗の印は、この札を受け取ります。札が今のデータと合わなければ、応答を保存せず、失敗の印も付けません。指紋には、MemoryのIDと内容のハッシュ、読む位置、途中の状態のIDと版、プロンプトの指紋を含めます。応答は指紋と一緒に渡してもらい、`core` が今のデータから指紋を作り直して比べます。違えば「古くなった」として何も保存せず、呼び出し側は準備し直します。準備から応答までの間にMemoryが忘却されれば指紋が変わるので、そのMemoryから作った知識は公開されません。同じまとまりに2つの応答が届いても、最初の保存で途中の状態の版が進むので、後の方は拒まれます。途中の状態には、作るたびに乱数のIDを付けます。消して作り直すとIDが変わるので、前の状態に対する応答も拒まれます。簡易IDの対応は、同じ入力から同じ規則で作り直せるので、記録しません。Memoryを消すときは、そのMemoryを含む途中の状態も、同じトランザクションで消します。 [現行の準備後の照合](../../memnive/docs/knowledge-graph-llm-execution.md#入力上限と理由コード)
 
-応答がSchemaや参照に合わず、同じまとまりで何度も失敗するときは、Vectorと同じく、Workerがそう判断して、`mark_llm_failed` で、まとまりと理由のコードの失敗の印を付けます。未処理の一覧は、印の付いたまとまりを除き、`clear_llm_failures` で戻します。応答を保存できたときは、その対象の失敗の印を、同じトランザクションで外します。`core` は失敗の回数や次に試す時刻を持たず、何回で印を付けるかはWorkerが決めます。
+応答がSchemaや参照に合わず、同じまとまりで何度も失敗するときは、Vectorと同じく、Workerがそう判断して、`mark_llm_failed` で、そのまとまりに失敗の印を付けます。理由は保存しません。未処理の一覧は、印の付いたまとまりを除き、`clear_llm_failures` で戻します。応答を保存できたときは、その対象の失敗の印を、同じトランザクションで外します。`core` は失敗の回数や次に試す時刻を持たず、何回で印を付けるかはWorkerが決めます。忘却や作り直しで消えたClaim・Entityを対象にした `entity`・`profile`・`claim` の印は、消さずに残ります。行番号は使い回さないので、残った印が別の対象を隠すことはなく、`clear_llm_failures` が返す件数に入るだけです。Scopeを消すときに、一緒に消えます。
 
 LLMの使用量は、`core` が記録します。Workerは、LLMを呼ぶたびに、成功も失敗も、作業の段階・Scope・まとまり・Provider・モデル・開始時刻・かかった時間・入力と出力の量・結果（失敗のときは理由）を `record_llm_usage` で渡します。本文は記録しません。Workerは呼出しごとにIDを付けて渡し、同じIDの再送は、記録せずに成功を返します。`llm_usage` は、Scopeと期間を指定して、作業の段階・モデル・結果ごとの集計を返します。期間は `find`・`search` と同じ扱いで、開始が終わり以降の期間は拒みます。
 
@@ -679,31 +677,27 @@ CREATE TABLE extraction_carryover (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE section_rebuild (
-    section_row_id INTEGER PRIMARY KEY REFERENCES section(row_id),
-    requested_at INTEGER NOT NULL CHECK (requested_at >= 0)
+    section_row_id INTEGER PRIMARY KEY REFERENCES section(row_id)
 ) STRICT;
 
 CREATE TABLE llm_failure (
     stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'profile', 'claim')),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (stage, scope_id, target_key)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE claim_vector (
-    vector_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     start_char INTEGER NOT NULL CHECK (start_char >= 0),
     end_char INTEGER NOT NULL CHECK (end_char > start_char),
     embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
-    UNIQUE (target_id, claim_row_id, chunk_index)
+    PRIMARY KEY (target_id, claim_row_id, chunk_index)
 ) STRICT;
 
 CREATE TABLE entity_vector (
-    vector_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     field TEXT NOT NULL CHECK (field IN ('name', 'description')),
@@ -711,13 +705,12 @@ CREATE TABLE entity_vector (
     start_char INTEGER NOT NULL CHECK (start_char >= 0),
     end_char INTEGER NOT NULL CHECK (end_char > start_char),
     embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
-    UNIQUE (target_id, entity_row_id, field, chunk_index)
+    PRIMARY KEY (target_id, entity_row_id, field, chunk_index)
 ) STRICT;
 
 CREATE TABLE claim_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (target_id, claim_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -725,7 +718,6 @@ CREATE TABLE entity_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     field TEXT NOT NULL CHECK (field IN ('name', 'description')),
-    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 64),
     PRIMARY KEY (target_id, entity_row_id, field)
 ) STRICT, WITHOUT ROWID;
 
@@ -750,8 +742,8 @@ INSERT INTO knowledge_fts(knowledge_fts, rank) VALUES ('secure-delete', 1);
 
 - **`extraction_done`**: 抽出が済んだMemoryの印です。行があれば済んでいます。まとまりを公開するときに、同じトランザクションで、その回に読んだMemoryのすべてに付けます。検索は、この表を見ません。原文を検索から外す判定は、Claimの根拠で決まります（「知識の検索」の小節）。
 - **`extraction_draft`・`extraction_carryover`**: まとまりごとの公開前の途中の状態です。読む範囲（`max_input_row_id`）・読んだ位置・読み終えたか・Topic・Entity作成でどのClaimまで送ったか（`organized_claim_row_id`）・持ち越す区切りを持ちます。`draft_id` は作るたびに付ける乱数のID、`revision` は応答を保存するたびに進める版で、どちらも準備の指紋に入れます。非公開のClaim・Topic・Entityは、それぞれの表に `known_from` が `NULL` の行として持ちます。
-- **作り直しの印**: `section_rebuild` は、Topic・Entity作成をやり直す組です。忘却が付け、やり直した応答を保存するときに、同じトランザクションで消します。
-- **`llm_failure`**: 5つの作業の段階のどれも、段階・Scope・対象の鍵（まとまり・組・調査元のClaimから作った32バイト）・理由で失敗の印を付けます。
+- **作り直しの印**: `section_rebuild` は、Topic・Entity作成をやり直す組です。忘却が付け、やり直した応答を保存するときに、同じトランザクションで消します。印は行があることだけで表し、付けた時刻は持ちません。
+- **`llm_failure`**: 5つの作業の段階のどれも、段階・Scope・対象の鍵（まとまり・組・調査元のClaimから作った32バイト）で失敗の印を付けます。
 - **知識のVector**: Claim用とEntity用に表を分け、外部キーで元の記録を指します。元の記録だけを消してVectorが残る誤りを、DBが拒みます。作れなかったときの印も、Memoryの `vector_failure` と同じ形で、Claim用とEntity用に持ちます。足りない一覧は印の付いたものを除き、`clear_vector_failures` と `delete_vectors` は、知識の印も一緒に外します。操作は原文のVectorと同じで、対象の種類（原文・Claim・Entityの呼称・Entityの説明）で分けます。
 - **知識の索引**: `knowledge_text` の行番号が `knowledge_fts` の `rowid` です。Topicの見出しはTopicの行を、共通プロフィールは作るたびの行を指します。元の記録を消すときは、`knowledge_text` の行と `knowledge_fts` の文書も、同じトランザクションで消します。
 
@@ -785,6 +777,6 @@ Workerは、接続ごとの状態を保存しません。読める・書けるSc
 
 Workerは、参照（`ref`）・cursor・忘却の計画・要求の記録も保存しません。`ref` は、記録のIDと、`core` が結果に付けて返した記録時点を入れた札にし、権限にはせず、使うときにScopeを確かめます。cursorは `core` のものをそのまま使います。忘却のpreviewは対象を読んで見せ、executeは対象のIDで `forget` を呼びます。重複判定キーを付けた保存と、忘却は、送り直してもDBの状態が変わらないので、要求の記録は要りません。`rebuild_conversation` は、送り直すと、もう一度消して作り直します。`rebuild_topic` は、送り直すと未取得になります。
 
-Providerの選択・承認・利用の設定と、履歴の取込みの記録は、Workerが本人だけの権限のファイルに持ちます。
+Providerの選択・承認・利用の設定と、履歴の取込みの記録は、Workerが本人だけの権限のファイルに持ちます。プロンプトと応答のSchemaは `core` が持つので、Workerは持ちません。
 
 JSONLを取り込む場合は、Workerがファイルを解析し、形式を検証し、取込先Scopeを対応付けます。話者・原文・日時・Sourceタグ・会話IDを整え、本文とSourceを伏字化し、取込先Scope IDと、行の元の入力IDから作った重複判定キーを加えて、通常保存と同じ `SaveInput` の一覧として `core` の `save_many` に渡します。
