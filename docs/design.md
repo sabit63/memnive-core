@@ -157,8 +157,8 @@ Scopeは、種類・名前・作った時刻だけを持ち、親子・識別だ
 | `update_scope`            | Scope ID、新しい名前か別名の一覧                                                                                                                             | なし                                                                                                                                                                               |
 | `list_scopes`             | なし                                                                                                                                                         | Scopeの一覧（ID・種類・名前・別名）                                                                                                                                                |
 | `pending_scope_deletions` | なし                                                                                                                                                         | 消している途中のScopeの数                                                                                                                                                          |
-| `list_llm_work`           | 作業の段階、Scope ID一覧、プロンプトの指紋、Vectorの接続先（候補を選ぶ段階だけ）、件数上限                                                                   | 未処理の対象の一覧（Scope IDと対象の鍵。`plan` では、最初の未処理のMemoryの保存時刻も。`contents` の対象は、読み終えた会話か、作り直しの印が付いた組）。失敗の印の付いた対象は除く |
-| `prepare_llm_input`       | 作業の段階、Scope ID、対象の鍵、プロンプトの指紋、入力の上限、Vectorの接続先（候補を選ぶ段階だけ）                                                           | 簡易IDを付けた入力とそのMarkdownの本文、準備の札。入力の上限に収まらないときは、入力を作らず、収まらないことと札を返す。対象がもうないときは「対象なし」                           |
+| `list_llm_work`           | 作業の段階、Scope ID一覧、プロンプトの指紋、Vectorの接続先（`claim` の段階だけ）、件数上限                                                                   | 未処理の対象の一覧（Scope IDと対象の鍵。`plan` では、最初の未処理のMemoryの保存時刻も。`contents` の対象は、読み終えた会話か、作り直しの印が付いた組）。失敗の印の付いた対象は除く |
+| `prepare_llm_input`       | 作業の段階、Scope ID、対象の鍵、プロンプトの指紋、入力の上限、Vectorの接続先（`claim` の段階だけ）                                                           | 簡易IDを付けた入力とそのMarkdownの本文、準備の札。入力の上限に収まらないときは、入力を作らず、収まらないことと札を返す。対象がもうないときは「対象なし」                           |
 | `save_llm_response`       | 準備の札、応答                                                                                                                                               | 結果（保存した・公開した・古くなった・不正）                                                                                                                                       |
 | `mark_llm_failed`         | 準備の札、理由のコード                                                                                                                                       | なし                                                                                                                                                                               |
 | `clear_llm_failures`      | 作業の段階、Scope ID                                                                                                                                         | 外した印の件数                                                                                                                                                                     |
@@ -275,7 +275,7 @@ TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見�
 消した中身がファイルから消え切るのは、スレッドがそのScopeを消し終え、WALの切り詰めが通った時点です。それまでは、どの操作からも読めませんが、ファイルの中には残ります。その間に作ったバックアップにも残ります。バックアップを復元して開くと、スレッドが続きから消します。
 
 - **原文**: `memory_input`・`memory_fts`・`memory_vector`・`vector_failure`・`extraction_done`
-- **知識**: 組（`section`）、Claim（`claim`・`claim_evidence`・`claim_time`）、Topic（`topic`・`topic_member`）、Entity（`entity`・`entity_claim`）、判断（`entity_judgment`・`claim_judgment`）、共通プロフィール（`entity_profile`・`entity_profile_member`）、知識の索引（`knowledge_text`・`knowledge_fts`）、知識のVectorと失敗の印（`claim_vector`・`entity_vector`・`claim_vector_failure`・`entity_vector_failure`）
+- **知識**: 組（`section`）、Claim（`claim`・`claim_evidence`・`claim_time`）、Topic（`topic`・`topic_member`）、Entity（`entity`・`entity_claim`）、同一性判断の候補の組（`entity_candidate`）、判断（`entity_judgment`・`claim_judgment`）、共通プロフィール（`entity_profile`・`entity_profile_member`）、知識の索引（`knowledge_text`・`knowledge_fts`）、知識のVectorと失敗の印（`claim_vector`・`entity_vector`・`claim_vector_failure`・`entity_vector_failure`）
 - **途中の状態と印**: `extraction_draft`・`extraction_carryover`・`section_rebuild`・`llm_failure`
 - **Scope**: `llm_usage`・`scope_alias`・`scope`
 
@@ -321,7 +321,7 @@ Claim・Topic・Entityを作るときの生成LLMのAPIは、Vectorと同じく�
 
 Claim抽出が済んだかどうかは、Memoryごとの「済んだ」の印（`extraction_done`）で決めます。印は、まとまりを公開するときに、その回に読んだMemoryのすべてに付けます。Claimが0件でも同じです。保存を分けないので、長いMemoryは何回かに分けて抽出します。途中の読んだ位置（Memoryと文字の位置）は、公開前の途中の状態が持ちます。モデルやプロンプトを変えても、済んだMemoryは作り直しません。作り直したいときは、明示の作り直しで読み直します（「作り直し」の小節）。 [再設計で決めた抽出の完了の記録](../../memnive/docs/issues/write-read-redesign.md#cの処理の記録の細部)
 
-Claim抽出より後の段階も、今と同じ考え方にします。Topic・Entity作成は、抽出と同じく作り直しません。同一性判断と、訂正と撤回の調査は、比べた組ごとにプロンプトの指紋を持ち、指紋が変われば、比べ直します。比べるClaimとEntityは、公開した後に変わらないので、入力の指紋は持ちません。共通プロフィールは、メンバーが変わるので、入力の指紋を持ち、プロンプトの指紋もそこに含めます。未処理の一覧には、今のプロンプトの指紋と、候補を選ぶのに使うVectorの接続先を渡します。`core` は、指紋の違う判断も、未処理として返します。印は、知識グラフの「判断」の小節にある判断の記録です。 [現行のプロンプトを変えたときの動作](../../memnive/docs/knowledge-graph-llm-execution.md#プロンプトschemaを変えたとき)
+Claim抽出より後の段階も、今と同じ考え方にします。Topic・Entity作成は、抽出と同じく作り直しません。同一性判断と、訂正と撤回の調査は、比べた組ごとにプロンプトの指紋を持ち、指紋が変われば、比べ直します。比べるClaimとEntityは、公開した後に変わらないので、入力の指紋は持ちません。共通プロフィールは、メンバーが変わるので、入力の指紋を持ち、プロンプトの指紋もそこに含めます。未処理の一覧には、今のプロンプトの指紋を渡します。`claim` の段階では、候補を並べるのに使うVectorの接続先も渡します。`core` は、指紋の違う判断も、未処理として返します。印は、知識グラフの「判断」の小節にある判断の記録です。 [現行のプロンプトを変えたときの動作](../../memnive/docs/knowledge-graph-llm-execution.md#プロンプトschemaを変えたとき)
 
 Claim抽出は、同じScope・同じ会話のMemoryを1つのまとまりとし、発言日時（なければ保存時刻）と `row_id` の順に読みます。会話IDは保存の任意の項目で、抽出のまとまりにだけ使い、前後の発言を読む操作には使いません。会話IDに、既存の入力IDと同じ値を渡した保存は拒みます。会話のまとまりと、会話IDのないMemoryのまとまりが、同じIDで重ならないようにするためです。会話IDのないMemoryは、1件で1つのまとまりです。
 
@@ -331,7 +331,7 @@ Claim抽出は、同じScope・同じ会話のMemoryを1つのまとまりとし
 
 `core` は、抽出を始める時機を期限として保存しません。未処理のまとまりごとに、最初の未処理のMemoryの保存時刻を返します。Workerは、待つ長さ（今は24時間）や、待たずに始めるかを決めて、準備を頼みます。 [現行の生成の期限](../../memnive/docs/memory-knowledge-graph-architecture.md)
 
-`core` は準備した入力を記録せず、入力と一緒に準備の札を返します。札は、作業の段階・対象・プロンプトの指紋・入力の上限・候補を選ぶのに使ったVectorの接続先・入力の指紋を持ちます。最初の `plan` の札は、読む範囲も持ちます。`core` は、札だけで同じ入力を作り直せます。入力が、渡された入力の上限に収まらないときは、`prepare_llm_input` は入力を作らず、収まらないことと準備の札を返します。Workerは、上限を大きくして呼び直すか、その札で失敗の印を付けます。一覧を取った後に対象がなくなっていたとき（忘却された、もう公開された、など）は、エラーにせず、「対象なし」を返します。応答の保存と失敗の印は、この札を受け取ります。札が今のデータと合わなければ、応答を保存せず、失敗の印も付けません。指紋には、MemoryのIDと内容のハッシュ、読む位置、途中の状態のIDと版、呼び出し側が渡したプロンプトの指紋を含めます。応答は指紋と一緒に渡してもらい、`core` が今のデータから指紋を作り直して比べます。違えば「古くなった」として何も保存せず、呼び出し側は準備し直します。準備から応答までの間にMemoryが忘却されれば指紋が変わるので、そのMemoryから作った知識は公開されません。同じまとまりに2つの応答が届いても、最初の保存で途中の状態の版が進むので、後の方は拒まれます。途中の状態には、作るたびに乱数のIDを付けます。消して作り直すとIDが変わるので、前の状態に対する応答も拒まれます。簡易IDの対応は、同じ入力から同じ規則で作り直せるので、記録しません。Memoryを消すときは、そのMemoryを含む途中の状態も、同じトランザクションで消します。 [現行の準備後の照合](../../memnive/docs/knowledge-graph-llm-execution.md#入力上限と理由コード)
+`core` は準備した入力を記録せず、入力と一緒に準備の札を返します。札は、作業の段階・対象・プロンプトの指紋・入力の上限・候補を並べるのに使ったVectorの接続先・入力の指紋を持ちます。最初の `plan` の札は、読む範囲も持ちます。`core` は、札だけで同じ入力を作り直せます。入力が、渡された入力の上限に収まらないときは、`prepare_llm_input` は入力を作らず、収まらないことと準備の札を返します。Workerは、上限を大きくして呼び直すか、その札で失敗の印を付けます。一覧を取った後に対象がなくなっていたとき（忘却された、もう公開された、など）は、エラーにせず、「対象なし」を返します。応答の保存と失敗の印は、この札を受け取ります。札が今のデータと合わなければ、応答を保存せず、失敗の印も付けません。指紋には、MemoryのIDと内容のハッシュ、読む位置、途中の状態のIDと版、呼び出し側が渡したプロンプトの指紋を含めます。応答は指紋と一緒に渡してもらい、`core` が今のデータから指紋を作り直して比べます。違えば「古くなった」として何も保存せず、呼び出し側は準備し直します。準備から応答までの間にMemoryが忘却されれば指紋が変わるので、そのMemoryから作った知識は公開されません。同じまとまりに2つの応答が届いても、最初の保存で途中の状態の版が進むので、後の方は拒まれます。途中の状態には、作るたびに乱数のIDを付けます。消して作り直すとIDが変わるので、前の状態に対する応答も拒まれます。簡易IDの対応は、同じ入力から同じ規則で作り直せるので、記録しません。Memoryを消すときは、そのMemoryを含む途中の状態も、同じトランザクションで消します。 [現行の準備後の照合](../../memnive/docs/knowledge-graph-llm-execution.md#入力上限と理由コード)
 
 応答がSchemaや参照に合わず、同じまとまりで何度も失敗するときは、Vectorと同じく、Workerがそう判断して、`mark_llm_failed` で、まとまりと理由のコードの失敗の印を付けます。未処理の一覧は、印の付いたまとまりを除き、`clear_llm_failures` で戻します。応答を保存できたときは、その対象の失敗の印を、同じトランザクションで外します。`core` は失敗の回数や次に試す時刻を持たず、何回で印を付けるかはWorkerが決めます。
 
@@ -523,8 +523,17 @@ ClaimとEntityは、失効させません。消すか、消して作り直すだ
 判断は、比べた組ごとに、比べた2つの記録・結果・プロンプトの指紋を持つ別の記録にします。元の記録は変えません。比べた記録を消すときは、判断も消します。指紋が違う組は比べ直し、同じ指紋の組は比べ直しません。決められなかった結果と、どちらでもない結果も記録します。この記録が、LLMの節の「後の段階の印」です。
 
 - **同一性判断**: 2つのEntityが、同じ対象（`same`）か、別の対象（`different`）か、決められないか（`indeterminate`）を判断します。LLMには、各Entityの呼称・説明と、関係するClaimの本文を渡します。判断は、2つのEntityがどちらも残っている間は有効です。Topicに属するEntityと属さないEntityを、同じやり方で扱います。候補は、同じScopeのEntityのうち、名前が一致するもの全部と、名前のVectorが近い上位5件と、説明のVectorが近い上位5件です。名前の一致は、今と同じく、空白を整えて小文字にした値で比べます。
+
+  候補の組は、決めたときに `entity_candidate` に書き、後から計算し直しません。一覧や準備のたびにEntityどうしを総当たりで比べると、時間がEntityの数の二乗で増えるからです（合成データでは、Entity 4,000件で約17秒でした）。
+
+  - **名前が一致する組**: Entityを公開するときに、同じScopeの公開済みのEntityのうち、名前が一致するもの全部との組を書きます。
+  - **Vectorが近い組**: `save_vectors` でEntityの名前か説明のVectorを保存するときに、同じScope・同じ接続先・同じ項目のVectorを持つ公開済みのEntity全部と比べ、近い上位5件との組を書きます。同じ呼出しの中で先に保存したEntityも、比べる相手に入ります。近さが同じなら、行番号の小さい方を先にします。
+  - どの2つのEntityも、後からVectorが入った方の保存のときに、1回だけ比べます。前からあるEntityの上位5件は、新しいEntityが来ても決め直しません。相手が消えて空いた枠も、埋め直しません。今は、新しいTopicのEntityを既存の全Entityと比べるので、この向きは今と同じです。
+  - 接続先を変えたときは、新しい接続先のVectorを保存するときに、その接続先のVectorどうしで比べて、組を足します。前の接続先で決めた組は残します。
+  - `entity` の未処理の一覧は、候補の組のうち、今のプロンプトでの判断がなく、失敗の印もないものです。準備と保存は、組が `entity_candidate` に残っていることを確かめます。Vectorの接続先は使いません。渡されても無視します。
+
 - **共通プロフィール**: `same` でつながる集合全体に、共通の名前と説明を作ります。集合に `different` や矛盾があれば作らず、各Entityの呼称で表示します。集合の入力の指紋が変わったときだけ作り直します。入力の指紋には、プロンプトの指紋も含めます。判断を保存して、プロフィールのメンバーの集合が成り立たなくなったときは、同じトランザクションで、そのプロフィールに `known_to` を入れて閉じます。代わりを作れなくても閉じます。
-- **訂正・撤回の調査**: 調査元のClaimが候補のClaimを、訂正するか（`corrects`）、撤回するか（`withdraws`）、どちらでもないか（`outside`）、決められないか（`indeterminate`）を、組ごとに判断します。候補は、Topicに属さないものも含めた、同じScopeの全Claimです。並べる順だけを、同じEntityにつながるか・語の一致数・ClaimのVectorの近さで決めます。関係するEntityに、まだ一度も同一性判断をしていない候補の組があるClaimは、処理中として、調査元からも候補からも外します。候補の組は、渡されたVectorの接続先で、同一性判断と同じ選び方で作ります。Entityが組のどちら側にいても、そのEntityに関係するClaimを外します。同一性判断が済んだら、対象に入ります。プロンプトを変えた後の比べ直し待ちと、失敗の印の付いた組は、処理中に数えません。Scope全体の同一性判断は待ちません。処理中のEntityを知るために、この一覧は、ScopeのEntityどうしをVectorで総当たりに比べます。時間はEntityの数の二乗で増え、合成データでは、Entity 800件で約0.85秒、4,000件で約17秒でした。結果を覚えておく仕組みは持ちません。Workerは、最後の書込みの時刻が変わらない間は、一覧を呼び直しません。今は、Scopeの同一性判断が済むのを待つので、ここは今と変わります。
+- **訂正・撤回の調査**: 調査元のClaimが候補のClaimを、訂正するか（`corrects`）、撤回するか（`withdraws`）、どちらでもないか（`outside`）、決められないか（`indeterminate`）を、組ごとに判断します。候補は、Topicに属さないものも含めた、同じScopeの全Claimです。並べる順だけを、同じEntityにつながるか・語の一致数・ClaimのVectorの近さで決めます。関係するEntityに、まだ一度も同一性判断をしていない候補の組があるClaimは、処理中として、調査元からも候補からも外します。候補の組は、`entity_candidate` にあるものです。Entityが組のどちら側にいても、そのEntityに関係するClaimを外します。同一性判断が済んだら、対象に入ります。プロンプトを変えた後の比べ直し待ちと、失敗の印の付いた組は、処理中に数えません。Scope全体の同一性判断は待ちません。渡されたVectorの接続先は、候補を並べる順にだけ使います。今は、Scopeの同一性判断が済むのを待つので、ここは今と変わります。
 
 Entityの名前と説明、Claimの本文のVectorは、Memoryと同じ仕組みで持ちます。接続先ごとに持ち、足りないものの一覧を `core` が返して、Workerが作ります。知識を意味で探すときにも使います。 [現行の同一性判断](../../memnive/docs/knowledge-graph-llm-execution.md#3-entity同一性判断) · [現行の未所属の調査](../../memnive/docs/knowledge-graph-llm-execution.md#independent-object-review)
 
@@ -544,6 +553,15 @@ CREATE UNIQUE INDEX entity_judgment_current
     ON entity_judgment(left_entity_row_id, right_entity_row_id) WHERE known_to IS NULL;
 CREATE INDEX entity_judgment_by_left ON entity_judgment(left_entity_row_id);
 CREATE INDEX entity_judgment_by_right ON entity_judgment(right_entity_row_id);
+
+CREATE TABLE entity_candidate (
+    left_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
+    right_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
+    PRIMARY KEY (left_entity_row_id, right_entity_row_id),
+    CHECK (left_entity_row_id < right_entity_row_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX entity_candidate_by_right ON entity_candidate(right_entity_row_id);
 
 CREATE TABLE claim_judgment (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
