@@ -18,24 +18,58 @@ pub(crate) fn encode(vector: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// How many partial sums a similarity keeps. Each element goes to the sum of
+/// its position modulo this, so the sums do not wait for one another and the
+/// compiler can compute them side by side.
+const LANES: usize = 16;
+
+/// The partial sums of `a·b`, `a·a` and `b·b`.
+type Sums = [[f32; LANES]; 3];
+
+/// Adds one block of each vector to the sums. One plain loop per sum is the
+/// shape the compiler turns into vector instructions.
+#[inline(always)]
+fn add_block(sums: &mut Sums, a: &[f32; LANES], b: &[f32; LANES]) {
+    for lane in 0..LANES {
+        sums[0][lane] += a[lane] * b[lane];
+    }
+    for lane in 0..LANES {
+        sums[1][lane] += a[lane] * a[lane];
+    }
+    for lane in 0..LANES {
+        sums[2][lane] += b[lane] * b[lane];
+    }
+}
+
 /// The similarity (0..=1) of a query vector and a stored embedding, or
 /// `None` when the lengths differ or either cannot be compared.
+///
+/// The sums are float32. A value so large that its square is not a finite
+/// float32 makes the vector incomparable, like an infinite one.
 pub(crate) fn similarity(query: &[f32], embedding: &[u8]) -> Option<f64> {
     if embedding.len() != query.len() * 4 {
         return None;
     }
-    let (mut dot, mut aa, mut bb) = (0.0, 0.0, 0.0);
-    for (a, b) in query.iter().zip(embedding.as_chunks::<4>().0) {
-        let a = f64::from(*a);
-        let b = f64::from(f32::from_le_bytes(*b));
-        if !a.is_finite() || !b.is_finite() {
-            return None;
-        }
-        dot += a * b;
-        aa += a * a;
-        bb += b * b;
+    let mut sums = Sums::default();
+    let (stored, _) = embedding.as_chunks::<4>();
+    let (query_blocks, query_rest) = query.as_chunks::<LANES>();
+    let (stored_blocks, stored_rest) = stored.as_chunks::<LANES>();
+    for (a, b) in query_blocks.iter().zip(stored_blocks) {
+        let b = std::array::from_fn(|lane| f32::from_le_bytes(b[lane]));
+        add_block(&mut sums, a, &b);
     }
-    if aa == 0.0 || bb == 0.0 {
+    if !query_rest.is_empty() {
+        // The last, shorter block, filled up with zeros.
+        let (mut a, mut b) = ([0.0_f32; LANES], [0.0_f32; LANES]);
+        a[..query_rest.len()].copy_from_slice(query_rest);
+        for (value, bytes) in b.iter_mut().zip(stored_rest) {
+            *value = f32::from_le_bytes(*bytes);
+        }
+        add_block(&mut sums, &a, &b);
+    }
+    let [dot, aa, bb] = sums.map(|lanes| lanes.iter().map(|&lane| f64::from(lane)).sum::<f64>());
+    // A NaN or an infinity anywhere in either vector ends up in its own sum.
+    if !aa.is_finite() || !bb.is_finite() || aa == 0.0 || bb == 0.0 {
         return None;
     }
     Some(((dot / (aa * bb).sqrt()).clamp(-1.0, 1.0) + 1.0) / 2.0)
@@ -62,5 +96,35 @@ mod tests {
         assert!(!is_comparable(&[]));
         assert_eq!(similarity(&[1.0, 0.0], &encode(&[1.0])), None);
         assert_eq!(similarity(&[1.0, 0.0], &encode(&[0.0, 0.0])), None);
+        assert_eq!(similarity(&[1.0, 0.0], &encode(&[f32::NAN, 1.0])), None);
+        assert_eq!(
+            similarity(&[f32::INFINITY, 0.0], &encode(&[1.0, 1.0])),
+            None
+        );
+    }
+
+    #[test]
+    fn similarity_is_the_same_for_every_length() {
+        // Lengths below, at and above the number of partial sums.
+        for length in [1, 15, 16, 17, 33, 1_024] {
+            let a = (0..length)
+                .map(|i| (i as f32 * 0.37).sin() + 0.5)
+                .collect::<Vec<_>>();
+            let b = (0..length)
+                .map(|i| (i as f32 * 0.11).cos() + 0.2)
+                .collect::<Vec<_>>();
+            let (mut dot, mut aa, mut bb) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (a, b) in a.iter().zip(&b) {
+                dot += f64::from(*a) * f64::from(*b);
+                aa += f64::from(*a) * f64::from(*a);
+                bb += f64::from(*b) * f64::from(*b);
+            }
+            let expected = (dot / (aa * bb).sqrt() + 1.0) / 2.0;
+            let actual = similarity(&a, &encode(&b)).unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{length}: {actual} {expected}"
+            );
+        }
     }
 }

@@ -11,6 +11,7 @@ use crate::cancel::Cancel;
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::ScopeId;
 use crate::time::system_now_ms;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::Cell;
 use std::ops::Deref;
@@ -64,6 +65,11 @@ impl Conn {
     fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
         let mut db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         db.busy_timeout(BUSY_TIMEOUT)?;
+        // A query plan must not depend on the values bound to it. Without
+        // this, the bundled SQLite (built with STAT4) prepares a statement
+        // again whenever a new value is bound to a range condition, and FTS5
+        // binds one for every word of every row it deletes.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         let cancel = Arc::new(Mutex::new(None::<Cancel>));
         let slot = Arc::clone(&cancel);
         db.progress_handler(
