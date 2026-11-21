@@ -16,6 +16,7 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId};
+use crate::llm::VectorCandidates;
 use crate::text::{
     scalar_len,
     split::{SplitError, split},
@@ -26,6 +27,7 @@ use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
 use self::storage::{
     SubjectStorage, clear_failures, delete_embeddings, register_target, target_registered,
 };
+pub(crate) use storage::EntityField;
 
 /// The record a Vector is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,10 +219,17 @@ impl Core {
     ) -> Result<Vec<SaveVectorsOutcome>> {
         self.write(cancel, |writer| {
             let mut registered = target_registered(writer, target)?;
+            let mut candidates = VectorCandidates::default();
             let mut outcomes = Vec::with_capacity(subjects.len());
             for subject in subjects {
                 writer.check()?;
-                outcomes.push(save_subject(writer, target, subject, &mut registered)?);
+                outcomes.push(save_subject(
+                    writer,
+                    target,
+                    subject,
+                    &mut registered,
+                    &mut candidates,
+                )?);
             }
             Ok(outcomes)
         })
@@ -294,6 +303,7 @@ fn save_subject(
     target: &VectorTarget,
     input: &SubjectVectors,
     registered: &mut bool,
+    candidates: &mut VectorCandidates,
 ) -> Result<SaveVectorsOutcome> {
     use SaveVectorsOutcome::{AlreadySaved, Rejected, Saved};
     use VectorRejection::{
@@ -351,6 +361,9 @@ fn save_subject(
     writer
         .prepare_cached(&storage.clear_failure_sql())?
         .execute(params![target.id, row_id])?;
+    if let Some(field) = storage.entity_field() {
+        candidates.record(writer, target.id, field, row_id, &input.vectors)?;
+    }
     Ok(Saved)
 }
 

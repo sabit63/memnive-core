@@ -26,6 +26,10 @@ pub use plan::{PlanFragment, PlanInput, PlanMemory};
 pub use profile::ProfileInput;
 pub use ticket::Ticket;
 
+pub(crate) use entity::VectorCandidates;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use entity::write_name_candidates;
+
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::{Error, Invalid, InvalidReason, Result};
@@ -68,7 +72,7 @@ pub struct LlmInputRequest {
     pub prompt: PromptFingerprint,
     /// The most UTF-8 bytes the Markdown body may take.
     pub input_limit_bytes: u32,
-    /// The target used to choose candidates, for the stages that choose any.
+    /// The optional Vector target for ranking Claim candidates.
     pub vector_target: Option<VectorTarget>,
 }
 
@@ -177,7 +181,7 @@ impl Core {
             }
             match stage {
                 Stage::Plan | Stage::Contents => extraction::list(reader, stage, &scopes, limit),
-                Stage::Entity => entity::list(reader, &scopes, prompt, vector_target, limit),
+                Stage::Entity => entity::list(reader, &scopes, prompt, limit),
                 Stage::Profile => profile::list(reader, &scopes, prompt, vector_target, limit),
                 Stage::Claim => claim::list(reader, &scopes, prompt, vector_target, limit),
             }
@@ -202,7 +206,9 @@ impl Core {
                 target_key: request.target_key,
                 prompt: request.prompt,
                 input_limit_bytes: request.input_limit_bytes,
-                vector_target: request.vector_target,
+                vector_target: request
+                    .vector_target
+                    .filter(|_| request.stage != Stage::Entity),
                 input_fingerprint: [0; 32],
                 max_input_row_id: None,
             };
@@ -246,6 +252,12 @@ impl Core {
                 Some(Built::Claim(input)) => claim::save(writer, ticket, input, response)?,
                 None => SaveLlmOutcome::Invalid,
             };
+            // Group publication and section rebuild use this write's known_from.
+            if outcome == SaveLlmOutcome::Published
+                && matches!(ticket.stage, Stage::Plan | Stage::Contents)
+            {
+                entity::write_name_candidates(writer, ticket.scope_id)?;
+            }
             if matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published) {
                 // The work went through, so a mark another caller left on it
                 // must not hide what the same unit needs later.
@@ -408,14 +420,17 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
 
 fn input_hasher(ticket: &Ticket) -> FieldHasher {
     let mut hasher = FieldHasher::new("llm-input");
+    let vector_target = ticket
+        .vector_target
+        .filter(|_| ticket.stage != Stage::Entity);
     hasher
         .text(ticket.stage.as_str())
         .bytes(ticket.scope_id.as_bytes())
         .bytes(ticket.target_key.as_bytes())
         .bytes(ticket.prompt.as_bytes())
         .int(i64::from(ticket.input_limit_bytes))
-        .int(i64::from(ticket.vector_target.is_some()));
-    if let Some(target) = ticket.vector_target {
+        .int(i64::from(vector_target.is_some()));
+    if let Some(target) = vector_target {
         hasher
             .bytes(target.id.as_bytes())
             .int(i64::from(target.dimensions))

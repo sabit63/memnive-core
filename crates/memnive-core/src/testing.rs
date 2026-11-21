@@ -9,12 +9,13 @@
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
 use crate::ids::{ClaimId, ConversationId, EntityId, GroupId, InputId, ScopeId, TopicId};
+use crate::llm::{VectorCandidates, write_name_candidates};
 use crate::model::{ClaimDecision, EntityDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::types::VectorTarget;
-use crate::vector::VectorSubjectId;
 use crate::vector::math::encode;
+use crate::vector::{EntityField, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -464,9 +465,9 @@ impl TestDb {
         topic_id
     }
 
-    /// Saves a published Entity related to Claims of one section and indexes
-    /// its name and description. Each Claim comes with whether the Entity is
-    /// its target. The Entity joins the section of its first Claim.
+    /// Saves a published Entity, indexes its text, and records its name matches.
+    /// Each Claim comes with whether the Entity is its target. The Entity joins
+    /// the section of its first Claim.
     ///
     /// # Panics
     /// Panics if the Entity has no Claims.
@@ -479,7 +480,7 @@ impl TestDb {
         claims: &[(ClaimId, bool)],
     ) -> EntityId {
         let entity_id = EntityId::random();
-        self.put(|w| {
+        self.write(&Cancel::new(), |w| {
             let ids = claims.iter().map(|(id, _)| *id).collect::<Vec<_>>();
             let section = self.section_of(w, &ids);
             w.execute(
@@ -505,8 +506,9 @@ impl TestDb {
                 index_knowledge(w, KnowledgeText::EntityDescription, entity_row, description)
                     .expect("index the Entity description");
             }
-            Ok(())
-        });
+            write_name_candidates(w, scope_id)
+        })
+        .expect("write the Entity fixture");
         entity_id
     }
 
@@ -592,9 +594,9 @@ impl TestDb {
     }
 
     /// Stores one Vector that covers the whole text of a subject, registering
-    /// the target if it is new.
+    /// the target if it is new and recording candidate pairs for Entity Vectors.
     pub fn vector(&self, target: &VectorTarget, subject: VectorSubjectId, vector: &[f32]) {
-        self.put(|w| {
+        self.write(&Cancel::new(), |w| {
             w.execute(
                 "INSERT OR IGNORE INTO vector_target(target_id, dimensions, max_chars) \
                  VALUES (?, ?, ?)",
@@ -616,7 +618,7 @@ impl TestDb {
                         "INSERT INTO memory_vector(target_id, input_row_id, chunk_index, \
                          start_char, end_char, embedding) VALUES (?, ?, 0, 0, ?, ?)",
                         params![target.id, row, end, embedding],
-                    )
+                    )?;
                 }
                 VectorSubjectId::Claim(id) => {
                     let (row, end) = length(
@@ -627,17 +629,17 @@ impl TestDb {
                         "INSERT INTO claim_vector(target_id, claim_row_id, chunk_index, \
                          start_char, end_char, embedding) VALUES (?, ?, 0, 0, ?, ?)",
                         params![target.id, row, end, embedding],
-                    )
+                    )?;
                 }
                 VectorSubjectId::EntityName(id) | VectorSubjectId::EntityDescription(id) => {
                     let (field, sql) = if matches!(subject, VectorSubjectId::EntityName(_)) {
                         (
-                            "name",
+                            EntityField::Name,
                             "SELECT row_id, name FROM entity WHERE entity_id = ?",
                         )
                     } else {
                         (
-                            "description",
+                            EntityField::Description,
                             "SELECT row_id, description FROM entity WHERE entity_id = ?",
                         )
                     };
@@ -646,11 +648,14 @@ impl TestDb {
                         "INSERT INTO entity_vector(target_id, entity_row_id, field, \
                          chunk_index, start_char, end_char, embedding) \
                          VALUES (?, ?, ?, 0, 0, ?, ?)",
-                        params![target.id, row, field, end, embedding],
-                    )
+                        params![target.id, row, field.as_str(), end, embedding],
+                    )?;
+                    VectorCandidates::default().record(w, target.id, field, row, &[vector])?;
                 }
             }
-        });
+            Ok(())
+        })
+        .expect("write the Vector fixture");
     }
 
     /// The `row_id` of a Memory, for assertions on tables keyed by it.

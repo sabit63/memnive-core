@@ -219,6 +219,15 @@ CREATE UNIQUE INDEX entity_judgment_current
 CREATE INDEX entity_judgment_by_left ON entity_judgment(left_entity_row_id);
 CREATE INDEX entity_judgment_by_right ON entity_judgment(right_entity_row_id);
 
+CREATE TABLE entity_candidate (
+    left_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
+    right_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
+    PRIMARY KEY (left_entity_row_id, right_entity_row_id),
+    CHECK (left_entity_row_id < right_entity_row_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX entity_candidate_by_right ON entity_candidate(right_entity_row_id);
+
 CREATE TABLE claim_judgment (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),

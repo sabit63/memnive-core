@@ -1,156 +1,64 @@
-//! The union of name matches and the nearest Entities for each Vector field.
+//! Persists identity candidates when an Entity is published or embedded.
 
 use super::super::ReadView;
 use super::judge::{Pair, Vectors};
+use crate::db::Writer;
 use crate::error::Result;
-use crate::ids::ScopeId;
-use crate::types::VectorTarget;
-use rusqlite::params;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::ids::{ScopeId, TargetId};
+use crate::vector::{EntityField, math};
+use rusqlite::{OptionalExtension, Statement, params};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 const FIELD_LIMIT: usize = 5;
+const INSERT_PAIR: &str =
+    "INSERT INTO entity_candidate(left_entity_row_id, right_entity_row_id) VALUES (?, ?)
+     ON CONFLICT(left_entity_row_id, right_entity_row_id) DO NOTHING";
 
-pub(super) struct Candidates {
-    names: BTreeMap<i64, String>,
-    by_name: BTreeMap<String, Vec<i64>>,
-    vectors: [Vectors; 2],
+fn insert_pair(insert: &mut Statement<'_>, a: i64, b: i64) -> Result<()> {
+    let pair = Pair::ordered(a, b);
+    insert.execute(params![pair.first, pair.second])?;
+    Ok(())
 }
 
-impl Candidates {
-    pub(super) fn load(
-        db: &ReadView<'_>,
-        scope: ScopeId,
-        at: i64,
-        target: Option<&VectorTarget>,
-    ) -> Result<Self> {
-        let mut statement = db.prepare_cached(
-            "SELECT row_id, name FROM entity WHERE scope_id = ? AND known_from <= ? ORDER BY row_id",
-        )?;
-        let mut rows = statement.query(params![scope, at])?;
-        let mut names = BTreeMap::new();
-        let mut by_name = BTreeMap::<String, Vec<i64>>::new();
-        while let Some(row) = rows.next()? {
-            db.check()?;
-            let id = row.get(0)?;
-            let name: String = row.get(1)?;
-            let name = normalize_name(&name);
-            by_name.entry(name.clone()).or_default().push(id);
-            names.insert(id, name);
-        }
-
-        let mut vectors = [Vectors::default(), Vectors::default()];
-        if let Some(target) = target {
-            for (vectors, field) in vectors.iter_mut().zip(["name", "description"]) {
-                db.check()?;
-                *vectors = Vectors::load(
-                    db,
-                    target.id,
-                    "SELECT e.row_id, v.embedding FROM entity_vector AS v
-                     JOIN entity AS e ON e.row_id = v.entity_row_id
-                     WHERE v.target_id = ? AND e.scope_id = ? AND e.known_from <= ? AND v.field = ?
-                     ORDER BY e.row_id, v.chunk_index",
-                    scope,
-                    at,
-                    Some(field),
-                )?;
-            }
-        }
-        Ok(Self {
-            names,
-            by_name,
-            vectors,
-        })
+/// Writes name matches for Entities published by this transaction.
+pub(crate) fn write_name_candidates(writer: &Writer<'_>, scope: ScopeId) -> Result<()> {
+    let now = writer.now();
+    let mut select = writer
+        .prepare_cached("SELECT row_id, name FROM entity WHERE scope_id = ? AND known_from = ?")?;
+    let mut rows = select.query(params![scope, now])?;
+    let mut published = HashMap::<String, Vec<i64>>::new();
+    while let Some(row) = rows.next()? {
+        writer.check()?;
+        published
+            .entry(normalize_name(&row.get::<_, String>(1)?))
+            .or_default()
+            .push(row.get(0)?);
+    }
+    if published.is_empty() {
+        return Ok(());
     }
 
-    pub(super) fn rows(&self) -> impl Iterator<Item = i64> + '_ {
-        self.names.keys().copied()
-    }
-
-    pub(super) fn same_name(&self, a: i64, b: i64) -> bool {
-        self.names
-            .get(&a)
-            .zip(self.names.get(&b))
-            .is_some_and(|(a, b)| a == b)
-    }
-
-    pub(super) fn for_entity(&self, db: &ReadView<'_>, source: i64) -> Result<BTreeSet<i64>> {
-        let mut candidates = BTreeSet::new();
-        if let Some(rows) = self
-            .names
-            .get(&source)
-            .and_then(|name| self.by_name.get(name))
-        {
-            // Name matches are reciprocal. Enumerate them on the lower side only.
-            for &row in &rows[rows.partition_point(|&row| row <= source)..] {
-                db.check()?;
-                candidates.insert(row);
-            }
-        }
-        candidates.extend(
-            self.vector_matches(db, source)?
-                .into_iter()
-                .filter(|&row| row > source || !self.same_name(source, row)),
-        );
-        Ok(candidates)
-    }
-
-    pub(super) fn contains(&self, db: &ReadView<'_>, pair: Pair) -> Result<bool> {
-        if !self.names.contains_key(&pair.first) || !self.names.contains_key(&pair.second) {
-            return Ok(false);
-        }
-        Ok(self.same_name(pair.first, pair.second)
-            || self.vector_matches(db, pair.first)?.contains(&pair.second)
-            || self.vector_matches(db, pair.second)?.contains(&pair.first))
-    }
-
-    /// Upper bound for the incoming and outgoing pairs of one Entity. The
-    /// other endpoint must at least match its name or share an embedded field.
-    pub(super) fn possible_peers(&self, db: &ReadView<'_>, entity: i64) -> Result<BTreeSet<i64>> {
-        let mut peers = BTreeSet::new();
-        if let Some(rows) = self
-            .names
-            .get(&entity)
-            .and_then(|name| self.by_name.get(name))
-        {
-            for &row in rows {
-                db.check()?;
-                peers.insert(row);
-            }
-        }
-        for vectors in &self.vectors {
-            if vectors.has_row(entity) {
-                for row in vectors.rows() {
-                    db.check()?;
-                    peers.insert(row);
+    let mut select = writer.prepare_cached(
+        "SELECT row_id, name, known_from FROM entity WHERE scope_id = ? AND known_from IS NOT NULL",
+    )?;
+    let mut rows = select.query([scope])?;
+    let mut insert = writer.prepare_cached(INSERT_PAIR)?;
+    while let Some(row) = rows.next()? {
+        writer.check()?;
+        let peer: i64 = row.get(0)?;
+        let published_now = row.get::<_, i64>(2)? == now;
+        if let Some(matches) = published.get(&normalize_name(&row.get::<_, String>(1)?)) {
+            for &entity in matches {
+                writer.check()?;
+                // When both endpoints were just published, visit the pair once.
+                if !published_now || entity < peer {
+                    insert_pair(&mut insert, entity, peer)?;
                 }
             }
         }
-        peers.remove(&entity);
-        Ok(peers)
     }
-
-    fn vector_matches(&self, db: &ReadView<'_>, source: i64) -> Result<BTreeSet<i64>> {
-        let mut candidates = BTreeSet::new();
-        for vectors in &self.vectors {
-            let query = vectors.query(db, source)?;
-            if query.is_empty() {
-                continue;
-            }
-            let mut best = Vec::new();
-            for row in vectors.rows().filter(|&row| row != source) {
-                db.check()?;
-                if let Some(score) = vectors.score(db, &query, row)? {
-                    best.push((score, row));
-                    best.sort_unstable_by(|(a_score, a_row), (b_score, b_row)| {
-                        b_score.total_cmp(a_score).then(a_row.cmp(b_row))
-                    });
-                    best.truncate(FIELD_LIMIT);
-                }
-            }
-            candidates.extend(best.into_iter().map(|(_, row)| row));
-        }
-        Ok(candidates)
-    }
+    Ok(())
 }
 
 fn normalize_name(name: &str) -> String {
@@ -158,4 +66,73 @@ fn normalize_name(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// The peer Vectors loaded so far by one save call.
+#[derive(Default)]
+pub(crate) struct VectorCandidates(HashMap<(ScopeId, TargetId, EntityField), Vectors>);
+
+impl VectorCandidates {
+    /// Writes the nearest peers for a newly saved Entity field and adds its
+    /// chunks to the cache for the remaining saves in this transaction.
+    pub(crate) fn record(
+        &mut self,
+        writer: &Writer<'_>,
+        target: TargetId,
+        field: EntityField,
+        entity: i64,
+        query: &[impl AsRef<[f32]>],
+    ) -> Result<()> {
+        let scope: Option<ScopeId> = writer
+            .prepare_cached(
+                "SELECT scope_id FROM entity WHERE row_id = ? AND known_from IS NOT NULL",
+            )?
+            .query_row([entity], |row| row.get(0))
+            .optional()?;
+        let Some(scope) = scope else {
+            return Ok(());
+        };
+        let db = ReadView::Writer(writer);
+        let peers = match self.0.entry((scope, target, field)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Vectors::load(
+                &db,
+                "SELECT e.row_id, v.embedding FROM entity_vector AS v
+                 JOIN entity AS e ON e.row_id = v.entity_row_id
+                 WHERE v.target_id = ? AND e.scope_id = ? AND v.field = ?
+                   AND e.known_from IS NOT NULL AND e.row_id <> ?
+                 ORDER BY e.row_id, v.chunk_index",
+                params![target, scope, field.as_str(), entity],
+            )?),
+        };
+
+        let mut nearest: Vec<(f64, i64)> = Vec::with_capacity(FIELD_LIMIT);
+        for peer in peers.rows() {
+            writer.check()?;
+            if let Some(score) = peers.score(&db, query, peer)? {
+                let index = nearest.partition_point(|&(prior, row)| {
+                    prior.total_cmp(&score).is_gt() || (prior == score && row < peer)
+                });
+                if index < FIELD_LIMIT {
+                    if nearest.len() == FIELD_LIMIT {
+                        nearest.pop();
+                    }
+                    nearest.insert(index, (score, peer));
+                }
+            }
+        }
+
+        let mut insert = writer.prepare_cached(INSERT_PAIR)?;
+        for (_, peer) in nearest {
+            writer.check()?;
+            insert_pair(&mut insert, entity, peer)?;
+        }
+        let mut chunks = Vec::with_capacity(query.len());
+        for vector in query {
+            writer.check()?;
+            chunks.push(math::encode(vector.as_ref()));
+        }
+        peers.insert(entity, chunks);
+        Ok(())
+    }
 }

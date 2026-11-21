@@ -34,7 +34,7 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
         Some(label),
         &[(claim, true)],
     );
-    let peer = db.entity(scope, &format!("{label} peer"), None, &[(claim, false)]);
+    let peer = db.entity(scope, &format!("{label} ENTITY"), None, &[(claim, false)]);
     db.entity_judgment(entity, peer, EntityDecision::Same);
     db.profile(
         scope,
@@ -308,6 +308,7 @@ const SCOPED: &[(&str, &str)] = &[
     ("entity_claim", "entity_row_id IN entities"),
     ("entity_vector", "entity_row_id IN entities"),
     ("entity_vector_failure", "entity_row_id IN entities"),
+    ("entity_candidate", "left_entity_row_id IN entities"),
     ("entity_judgment", "left_entity_row_id IN entities"),
     ("entity_profile", "scope_id = ?1"),
     ("entity_profile_member", "profile_row_id IN profiles"),
@@ -521,6 +522,7 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("topic_member", 1),
         ("entity", 2),
         ("entity_claim", 2),
+        ("entity_candidate", 1),
         ("entity_judgment", 1),
         ("entity_profile", 1),
         ("entity_profile_member", 2),
@@ -909,6 +911,7 @@ fn check_rebuild(by_topic: bool) {
         ("topic_member", 1),
         ("entity", 2),
         ("entity_claim", 2),
+        ("entity_candidate", 1),
         ("entity_judgment", 1),
         ("entity_profile", 1),
         ("entity_profile_member", 2),

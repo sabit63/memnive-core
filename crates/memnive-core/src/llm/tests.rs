@@ -647,6 +647,7 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
         1
     );
     assert_eq!(db.count("knowledge_fts"), 0);
+    assert_eq!(db.count("entity_candidate"), 0);
     assert_eq!(db.count("extraction_done"), 0);
     let second = prepare(&db, Stage::Contents, scope, key, 1400);
     assert_eq!(
@@ -664,8 +665,81 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
     assert_eq!(db.count("section"), 2);
     assert_eq!(db.count("topic"), 2);
     assert_eq!(db.count("entity"), 2);
+    assert_eq!(db.count("entity_candidate"), 1);
     assert_eq!(db.count("knowledge_fts"), 8);
     assert_eq!(db.count("extraction_done"), 1);
+}
+
+#[test]
+fn contents_publication_links_all_normalized_names_in_its_scope() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let foreign = db.scope("foreign");
+    for seed_scope in [scope, foreign] {
+        let memory = db.memory(seed_scope, "existing evidence");
+        let claim = db.claim(seed_scope, "existing claim", &[memory]);
+        let _ = db.entity(
+            seed_scope,
+            "  EXAMPLE\u{3000}Service ",
+            None,
+            &[(claim, true)],
+        );
+    }
+    let memory = db.memory(scope, "new evidence");
+    let key = TargetKey::of_group(memory.into());
+    let plan = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    assert_eq!(
+        save(
+            &db,
+            &plan.ticket,
+            extracted(&[claim("c1", "new claim", &["m1"])], &[])
+        ),
+        Saved
+    );
+    let contents = prepare(&db, Stage::Contents, scope, key, LIMIT);
+    assert_eq!(
+        save(
+            &db,
+            &contents.ticket,
+            json!({
+                "topics": [],
+                "entities": [
+                    {"id":"e1","name":"Example Service","description":null,"claimIds":["c1"],"targetClaimIds":[]},
+                    {"id":"e2","name":"example   service","description":null,"claimIds":["c1"],"targetClaimIds":[]}
+                ]
+            }).to_string(),
+        ),
+        Published
+    );
+
+    let pairs = db
+        .read(&Cancel::new(), |reader| {
+            let mut select = reader.prepare(
+                "SELECT l.name, r.name FROM entity_candidate AS p
+             JOIN entity AS l ON l.row_id = p.left_entity_row_id
+             JOIN entity AS r ON r.row_id = p.right_entity_row_id
+             WHERE l.scope_id = ? AND r.scope_id = ?
+             ORDER BY p.left_entity_row_id, p.right_entity_row_id",
+            )?;
+            Ok(select
+                .query_map([scope, scope], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        pairs,
+        [
+            ("  EXAMPLE\u{3000}Service ".into(), "Example Service".into()),
+            (
+                "  EXAMPLE\u{3000}Service ".into(),
+                "example   service".into()
+            ),
+            ("Example Service".into(), "example   service".into()),
+        ],
+    );
+    assert_eq!(db.count("entity_candidate"), 3);
 }
 
 #[test]
@@ -897,6 +971,52 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
     );
     assert!(list(&db, Stage::Contents, &[scope], 100).is_empty());
     assert!(list(&db, Stage::Plan, &[scope], 100).is_empty());
+}
+
+#[test]
+fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let conversation = ConversationId::random();
+    let erased = memory(&db, scope, conversation, "erased", None);
+    let kept = memory(&db, scope, conversation, "kept", None);
+    let other = db.memory(scope, "other");
+    db.mark_extracted(&[erased, kept, other]);
+    let erased_claim = db.claim(scope, "erased claim", &[erased]);
+    let kept_claim = db.claim(scope, "kept claim", &[kept]);
+    let other_claim = db.claim(scope, "other claim", &[other]);
+    let _ = db.entity(
+        scope,
+        "Example",
+        None,
+        &[(erased_claim, true), (kept_claim, false)],
+    );
+    let _ = db.entity(scope, "  EXAMPLE ", None, &[(other_claim, true)]);
+    let work = list(&db, Stage::Entity, &[scope], 10);
+    assert_eq!(work.len(), 1);
+    let cancel = Cancel::new();
+    assert_eq!(db.forget(scope, &[erased], &cancel).unwrap(), [erased]);
+    assert_eq!(db.count("entity_candidate"), 0);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+
+    let rebuild = list(&db, Stage::Contents, &[scope], 10);
+    assert_eq!(rebuild.len(), 1);
+    let contents = prepare(&db, Stage::Contents, scope, rebuild[0].target_key, LIMIT);
+    assert_eq!(
+        save(&db, &contents.ticket, organized("c1", "Rebuilt topic")),
+        Published
+    );
+    let next = list(&db, Stage::Entity, &[scope], 10);
+    assert_eq!(next.len(), 1);
+    assert_ne!(next, work);
+    assert_eq!(db.count("entity_candidate"), 1);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
 }
 
 #[test]

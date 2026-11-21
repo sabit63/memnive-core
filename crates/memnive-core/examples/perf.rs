@@ -11,8 +11,9 @@
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
     Cancel, ClaimId, ConversationId, EntityId, FindInput, FindTargets, GroupId, InputId,
-    KnowledgeRef, LlmInputRequest, Period, PromptFingerprint, QueryVector, SaveInput, ScopeId,
-    SearchInput, Stage, SubjectVectors, TargetId, VectorSubject, VectorSubjectId, VectorTarget,
+    KnowledgeRef, LlmInputRequest, Period, PromptFingerprint, QueryVector, SaveInput,
+    SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, VectorSubject,
+    VectorSubjectId, VectorTarget,
 };
 use std::time::{Duration, Instant};
 
@@ -58,13 +59,6 @@ impl Random {
     fn vector(&mut self, dimensions: usize) -> Vec<f32> {
         (0..dimensions)
             .map(|_| (self.unit() * 2.0 - 1.0) as f32)
-            .collect()
-    }
-
-    /// A Vector close to `base`.
-    fn near(&mut self, base: &[f32]) -> Vec<f32> {
-        base.iter()
-            .map(|value| value + (self.unit() * 0.2 - 0.1) as f32)
             .collect()
     }
 }
@@ -194,7 +188,7 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
     // Published knowledge, straight into the tables.
     let mut claims = Vec::with_capacity(count / 2);
     let mut entities = Vec::with_capacity(count / 10);
-    let (_, time) = timed(|| {
+    let (entity_vector_times, time) = timed(|| {
         db.mark_extracted(&memories);
         for index in 0..count / 2 {
             let evidence = [memories[index * 2], memories[index * 2 + 1]];
@@ -218,28 +212,50 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                 &chunk[..chunk.len().min(5)],
             );
         }
-        let mut bases = Vec::<Vec<f32>>::new();
         for index in 0..count / 10 {
             // Every Entity belongs to the section of one conversation. One in
-            // ten repeats an earlier name and lies close to that Entity.
+            // ten repeats an earlier name.
             let claim = claims[(index * 5).min(claims.len() - 1)];
             let twin = (index % 10 == 9).then(|| index - 9);
             let name = format!("entity {}", twin.unwrap_or(index));
             let description = format!("{COMMON} {}", random.sentence(12));
             let entity = db.entity(scope, &name, Some(&description), &[(claim, true)]);
-            let base = match twin {
-                Some(twin) => random.near(&bases[twin]),
-                None => random.vector(dimensions),
-            };
-            db.vector(&target, VectorSubjectId::EntityName(entity), &base);
-            db.vector(
-                &target,
-                VectorSubjectId::EntityDescription(entity),
-                &random.vector(dimensions),
-            );
-            bases.push(base);
             entities.push(entity);
         }
+        [VectorSubject::EntityName, VectorSubject::EntityDescription].map(|field| {
+            let mut times = Vec::new();
+            loop {
+                let missing = db
+                    .missing_vector_chunks(&target, field, &[scope], 100, &cancel)
+                    .expect("list the missing Entity Vectors");
+                if missing.is_empty() {
+                    break;
+                }
+                let vectors = missing
+                    .into_iter()
+                    .map(|subject| SubjectVectors {
+                        subject: subject.subject,
+                        vectors: subject
+                            .chunks
+                            .iter()
+                            .map(|_| random.vector(dimensions))
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>();
+                let (outcomes, saved) = timed(|| {
+                    db.save_vectors(&target, &vectors, &cancel)
+                        .expect("save the Entity Vectors")
+                });
+                assert!(
+                    outcomes
+                        .iter()
+                        .all(|outcome| *outcome == SaveVectorsOutcome::Saved),
+                    "Entity Vectors did not all save: {outcomes:?}"
+                );
+                times.push(saved);
+            }
+            (field, times)
+        })
     });
     report(
         &format!(
@@ -249,6 +265,13 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
         ),
         time,
     );
+
+    for (field, times) in entity_vector_times {
+        if let (Some(&first), Some(&last)) = (times.first(), times.last()) {
+            report(&format!("  {field:?}: first save_vectors(100)"), first);
+            report(&format!("  {field:?}: last save_vectors(100)"), last);
+        }
+    }
 
     Data {
         scope,

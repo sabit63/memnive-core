@@ -112,6 +112,17 @@ fn only_first_identity_judgments_block_both_endpoints_and_claims_without_candida
             .chain([claim_row(&db, waiting_a), claim_row(&db, waiting_b)])
             .collect()
     );
+    db.write(&cancel, |writer| {
+        assert_eq!(
+            writer.execute("UPDATE entity_judgment SET known_to = ?", [writer.now()])?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(list(&db, Stage::Claim, scope, NEW_PROMPT, None), included);
+    let request = request(Stage::Claim, &included[0], NEW_PROMPT, None);
+    assert!(prepare(&db, &request).input.is_some());
 }
 
 #[test]
@@ -121,18 +132,15 @@ fn vector_identity_candidates_can_make_a_prepared_claim_pair_stale() {
     let (_, source, first) = entity(&db, scope, "Source", None);
     let (_, _, second) = entity(&db, scope, "Peer", None);
     let target = target(11);
-    let initial = list(&db, Stage::Claim, scope, PROMPT, Some(&target));
+    let initial = list(&db, Stage::Claim, scope, PROMPT, None);
     assert_eq!(initial.len(), 2);
     assert_eq!(pair(&initial[0]).first, claim_row(&db, source));
-    let prepared = prepare(
-        &db,
-        &request(Stage::Claim, &initial[0], PROMPT, Some(target)),
-    );
+    let prepared = prepare(&db, &request(Stage::Claim, &initial[0], PROMPT, None));
     for id in [first, second] {
         db.vector(&target, VectorSubjectId::EntityName(id), &[1.0, 0.0]);
     }
     assert!(list(&db, Stage::Claim, scope, PROMPT, Some(&target)).is_empty());
-    assert_eq!(list(&db, Stage::Claim, scope, PROMPT, None).len(), 2);
+    assert!(list(&db, Stage::Claim, scope, PROMPT, None).is_empty());
     assert_eq!(save(&db, &prepared.ticket, OUTSIDE), Stale);
     assert!(
         !db.mark_llm_failed(&prepared.ticket, "blocked", &Cancel::new())

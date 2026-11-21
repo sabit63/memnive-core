@@ -46,6 +46,6 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!((count("table"), count("index")), (32, 32));
+        assert_eq!((count("table"), count("index")), (33, 33));
     }
 }

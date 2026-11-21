@@ -594,3 +594,172 @@ fn invalid_parameters_and_cancelled_writes_leave_no_target() {
     assert_eq!(db.count("vector_target"), 0);
     assert_eq!(db.count("memory_vector"), 0);
 }
+
+fn entity_peers(db: &TestDb, entity: EntityId) -> Vec<EntityId> {
+    db.read(&Cancel::new(), |reader| {
+        let mut select = reader.prepare(
+            "SELECT peer.entity_id FROM entity AS subject
+             JOIN entity_candidate AS c
+               ON subject.row_id IN (c.left_entity_row_id, c.right_entity_row_id)
+             JOIN entity AS peer ON peer.row_id = CASE WHEN subject.row_id = c.left_entity_row_id
+                    THEN c.right_entity_row_id ELSE c.left_entity_row_id END
+             WHERE subject.entity_id = ? ORDER BY peer.row_id",
+        )?;
+        Ok(select
+            .query_map([entity], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn entity_vectors_store_only_the_new_subjects_five_nearest_eligible_peers() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let foreign = db.scope("foreign");
+    let cancel = Cancel::new();
+    let primary = VectorTarget {
+        max_chars: 64,
+        ..target(1)
+    };
+    let secondary = VectorTarget {
+        max_chars: 64,
+        ..target(2)
+    };
+    let make_entity = |scope, name: &str| {
+        let memory = db.memory(scope, name);
+        let claim = db.claim(scope, name, &[memory]);
+        (
+            db.entity(scope, name, Some("description"), &[(claim, true)]),
+            memory,
+        )
+    };
+    let peers = (0..7)
+        .map(|i| {
+            let (entity, memory) = make_entity(scope, &format!("peer {i}"));
+            let vector = if i == 0 { [0.0, -1.0] } else { [1.0, 1.0] };
+            db.vector(&primary, VectorSubjectId::EntityName(entity), &vector);
+            (entity, memory)
+        })
+        .collect::<Vec<_>>();
+    let weak = VectorSubjectId::EntityName(peers[0].0);
+    let (other_scope, _) = make_entity(foreign, "other scope");
+    let (other_target, _) = make_entity(scope, "other target");
+    let (other_field, _) = make_entity(scope, "other field");
+    let (draft, _) = make_entity(scope, "draft");
+    db.write(&cancel, |writer| {
+        writer.execute(
+            "UPDATE entity SET known_from = NULL WHERE entity_id = ?",
+            [draft],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for (target, subject) in [
+        (primary, VectorSubjectId::EntityName(other_scope)),
+        (secondary, VectorSubjectId::EntityName(other_target)),
+        (primary, VectorSubjectId::EntityDescription(other_field)),
+        (primary, VectorSubjectId::EntityName(draft)),
+    ] {
+        db.vector(&target, subject, &[1.0, 0.0]);
+    }
+
+    let (fresh, _) = make_entity(scope, "new entity");
+    let fresh_name = VectorSubjectId::EntityName(fresh);
+    assert_eq!(
+        db.save_vectors(&primary, &[input(fresh_name, &[&[1.0, 0.0]])], &cancel)
+            .unwrap(),
+        [SaveVectorsOutcome::Saved],
+    );
+    // The six equally close peers tie for five places. The first peer would
+    // pick the new Entity if its own nearest neighbors were computed again.
+    let nearest = peers[1..6]
+        .iter()
+        .map(|&(entity, _)| entity)
+        .collect::<Vec<_>>();
+    assert_eq!(entity_peers(&db, fresh), nearest);
+    assert_eq!(
+        db.save_vectors(&primary, &[input(weak, &[&[0.0, -1.0]])], &cancel)
+            .unwrap(),
+        [SaveVectorsOutcome::AlreadySaved],
+    );
+    assert_eq!(entity_peers(&db, fresh), nearest);
+
+    let (removed, evidence) = peers[1];
+    assert_eq!(db.forget(scope, &[evidence], &cancel).unwrap(), [evidence]);
+    assert_eq!(entity_peers(&db, fresh), nearest[1..]);
+    assert!(entity_peers(&db, removed).is_empty());
+
+    assert_eq!(
+        db.save_vectors(&secondary, &[input(fresh_name, &[&[1.0, 0.0]])], &cancel)
+            .unwrap(),
+        [SaveVectorsOutcome::Saved],
+    );
+    assert_eq!(
+        entity_peers(&db, fresh),
+        nearest[1..]
+            .iter()
+            .copied()
+            .chain([other_target])
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn entity_vector_batches_use_previous_saves_and_the_best_pair_of_chunks() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let cancel = Cancel::new();
+    let target = target(1);
+    let memory = db.memory(scope, "evidence");
+    let claim = db.claim(scope, "claim", &[memory]);
+    let make_entity = |name: &str, text: &str| db.entity(scope, name, Some(text), &[(claim, true)]);
+    let earlier = (0..6)
+        .map(|i| {
+            let entity = make_entity(&format!("peer {i}"), "one");
+            db.vector(
+                &target,
+                VectorSubjectId::EntityDescription(entity),
+                &[1.0, 1.0],
+            );
+            entity
+        })
+        .collect::<Vec<_>>();
+    let wrong_length = make_entity("wrong vector length", "one");
+    db.vector(
+        &target,
+        VectorSubjectId::EntityDescription(wrong_length),
+        &[1.0],
+    );
+    let query = make_entity("query", "one two");
+    let peer = make_entity("peer", "two one");
+    let rejected = make_entity("rejected", "one");
+    let desc = VectorSubjectId::EntityDescription;
+    assert_eq!(
+        db.save_vectors(
+            &target,
+            &[
+                input(desc(peer), &[&[-1.0, 0.0], &[0.0, -1.0]]),
+                input(desc(rejected), &[&[0.0, 0.0]]),
+                input(desc(query), &[&[-1.0, 1.0], &[0.0, -1.0]]),
+            ],
+            &cancel,
+        )
+        .unwrap(),
+        [
+            SaveVectorsOutcome::Saved,
+            SaveVectorsOutcome::Rejected(VectorRejection::NotComparable),
+            SaveVectorsOutcome::Saved,
+        ],
+    );
+    assert_eq!(
+        entity_peers(&db, query),
+        earlier[..4]
+            .iter()
+            .copied()
+            .chain([peer])
+            .collect::<Vec<_>>(),
+    );
+    assert!(entity_peers(&db, rejected).is_empty());
+    assert!(entity_peers(&db, wrong_length).is_empty());
+}

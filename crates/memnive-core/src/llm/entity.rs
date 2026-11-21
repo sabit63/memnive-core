@@ -9,6 +9,7 @@ mod graph;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use candidates::{VectorCandidates, write_name_candidates};
 pub(super) use graph::Graph;
 
 use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket};
@@ -17,15 +18,21 @@ use crate::error::Result;
 use crate::hash::FieldHasher;
 use crate::ids::{ClaimId, EntityId, PromptFingerprint, ScopeId};
 use crate::model::EntityDecision;
-use crate::types::{Stage, VectorTarget};
-use candidates::Candidates;
+use crate::types::Stage;
 use judge::{Pair, PairKind};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const JUDGMENT_EXISTS: &str =
-    "SELECT 1 FROM entity_judgment WHERE left_entity_row_id = ? AND right_entity_row_id = ?";
+const PUBLISHED_CANDIDATES: &str =
+    "SELECT c.left_entity_row_id, c.right_entity_row_id FROM entity_candidate AS c
+     JOIN entity AS l ON l.row_id = c.left_entity_row_id
+     JOIN entity AS r ON r.row_id = c.right_entity_row_id
+     WHERE l.scope_id = ?1 AND r.scope_id = ?1 AND l.known_from <= ?2 AND r.known_from <= ?2";
+
+const JUDGMENT_EXISTS: &str = "SELECT 1 FROM entity_judgment AS j
+     WHERE j.left_entity_row_id = c.left_entity_row_id
+       AND j.right_entity_row_id = c.right_entity_row_id";
 
 /// An Entity and the published Claim texts that provide its context.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -72,35 +79,31 @@ pub(super) fn list(
     reader: &Reader<'_>,
     scopes: &[ScopeId],
     prompt: PromptFingerprint,
-    vector_target: Option<&VectorTarget>,
     limit: u32,
 ) -> Result<Vec<LlmWork>> {
     let db = ReadView::Reader(reader);
-    judge::validate_target(&db, vector_target)?;
     let at = known_at(reader, None)?;
     let mut pending = Vec::new();
-
+    let mut select = reader.prepare_cached(&format!(
+        "{PUBLISHED_CANDIDATES}
+         AND NOT EXISTS ({JUDGMENT_EXISTS} AND j.known_to IS NULL AND j.prompt_fingerprint = ?3)
+         ORDER BY c.left_entity_row_id, c.right_entity_row_id"
+    ))?;
     for &scope in scopes {
         reader.check()?;
-        let candidates = Candidates::load(&db, scope, at, vector_target)?;
         let failed = judge::failures(&db, scope, Stage::Entity)?;
-        let mut seen = BTreeSet::new();
-        for source in candidates.rows() {
+        let mut rows = select.query(params![scope, at, prompt])?;
+        while let Some(row) = rows.next()? {
             reader.check()?;
-            for candidate in candidates.for_entity(&db, source)? {
-                reader.check()?;
-                let pair = Pair::ordered(source, candidate);
-                let key = pair.key(PairKind::Entity);
-                if (!candidates.same_name(source, candidate) && !seen.insert(pair))
-                    || failed.contains(&key)
-                {
-                    continue;
-                }
-                if current(&db, pair)?.is_none_or(|(_, prior)| prior != prompt) {
-                    pending.push(judge::work(scope, key));
-                    if pending.len() == limit as usize {
-                        return Ok(pending);
-                    }
+            let pair = Pair {
+                first: row.get(0)?,
+                second: row.get(1)?,
+            };
+            let key = pair.key(PairKind::Entity);
+            if !failed.contains(&key) {
+                pending.push(judge::work(scope, key));
+                if pending.len() == limit as usize {
+                    return Ok(pending);
                 }
             }
         }
@@ -113,23 +116,21 @@ pub(super) fn pending_entities(
     db: &ReadView<'_>,
     scope: ScopeId,
     at: i64,
-    vector_target: Option<&VectorTarget>,
 ) -> Result<BTreeSet<i64>> {
-    let candidates = Candidates::load(db, scope, at, vector_target)?;
     let failed = judge::failures(db, scope, Stage::Entity)?;
     let mut pending = BTreeSet::new();
-    let mut judged = db.prepare_cached(JUDGMENT_EXISTS)?;
-    for source in candidates.rows() {
+    let mut select = db.prepare_cached(&format!(
+        "{PUBLISHED_CANDIDATES} AND NOT EXISTS ({JUDGMENT_EXISTS})"
+    ))?;
+    let mut rows = select.query(params![scope, at])?;
+    while let Some(row) = rows.next()? {
         db.check()?;
-        for candidate in candidates.for_entity(db, source)? {
-            db.check()?;
-            let pair = Pair::ordered(source, candidate);
-            if !(pending.contains(&source) && pending.contains(&candidate))
-                && !failed.contains(&pair.key(PairKind::Entity))
-                && !judged.exists(params![pair.first, pair.second])?
-            {
-                pending.extend([source, candidate]);
-            }
+        let pair = Pair {
+            first: row.get(0)?,
+            second: row.get(1)?,
+        };
+        if !failed.contains(&pair.key(PairKind::Entity)) {
+            pending.extend([pair.first, pair.second]);
         }
     }
     Ok(pending)
@@ -139,25 +140,28 @@ pub(super) fn has_pending_entity(
     db: &ReadView<'_>,
     scope: ScopeId,
     at: i64,
-    vector_target: Option<&VectorTarget>,
     entities: &BTreeSet<i64>,
 ) -> Result<bool> {
     if entities.is_empty() {
         return Ok(false);
     }
-    let candidates = Candidates::load(db, scope, at, vector_target)?;
     let failed = judge::failures(db, scope, Stage::Entity)?;
-    let mut judged = db.prepare_cached(JUDGMENT_EXISTS)?;
-    for &entity in entities {
-        db.check()?;
-        for peer in candidates.possible_peers(db, entity)? {
+    for endpoint in ["left_entity_row_id", "right_entity_row_id"] {
+        let mut select = db.prepare_cached(&format!(
+            "{PUBLISHED_CANDIDATES} AND c.{endpoint} = ?3 AND NOT EXISTS ({JUDGMENT_EXISTS})"
+        ))?;
+        for &entity in entities {
             db.check()?;
-            let pair = Pair::ordered(entity, peer);
-            if !failed.contains(&pair.key(PairKind::Entity))
-                && !judged.exists(params![pair.first, pair.second])?
-                && candidates.contains(db, pair)?
-            {
-                return Ok(true);
+            let mut rows = select.query(params![scope, at, entity])?;
+            while let Some(row) = rows.next()? {
+                db.check()?;
+                let pair = Pair {
+                    first: row.get(0)?,
+                    second: row.get(1)?,
+                };
+                if !failed.contains(&pair.key(PairKind::Entity)) {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -180,16 +184,17 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let Some(pair) = Pair::from_key(ticket.target_key, PairKind::Entity) else {
         return Ok(None);
     };
-    if !judge::validate_target(db, ticket.vector_target.as_ref())? {
-        return Ok(None);
-    }
     let prior = current(db, pair)?;
     if prior.is_some_and(|(_, prompt)| prompt == ticket.prompt) {
         return Ok(None);
     }
     let at = known_at(db, None)?;
-    let candidates = Candidates::load(db, ticket.scope_id, at, ticket.vector_target.as_ref())?;
-    if !candidates.contains(db, pair)? {
+    let pair_exists = db
+        .prepare_cached(&format!(
+            "{PUBLISHED_CANDIDATES} AND c.left_entity_row_id = ?3 AND c.right_entity_row_id = ?4"
+        ))?
+        .exists(params![ticket.scope_id, at, pair.first, pair.second])?;
+    if !pair_exists {
         return Ok(None);
     }
 

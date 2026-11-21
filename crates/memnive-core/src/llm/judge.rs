@@ -3,11 +3,11 @@
 use super::super::{LlmWork, ReadView, Rebuilt, Rendered, Ticket, input_hasher, markdown};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
-use crate::ids::{ScopeId, TargetId, TargetKey};
+use crate::ids::{ScopeId, TargetKey};
 use crate::types::{Stage, VectorTarget};
 use crate::vector::math::similarity;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Params, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -153,17 +153,11 @@ pub(in crate::llm) struct Vectors(BTreeMap<i64, Chunks>);
 impl Vectors {
     pub(in crate::llm) fn load(
         db: &ReadView<'_>,
-        target: TargetId,
         sql: &str,
-        scope: ScopeId,
-        at: i64,
-        field: Option<&str>,
+        bindings: impl Params,
     ) -> Result<Self> {
         let mut statement = db.prepare_cached(sql)?;
-        let mut rows = match field {
-            Some(field) => statement.query(params![target, scope, at, field])?,
-            None => statement.query(params![target, scope, at])?,
-        };
+        let mut rows = statement.query(bindings)?;
         let mut vectors = Self::default();
         while let Some(row) = rows.next()? {
             db.check()?;
@@ -188,8 +182,8 @@ impl Vectors {
         Ok(query)
     }
 
-    pub(in crate::llm) fn has_row(&self, row: i64) -> bool {
-        self.0.contains_key(&row)
+    pub(in crate::llm) fn insert(&mut self, row: i64, chunks: Chunks) {
+        self.0.insert(row, chunks);
     }
 
     pub(in crate::llm) fn rows(&self) -> impl Iterator<Item = i64> + '_ {
@@ -199,7 +193,7 @@ impl Vectors {
     pub(in crate::llm) fn score(
         &self,
         db: &ReadView<'_>,
-        query: &[Vec<f32>],
+        query: &[impl AsRef<[f32]>],
         candidate: i64,
     ) -> Result<Option<f64>> {
         let mut best = None;
@@ -207,7 +201,7 @@ impl Vectors {
             for vector in query {
                 for embedding in chunks {
                     db.check()?;
-                    if let Some(score) = similarity(vector, embedding) {
+                    if let Some(score) = similarity(vector.as_ref(), embedding) {
                         best = Some(best.map_or(score, |current: f64| current.max(score)));
                     }
                 }

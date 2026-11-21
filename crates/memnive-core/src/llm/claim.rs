@@ -48,12 +48,7 @@ struct ClaimEntities {
 }
 
 impl ClaimEntities {
-    fn load(
-        db: &ReadView<'_>,
-        scope: ScopeId,
-        at: i64,
-        target: Option<&VectorTarget>,
-    ) -> Result<Self> {
+    fn load(db: &ReadView<'_>, scope: ScopeId, at: i64) -> Result<Self> {
         let mut entities = Self::default();
         let mut statement = db.prepare_cached(PUBLISHED_LINKS)?;
         let mut rows = statement.query(params![scope, at])?;
@@ -66,7 +61,7 @@ impl ClaimEntities {
                 .insert(row.get(1)?);
         }
         if !entities.links.is_empty() {
-            entities.pending = pending_entities(db, scope, at, target)?;
+            entities.pending = pending_entities(db, scope, at)?;
         }
         Ok(entities)
     }
@@ -107,7 +102,7 @@ pub(super) fn list(
     )?;
     for &scope in scopes {
         reader.check()?;
-        let links = ClaimEntities::load(&db, scope, at, vector_target)?;
+        let links = ClaimEntities::load(&db, scope, at)?;
         let claims = claim_ranks(&db, scope, at, &links)?;
         if claims.len() < 2 {
             continue;
@@ -116,14 +111,11 @@ pub(super) fn list(
         let vectors = if let Some(target) = vector_target {
             Vectors::load(
                 &db,
-                target.id,
                 "SELECT c.row_id, v.embedding FROM claim_vector AS v
                  JOIN claim AS c ON c.row_id = v.claim_row_id
                  WHERE v.target_id = ? AND c.scope_id = ? AND c.known_from <= ?
                  ORDER BY c.row_id, v.chunk_index",
-                scope,
-                at,
-                None,
+                params![target.id, scope, at],
             )?
         } else {
             Vectors::default()
@@ -253,13 +245,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         db.check()?;
         entities.insert(entity?);
     }
-    if has_pending_entity(
-        db,
-        ticket.scope_id,
-        at,
-        ticket.vector_target.as_ref(),
-        &entities,
-    )? {
+    if has_pending_entity(db, ticket.scope_id, at, &entities)? {
         return Ok(None);
     }
     let mut records = FieldHasher::new("claim-judgment-records");

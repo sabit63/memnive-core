@@ -7,14 +7,14 @@ use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::TargetId;
 use crate::types::{VectorSubject, VectorTarget};
 
-#[derive(Clone, Copy)]
-enum EntityField {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EntityField {
     Name,
     Description,
 }
 
 impl EntityField {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Name => "name",
             Self::Description => "description",
@@ -81,6 +81,10 @@ impl SubjectStorage {
             VectorSubject::EntityName => ENTITY_NAME,
             VectorSubject::EntityDescription => ENTITY_DESCRIPTION,
         }
+    }
+
+    pub(super) fn entity_field(&self) -> Option<EntityField> {
+        self.field
     }
 
     // These fragments interpolate only schema identifiers and fixed field values.

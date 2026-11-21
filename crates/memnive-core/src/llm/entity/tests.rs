@@ -7,7 +7,6 @@ use crate::testing::TestDb;
 use crate::{Cancel, EntityId, Stage, VectorSubjectId};
 use rusqlite::params;
 use serde_json::json;
-use std::collections::BTreeSet;
 
 const SAME: &str = r#"{"judgments":[{"entityIds":["e1","e2"],"decision":"same"}]}"#;
 const DIFFERENT: &str = r#"{"judgments":[{"entityIds":["e1","e2"],"decision":"different"}]}"#;
@@ -17,30 +16,23 @@ fn entity_row(db: &TestDb, entity: EntityId) -> i64 {
 }
 
 #[test]
-fn names_and_the_top_five_for_each_field_are_unioned_in_scope() {
+fn stored_pairs_are_ordered_limited_and_require_two_published_endpoints_in_scope() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let outside = db.scope("outside");
     let target = target(7);
-    let (_, _, anchor) = entity(&db, scope, "Beacon", Some("Identifier"));
-    let anchor_row = entity_row(&db, anchor);
-    db.vector(&target, VectorSubjectId::EntityName(anchor), &[1.0, 0.0]);
-    db.vector(
-        &target,
-        VectorSubjectId::EntityDescription(anchor),
-        &[1.0, 0.0],
-    );
-
-    let mut names = BTreeSet::new();
-    for _ in 0..6 {
-        let (_, _, id) = entity(&db, scope, "Beacon", None);
-        names.insert(entity_row(&db, id));
+    let (_, _, a) = entity(&db, scope, "Beacon", None);
+    let (_, _, b) = entity(&db, scope, "Station", None);
+    let (_, _, c) = entity(&db, scope, "Beacon", None);
+    let (_, _, d) = entity(&db, scope, "Station", None);
+    for id in [c, b] {
+        db.vector(&target, VectorSubjectId::EntityName(id), &[1.0, 0.0]);
     }
-    let (_, _, lower_case) = entity(&db, scope, "beacon", None);
-    names.insert(entity_row(&db, lower_case));
+    entity(&db, outside, "Beacon", None);
     entity(&db, outside, "Beacon", None);
     let (_, _, unpublished) = entity(&db, scope, "Beacon", None);
-    db.write(&Cancel::new(), |writer| {
+    let cancel = Cancel::new();
+    db.write(&cancel, |writer| {
         writer.execute(
             "UPDATE entity SET known_from = NULL WHERE entity_id = ?",
             [unpublished],
@@ -49,53 +41,46 @@ fn names_and_the_top_five_for_each_field_are_unioned_in_scope() {
     })
     .unwrap();
 
-    let mut expected = names.clone();
-    for field in [
-        VectorSubjectId::EntityName,
-        VectorSubjectId::EntityDescription,
-    ] {
-        for index in 0..6 {
-            let (_, _, near) = entity(&db, scope, &format!("near {index}"), Some("near"));
-            db.vector(&target, field(near), &[1.0, 1.0]);
-            let (_, _, far) = entity(&db, scope, &format!("far {index}"), Some("far"));
-            db.vector(&target, field(far), &[0.0, -1.0]);
-            if index < 5 {
-                expected.insert(entity_row(&db, near));
-            }
-        }
-    }
-    let selected = |vector_target| {
-        let work = list(&db, Stage::Entity, scope, PROMPT, vector_target);
-        work.iter()
-            .filter_map(|work| {
-                let pair = Pair::from_key(work.target_key, PairKind::Entity).unwrap();
-                (pair.first == anchor_row).then_some(pair.second)
-            })
-            .collect::<BTreeSet<_>>()
+    let work = list(&db, Stage::Entity, scope, PROMPT, None);
+    let expected = [(a, c), (b, c), (b, d)].map(|(left, right)| {
+        Pair::ordered(entity_row(&db, left), entity_row(&db, right)).key(PairKind::Entity)
+    });
+    assert_eq!(
+        work.iter().map(|item| item.target_key).collect::<Vec<_>>(),
+        expected
+    );
+    let invalid_target = crate::VectorTarget {
+        dimensions: 0,
+        ..target
     };
-    assert_eq!(selected(None), names);
-    assert_eq!(selected(Some(&target)), expected);
-
-    let cancel = Cancel::new();
     let limited = db
         .list_llm_work(
             Stage::Entity,
             &[scope, scope],
             PROMPT,
-            Some(&target),
+            Some(&invalid_target),
             2,
             &cancel,
         )
         .unwrap();
-    assert_eq!(
-        limited,
-        list(&db, Stage::Entity, scope, PROMPT, Some(&target))[..2]
-    );
+    assert_eq!(limited, work[..2]);
     assert!(
         limited
             .iter()
             .all(|work| work.scope_id == scope && work.first_pending_saved_at.is_none())
     );
+    let unpublished_pair =
+        Pair::ordered(entity_row(&db, c), entity_row(&db, unpublished)).key(PairKind::Entity);
+    let request = request(
+        Stage::Entity,
+        &crate::llm::LlmWork {
+            target_key: unpublished_pair,
+            ..work[0].clone()
+        },
+        PROMPT,
+        None,
+    );
+    assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
 }
 
 #[test]
@@ -104,11 +89,13 @@ fn name_matches_normalize_unicode_whitespace_without_rewriting_input() {
     let scope = db.scope("scope");
     let original = "  Béacon\u{3000}\tSERVICE  ";
     entity(&db, scope, original, None);
-    entity(&db, scope, "béacon service", None);
+    for _ in 0..6 {
+        entity(&db, scope, "béacon service", None);
+    }
     entity(&db, scope, "béaconservice", None);
 
     let work = list(&db, Stage::Entity, scope, PROMPT, None);
-    assert_eq!(work.len(), 1);
+    assert_eq!(work.len(), 21);
     let prepared = prepare(&db, &request(Stage::Entity, &work[0], PROMPT, None));
     let Some(LlmInput::Entity(input)) = prepared.input else {
         panic!("expected an Entity comparison");
@@ -242,23 +229,71 @@ fn failure_marks_are_scoped_and_forgotten_endpoints_make_tickets_stale() {
             .unwrap()
     );
     assert_eq!(db.count("entity_judgment"), 0);
+    assert_eq!(db.count("entity_candidate"), 0);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
     assert_eq!(db.count("llm_failure"), 0);
 }
 
 #[test]
-fn a_vector_only_pair_goes_stale_when_its_target_is_deleted() {
+fn vector_only_pairs_survive_target_deletion_and_entity_work_ignores_targets() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let (_, _, a) = entity(&db, scope, "A", None);
     let (_, _, b) = entity(&db, scope, "B", None);
     let target = target(8);
+    let mismatched = crate::VectorTarget {
+        dimensions: 3,
+        ..target
+    };
     for id in [a, b] {
         db.vector(&target, VectorSubjectId::EntityName(id), &[1.0, 0.0]);
     }
-    let work = list(&db, Stage::Entity, scope, PROMPT, Some(&target));
+    let work = list(&db, Stage::Entity, scope, PROMPT, None);
     assert_eq!(work.len(), 1);
-    let ready = prepare(&db, &request(Stage::Entity, &work[0], PROMPT, Some(target)));
-    assert!(matches!(ready.input, Some(LlmInput::Entity(_))));
-    db.delete_vectors(target.id, &Cancel::new()).unwrap();
+    assert_eq!(
+        list(&db, Stage::Entity, scope, PROMPT, Some(&mismatched)),
+        work
+    );
+    let without_target = request(Stage::Entity, &work[0], PROMPT, None);
+    let ready = prepare(&db, &without_target);
+    assert_eq!(
+        prepare(
+            &db,
+            &request(Stage::Entity, &work[0], PROMPT, Some(mismatched))
+        ),
+        ready
+    );
+    let cancel = Cancel::new();
+    db.delete_vectors(target.id, &cancel).unwrap();
+    assert_eq!(list(&db, Stage::Entity, scope, PROMPT, None), work);
+    let mut ticket = ready.ticket;
+    ticket.vector_target = Some(crate::VectorTarget {
+        max_chars: 0,
+        ..target
+    });
+    assert_eq!(save(&db, &ticket, SAME), Published);
+}
+
+#[test]
+fn a_pair_with_both_entities_but_without_a_candidate_row_is_stale() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    entity(&db, scope, "match", None);
+    entity(&db, scope, "match", None);
+    let work = list(&db, Stage::Entity, scope, PROMPT, None);
+    let request = request(Stage::Entity, &work[0], PROMPT, None);
+    let ready = prepare(&db, &request);
+    let cancel = Cancel::new();
+    db.write(&cancel, |writer| {
+        assert_eq!(writer.execute("DELETE FROM entity_candidate", [])?, 1);
+        writer.mark_deleted();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.count("entity"), 2);
+    assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
     assert_eq!(save(&db, &ready.ticket, SAME), Stale);
 }

@@ -70,6 +70,7 @@ pub(super) fn delete_entity(w: &Writer<'_>, entity: i64) -> Result<()> {
             "DELETE FROM entity_claim WHERE entity_row_id = ?",
             "DELETE FROM entity_vector WHERE entity_row_id = ?",
             "DELETE FROM entity_vector_failure WHERE entity_row_id = ?",
+            "DELETE FROM entity_candidate WHERE left_entity_row_id = ?1 OR right_entity_row_id = ?1",
             "DELETE FROM entity_judgment WHERE left_entity_row_id = ?1 OR right_entity_row_id = ?1",
             "DELETE FROM entity WHERE row_id = ?",
         ],
