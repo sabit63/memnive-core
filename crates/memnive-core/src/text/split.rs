@@ -1,4 +1,6 @@
-//! Lossless splitting, copied from memnive. The caller measures each piece.
+//! Lossless splitting within a caller-provided budget.
+
+const SEGMENTATION_LOOKAHEAD: usize = 256;
 
 /// Why a text could not be split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +13,7 @@ pub(crate) enum SplitError {
 
 /// Splits text to fit the caller's budget, preferring larger linguistic boundaries.
 /// Concatenating the returned slices reproduces the original text.
+/// Once `fits` rejects a prefix, it must also reject every longer prefix of the same text.
 ///
 /// # Errors
 /// Returns [`SplitError::Segmentation`] if ICU segmentation fails, or
@@ -18,56 +21,57 @@ pub(crate) enum SplitError {
 pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>, SplitError> {
     let mut remaining = text;
     let mut result = Vec::new();
-    let mut sentences = None;
     while !remaining.is_empty() {
-        if fits(remaining) {
+        let limit = fitting_prefix(remaining, &fits);
+        if limit == remaining.len() {
             result.push(remaining);
             break;
         }
-        let (mut low, mut high) = (0, remaining.len());
-        while low + 1 < high {
-            let middle = low.midpoint(high);
-            if fits(&remaining[..remaining.floor_char_boundary(middle)]) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        let limit = remaining.floor_char_boundary(low);
         let mut end = remaining[..limit]
             .match_indices("\n\n")
             .map(|(i, _)| i + 2)
             .last();
         if end.is_none() {
-            let mut iter = match sentences.take() {
-                Some(iter) => iter,
-                None => memnive_icu::sentence_segments(remaining)
-                    .map_err(SplitError::Segmentation)?
-                    .into_iter()
-                    .peekable(),
-            };
-            let mut length = 0;
-            while let Some(sentence) = iter.next_if(|s| s.len() <= limit - length) {
-                length += sentence.len();
+            // Give ICU some right context. The window ends past limit, so
+            // last_end excludes any boundary created at the truncated end.
+            let window_end =
+                remaining.ceil_char_boundary(limit.saturating_add(SEGMENTATION_LOOKAHEAD));
+            let window = &remaining[..window_end];
+            end = last_end(memnive_icu::sentence_segments(window), limit)?;
+            if end.is_none() {
+                end = last_end(memnive_icu::word_boundaries(window), limit)?;
             }
-            if length > 0 {
-                end = Some(length);
-                sentences = Some(iter);
-            } else {
-                end = last_end(memnive_icu::word_boundaries(remaining), limit)?;
-                if end.is_none() {
-                    end = last_end(memnive_icu::grapheme_segments(remaining), limit)?;
-                }
+            if end.is_none() {
+                end = last_end(memnive_icu::grapheme_segments(window), limit)?;
             }
-        } else {
-            // Only reuse the iterator when the next piece starts at its sentence boundary.
-            sentences = None;
         }
         let end = end.filter(|end| *end > 0).ok_or(SplitError::DoesNotFit)?;
         result.push(&remaining[..end]);
         remaining = &remaining[end..];
     }
     Ok(result)
+}
+
+fn fitting_prefix(text: &str, fits: impl Fn(&str) -> bool) -> usize {
+    // Bracket the limit before binary search so fits only measures short prefixes.
+    let mut low = 0;
+    let mut high = 1.min(text.len());
+    while fits(&text[..text.floor_char_boundary(high)]) {
+        if high == text.len() {
+            return high;
+        }
+        low = high;
+        high = high.saturating_mul(2).min(text.len());
+    }
+    while low + 1 < high {
+        let middle = low.midpoint(high);
+        if fits(&text[..text.floor_char_boundary(middle)]) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    text.floor_char_boundary(low)
 }
 
 fn last_end(segments: Result<Vec<&str>, i32>, limit: usize) -> Result<Option<usize>, SplitError> {
@@ -86,6 +90,8 @@ fn last_end(segments: Result<Vec<&str>, i32>, limit: usize) -> Result<Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::scalar_len;
+    use std::cell::Cell;
 
     #[test]
     fn successive_pieces_keep_sentence_word_and_grapheme_boundaries() {
@@ -135,5 +141,56 @@ mod tests {
             split("one two three", |s| s.len() <= 8).unwrap(),
             vec!["one two ", "three"]
         );
+    }
+
+    #[test]
+    fn unbroken_letters_fill_each_piece() {
+        let text = "a".repeat(200_000);
+        let limit = 2_000;
+        let fits = |s: &str| scalar_len(s) <= limit;
+        let pieces = split(&text, fits).unwrap();
+
+        assert_eq!(pieces.concat(), text);
+        assert!(pieces.iter().all(|s| fits(s)));
+        let (_, full_pieces) = pieces.split_last().unwrap();
+        assert!(full_pieces.iter().all(|s| scalar_len(s) == limit));
+    }
+
+    #[test]
+    fn unbroken_letters_bound_the_work_done_by_fits() {
+        let text = "a".repeat(200_000);
+        let measured_bytes = Cell::new(0);
+        split(&text, |s| {
+            measured_bytes.set(measured_bytes.get() + s.len());
+            scalar_len(s) <= 2_000
+        })
+        .unwrap();
+
+        assert!(
+            measured_bytes.get() <= 40 * text.len(),
+            "fits measured {} bytes for a {}-byte input",
+            measured_bytes.get(),
+            text.len()
+        );
+    }
+
+    #[test]
+    fn long_mixed_text_splits_losslessly_within_budget() {
+        let text = "日本語の文。 Next sentence! 👩‍👩‍👧‍👦a\u{301}🇯🇵 loose words.\n\n".repeat(1_000);
+        let fits = |s: &str| scalar_len(s) <= 32;
+        let pieces = split(&text, fits).unwrap();
+
+        assert_eq!(pieces.concat(), text);
+        assert!(pieces.iter().all(|s| fits(s)));
+    }
+
+    #[test]
+    fn word_crossing_the_window_preserves_the_boundary_after_the_space() {
+        let prefix = "a".repeat(1_998) + " ";
+        let text = prefix.clone() + &"b".repeat(3_000);
+        let pieces = split(&text, |s| scalar_len(s) <= 2_000).unwrap();
+
+        assert_eq!(pieces[0], prefix);
+        assert_eq!(pieces.concat(), text);
     }
 }
