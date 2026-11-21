@@ -1,0 +1,468 @@
+use super::*;
+use crate::ids::InputId;
+use crate::model::{EntityDecision, MemoryAttributes};
+use crate::testing::{TestClaim, TestDb, TestMemory};
+
+const ALL: FindTargets = FindTargets {
+    memory: true,
+    claim: true,
+    topic: true,
+    entity: true,
+};
+
+fn memory_at(db: &TestDb, scope: ScopeId, body: &str, at: i64) -> InputId {
+    db.memory_with(&TestMemory {
+        occurred_at: Some(at),
+        ..TestMemory::new(scope, body)
+    })
+}
+
+fn last_write(db: &TestDb) -> i64 {
+    db.query_i64("SELECT last_write_at FROM core_state")
+}
+
+fn memory_ids(page: &FindOutput) -> Vec<InputId> {
+    page.hits
+        .iter()
+        .map(|hit| match &hit.record {
+            FindRecord::Memory(attributes) => attributes.input_id,
+            record => panic!("expected a Memory, got {record:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn input_requires_words_or_period_and_limit_is_one_through_one_hundred() {
+    let db = TestDb::new();
+    let scope = db.scope("validation");
+    let cancel = Cancel::new();
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        ..FindInput::default()
+    };
+    assert!(
+        matches!(db.find(&input, &cancel), Err(Error::Invalid(invalid)) if invalid.field == "words")
+    );
+    input.period = Some(Period::default());
+    for limit in [0, 101] {
+        input.limit = Some(limit);
+        assert!(
+            matches!(db.find(&input, &cancel), Err(Error::Invalid(invalid)) if invalid.field == "limit")
+        );
+    }
+    for limit in [1, 100] {
+        input.limit = Some(limit);
+        assert!(db.find(&input, &cancel).is_ok());
+    }
+    input.words = Some("alpha\0beta".into());
+    assert!(
+        matches!(db.find(&input, &cancel), Err(Error::Invalid(invalid)) if invalid.reason == InvalidReason::ContainsNul)
+    );
+    input.words = Some(String::new());
+    assert!(
+        matches!(db.find(&input, &cancel), Err(Error::Invalid(invalid)) if invalid.reason == InvalidReason::Empty)
+    );
+    input.words = None;
+    input.scope_ids.push(ScopeId::random());
+    assert!(matches!(db.find(&input, &cancel), Err(Error::UnknownScope)));
+}
+
+#[test]
+fn all_words_and_whole_tokens_are_required_and_represented_memories_are_kept() {
+    let db = TestDb::new();
+    let scope = db.scope("lexical");
+    let other = db.scope("other");
+    let id = db.memory_with(&TestMemory {
+        speaker: Some("speaker"),
+        occurred_at: Some(10),
+        source_tag: Some("source"),
+        saved_time_zone: "Asia/Tokyo",
+        ..TestMemory::new(scope, "Beta then ALPHA")
+    });
+    let saved_at = last_write(&db);
+    let _ = db.claim(scope, "alpha beta", &[id]);
+    db.mark_extracted(&[id]);
+    let _ = db.memory(scope, "alpha betamax");
+    let _ = db.memory(scope, "beta");
+    let _ = db.memory(other, "alpha beta");
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha the beta".into()),
+        known_at: Some(0),
+        ..FindInput::default()
+    };
+    let cancel = Cancel::new();
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!((page.known_at, page.next_cursor), (0, None));
+    assert_eq!(page.hits.len(), 1);
+    let hit = &page.hits[0];
+    assert_eq!(
+        (hit.scope_id, hit.at, hit.excerpt.text.as_str()),
+        (scope, 10, "Beta then ALPHA")
+    );
+    assert_eq!(
+        hit.record,
+        FindRecord::Memory(MemoryAttributes {
+            input_id: id,
+            speaker: Some("speaker".into()),
+            occurred_at: Some(10),
+            saved_at,
+            saved_time_zone: "Asia/Tokyo".into(),
+            source_tag: Some("source".into()),
+        })
+    );
+    input.words = Some("the and".into());
+    input.period = Some(Period::default());
+    let page = db.find(&input, &cancel).unwrap();
+    assert!(page.hits.is_empty() && page.next_cursor.is_none());
+}
+
+#[test]
+fn period_is_half_open_with_saved_time_as_fallback_and_no_word_excerpt_starts_at_zero() {
+    let db = TestDb::new();
+    let scope = db.scope("period");
+    let long = "😀".repeat(1_002);
+    let saved = db.memory(scope, &long);
+    let at = last_write(&db);
+    let start = memory_at(&db, scope, "start", at - 1);
+    let _ = memory_at(&db, scope, "excluded at end", at + 1);
+    let _ = memory_at(&db, scope, "excluded before start", at - 2);
+    let input = FindInput {
+        scope_ids: vec![scope],
+        period: Some(Period {
+            from: Some(at - 1),
+            to: Some(at + 1),
+        }),
+        ..FindInput::default()
+    };
+    let page = db.find(&input, &Cancel::new()).unwrap();
+    assert_eq!(memory_ids(&page), [saved, start]);
+    let hit = &page.hits[0];
+    assert_eq!(hit.at, at);
+    assert_eq!(
+        (hit.excerpt.start, hit.excerpt.end, hit.excerpt.total),
+        (0, 1_000, 1_002)
+    );
+    assert_eq!(hit.excerpt.text, "😀".repeat(1_000));
+}
+
+#[test]
+fn excerpt_is_contiguous_and_centered_on_the_first_matching_word() {
+    let db = TestDb::new();
+    let scope = db.scope("excerpt");
+    let body = format!(
+        "{}alpha. {}alpha beta.",
+        "😀".repeat(1_200),
+        "界".repeat(1_500)
+    );
+    let _ = db.memory(scope, &body);
+    let input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha beta".into()),
+        ..FindInput::default()
+    };
+    let page = db.find(&input, &Cancel::new()).unwrap();
+    assert_eq!(page.hits.len(), 1);
+    let part = &page.hits[0].excerpt;
+    assert_eq!(
+        (part.start, part.end, part.total),
+        (703, 1_703, body.chars().count())
+    );
+    assert_eq!(
+        part.text,
+        body.chars().skip(703).take(1_000).collect::<String>()
+    );
+}
+
+#[test]
+fn excerpt_uses_the_first_word_even_when_fts_folds_accents() {
+    let db = TestDb::new();
+    let scope = db.scope("accent");
+    let body = format!("{}café. {}cafe", "😀".repeat(1_200), "界".repeat(1_500));
+    let _ = db.memory(scope, &body);
+    let input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("cafe".into()),
+        ..FindInput::default()
+    };
+    let page = db.find(&input, &Cancel::new()).unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].excerpt.start, 702);
+    assert!(page.hits[0].excerpt.text.contains("café"));
+}
+
+#[test]
+fn mixed_pages_keep_kind_ties_and_entity_matches_across_its_fields_once() {
+    let db = TestDb::new();
+    let scope = db.scope("mixed");
+    let old = memory_at(&db, scope, "alpha beta", 20);
+    let newest = memory_at(&db, scope, "alpha beta", 40);
+    let evidence = [old, newest];
+    let mut claim = TestClaim::new(scope, "alpha beta", &evidence);
+    claim.position = Some(Position::Asserted);
+    let claim = db.claim_with(&claim);
+    let topic = db.topic(scope, "alpha beta", &[claim]);
+    let topic_at = last_write(&db);
+    let incomplete = db.entity(scope, "alpha", Some("alpha"), &[(claim, false)]);
+    let entity = db.entity(scope, "alpha", Some("beta beta"), &[(claim, true)]);
+    let entity_at = last_write(&db);
+    let profile_only = db.entity(scope, "alpha", None, &[(claim, false)]);
+    db.entity_judgment(incomplete, profile_only, EntityDecision::Same);
+    db.profile(scope, "beta", None, &[incomplete, profile_only]);
+    let topic_tie = memory_at(&db, scope, "alpha beta", topic_at);
+    let entity_tie = memory_at(&db, scope, "alpha beta", entity_at);
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha beta".into()),
+        targets: ALL,
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    let cancel = Cancel::new();
+    let expected = [
+        (RecordKind::Memory, entity_at),
+        (RecordKind::Entity, entity_at),
+        (RecordKind::Memory, topic_at),
+        (RecordKind::Topic, topic_at),
+        (RecordKind::Memory, 40),
+        (RecordKind::Claim, 40),
+        (RecordKind::Memory, 20),
+    ];
+    let mut hits = Vec::new();
+    for expected in expected {
+        let page = db.find(&input, &cancel).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        let hit = page.hits.into_iter().next().unwrap();
+        assert_eq!((hit.record.kind(), hit.at), expected);
+        hits.push(hit);
+        input.cursor = page.next_cursor;
+    }
+    assert_eq!(input.cursor, None);
+    for (index, id) in [(0, entity_tie), (2, topic_tie), (4, newest), (6, old)] {
+        assert!(
+            matches!(&hits[index].record, FindRecord::Memory(attributes) if attributes.input_id == id)
+        );
+    }
+    assert_eq!(hits[1].record, FindRecord::Entity { id: entity });
+    assert_eq!(hits[1].excerpt.text, "alpha\nbeta beta");
+    assert_eq!(
+        hits[3].record,
+        FindRecord::Topic {
+            id: topic,
+            category: TopicCategory::Semantic
+        }
+    );
+    assert_eq!(
+        hits[5].record,
+        FindRecord::Claim {
+            id: claim,
+            position: Some(Position::Asserted)
+        }
+    );
+
+    input.words = None;
+    input.period = Some(Period {
+        from: Some(40),
+        to: Some(41),
+    });
+    input.limit = Some(20);
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!(page.hits, hits[4..6]);
+}
+
+#[test]
+fn equal_time_pages_reach_every_memory_and_respect_the_default_page_size() {
+    let db = TestDb::new();
+    let scope = db.scope("paging ties");
+    let stored: Vec<_> = (0..105)
+        .map(|_| memory_at(&db, scope, "alpha", 42))
+        .collect();
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha".into()),
+        ..FindInput::default()
+    };
+    let cancel = Cancel::new();
+    let mut seen = Vec::new();
+    for expected_len in [20, 20, 20, 20, 20, 5] {
+        let page = db.find(&input, &cancel).unwrap();
+        assert_eq!(page.hits.len(), expected_len);
+        seen.extend(memory_ids(&page));
+        input.cursor = page.next_cursor;
+    }
+    assert!(input.cursor.is_none());
+    assert_eq!(seen, stored.into_iter().rev().collect::<Vec<_>>());
+}
+
+#[test]
+fn cursor_freezes_memory_row_ids_and_clamped_knowledge_time() {
+    let db = TestDb::new();
+    let scope = db.scope("snapshot");
+    let old = memory_at(&db, scope, "alpha", 10);
+    let mut draft = TestClaim::new(scope, "alpha", std::slice::from_ref(&old));
+    draft.published = false;
+    let _ = db.claim_with(&draft);
+    let published = db.claim(scope, "alpha", &[old]);
+    let anchor = memory_at(&db, scope, "alpha", i64::MAX);
+    let frozen = last_write(&db);
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha".into()),
+        targets: ALL,
+        known_at: Some(i64::MAX),
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    let cancel = Cancel::new();
+    let first = db.find(&input, &cancel).unwrap();
+    assert_eq!(first.known_at, frozen);
+    assert_eq!(memory_ids(&first), [anchor]);
+    input.cursor = first.next_cursor;
+    let _ = memory_at(&db, scope, "alpha", 15);
+    let _ = db.claim(scope, "alpha", &[old]);
+    let _ = db.topic(scope, "alpha", &[published]);
+    let _ = db.entity(scope, "alpha", None, &[(published, true)]);
+    input.limit = Some(100);
+    let rest = db.find(&input, &cancel).unwrap();
+    assert_eq!(rest.known_at, frozen);
+    assert_eq!(rest.next_cursor, None);
+    assert_eq!(rest.hits.len(), 2);
+    assert!(
+        matches!(&rest.hits[0].record, FindRecord::Memory(attributes) if attributes.input_id == old)
+    );
+    assert_eq!(
+        rest.hits[1].record,
+        FindRecord::Claim {
+            id: published,
+            position: None
+        }
+    );
+}
+
+#[test]
+fn continuation_survives_forget_of_the_anchor_and_delete_of_a_scope() {
+    let db = TestDb::new();
+    let kept = db.scope("kept");
+    let dropped = db.scope("dropped");
+    let last = memory_at(&db, kept, "alpha", 50);
+    let removed = memory_at(&db, kept, "alpha", 50);
+    let first_survivor = memory_at(&db, kept, "alpha", 50);
+    let in_dropped = memory_at(&db, dropped, "alpha", 50);
+    let anchor = memory_at(&db, kept, "alpha", 50);
+    let removed_claim = db.claim(kept, "alpha", &[removed]);
+    let other_claim = db.claim(dropped, "alpha", &[in_dropped]);
+    let survivor_claim = db.claim(kept, "alpha", &[last]);
+    let mut input = FindInput {
+        scope_ids: vec![kept, dropped],
+        words: Some("alpha".into()),
+        targets: ALL,
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    let cancel = Cancel::new();
+    let first = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&first), [anchor]);
+    input.cursor = first.next_cursor;
+    assert_eq!(
+        db.forget(kept, &[anchor, removed], &cancel).unwrap(),
+        [anchor, removed]
+    );
+    assert_eq!(db.delete_scope(dropped, &cancel).unwrap(), 1);
+    for id in [first_survivor, last] {
+        let page = db.find(&input, &cancel).unwrap();
+        assert_eq!(memory_ids(&page), [id]);
+        assert_eq!(page.known_at, first.known_at);
+        input.cursor = page.next_cursor;
+    }
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(
+        page.hits[0].record,
+        FindRecord::Claim {
+            id: survivor_claim,
+            position: None
+        }
+    );
+    assert!(page.next_cursor.is_none());
+    for (scope, id) in [(kept, removed_claim), (dropped, other_claim)] {
+        let read = db.get_knowledge(
+            scope,
+            crate::KnowledgeRef::Claim(id),
+            first.known_at,
+            &cancel,
+        );
+        if scope == kept {
+            assert!(read.unwrap().is_none());
+        } else {
+            assert!(matches!(read, Err(Error::UnknownScope)));
+        }
+    }
+    input.cursor = None;
+    assert!(matches!(db.find(&input, &cancel), Err(Error::UnknownScope)));
+}
+
+#[test]
+fn cursor_reports_invalid_conditions_known_at_mismatch_and_restore_separately() {
+    let mut db = TestDb::new();
+    let scope = db.scope("cursor");
+    let other = db.scope("other");
+    let _ = db.memory(scope, "alpha beta");
+    let _ = db.memory(scope, "alpha beta");
+    let cancel = Cancel::new();
+    let mut input = FindInput {
+        scope_ids: vec![scope, other],
+        words: Some("alpha".into()),
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    input.cursor = db.find(&input, &cancel).unwrap().next_cursor;
+    assert!(input.cursor.is_some());
+    for changed in [
+        FindInput {
+            scope_ids: vec![other, scope],
+            ..input.clone()
+        },
+        FindInput {
+            words: Some("beta".into()),
+            ..input.clone()
+        },
+        FindInput {
+            words: None,
+            ..input.clone()
+        },
+        FindInput {
+            period: Some(Period::default()),
+            ..input.clone()
+        },
+        FindInput {
+            targets: ALL,
+            ..input.clone()
+        },
+        FindInput {
+            cursor: Some("find-v1:{}".into()),
+            ..input.clone()
+        },
+    ] {
+        assert!(matches!(
+            db.find(&changed, &cancel),
+            Err(Error::InvalidCursor)
+        ));
+    }
+    let changed = FindInput {
+        known_at: Some(i64::MAX),
+        ..input.clone()
+    };
+    assert!(matches!(
+        db.find(&changed, &cancel),
+        Err(Error::KnownAtMismatch)
+    ));
+    let backup = db.directory().join("backup.db");
+    db.backup(&backup, &cancel).unwrap();
+    db.close();
+    Core::restore(db.db_path(), backup).unwrap();
+    db.reopen();
+    assert!(matches!(
+        db.find(&input, &cancel),
+        Err(Error::CursorExpired)
+    ));
+}

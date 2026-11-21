@@ -1,10 +1,16 @@
 //! Reading one Claim, Topic or Entity as it was known at a record time.
 
 use crate::cancel::Cancel;
-use crate::db::Core;
+use crate::db::{self, Core};
 use crate::error::Result;
 use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
 use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
+
+mod read;
+pub(crate) mod visibility;
+
+#[cfg(test)]
+mod tests;
 
 /// The knowledge record to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,7 +107,6 @@ pub enum Knowledge {
     Entity(EntityView),
 }
 
-#[expect(unused_variables, reason = "implemented by stream D")]
 impl Core {
     /// Reads one knowledge record as it was known at `known_at`. A record
     /// of another Scope, a record that does not exist and a record not yet
@@ -116,6 +121,20 @@ impl Core {
         known_at: i64,
         cancel: &Cancel,
     ) -> Result<Option<Knowledge>> {
-        todo!()
+        self.read(cancel, |reader| {
+            db::require_scope(reader, scope_id)?;
+            let known_at = db::known_at(reader, Some(known_at))?;
+            match record {
+                KnowledgeRef::Claim(id) => {
+                    Ok(read::claim(reader, scope_id, id, known_at)?.map(Knowledge::Claim))
+                }
+                KnowledgeRef::Topic(id) => {
+                    Ok(read::topic(reader, scope_id, id, known_at)?.map(Knowledge::Topic))
+                }
+                KnowledgeRef::Entity(id) => {
+                    Ok(read::entity(reader, scope_id, id, known_at)?.map(Knowledge::Entity))
+                }
+            }
+        })
     }
 }

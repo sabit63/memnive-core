@@ -1,12 +1,20 @@
 //! `find`: every record that contains all the given words, newest first.
 
 use crate::cancel::Cancel;
-use crate::db::Core;
-use crate::error::Result;
+use crate::db::{self, Core};
+use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
 use crate::model::{MemoryAttributes, Position, TopicCategory};
-use crate::text::Excerpt;
-use crate::types::{Period, RecordKind};
+use crate::text::index::{Combine, match_expression};
+use crate::text::words::words;
+use crate::text::{Excerpt, validate_text};
+use crate::types::{DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind};
+
+mod cursor;
+mod query;
+
+#[cfg(test)]
+mod tests;
 
 /// Which kinds of records `find` looks through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,11 +48,12 @@ pub struct FindInput {
     pub scope_ids: Vec<ScopeId>,
     /// The words; a record must contain all of them.
     pub words: Option<String>,
-    /// The period of the time it was said (or saved, when that is unknown).
+    /// The period for the time used to order each hit.
     pub period: Option<Period>,
     /// The kinds of records to look through.
     pub targets: FindTargets,
     /// The record time for knowledge; the time of the last write when absent.
+    /// Pass the same option on continuation, even when it was clamped.
     pub known_at: Option<i64>,
     /// The most results (1 to 100; 20 when absent).
     pub limit: Option<u32>,
@@ -115,7 +124,6 @@ pub struct FindOutput {
     pub next_cursor: Option<String>,
 }
 
-#[expect(unused_variables, reason = "implemented by stream D")]
 impl Core {
     /// Returns every record that contains all the given words, newest
     /// first, page by page and without omissions.
@@ -126,6 +134,108 @@ impl Core {
     /// - [`crate::Error::InvalidCursor`], [`crate::Error::CursorExpired`] or
     ///   [`crate::Error::KnownAtMismatch`] for a cursor that cannot continue.
     pub fn find(&self, input: &FindInput, cancel: &Cancel) -> Result<FindOutput> {
-        todo!()
+        let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
+        if !LIMIT_RANGE.contains(&limit) {
+            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
+        }
+        let cursor = input
+            .cursor
+            .as_deref()
+            .map(cursor::Cursor::decode)
+            .transpose()?;
+        let fingerprint = cursor::fingerprint(input, cancel)?;
+        if let Some(cursor) = &cursor {
+            if cursor.requested_at != input.known_at {
+                return Err(Error::KnownAtMismatch);
+            }
+            if cursor.fingerprint != fingerprint {
+                return Err(Error::InvalidCursor);
+            }
+        }
+        if input.words.is_none() && input.period.is_none() {
+            return Err(Invalid::new("words", InvalidReason::Empty).into());
+        }
+
+        let terms = if let Some(text) = &input.words {
+            validate_text("words", text, usize::MAX)?;
+            words(text).map_err(Error::Segmentation)?
+        } else {
+            Vec::new()
+        };
+        let expression = match_expression(&terms, Combine::All);
+        let excerpt_expression = match_expression(&terms, Combine::Any);
+        let scopes = serde_json::to_string(
+            &input
+                .scope_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| Error::Corrupt("failed to encode find Scopes"))?;
+        self.read(cancel, |reader| {
+            let state = db::core_state(reader)?;
+            let (known_at, memory_max) = if let Some(cursor) = &cursor {
+                if cursor.restore_count != state.restore_count {
+                    return Err(Error::CursorExpired);
+                }
+                (cursor.known_at, cursor.memory_max)
+            } else {
+                for &scope in &input.scope_ids {
+                    reader.check()?;
+                    db::require_scope(reader, scope)?;
+                }
+                let known_at = db::known_at(reader, input.known_at)?;
+                let memory_max = reader.query_row(
+                    "SELECT coalesce(max(row_id), 0) FROM memory_input",
+                    [],
+                    |row| row.get(0),
+                )?;
+                (known_at, memory_max)
+            };
+
+            if input.words.is_some() && expression.is_none() {
+                return Ok(FindOutput {
+                    hits: Vec::new(),
+                    known_at,
+                    next_cursor: None,
+                });
+            }
+            let query = query::Query {
+                scopes: &scopes,
+                period: input.period.unwrap_or_default(),
+                known_at,
+                memory_max,
+                after: cursor.as_ref().map(|cursor| cursor.last),
+                take: limit + 1,
+            };
+            let mut candidates =
+                query.candidates(reader, input.targets, expression.as_deref(), &terms)?;
+            let next_cursor = if candidates.len() > limit as usize {
+                candidates.truncate(limit as usize);
+                let last = candidates[limit as usize - 1];
+                Some(
+                    cursor::Cursor {
+                        requested_at: input.known_at,
+                        known_at,
+                        memory_max,
+                        last,
+                        restore_count: state.restore_count,
+                        fingerprint,
+                    }
+                    .encode()?,
+                )
+            } else {
+                None
+            };
+            let hits = candidates
+                .into_iter()
+                .map(|candidate| candidate.read(reader, excerpt_expression.as_deref()))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(FindOutput {
+                hits,
+                known_at,
+                next_cursor,
+            })
+        })
     }
 }
