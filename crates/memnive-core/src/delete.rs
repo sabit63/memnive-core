@@ -227,14 +227,20 @@ fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result
 /// marks are gone, and its old response would be published. With a draft in
 /// place that ticket is stale. The draft also fixes what the next round
 /// reads: Memories saved after the rebuild wait for the round after it.
+///
+/// A group with nothing left to extract gets no draft. The draft would stay
+/// with a range that holds no work, and a Memory saved later, outside that
+/// range, could never be read. The old ticket matches nothing either way:
+/// its own range holds no unextracted Memory any more.
 fn start_over(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
-    let has_memories: bool = w
+    let has_work: bool = w
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM memory_input WHERE scope_id = ?1
-               AND (conversation_id = ?2 OR (conversation_id IS NULL AND input_id = ?2)))",
+            "SELECT EXISTS (SELECT 1 FROM memory_input m WHERE m.scope_id = ?1
+               AND (m.conversation_id = ?2 OR (m.conversation_id IS NULL AND m.input_id = ?2))
+               AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id))",
         )?
         .query_row(params![scope_id, group_id], |row| row.get(0))?;
-    if !has_memories {
+    if !has_work {
         return Ok(());
     }
     w.prepare_cached(

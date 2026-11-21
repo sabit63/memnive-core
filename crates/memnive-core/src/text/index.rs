@@ -12,6 +12,7 @@
 
 use super::words::words;
 use crate::error::{Error, Result};
+use crate::hash::sha256;
 use rusqlite::{Connection, params};
 use std::fmt::Write;
 
@@ -46,11 +47,21 @@ impl KnowledgeText {
     }
 }
 
+/// The longest token stored as written, in bytes. FTS5 cuts a token at
+/// 32,768 bytes, far above this.
+const MAX_PLAIN_TOKEN_BYTES: usize = 256;
+
 /// One extracted word as the token the index stores for it.
 ///
 /// `a` to `y` and digits stand for themselves. Every other character is
 /// written as `z`, its code point in hexadecimal, and `z` again, so two
 /// different words never share a token.
+///
+/// A word whose token would be longer than [`MAX_PLAIN_TOKEN_BYTES`] is
+/// stored as `zz` and the SHA-256 of the word instead: FTS5 would cut a very
+/// long token, and two words that differ only past the cut would match each
+/// other. No other token starts with `zz`, because a `z` that opens a code
+/// point is followed by a hexadecimal digit.
 fn token(word: &str) -> String {
     let mut token = String::with_capacity(word.len());
     for character in word.chars() {
@@ -59,6 +70,17 @@ fn token(word: &str) -> String {
         } else {
             write!(token, "z{:x}z", u32::from(character)).expect("writing to a String cannot fail");
         }
+        if token.len() > MAX_PLAIN_TOKEN_BYTES {
+            return digest_token(word);
+        }
+    }
+    token
+}
+
+fn digest_token(word: &str) -> String {
+    let mut token = String::from("zz");
+    for byte in sha256(word.as_bytes()) {
+        write!(token, "{byte:02x}").expect("writing to a String cannot fail");
     }
     token
 }
@@ -227,5 +249,54 @@ mod tests {
         assert_eq!(rows("can't"), [1]);
         assert_eq!(rows("café"), [3]);
         assert!(rows("cafe").is_empty());
+    }
+
+    #[test]
+    fn long_words_keep_their_own_tokens() {
+        // Each `z` takes four bytes, so the plain tokens of these two words
+        // would be equal up to where FTS5 cuts a token.
+        let long = "z".repeat(8_192);
+        let (first, second) = (format!("{long}a"), format!("{long}b"));
+        assert!(token(&first).starts_with("zz"));
+        assert_eq!(token(&first).len(), 66);
+        assert_ne!(token(&first), token(&second));
+        assert_eq!(token(&first), token(&first.clone()));
+        // The longest plain token and the shortest replaced one.
+        assert_eq!(token(&"a".repeat(256)), "a".repeat(256));
+        assert!(token(&"a".repeat(257)).starts_with("zz"));
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SCHEMA).unwrap();
+        index_memory(&db, 1, &first).unwrap();
+        let matches = |word: &str| -> bool {
+            let expression = match_expression(&[word.to_owned()], Combine::All).unwrap();
+            db.prepare("SELECT 1 FROM memory_fts WHERE memory_fts MATCH ?")
+                .unwrap()
+                .exists([expression])
+                .unwrap()
+        };
+        assert!(matches(&first));
+        assert!(!matches(&second));
+    }
+
+    #[test]
+    fn both_lowercase_sigmas_are_one_letter() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SCHEMA).unwrap();
+        index_memory(&db, 1, "ΟΔΟΣ").unwrap();
+        index_memory(&db, 2, "ς").unwrap();
+        let rows = |text: &str| -> Vec<i64> {
+            let expression = match_expression(&words(text).unwrap(), Combine::All).unwrap();
+            db.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rowid")
+                .unwrap()
+                .query_map([expression], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(rows("οδος"), [1]);
+        assert_eq!(rows("οδοσ"), [1]);
+        assert_eq!(rows("Σ"), [2]);
+        assert_eq!(rows("σ"), [2]);
     }
 }

@@ -20,10 +20,18 @@ pub(crate) fn words(text: &str) -> Result<Vec<String>, i32> {
         let mut chars = segment.chars();
         let hiragana =
             chars.next().is_some_and(|c| ('ぁ'..='ゖ').contains(&c)) && chars.next().is_none();
-        let lower = segment.to_lowercase();
+        let lower = lowercase(segment);
         if !hiragana && !STOP.contains(&lower.as_str()) && seen.insert(lower.clone()) {
             result.push(lower);
         }
     }
     Ok(result)
+}
+
+/// Lowercases a word so that a letter gives the same result wherever it stands.
+///
+/// `Σ` becomes `ς` at the end of a word and `σ` elsewhere, so the same letter
+/// would otherwise compare as two. Both are written as `σ`.
+pub(crate) fn lowercase(word: &str) -> String {
+    word.to_lowercase().replace('ς', "σ")
 }

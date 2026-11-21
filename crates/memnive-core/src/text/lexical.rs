@@ -1,6 +1,6 @@
 //! Lexical matching and excerpts, copied from memnive's search rules.
 
-use super::words::words;
+use super::words::{lowercase, words};
 use std::collections::BTreeSet;
 
 /// The first matching token in the best-scoring passage, in Unicode scalars.
@@ -63,7 +63,7 @@ pub(crate) fn best_lexical_match(text: &str, terms: &[String]) -> Option<Lexical
         let token = memnive_icu::word_segments(&passage)
             .ok()?
             .into_iter()
-            .find(|token| terms.contains(&token.to_lowercase()))?;
+            .find(|token| terms.contains(&lowercase(token)))?;
         let byte = token.as_ptr() as usize - passage.as_ptr() as usize;
         let token_start = start + passage[..byte].chars().count();
         best = Some(LexicalMatch {

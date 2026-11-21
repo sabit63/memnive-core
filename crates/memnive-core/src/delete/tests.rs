@@ -933,3 +933,50 @@ fn a_read_retries_only_when_an_operation_deletes_rows() {
         "deleting an empty Scope still deletes the Scope row"
     );
 }
+
+#[test]
+fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
+    use crate::{LlmInputRequest, PromptFingerprint};
+
+    let db = TestDb::new();
+    let scope = db.scope("finished and pending");
+    let conversation = ConversationId::from_bytes([5; 16]);
+    let finished = conversation_memory(&db, scope, conversation, "already extracted");
+    let pending = conversation_memory(&db, scope, conversation, "under way");
+    let kept = conversation_memory(&db, scope, conversation, "still waiting");
+    db.mark_extracted(&[finished]);
+    draft(&db, scope, pending, pending);
+    let cancel = Cancel::new();
+
+    // Work is left, so a new draft replaces the discarded one.
+    assert_eq!(db.forget(scope, &[pending], &cancel).unwrap(), [pending]);
+    assert_eq!(db.count("extraction_draft"), 1);
+
+    // Nothing is left to extract: a draft would only fix a range without work.
+    assert_eq!(db.forget(scope, &[kept], &cancel).unwrap(), [kept]);
+    assert_eq!(db.count("extraction_draft"), 0);
+
+    // A Memory saved afterwards is read by the next `plan`.
+    let _ = conversation_memory(&db, scope, conversation, "said afterwards");
+    let prompt = PromptFingerprint::from_bytes([1; 32]);
+    let work = db
+        .list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel)
+        .unwrap();
+    assert_eq!(work.len(), 1);
+    let prepared = db
+        .prepare_llm_input(
+            &LlmInputRequest {
+                stage: Stage::Plan,
+                scope_id: scope,
+                target_key: work[0].target_key,
+                prompt,
+                input_limit_bytes: 65_536,
+                vector_target: None,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(prepared.markdown.unwrap().contains("said afterwards"));
+    assert_integrity(&db);
+}
