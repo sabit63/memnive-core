@@ -2,7 +2,7 @@
 
 use super::open::{
     LockFile, beside, is_new, private_options, refuse_symbolic_link, require_marks,
-    require_sqlite_features,
+    require_sqlite_features, temporary_beside,
 };
 use super::{Core, CoreState, core_state, truncate_wal};
 use crate::cancel::Cancel;
@@ -49,18 +49,20 @@ fn create_private(path: &Path) -> Result<File> {
         })
 }
 
-/// Flushes a directory so a rename inside it survives a crash.
-fn sync_directory(path: &Path) -> io::Result<()> {
+/// Flushes a directory so a new name inside it survives a crash. The file
+/// is already in place when this runs, so a directory that cannot be flushed
+/// does not turn the operation into a failure.
+fn sync_directory(path: &Path) {
     #[cfg(unix)]
     {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
-        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+        let _ =
+            File::open(parent.unwrap_or(Path::new("."))).and_then(|directory| directory.sync_all());
     }
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
 }
 
 /// Turns a database into a single file with no WAL beside it, so it can be
@@ -75,22 +77,31 @@ fn leave_wal(db: &Connection) -> Result<()> {
     }
 }
 
-/// Gives a finished temporary file its final name without ever replacing a
-/// file that is already there.
+/// Gives a finished temporary file its final name without ever replacing or
+/// exposing an unfinished file: the name appears only as a hard link to the
+/// complete copy.
 fn publish(temporary: &Path, destination: &Path) -> Result<()> {
-    match fs::hard_link(temporary, destination) {
-        Ok(()) => fs::remove_file(temporary)?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(Error::DestinationExists);
+    fs::hard_link(temporary, destination).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            Error::DestinationExists
+        } else {
+            Error::Io(error)
         }
-        // A file system without hard links: reserve the name, then move.
-        Err(_) => {
-            drop(create_private(destination)?);
-            fs::rename(temporary, destination)?;
+    })?;
+    let _ = fs::remove_file(temporary);
+    sync_directory(destination);
+    Ok(())
+}
+
+/// Whether SQLite left a journal, WAL or shared-memory file beside `path`.
+/// A database placed there would have them applied to it.
+fn has_leftovers(path: &Path) -> io::Result<bool> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        if beside(path, suffix).try_exists()? {
+            return Ok(true);
         }
     }
-    sync_directory(destination)?;
-    Ok(())
+    Ok(false)
 }
 
 impl Core {
@@ -103,7 +114,7 @@ impl Core {
     ///
     /// # Errors
     /// - [`Error::DestinationExists`] if `destination` already exists.
-    /// - [`Error::StaleWal`] if a `-wal` or `-shm` file sits beside it.
+    /// - [`Error::StaleWal`] if a `-journal`, `-wal` or `-shm` file sits beside it.
     /// - [`Error::Cancelled`] if the cancel flag was raised; no file is left.
     pub fn backup(&self, destination: impl AsRef<Path>, cancel: &Cancel) -> Result<()> {
         let destination = std::path::absolute(destination.as_ref())?;
@@ -111,12 +122,10 @@ impl Core {
         if destination.try_exists()? {
             return Err(Error::DestinationExists);
         }
-        if beside(&destination, "-wal").try_exists()?
-            || beside(&destination, "-shm").try_exists()?
-        {
+        if has_leftovers(&destination)? {
             return Err(Error::StaleWal);
         }
-        let temporary = beside(&destination, &format!(".backup-{}", uuid::Uuid::new_v4()));
+        let temporary = temporary_beside(&destination, "backup");
         let copied = self
             .copy_to(&temporary, cancel)
             .and_then(|()| publish(&temporary, &destination));
@@ -175,7 +184,7 @@ impl Core {
         refuse_symbolic_link(path)?;
         let _lock = LockFile::acquire(path)?;
         require_sqlite_features()?;
-        let temporary = beside(path, &format!(".restore-{}", uuid::Uuid::new_v4()));
+        let temporary = temporary_beside(path, "restore");
         let restored = restore_through(path, backup_path.as_ref(), &temporary);
         if restored.is_err() {
             discard(&temporary);
@@ -231,7 +240,7 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
         // Everything the old database committed must be in its main file
         // before its WAL goes away; a connection the lock file does not know
         // about can keep that from happening.
-        if !truncate_wal(&db) {
+        if !truncate_wal(&db)? {
             return Err(Error::InUse);
         }
         state
@@ -249,11 +258,12 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
         )?;
     }
 
-    // The old WAL is fully checkpointed, so nothing is lost with it, and it
-    // must never be applied to the restored database.
-    remove_if_present(&beside(path, "-wal"))?;
-    remove_if_present(&beside(path, "-shm"))?;
+    // The old WAL is fully checkpointed, so nothing is lost with it. Neither
+    // it nor an old journal may ever be applied to the restored database.
+    for suffix in ["-journal", "-wal", "-shm"] {
+        remove_if_present(&beside(path, suffix))?;
+    }
     fs::rename(temporary, path)?;
-    sync_directory(path)?;
+    sync_directory(path);
     Ok(())
 }

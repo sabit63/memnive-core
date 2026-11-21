@@ -6,6 +6,7 @@
 //! validates and stores the response the ticket belongs to. There is no job
 //! table: nothing is leased, counted or scheduled.
 
+mod target;
 mod ticket;
 
 pub use ticket::Ticket;

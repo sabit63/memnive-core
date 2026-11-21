@@ -20,7 +20,7 @@ fn restore_leftovers(db: &TestDb) -> usize {
     fs::read_dir(db.directory())
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.contains(".restore-"))
+        .filter(|name| name.starts_with(".restore-"))
         .count()
 }
 
@@ -406,19 +406,21 @@ fn a_backup_is_one_finished_file_and_never_lands_beside_a_stale_wal() {
     let scope = db.scope("p");
     let _ = db.memory(scope, "in the copy");
     let copy = db.directory().join("copy.db");
-    fs::write(beside(&copy, "-wal"), b"left behind").unwrap();
-    assert!(matches!(
-        db.backup(&copy, &Cancel::new()),
-        Err(Error::StaleWal)
-    ));
-    assert!(!copy.exists());
-    fs::remove_file(beside(&copy, "-wal")).unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        fs::write(beside(&copy, suffix), b"left behind").unwrap();
+        assert!(matches!(
+            db.backup(&copy, &Cancel::new()),
+            Err(Error::StaleWal)
+        ));
+        assert!(!copy.exists());
+        fs::remove_file(beside(&copy, suffix)).unwrap();
+    }
 
     db.backup(&copy, &Cancel::new()).unwrap();
     let names = fs::read_dir(db.directory())
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with("copy.db"))
+        .filter(|name| name.starts_with("copy.db") || name.starts_with(".backup-"))
         .collect::<Vec<_>>();
     assert_eq!(names, ["copy.db"], "no temporary file, journal or WAL");
     let raw = rusqlite::Connection::open(&copy).unwrap();

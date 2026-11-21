@@ -424,8 +424,10 @@ impl Core {
     /// Truncates the WAL so deleted content leaves the files. A read or a
     /// backup in flight keeps the truncation pending.
     fn truncate(&self, conn: &Conn) {
-        self.truncate_pending
-            .store(!truncate_wal(&conn.db), Ordering::SeqCst);
+        self.truncate_pending.store(
+            !matches!(truncate_wal(&conn.db), Ok(true)),
+            Ordering::SeqCst,
+        );
     }
 
     /// Tries a pending truncation once the writer is free.
@@ -455,20 +457,34 @@ impl Drop for Core {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         conn.settle();
-        truncate_wal(&conn.db);
+        let _ = truncate_wal(&conn.db);
     }
 }
 
 /// Moves the whole WAL into the main file and cuts the WAL to nothing,
-/// without waiting for readers. Returns whether it got that far; a read or a
-/// backup in flight keeps it from finishing.
-pub(super) fn truncate_wal(db: &Connection) -> bool {
+/// without waiting for readers. Returns whether it got that far: a read or a
+/// backup in flight keeps it from finishing, which is not an error.
+///
+/// # Errors
+/// Returns the SQLite error if the checkpoint itself fails.
+pub(super) fn truncate_wal(db: &Connection) -> Result<bool> {
     let _ = db.busy_timeout(Duration::ZERO);
     let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         row.get::<_, i64>(0)
     });
     let _ = db.busy_timeout(BUSY_TIMEOUT);
-    matches!(busy, Ok(0))
+    match busy {
+        Ok(busy) => Ok(busy == 0),
+        Err(rusqlite::Error::SqliteFailure(failure, _))
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// An interrupt asked for by the cancel flag is a cancellation.

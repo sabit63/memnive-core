@@ -38,6 +38,12 @@ impl LockFile {
     }
 }
 
+/// A new hidden name in the directory of `path`, for a file that is
+/// prepared there and then given its final name.
+pub(super) fn temporary_beside(path: &Path, purpose: &str) -> PathBuf {
+    path.with_file_name(format!(".{purpose}-{}", uuid::Uuid::new_v4()))
+}
+
 /// `<path><suffix>`, for the files SQLite and the core keep beside a database.
 pub(super) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path.as_os_str());
@@ -188,7 +194,7 @@ impl Core {
         }
         // An abnormal exit may have left deleted content in the WAL. If the
         // WAL cannot be cut now, the first operations try again.
-        let truncated = truncate_wal(&writer.db);
+        let truncated = truncate_wal(&writer.db)?;
         let readers = (0..READERS)
             .map(|_| Conn::reader(path))
             .collect::<Result<Vec<_>>>()?;
