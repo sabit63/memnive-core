@@ -808,15 +808,25 @@ fn a_memory_without_a_conversation_is_its_own_group() {
 }
 
 #[test]
-fn forget_without_a_draft_keeps_the_group_failure() {
+fn forget_clears_the_group_failures_even_without_a_draft() {
     let db = TestDb::new();
     let scope = db.scope("failed before a draft");
     let group = ConversationId::from_bytes([3; 16]);
     let input = conversation_memory(&db, scope, group, "discard this");
     let remaining = conversation_memory(&db, scope, group, "keep this");
+    let other = ConversationId::from_bytes([4; 16]);
+    let _ = conversation_memory(&db, scope, other, "another conversation");
     llm_failure(&db, scope, Stage::Plan, TargetKey::of_group(group.into()));
+    llm_failure(
+        &db,
+        scope,
+        Stage::Contents,
+        TargetKey::of_group(group.into()),
+    );
+    llm_failure(&db, scope, Stage::Plan, TargetKey::of_group(other.into()));
     assert_eq!(db.forget(scope, &[input], &Cancel::new()).unwrap(), [input]);
     assert!(db.memory_row(remaining).is_some());
+    // Only the marks of the conversation that lost a Memory are gone.
     assert_eq!(db.count("llm_failure"), 1);
     assert_integrity(&db);
 }

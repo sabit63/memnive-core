@@ -55,6 +55,9 @@ pub(super) fn forget(
     // A draft can point at a Claim that is about to be removed.
     for group in groups {
         discard_extraction(w, scope_id, group)?;
+        // The input of the group changed, with or without a draft: a stage
+        // that failed on the old input may be tried again.
+        clear_group_failures(w, scope_id, group)?;
     }
     for claim in claims {
         records::delete_claim(w, claim)?;
@@ -83,7 +86,6 @@ fn discard_extraction(w: &Writer<'_>, scope_id: ScopeId, group: GroupId) -> Resu
     }
 
     delete_draft(w, scope_id, group)?;
-    clear_group_failures(w, scope_id, group)?;
     for claim in row_ids(
         w,
         "SELECT row_id FROM claim WHERE scope_id = ? AND group_id = ? AND known_from IS NULL",
