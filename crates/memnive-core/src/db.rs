@@ -404,10 +404,11 @@ impl Core {
                 .prepare_cached("UPDATE core_state SET last_write_at = ? WHERE id = 1")?
                 .execute([now])?;
         }
-        cancel.check()?;
-        // From here on the cancel flag no longer applies.
-        conn.disarm();
         let deleted = writer.deleted.get();
+        conn.disarm();
+        // The commit starts here. This is the last look at the cancel flag:
+        // a flag raised after it has no effect.
+        cancel.check()?;
         if deleted {
             self.delete_seq.fetch_add(1, Ordering::SeqCst);
         }
@@ -423,22 +424,18 @@ impl Core {
     /// Truncates the WAL so deleted content leaves the files. A read or a
     /// backup in flight keeps the truncation pending.
     fn truncate(&self, conn: &Conn) {
-        let _ = conn.db.busy_timeout(Duration::ZERO);
-        let busy = conn
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                row.get::<_, i64>(0)
-            });
-        let _ = conn.db.busy_timeout(BUSY_TIMEOUT);
         self.truncate_pending
-            .store(!matches!(busy, Ok(0)), Ordering::SeqCst);
+            .store(!truncate_wal(&conn.db), Ordering::SeqCst);
     }
 
-    /// Tries a pending truncation without waiting for the writer.
+    /// Tries a pending truncation once the writer is free.
+    ///
+    /// It waits for a write in flight rather than skipping: the write may
+    /// already be past its own attempt, and then nobody would try again
+    /// until the next operation.
     fn retry_truncate(&self) {
-        if self.truncate_pending.load(Ordering::SeqCst)
-            && let Ok(conn) = self.writer.try_lock()
-        {
+        if self.truncate_pending.load(Ordering::SeqCst) {
+            let conn = lock(&self.writer);
             conn.settle();
             self.truncate(&conn);
         }
@@ -458,11 +455,20 @@ impl Drop for Core {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         conn.settle();
-        let _ = conn.db.busy_timeout(Duration::ZERO);
-        let _ = conn
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        truncate_wal(&conn.db);
     }
+}
+
+/// Moves the whole WAL into the main file and cuts the WAL to nothing,
+/// without waiting for readers. Returns whether it got that far; a read or a
+/// backup in flight keeps it from finishing.
+pub(super) fn truncate_wal(db: &Connection) -> bool {
+    let _ = db.busy_timeout(Duration::ZERO);
+    let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    let _ = db.busy_timeout(BUSY_TIMEOUT);
+    matches!(busy, Ok(0))
 }
 
 /// An interrupt asked for by the cancel flag is a cancellation.

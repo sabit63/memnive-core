@@ -399,3 +399,105 @@ fn a_cancelled_backup_leaves_no_file() {
     assert!(matches!(db.backup(&copy, &cancel), Err(Error::Cancelled)));
     assert!(!copy.exists());
 }
+
+#[test]
+fn a_backup_is_one_finished_file_and_never_lands_beside_a_stale_wal() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "in the copy");
+    let copy = db.directory().join("copy.db");
+    fs::write(beside(&copy, "-wal"), b"left behind").unwrap();
+    assert!(matches!(
+        db.backup(&copy, &Cancel::new()),
+        Err(Error::StaleWal)
+    ));
+    assert!(!copy.exists());
+    fs::remove_file(beside(&copy, "-wal")).unwrap();
+
+    db.backup(&copy, &Cancel::new()).unwrap();
+    let names = fs::read_dir(db.directory())
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("copy.db"))
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["copy.db"], "no temporary file, journal or WAL");
+    let raw = rusqlite::Connection::open(&copy).unwrap();
+    let mode: String = raw
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let rows: i64 = raw
+        .query_row("SELECT count(*) FROM memory_input", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn a_restore_refuses_a_damaged_copy_and_keeps_the_old_database() {
+    let mut db = TestDb::new();
+    let scope = db.scope("p");
+    for index in 0..200 {
+        let _ = db.memory(scope, &format!("filler {index} {}", "x".repeat(2_000)));
+    }
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    let mut bytes = fs::read(&copy).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 8_192].fill(0xA5);
+    fs::write(&copy, bytes).unwrap();
+
+    db.close();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::Corrupt(_))
+    ));
+    assert_eq!(restore_leftovers(&db), 0);
+    db.reopen();
+    assert_eq!(db.count("memory_input"), 200);
+    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+}
+
+#[test]
+fn a_restore_stops_when_a_stranger_keeps_the_old_wal_alive() {
+    let mut db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "before the copy");
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    db.close();
+
+    // A connection the lock file does not know about: it wrote to the WAL
+    // and another one still reads from it.
+    let stranger = rusqlite::Connection::open(db.db_path()).unwrap();
+    stranger
+        .execute(
+            "UPDATE core_state SET last_write_at = last_write_at + 1",
+            [],
+        )
+        .unwrap();
+    let reader = rusqlite::Connection::open(db.db_path()).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM memory_input", [], |row| row.get(0))
+        .unwrap();
+    stranger
+        .execute(
+            "UPDATE core_state SET last_write_at = last_write_at + 1",
+            [],
+        )
+        .unwrap();
+
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::InUse)
+    ));
+    assert!(
+        beside(&db.db_path(), "-wal").exists(),
+        "the old WAL is untouched"
+    );
+    assert_eq!(restore_leftovers(&db), 0);
+    drop(reader);
+    drop(stranger);
+    db.reopen();
+    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+}

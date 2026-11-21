@@ -1,6 +1,6 @@
 //! Opening a database: the lock file, a new database, and the marks.
 
-use super::{Conn, Core, READERS};
+use super::{Conn, Core, READERS, truncate_wal};
 use crate::error::{Error, Result};
 use crate::schema::{APPLICATION_ID, SCHEMA, SCHEMA_VERSION};
 use rusqlite::Connection;
@@ -146,9 +146,10 @@ impl Core {
         refuse_symbolic_link(path)?;
         let lock = LockFile::acquire(path)?;
         require_sqlite_features()?;
-        let new = is_new(path)?;
+        let stale_wal = || beside(path, "-wal").exists() || beside(path, "-shm").exists();
+        let mut new = is_new(path)?;
         if new {
-            if beside(path, "-wal").exists() || beside(path, "-shm").exists() {
+            if stale_wal() {
                 return Err(Error::StaleWal);
             }
             private_options()
@@ -158,6 +159,21 @@ impl Core {
                 .open(path)?;
         }
         let writer = Conn::writer(path).map_err(not_a_database)?;
+        if !new {
+            // A creation that stopped inside its commit leaves a journal.
+            // SQLite rolls it back on the first read, and the file is empty
+            // again: start over, as with a file that never got that far.
+            let pages: i64 = writer
+                .db
+                .pragma_query_value(None, "page_count", |row| row.get(0))
+                .map_err(|error| not_a_database(error.into()))?;
+            if pages == 0 {
+                if stale_wal() {
+                    return Err(Error::StaleWal);
+                }
+                new = true;
+            }
+        }
         if new {
             create_schema(&writer.db)?;
         } else {
@@ -170,10 +186,9 @@ impl Core {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(Error::SqliteUnsupported("WAL"));
         }
-        // An abnormal exit may have left deleted content in the WAL.
-        writer
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        // An abnormal exit may have left deleted content in the WAL. If the
+        // WAL cannot be cut now, the first operations try again.
+        let truncated = truncate_wal(&writer.db);
         let readers = (0..READERS)
             .map(|_| Conn::reader(path))
             .collect::<Result<Vec<_>>>()?;
@@ -183,7 +198,7 @@ impl Core {
             readers: Mutex::new(readers),
             reader_returned: Condvar::new(),
             delete_seq: AtomicU64::new(0),
-            truncate_pending: AtomicBool::new(false),
+            truncate_pending: AtomicBool::new(!truncated),
             _lock: lock,
         })
     }
