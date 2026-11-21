@@ -200,6 +200,7 @@ impl Core {
             .collect::<Result<Vec<_>>>()?;
         let db = Arc::new(Database {
             path: path.to_path_buf(),
+            vector_save: Mutex::new(()),
             writer: Mutex::new(writer),
             waiting_writers: AtomicUsize::new(0),
             readers: Mutex::new(readers),
@@ -209,6 +210,11 @@ impl Core {
             _lock: lock,
         });
         let sweeper = Sweeper::start(Arc::clone(&db))?;
-        Ok(Self { db, sweeper })
+        Ok(Self {
+            db,
+            sweeper,
+            #[cfg(test)]
+            before_vector_write: Mutex::new(None),
+        })
     }
 }

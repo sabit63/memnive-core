@@ -30,6 +30,9 @@ const CANCEL_CHECK_STEPS: i32 = 1_000;
 /// The number of read-only connections.
 const READERS: usize = 2;
 
+#[cfg(test)]
+type BeforeVectorWrite = Box<dyn FnOnce(&Core) + Send>;
+
 /// An open core database.
 ///
 /// One process opens a database at a time. The value can be shared between
@@ -38,10 +41,13 @@ const READERS: usize = 2;
 pub struct Core {
     db: Arc<Database>,
     sweeper: sweeper::Sweeper,
+    #[cfg(test)]
+    before_vector_write: Mutex<Option<BeforeVectorWrite>>,
 }
 
 struct Database {
     path: PathBuf,
+    vector_save: Mutex<()>,
     writer: Mutex<Conn>,
     waiting_writers: AtomicUsize,
     readers: Mutex<Vec<Conn>>,
@@ -319,6 +325,24 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn stop_scope_sweeper(&mut self) {
         self.sweeper.stop();
+    }
+
+    /// Serializes Vector saves across their read and write transactions.
+    pub(crate) fn lock_vector_save(&self) -> MutexGuard<'_, ()> {
+        lock(&self.db.vector_save)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_vector_write(&self, hook: impl FnOnce(&Self) + Send + 'static) {
+        *lock(&self.before_vector_write) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_vector_write(&self) {
+        let hook = lock(&self.before_vector_write).take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     pub(crate) fn read<T>(

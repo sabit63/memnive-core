@@ -14,9 +14,9 @@ use crate::model::{ClaimDecision, EntityDecision, Position, TimeAxis, TimeBound,
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::types::VectorTarget;
-use crate::vector::VectorCandidates;
 use crate::vector::math::encode;
 use crate::vector::{EntityField, VectorSubjectId};
+use crate::vector::{VectorCandidates, write_candidate_pairs};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -656,7 +656,11 @@ impl TestDb {
                     row
                 }
             };
-            VectorCandidates::default().record(w, target.id, subject.subject(), row, &[vector])?;
+            let kind = subject.subject();
+            let peers =
+                VectorCandidates::default()
+                    .select(w, target.id, kind, row, &[vector], || w.check())?;
+            write_candidate_pairs(w, target.id, kind, row, &peers)?;
             Ok(())
         })
         .expect("write the Vector fixture");

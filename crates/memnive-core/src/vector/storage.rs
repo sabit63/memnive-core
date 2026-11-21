@@ -87,13 +87,13 @@ impl SubjectStorage {
     }
 
     // These fragments interpolate only schema identifiers and fixed field values.
-    fn exists_sql(&self, table: &str) -> String {
+    fn exists_sql(&self, table: &str, row_id: &str) -> String {
         let field_filter = self.field.map_or_else(String::new, |field| {
             format!(" AND field = '{}'", field.as_str())
         });
         format!(
             "EXISTS (SELECT 1 FROM {table} WHERE target_id = ?1 \
-             AND {} = s.row_id{field_filter})",
+             AND {} = {row_id}{field_filter})",
             self.foreign_key
         )
     }
@@ -110,8 +110,8 @@ impl SubjectStorage {
             text = self.text,
             table = self.table,
             eligible = self.eligible,
-            has_vector = self.exists_sql(self.vectors),
-            has_failure = self.exists_sql(self.failures),
+            has_vector = self.exists_sql(self.vectors, "s.row_id"),
+            has_failure = self.exists_sql(self.failures, "s.row_id"),
         )
     }
 
@@ -124,12 +124,22 @@ impl SubjectStorage {
     }
 
     pub(super) fn subject_text_sql(&self) -> String {
+        let has_vector = self.exists_sql(self.vectors, "s.row_id");
+        self.subject_lookup_sql(&format!(
+            "CASE WHEN NOT {has_vector} THEN s.{} END",
+            self.text
+        ))
+    }
+
+    pub(super) fn subject_status_sql(&self) -> String {
+        self.subject_lookup_sql(&self.exists_sql(self.vectors, "s.row_id"))
+    }
+
+    fn subject_lookup_sql(&self, value: &str) -> String {
         format!(
-            "SELECT s.row_id, CASE WHEN NOT {has_vector} THEN s.{text} END \
+            "SELECT s.row_id, {value} \
              FROM {table} AS s JOIN scope ON scope.scope_id = s.scope_id \
              WHERE s.{id} = ?2 AND scope.name IS NOT NULL AND {eligible}",
-            has_vector = self.exists_sql(self.vectors),
-            text = self.text,
             table = self.table,
             id = self.id,
             eligible = self.eligible,
@@ -232,14 +242,6 @@ fn delete_rows(writer: &Writer<'_>, target: TargetId, tables: [&str; 3]) -> Resu
     Ok(count)
 }
 
-const INSERT_CLAIM_PAIR: &str =
-    "INSERT INTO claim_candidate(source_claim_row_id, candidate_claim_row_id) VALUES (?, ?)
-     ON CONFLICT(source_claim_row_id, candidate_claim_row_id) DO NOTHING";
-
-const INSERT_ENTITY_PAIR: &str =
-    "INSERT INTO entity_candidate(left_entity_row_id, right_entity_row_id) VALUES (?, ?)
-     ON CONFLICT(left_entity_row_id, right_entity_row_id) DO NOTHING";
-
 type PeerVectors = BTreeMap<i64, Vec<Vec<u8>>>;
 
 /// Caches the published peer embeddings read by one save call.
@@ -247,22 +249,23 @@ type PeerVectors = BTreeMap<i64, Vec<Vec<u8>>>;
 pub(crate) struct VectorCandidates(HashMap<(ScopeId, TargetId, VectorSubject), PeerVectors>);
 
 impl VectorCandidates {
-    /// Records neighbors for a newly saved Vector and makes it available to later saves.
-    pub(crate) fn record(
+    /// Selects the nearest peers and includes this subject in later comparisons.
+    pub(crate) fn select(
         &mut self,
-        writer: &Writer<'_>,
+        db: &Connection,
         target: TargetId,
         subject: VectorSubject,
         row_id: i64,
         query: &[impl AsRef<[f32]>],
-    ) -> Result<()> {
-        let (limit, insert_sql) = match subject {
-            VectorSubject::Memory => return Ok(()),
-            VectorSubject::Claim => (10, INSERT_CLAIM_PAIR),
-            VectorSubject::EntityName | VectorSubject::EntityDescription => (5, INSERT_ENTITY_PAIR),
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Vec<i64>> {
+        let limit = match subject {
+            VectorSubject::Memory => return Ok(Vec::new()),
+            VectorSubject::Claim => 10,
+            VectorSubject::EntityName | VectorSubject::EntityDescription => 5,
         };
         let storage = SubjectStorage::for_subject(subject);
-        let scope: Option<ScopeId> = writer
+        let scope: Option<ScopeId> = db
             .prepare_cached(&format!(
                 "SELECT scope_id FROM {} WHERE row_id = ? AND known_from IS NOT NULL",
                 storage.table
@@ -270,22 +273,22 @@ impl VectorCandidates {
             .query_row([row_id], |row| row.get(0))
             .optional()?;
         let Some(scope) = scope else {
-            return Ok(());
+            return Ok(Vec::new());
         };
 
         let peers = match self.0.entry((scope, target, subject)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                entry.insert(load_peers(writer, &storage, scope, target, row_id)?)
+                entry.insert(load_peers(db, &storage, scope, target, row_id, &check)?)
             }
         };
         let mut nearest: Vec<(f64, i64)> = Vec::with_capacity(limit);
         for (&peer, chunks) in peers.iter() {
-            writer.check()?;
+            check()?;
             let mut best = None;
             for vector in query {
                 for embedding in chunks {
-                    writer.check()?;
+                    check()?;
                     if let Some(score) = math::similarity(vector.as_ref(), embedding) {
                         best = Some(best.map_or(score, |current: f64| current.max(score)));
                     }
@@ -304,37 +307,69 @@ impl VectorCandidates {
             }
         }
 
-        let mut insert = writer.prepare_cached(insert_sql)?;
-        for (_, peer) in nearest {
-            writer.check()?;
-            let (older, newer) = (row_id.min(peer), row_id.max(peer));
-            let (first, second) = match subject {
-                VectorSubject::Claim => (newer, older),
-                _ => (older, newer),
-            };
-            insert.execute(params![first, second])?;
-        }
         let mut chunks = Vec::with_capacity(query.len());
         for vector in query {
-            writer.check()?;
+            check()?;
             chunks.push(math::encode(vector.as_ref()));
         }
         peers.insert(row_id, chunks);
-        Ok(())
+        Ok(nearest.into_iter().map(|(_, peer)| peer).collect())
     }
 }
 
-fn load_peers(
+pub(crate) fn write_candidate_pairs(
     writer: &Writer<'_>,
+    target: TargetId,
+    subject: VectorSubject,
+    row_id: i64,
+    peers: &[i64],
+) -> Result<()> {
+    if peers.is_empty() {
+        return Ok(());
+    }
+    let (table, columns) = match subject {
+        VectorSubject::Memory => return Ok(()),
+        VectorSubject::Claim => (
+            "claim_candidate",
+            "source_claim_row_id, candidate_claim_row_id",
+        ),
+        VectorSubject::EntityName | VectorSubject::EntityDescription => (
+            "entity_candidate",
+            "left_entity_row_id, right_entity_row_id",
+        ),
+    };
+    let storage = SubjectStorage::for_subject(subject);
+    // The subject's Scope was rechecked before the insert. A peer in the
+    // same Scope is still eligible if its Vector row still exists.
+    let has_vector = storage.exists_sql(storage.vectors, "?2");
+    let mut insert = writer.prepare_cached(&format!(
+        "INSERT INTO {table}({columns}) SELECT ?3, ?4 WHERE {has_vector}
+         ON CONFLICT({columns}) DO NOTHING"
+    ))?;
+    for &peer in peers {
+        writer.check()?;
+        let (older, newer) = (row_id.min(peer), row_id.max(peer));
+        let (first, second) = match subject {
+            VectorSubject::Claim => (newer, older),
+            _ => (older, newer),
+        };
+        insert.execute(params![target, peer, first, second])?;
+    }
+    Ok(())
+}
+
+fn load_peers(
+    db: &Connection,
     storage: &SubjectStorage,
     scope: ScopeId,
     target: TargetId,
     saved_row: i64,
+    check: impl Fn() -> Result<()>,
 ) -> Result<PeerVectors> {
     let field_filter = storage.field.map_or_else(String::new, |field| {
         format!(" AND v.field = '{}'", field.as_str())
     });
-    let mut select = writer.prepare_cached(&format!(
+    let mut select = db.prepare_cached(&format!(
         "SELECT s.row_id, v.embedding FROM {} AS v
          JOIN {} AS s ON s.row_id = v.{}
          WHERE v.target_id = ? AND s.scope_id = ? AND s.known_from IS NOT NULL
@@ -344,7 +379,7 @@ fn load_peers(
     let mut rows = select.query(params![target, scope, saved_row])?;
     let mut peers = PeerVectors::new();
     while let Some(row) = rows.next()? {
-        writer.check()?;
+        check()?;
         peers.entry(row.get(0)?).or_default().push(row.get(1)?);
     }
     Ok(peers)

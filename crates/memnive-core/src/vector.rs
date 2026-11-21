@@ -11,9 +11,10 @@ mod storage;
 mod tests;
 
 use rusqlite::{OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
 
 use crate::cancel::Cancel;
-use crate::db::{Core, Writer, require_scope};
+use crate::db::{Core, Reader, Writer, require_scope};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId};
 use crate::text::{
@@ -28,7 +29,7 @@ use self::storage::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use storage::EntityField;
-pub(crate) use storage::VectorCandidates;
+pub(crate) use storage::{VectorCandidates, write_candidate_pairs};
 
 /// The record a Vector is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,11 +187,11 @@ impl Core {
                 let mut chunks = Vec::with_capacity(pieces.len());
                 for span in chunk_spans(&pieces) {
                     reader.check()?;
-                    let (piece, index, start_char, end_char) = span?;
+                    let (piece, span) = span?;
                     chunks.push(VectorChunk {
-                        index,
-                        start_char,
-                        end_char,
+                        index: span.index,
+                        start_char: span.start,
+                        end_char: span.end,
                         text: piece.to_owned(),
                     });
                 }
@@ -211,26 +212,45 @@ impl Core {
     /// Returns [`crate::Error::VectorTargetMismatch`] if the target is
     /// registered with other parameters, or [`crate::Error::Invalid`] if
     /// either parameter is zero. Returns [`crate::Error::Segmentation`] if
-    /// ICU fails to split a subject's text, rolling back the write.
+    /// ICU fails to split a subject's text.
     pub fn save_vectors(
         &self,
         target: &VectorTarget,
         subjects: &[SubjectVectors],
         cancel: &Cancel,
     ) -> Result<Vec<SaveVectorsOutcome>> {
+        let _save = self.lock_vector_save();
+        let prepared = self.read(cancel, |reader| prepare_save(reader, target, subjects))?;
+        #[cfg(test)]
+        self.run_before_vector_write();
+
         self.write(cancel, |writer| {
             let mut registered = target_registered(writer, target)?;
-            let mut candidates = VectorCandidates::default();
+            let mut skipped = HashSet::new();
             let mut outcomes = Vec::with_capacity(subjects.len());
-            for subject in subjects {
+            for (subject, prepared) in subjects.iter().zip(prepared) {
                 writer.check()?;
-                outcomes.push(save_subject(
-                    writer,
-                    target,
-                    subject,
-                    &mut registered,
-                    &mut candidates,
-                )?);
+                let outcome = match prepared {
+                    PreparedSave::Finished(outcome) => outcome,
+                    PreparedSave::Repeat(earlier) => match outcomes[earlier] {
+                        SaveVectorsOutcome::Saved => SaveVectorsOutcome::AlreadySaved,
+                        outcome => outcome,
+                    },
+                    PreparedSave::Ready(mut prepared) => {
+                        let kind = subject.subject.subject();
+                        let key = (kind, prepared.row_id);
+                        prepared
+                            .peers
+                            .retain(|&peer| !skipped.contains(&(kind, peer)));
+                        let outcome =
+                            write_subject(writer, target, subject, prepared, &mut registered)?;
+                        if outcome != SaveVectorsOutcome::Saved {
+                            skipped.insert(key);
+                        }
+                        outcome
+                    }
+                };
+                outcomes.push(outcome);
             }
             Ok(outcomes)
         })
@@ -299,20 +319,63 @@ impl Core {
     }
 }
 
-fn save_subject(
-    writer: &Writer<'_>,
+enum PreparedSave {
+    Finished(SaveVectorsOutcome),
+    Repeat(usize),
+    Ready(PreparedSubject),
+}
+
+struct PreparedSubject {
+    row_id: i64,
+    chunks: Vec<ChunkSpan>,
+    peers: Vec<i64>,
+}
+
+struct ChunkSpan {
+    index: u32,
+    start: u32,
+    end: u32,
+}
+
+fn prepare_save(
+    reader: &Reader<'_>,
+    target: &VectorTarget,
+    subjects: &[SubjectVectors],
+) -> Result<Vec<PreparedSave>> {
+    target_registered(reader, target)?;
+    let mut candidates = VectorCandidates::default();
+    let mut earlier_saves = HashMap::new();
+    let mut prepared = Vec::with_capacity(subjects.len());
+    for (index, subject) in subjects.iter().enumerate() {
+        reader.check()?;
+        if let Some(&earlier) = earlier_saves.get(&subject.subject) {
+            // A repeat only counts as saved if the earlier write can still go ahead.
+            prepared.push(PreparedSave::Repeat(earlier));
+            continue;
+        }
+        let entry = prepare_subject(reader, target, subject, &mut candidates)?;
+        if matches!(entry, PreparedSave::Ready(_)) {
+            earlier_saves.insert(subject.subject, index);
+        }
+        prepared.push(entry);
+    }
+    Ok(prepared)
+}
+
+fn prepare_subject(
+    reader: &Reader<'_>,
     target: &VectorTarget,
     input: &SubjectVectors,
-    registered: &mut bool,
     candidates: &mut VectorCandidates,
-) -> Result<SaveVectorsOutcome> {
-    use SaveVectorsOutcome::{AlreadySaved, Rejected, Saved};
+) -> Result<PreparedSave> {
+    use PreparedSave::Finished;
+    use SaveVectorsOutcome::{AlreadySaved, Rejected};
     use VectorRejection::{
         ChunkCountMismatch, ChunkDoesNotFit, DimensionMismatch, NotComparable, SubjectMissing,
     };
 
     let storage = SubjectStorage::for_subject(input.subject.subject());
-    let subject = writer
+    let subject = reader
         .prepare_cached(&storage.subject_text_sql())?
         .query_row(
             params![target.id, input.subject.as_bytes().as_slice()],
@@ -320,25 +383,70 @@ fn save_subject(
         )
         .optional()?;
     let Some((row_id, body)) = subject else {
-        return Ok(Rejected(SubjectMissing));
+        return Ok(Finished(Rejected(SubjectMissing)));
     };
     let Some(body) = body else {
-        return Ok(AlreadySaved);
+        return Ok(Finished(AlreadySaved));
     };
-    let Some(pieces) = split_body(&body, target, || writer.check())? else {
-        return Ok(Rejected(ChunkDoesNotFit));
+    let Some(pieces) = split_body(&body, target, || reader.check())? else {
+        return Ok(Finished(Rejected(ChunkDoesNotFit)));
     };
     if input.vectors.len() != pieces.len() {
-        return Ok(Rejected(ChunkCountMismatch));
+        return Ok(Finished(Rejected(ChunkCountMismatch)));
     }
     for vector in &input.vectors {
-        writer.check()?;
+        reader.check()?;
         if vector.len() != target.dimensions as usize {
-            return Ok(Rejected(DimensionMismatch));
+            return Ok(Finished(Rejected(DimensionMismatch)));
         }
         if !math::is_comparable(vector) {
-            return Ok(Rejected(NotComparable));
+            return Ok(Finished(Rejected(NotComparable)));
         }
+    }
+
+    let mut chunks = Vec::with_capacity(pieces.len());
+    for span in chunk_spans(&pieces) {
+        reader.check()?;
+        chunks.push(span?.1);
+    }
+    let peers = candidates.select(
+        reader,
+        target.id,
+        input.subject.subject(),
+        row_id,
+        &input.vectors,
+        || reader.check(),
+    )?;
+    Ok(PreparedSave::Ready(PreparedSubject {
+        row_id,
+        chunks,
+        peers,
+    }))
+}
+
+fn write_subject(
+    writer: &Writer<'_>,
+    target: &VectorTarget,
+    input: &SubjectVectors,
+    prepared: PreparedSubject,
+    registered: &mut bool,
+) -> Result<SaveVectorsOutcome> {
+    use SaveVectorsOutcome::{AlreadySaved, Rejected, Saved};
+
+    let subject = input.subject.subject();
+    let storage = SubjectStorage::for_subject(subject);
+    let status: Option<(i64, bool)> = writer
+        .prepare_cached(&storage.subject_status_sql())?
+        .query_row(
+            params![target.id, input.subject.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((row_id, saved)) = status.filter(|(row_id, _)| *row_id == prepared.row_id) else {
+        return Ok(Rejected(VectorRejection::SubjectMissing));
+    };
+    if saved {
+        return Ok(AlreadySaved);
     }
 
     if !*registered {
@@ -346,15 +454,14 @@ fn save_subject(
         *registered = true;
     }
     let mut insert = writer.prepare_cached(&storage.insert_vector_sql())?;
-    for (span, vector) in chunk_spans(&pieces).zip(&input.vectors) {
+    for (span, vector) in prepared.chunks.into_iter().zip(&input.vectors) {
         writer.check()?;
-        let (_, index, start, end) = span?;
         insert.execute(params![
             target.id,
             row_id,
-            index,
-            start,
-            end,
+            span.index,
+            span.start,
+            span.end,
             math::encode(vector)
         ])?;
     }
@@ -362,13 +469,7 @@ fn save_subject(
     writer
         .prepare_cached(&storage.clear_failure_sql())?
         .execute(params![target.id, row_id])?;
-    candidates.record(
-        writer,
-        target.id,
-        input.subject.subject(),
-        row_id,
-        &input.vectors,
-    )?;
+    write_candidate_pairs(writer, target.id, subject, row_id, &prepared.peers)?;
     Ok(Saved)
 }
 
@@ -391,20 +492,17 @@ fn split_body<'a>(
     }
 }
 
-fn chunk_spans<'a>(
-    pieces: &'a [&'a str],
-) -> impl Iterator<Item = Result<(&'a str, u32, u32, u32)>> {
+fn chunk_spans<'a>(pieces: &'a [&'a str]) -> impl Iterator<Item = Result<(&'a str, ChunkSpan)>> {
     let mut start = 0;
     pieces.iter().enumerate().map(move |(index, &piece)| {
         let end = start + scalar_len(piece);
         let too_long = |_| Error::Corrupt("Vector subject exceeds the scalar range");
-        let span = (
-            piece,
-            u32::try_from(index).map_err(too_long)?,
-            u32::try_from(start).map_err(too_long)?,
-            u32::try_from(end).map_err(too_long)?,
-        );
+        let span = ChunkSpan {
+            index: u32::try_from(index).map_err(too_long)?,
+            start: u32::try_from(start).map_err(too_long)?,
+            end: u32::try_from(end).map_err(too_long)?,
+        };
         start = end;
-        Ok(span)
+        Ok((piece, span))
     })
 }

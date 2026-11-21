@@ -1,5 +1,7 @@
 use rusqlite::params;
+use std::sync::Barrier;
 
+use crate::SaveInput;
 use crate::testing::{TestClaim, TestDb};
 
 use super::{
@@ -777,6 +779,210 @@ fn claim_candidates(db: &TestDb, source: crate::ClaimId) -> Vec<crate::ClaimId> 
             .collect::<rusqlite::Result<_>>()?)
     })
     .unwrap()
+}
+
+#[test]
+fn a_memory_can_be_saved_between_comparison_and_vector_write() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let memory = db.memory(scope, "seed");
+    let peer = db.claim(scope, "peer", &[memory]);
+    let source = db.claim(scope, "new", &[memory]);
+    let target = target(1);
+    db.vector(&target, VectorSubjectId::Claim(peer), &[1.0, 0.0]);
+    let cancel = Cancel::new();
+    db.before_vector_write(move |core| {
+        core.save(
+            &SaveInput {
+                scope_id: scope,
+                speaker: None,
+                body: "another Memory".into(),
+                occurred_at: None,
+                source_tag: None,
+                conversation_id: None,
+                dedupe_key: None,
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    });
+
+    let batch = [input(VectorSubjectId::Claim(source), &[&[1.0, 0.0]])];
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::Saved]
+    );
+    assert_eq!(
+        db.save_vectors(&target, &batch, &cancel).unwrap(),
+        [SaveVectorsOutcome::AlreadySaved]
+    );
+    assert_eq!(db.count("memory_input"), 2);
+    assert_eq!(claim_candidates(&db, source), [peer]);
+}
+
+#[test]
+fn forgetting_a_peer_between_comparison_and_write_leaves_its_slot_empty() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let claim = VectorSubjectId::Claim;
+    let peers: Vec<_> = (0..11)
+        .map(|_| {
+            let memory = db.memory(scope, "peer evidence");
+            let peer = db.claim(scope, "peer", &[memory]);
+            db.vector(&target, claim(peer), &[1.0, 0.0]);
+            (peer, memory)
+        })
+        .collect();
+    let source = db.claim(scope, "new", &[db.memory(scope, "source evidence")]);
+    let removed = peers[0].1;
+    db.before_vector_write(move |core| {
+        assert_eq!(
+            core.forget(scope, &[removed], &Cancel::new()).unwrap(),
+            [removed]
+        );
+    });
+
+    assert_eq!(
+        db.save_vectors(
+            &target,
+            &[input(claim(source), &[&[1.0, 0.0]])],
+            &Cancel::new()
+        )
+        .unwrap(),
+        [SaveVectorsOutcome::Saved]
+    );
+    assert_eq!(
+        claim_candidates(&db, source),
+        peers[1..10]
+            .iter()
+            .map(|&(peer, _)| peer)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+}
+
+#[test]
+fn deleting_peer_vectors_between_comparison_and_write_skips_the_pair() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let claim = VectorSubjectId::Claim;
+    let memory = db.memory(scope, "evidence");
+    let peer = db.claim(scope, "peer", &[memory]);
+    let source = db.claim(scope, "new", &[memory]);
+    db.vector(&target, claim(peer), &[1.0, 0.0]);
+    db.before_vector_write(move |core| {
+        assert_eq!(core.delete_vectors(target.id, &Cancel::new()).unwrap(), 1);
+    });
+
+    assert_eq!(
+        db.save_vectors(
+            &target,
+            &[input(claim(source), &[&[1.0, 0.0]])],
+            &Cancel::new()
+        )
+        .unwrap(),
+        [SaveVectorsOutcome::Saved]
+    );
+    assert_eq!(db.count("claim"), 2);
+    assert_eq!(db.count("claim_vector"), 1);
+    assert_eq!(db.count("claim_candidate"), 0);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+}
+
+#[test]
+fn forgetting_a_prepared_subject_leaves_no_vector_or_pair_for_it() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let removed = db.memory(scope, "removed evidence");
+    let missing = VectorSubjectId::Claim(db.claim(scope, "old", &[removed]));
+    let surviving =
+        VectorSubjectId::Claim(db.claim(scope, "new", &[db.memory(scope, "kept evidence")]));
+    db.before_vector_write(move |core| {
+        assert_eq!(
+            core.forget(scope, &[removed], &Cancel::new()).unwrap(),
+            [removed]
+        );
+    });
+
+    let batch = [
+        input(missing, &[&[1.0, 0.0]]),
+        input(missing, &[]),
+        input(surviving, &[&[1.0, 0.0]]),
+    ];
+    assert_eq!(
+        db.save_vectors(&target, &batch, &Cancel::new()).unwrap(),
+        [
+            SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing),
+            SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing),
+            SaveVectorsOutcome::Saved,
+        ]
+    );
+    assert_eq!(db.count("claim_vector"), 1);
+    assert_eq!(db.count("claim_candidate"), 0);
+}
+
+#[test]
+fn repeated_subjects_see_only_successful_earlier_saves() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let subject = VectorSubjectId::Memory(db.memory(scope, "text"));
+    let batch = [
+        input(subject, &[]),
+        input(subject, &[&[1.0, 0.0]]),
+        input(subject, &[]),
+    ];
+
+    assert_eq!(
+        db.save_vectors(&target(1), &batch, &Cancel::new()).unwrap(),
+        [
+            SaveVectorsOutcome::Rejected(VectorRejection::ChunkCountMismatch),
+            SaveVectorsOutcome::Saved,
+            SaveVectorsOutcome::AlreadySaved,
+        ]
+    );
+    assert_eq!(db.count("memory_vector"), 1);
+}
+
+#[test]
+fn concurrent_vector_saves_see_all_earlier_saves() {
+    let target = target(1);
+    for round in 1..=20 {
+        let db = TestDb::new();
+        let scope = db.scope("local");
+        let memory = db.memory(scope, "evidence");
+        let claims: Vec<_> = (0..11)
+            .map(|_| VectorSubjectId::Claim(db.claim(scope, "text", &[memory])))
+            .collect();
+        let start = Barrier::new(2);
+        let db = &db;
+        let start = &start;
+        std::thread::scope(|threads| {
+            for half in [&claims[..5], &claims[5..]] {
+                threads.spawn(move || {
+                    let cancel = Cancel::new();
+                    start.wait();
+                    for &claim in half {
+                        assert_eq!(
+                            db.save_vectors(&target, &[input(claim, &[&[1.0, 0.0]])], &cancel)
+                                .unwrap(),
+                            [SaveVectorsOutcome::Saved],
+                            "round {round}, Claim {claim:?}"
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(db.count("claim_candidate"), 55, "round {round}");
+    }
 }
 
 #[test]

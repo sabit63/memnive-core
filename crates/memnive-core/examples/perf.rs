@@ -6,7 +6,7 @@
 //!
 //! The first argument is the number of Memories in the Scope, the second the
 //! dimensions of every Vector. Claims are half the Memories, Entities a tenth.
-//! Every line of output is one measurement: the median of a few runs.
+//! Each timing reports a median, a single run, or the slowest concurrent save.
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
@@ -15,6 +15,7 @@ use memnive_core::{
     SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, VectorSubject,
     VectorTarget,
 };
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const SYLLABLES: [&str; 20] = [
@@ -22,6 +23,7 @@ const SYLLABLES: [&str; 20] = [
     "ta", "mo", "ke", "bu", "wa",
 ];
 const COMMON: &str = "harbor";
+const CLAIM_BATCHES_WITH_CONCURRENT_SAVES: usize = 10;
 
 /// A small deterministic generator, so two runs measure the same data.
 struct Random(u64);
@@ -85,6 +87,34 @@ fn measure<T>(label: &str, runs: usize, mut run: impl FnMut() -> T) -> T {
 
 fn report(label: &str, time: Duration) {
     println!("{label:<58} {:>12.3} ms", time.as_secs_f64() * 1_000.0);
+}
+
+fn measure_concurrent_saves(
+    db: &TestDb,
+    scope: ScopeId,
+    finished: &Receiver<()>,
+) -> (Duration, Vec<InputId>) {
+    let cancel = Cancel::new();
+    let input = SaveInput {
+        scope_id: scope,
+        speaker: None,
+        body: "Memory saved during Claim Vector comparison".into(),
+        occurred_at: None,
+        source_tag: None,
+        conversation_id: None,
+        dedupe_key: None,
+    };
+    let mut slowest = Duration::ZERO;
+    let mut saved = Vec::new();
+    loop {
+        let (id, elapsed) = timed(|| db.save(&input, &cancel).expect("save during Claim Vectors"));
+        slowest = slowest.max(elapsed);
+        saved.push(id);
+        // Sample throughout the ten batches while leaving time for the writer to commit.
+        if finished.recv_timeout(Duration::from_millis(2)) != Err(RecvTimeoutError::Timeout) {
+            return (slowest, saved);
+        }
+    }
 }
 
 struct Data {
@@ -223,38 +253,59 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
             VectorSubject::EntityDescription,
         ]
         .map(|field| {
-            let mut times = Vec::new();
-            loop {
-                let missing = db
-                    .missing_vector_chunks(&target, field, &[scope], 100, &cancel)
-                    .expect("list the missing knowledge Vectors");
-                if missing.is_empty() {
-                    break;
-                }
-                let vectors = missing
-                    .into_iter()
-                    .map(|subject| SubjectVectors {
-                        subject: subject.subject,
-                        vectors: subject
-                            .chunks
+            std::thread::scope(|threads| {
+                let claim_batches = claims.len().div_ceil(100);
+                let concurrent_from =
+                    claim_batches.saturating_sub(CLAIM_BATCHES_WITH_CONCURRENT_SAVES);
+                let mut concurrent = None;
+                let mut times = Vec::new();
+                loop {
+                    let missing = db
+                        .missing_vector_chunks(&target, field, &[scope], 100, &cancel)
+                        .expect("list the missing knowledge Vectors");
+                    if missing.is_empty() {
+                        break;
+                    }
+                    let vectors = missing
+                        .into_iter()
+                        .map(|subject| SubjectVectors {
+                            subject: subject.subject,
+                            vectors: subject
+                                .chunks
+                                .iter()
+                                .map(|_| random.vector(dimensions))
+                                .collect(),
+                        })
+                        .collect::<Vec<_>>();
+                    if field == VectorSubject::Claim && times.len() == concurrent_from {
+                        let (stop, finished) = mpsc::channel();
+                        let saves =
+                            threads.spawn(move || measure_concurrent_saves(db, scope, &finished));
+                        concurrent = Some((stop, saves));
+                    }
+                    let (outcomes, saved) = timed(|| {
+                        db.save_vectors(&target, &vectors, &cancel)
+                            .expect("save the knowledge Vectors")
+                    });
+                    assert!(
+                        outcomes
                             .iter()
-                            .map(|_| random.vector(dimensions))
-                            .collect(),
-                    })
-                    .collect::<Vec<_>>();
-                let (outcomes, saved) = timed(|| {
-                    db.save_vectors(&target, &vectors, &cancel)
-                        .expect("save the knowledge Vectors")
+                            .all(|outcome| *outcome == SaveVectorsOutcome::Saved),
+                        "{field:?} Vectors did not all save: {outcomes:?}"
+                    );
+                    times.push(saved);
+                    if let Some((stop, _)) = &concurrent
+                        && times.len() == claim_batches
+                    {
+                        let _ = stop.send(());
+                    }
+                }
+                let concurrent = concurrent.map(|(stop, saves)| {
+                    drop(stop);
+                    saves.join().expect("measure concurrent saves")
                 });
-                assert!(
-                    outcomes
-                        .iter()
-                        .all(|outcome| *outcome == SaveVectorsOutcome::Saved),
-                    "{field:?} Vectors did not all save: {outcomes:?}"
-                );
-                times.push(saved);
-            }
-            (field, times)
+                (field, times, concurrent)
+            })
         })
     });
     report(
@@ -266,10 +317,15 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
         time,
     );
 
-    for (field, times) in vector_times {
+    for (field, times, concurrent) in vector_times {
         if let (Some(&first), Some(&last)) = (times.first(), times.last()) {
             report(&format!("  {field:?}: first save_vectors(100)"), first);
             report(&format!("  {field:?}: last save_vectors(100)"), last);
+        }
+        if let Some((slowest, saved)) = concurrent {
+            report("save while Claim Vectors are saved (slowest)", slowest);
+            db.forget(scope, &saved, &cancel)
+                .expect("remove the Memories used to measure concurrent saves");
         }
     }
 
