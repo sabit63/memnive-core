@@ -1,0 +1,829 @@
+use rusqlite::params;
+
+use super::*;
+use crate::model::{ClaimDecision, EntityDecision, TimeAxis, TimeBound};
+use crate::testing::{TestClaim, TestDb, TestMemory};
+use crate::{
+    ConversationId, SaveVectorsOutcome, SubjectVectors, TargetId, VectorSubject, VectorSubjectId,
+};
+
+fn input(scope: ScopeId, query: &str) -> SearchInput {
+    SearchInput {
+        scope_ids: vec![scope],
+        query: query.into(),
+        ..SearchInput::default()
+    }
+}
+
+fn run(db: &TestDb, input: &SearchInput) -> SearchOutput {
+    db.search(input, &Cancel::new()).expect("search succeeds")
+}
+
+fn record(hit: &SearchHit) -> SearchRef {
+    match &hit.record {
+        SearchRecord::Memory { attributes, .. } => SearchRef::Memory(attributes.input_id),
+        SearchRecord::Claim { claim, .. } => SearchRef::Claim(claim.id),
+        SearchRecord::Topic(topic) => SearchRef::Topic(topic.id),
+        SearchRecord::Entity { entity, .. } => SearchRef::Entity(entity.id),
+    }
+}
+
+fn records(output: &SearchOutput) -> Vec<SearchRef> {
+    output.hits.iter().map(record).collect()
+}
+
+fn last_write(db: &TestDb) -> i64 {
+    db.query_i64("SELECT last_write_at FROM core_state")
+}
+
+fn target() -> VectorTarget {
+    VectorTarget {
+        id: TargetId::from_bytes([1; 32]),
+        dimensions: 2,
+        max_chars: 128,
+    }
+}
+
+fn vector(target: VectorTarget) -> QueryVector {
+    QueryVector {
+        target,
+        vector: vec![1.0, 0.0],
+        min_similarity: None,
+    }
+}
+
+#[test]
+fn validates_query_limit_period_scope_and_cancellation() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let cancel = Cancel::new();
+    let invalid = |input: &SearchInput, expected| {
+        assert!(matches!(
+            db.search(input, &cancel),
+            Err(Error::Invalid(error)) if error.field == expected
+        ));
+    };
+    for query in ["", "needle\0suffix"] {
+        invalid(&input(scope, query), "query");
+    }
+    let mut request = input(scope, "needle");
+    for limit in [0, 101] {
+        request.limit = Some(limit);
+        invalid(&request, "limit");
+    }
+    request.limit = Some(100);
+    request.period = Some(Period {
+        from: Some(10),
+        to: Some(10),
+    });
+    invalid(&request, "period");
+    request.period = None;
+    request.conditions.occurred_period = Some(SearchTimeRange { from: 20, to: 10 });
+    invalid(&request, "occurred_period");
+    request.conditions.occurred_period = None;
+    request.conditions.validity = Some(SearchValidity::Period {
+        range: SearchTimeRange { from: 20, to: 20 },
+        mode: ValidPeriodMode::Overlap,
+    });
+    invalid(&request, "valid_period");
+    request.conditions.validity = None;
+    request.scope_ids.push(ScopeId::from_bytes([0; 16]));
+    assert!(matches!(
+        db.search(&request, &cancel),
+        Err(Error::UnknownScope)
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        db.search(&request, &cancel),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn validates_query_vector_and_registered_target() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let mut request = input(scope, "needle");
+    let target = target();
+    for values in [
+        vec![1.0],
+        vec![0.0, -0.0],
+        vec![f32::NAN, 1.0],
+        vec![f32::INFINITY, 1.0],
+    ] {
+        request.query_vector = Some(QueryVector {
+            vector: values,
+            ..vector(target)
+        });
+        assert!(matches!(
+            db.search(&request, &Cancel::new()),
+            Err(Error::Invalid(error)) if error.field == "query_vector.vector"
+        ));
+    }
+    for minimum in [f64::NAN, -0.1, 1.01] {
+        request.query_vector = Some(QueryVector {
+            min_similarity: Some(minimum),
+            ..vector(target)
+        });
+        assert!(matches!(
+            db.search(&request, &Cancel::new()),
+            Err(Error::Invalid(error)) if error.field == "min_similarity"
+        ));
+    }
+    let id = db.memory(scope, "needle");
+    request.query_vector = Some(vector(target));
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Memory(id)]);
+    assert_eq!(
+        db.count("vector_target"),
+        0,
+        "search never registers targets"
+    );
+    db.vector(&target, VectorSubjectId::Memory(id), &[1.0, 0.0]);
+    for mismatch in [
+        QueryVector {
+            target: VectorTarget {
+                max_chars: 256,
+                ..target
+            },
+            ..vector(target)
+        },
+        QueryVector {
+            target: VectorTarget {
+                dimensions: 3,
+                ..target
+            },
+            vector: vec![1.0, 0.0, 0.0],
+            min_similarity: None,
+        },
+    ] {
+        request.query_vector = Some(mismatch);
+        assert!(matches!(
+            db.search(&request, &Cancel::new()),
+            Err(Error::VectorTargetMismatch)
+        ));
+    }
+}
+
+#[test]
+fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let other = db.scope("unreadable");
+    let lexical = db.memory_with(&TestMemory {
+        speaker: Some("Speaker"),
+        occurred_at: Some(10),
+        source_tag: Some("source"),
+        saved_time_zone: "Asia/Tokyo",
+        ..TestMemory::new(scope, "aurora comet. Comet elsewhere.")
+    });
+    let both = db.memory_with(&TestMemory {
+        occurred_at: Some(20),
+        ..TestMemory::new(scope, "aurora only")
+    });
+    let semantic = db.memory_with(&TestMemory {
+        occurred_at: Some(30),
+        ..TestMemory::new(scope, "radiance")
+    });
+    let weak = db.memory(scope, "unrelated sentence");
+    let hidden = db.memory(other, "aurora comet");
+    let wrong_target = db.memory(scope, "different target");
+    let target = target();
+    db.vector(&target, VectorSubjectId::Memory(lexical), &[0.0, 1.0]);
+    db.vector(&target, VectorSubjectId::Memory(both), &[3.0, 4.0]);
+    db.vector(&target, VectorSubjectId::Memory(semantic), &[1.0, 0.0]);
+    db.vector(&target, VectorSubjectId::Memory(weak), &[0.0, 1.0]);
+    db.vector(&target, VectorSubjectId::Memory(hidden), &[1.0, 0.0]);
+    db.vector(
+        &VectorTarget {
+            id: TargetId::from_bytes([2; 32]),
+            ..target
+        },
+        VectorSubjectId::Memory(wrong_target),
+        &[1.0, 0.0],
+    );
+    let mut request = input(scope, "aurora comet");
+    assert_eq!(
+        records(&run(&db, &request)),
+        [SearchRef::Memory(lexical), SearchRef::Memory(both)]
+    );
+    request.query_vector = Some(vector(target));
+    let output = run(&db, &request);
+    // RRF: both gets rank 2 twice; the other two have one rank 1 each.
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Memory(both),
+            SearchRef::Memory(semantic),
+            SearchRef::Memory(lexical),
+        ]
+    );
+    assert_eq!(output.candidates, 3);
+    assert_eq!(
+        (output.hits[0].lexical, output.hits[0].similarity),
+        (0.5, Some(0.8))
+    );
+    assert_eq!(
+        (output.hits[1].lexical, output.hits[1].similarity),
+        (0.0, Some(1.0))
+    );
+    let hit = &output.hits[2];
+    assert_eq!((hit.lexical, hit.similarity), (1.0, Some(0.5)));
+    assert_eq!(hit.scope_id, scope);
+    let SearchRecord::Memory {
+        attributes,
+        excerpt,
+    } = &hit.record
+    else {
+        panic!("expected lexical Memory");
+    };
+    assert_eq!(attributes.speaker.as_deref(), Some("Speaker"));
+    assert_eq!(attributes.occurred_at, Some(10));
+    assert!(attributes.saved_at > 10);
+    assert_eq!(attributes.source_tag.as_deref(), Some("source"));
+    assert_eq!(attributes.saved_time_zone, "Asia/Tokyo");
+    assert_eq!(excerpt.text, "aurora comet. Comet elsewhere.");
+    request.query_vector.as_mut().unwrap().min_similarity = Some(0.5);
+    let output = run(&db, &request);
+    assert_eq!(output.candidates, 4);
+    assert!(records(&output).contains(&SearchRef::Memory(weak)));
+    request.limit = Some(1);
+    assert_eq!(run(&db, &request).candidates, 4);
+    assert_eq!(run(&db, &request).hits.len(), 1);
+}
+
+#[test]
+fn excerpts_use_scalar_offsets_at_lexical_match_or_strongest_vector_chunk() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let body = format!("{} needle {}", "😀".repeat(1300), "界".repeat(1300));
+    let id = db.memory(scope, &body);
+    let target = VectorTarget {
+        max_chars: 300,
+        ..target()
+    };
+    let cancel = Cancel::new();
+    let missing = db
+        .missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 1, &cancel)
+        .unwrap();
+    let chunks = &missing[0].chunks;
+    let last_start = chunks.last().unwrap().start_char as usize;
+    assert!(last_start > 2_000);
+    let mut vectors = vec![vec![0.0, 1.0]; chunks.len()];
+    *vectors.last_mut().unwrap() = vec![1.0, 0.0];
+    assert_eq!(
+        db.save_vectors(
+            &target,
+            &[SubjectVectors {
+                subject: VectorSubjectId::Memory(id),
+                vectors
+            }],
+            &cancel
+        )
+        .unwrap(),
+        [SaveVectorsOutcome::Saved],
+    );
+    let mut request = input(scope, "unrelated");
+    request.query_vector = Some(vector(target));
+    let output = run(&db, &request);
+    let SearchRecord::Memory { excerpt, .. } = &output.hits[0].record else {
+        panic!("expected semantic Memory");
+    };
+    assert_eq!(excerpt.total, 2608);
+    assert_eq!(excerpt.end - excerpt.start, 1_000);
+    assert!(excerpt.start <= last_start && last_start < excerpt.end);
+    assert_eq!(excerpt.end, excerpt.total);
+    assert!(excerpt.omitted_before && !excerpt.omitted_after);
+    request.query = "needle".into();
+    let output = run(&db, &request);
+    let SearchRecord::Memory { excerpt, .. } = &output.hits[0].record else {
+        panic!("expected lexical Memory");
+    };
+    assert!(excerpt.text.contains("needle"));
+    assert_eq!(excerpt.end - excerpt.start, 1_000);
+    assert!(excerpt.omitted_before && excerpt.omitted_after);
+    assert_eq!(
+        excerpt.text,
+        body.chars()
+            .skip(excerpt.start)
+            .take(1_000)
+            .collect::<String>()
+    );
+}
+
+#[test]
+fn memory_period_is_half_open_and_uses_saved_time_as_fallback() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let fallback = db.memory(scope, "needle");
+    let saved = last_write(&db);
+    let at_start = db.memory_with(&TestMemory {
+        occurred_at: Some(saved),
+        ..TestMemory::new(scope, "needle")
+    });
+    let _at_end = db.memory_with(&TestMemory {
+        occurred_at: Some(saved + 1),
+        ..TestMemory::new(scope, "needle")
+    });
+    let _before = db.memory_with(&TestMemory {
+        occurred_at: Some(saved - 1),
+        ..TestMemory::new(scope, "needle")
+    });
+    let mut request = input(scope, "needle");
+    request.period = Some(Period {
+        from: Some(saved),
+        to: Some(saved + 1),
+    });
+    assert_eq!(
+        records(&run(&db, &request)),
+        [SearchRef::Memory(at_start), SearchRef::Memory(fallback)]
+    );
+}
+
+#[test]
+fn representation_uses_visible_claim_evidence_and_record_time() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let represented = db.memory(scope, "needle represented");
+    let empty_extraction = db.memory(scope, "needle empty");
+    db.mark_extracted(&[empty_extraction]);
+    let draft_evidence = db.memory(scope, "needle draft");
+    let _draft = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "needle draft", &[draft_evidence])
+    });
+    let before_publication = last_write(&db);
+    let claim = db.claim(scope, "needle published", &[represented]);
+    let late = db.memory(scope, "needle late");
+    let mut request = input(scope, "needle");
+    request.known_at = Some(before_publication);
+    let output = run(&db, &request);
+    assert_eq!(output.known_at, before_publication);
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Memory(draft_evidence),
+            SearchRef::Memory(empty_extraction),
+            SearchRef::Memory(represented),
+        ]
+    );
+    request.known_at = Some(i64::MAX);
+    let output = run(&db, &request);
+    assert_eq!(output.known_at, last_write(&db));
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Memory(late),
+            SearchRef::Memory(draft_evidence),
+            SearchRef::Memory(empty_extraction),
+            SearchRef::Claim(claim),
+        ]
+    );
+    request.scope.include_represented = true;
+    assert_eq!(run(&db, &request).candidates, 5);
+    assert!(records(&run(&db, &request)).contains(&SearchRef::Memory(represented)));
+    assert_eq!(
+        db.forget(scope, &[represented], &Cancel::new()).unwrap(),
+        [represented]
+    );
+    request.known_at = Some(before_publication);
+    assert!(!records(&run(&db, &request)).contains(&SearchRef::Memory(represented)));
+}
+
+#[test]
+fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let a = db.claim(scope, "first statement", &[db.memory(scope, "alpha")]);
+    let b = db.claim(scope, "second statement", &[db.memory(scope, "bravo")]);
+    let c = db.claim(scope, "third statement", &[db.memory(scope, "charlie")]);
+    let t = db.claim(scope, "topic-only statement", &[db.memory(scope, "delta")]);
+    let entity_a = db.entity(scope, "Aurora", None, &[(a, false)]);
+    let entity_b = db.entity(scope, "Alias", None, &[(b, false)]);
+    let entity_c = db.entity(scope, "Alternate", Some("Equipment"), &[(c, true)]);
+    let topic = db.topic(scope, "Aurora", &[t]);
+    let other_topic = db.topic(scope, "Deployment details", &[c]);
+    db.entity_judgment(entity_a, entity_b, EntityDecision::Same);
+    let before_transitive = last_write(&db);
+    db.entity_judgment(entity_b, entity_c, EntityDecision::Same);
+    let mut request = input(scope, "aurora");
+    request.known_at = Some(before_transitive);
+    assert_eq!(
+        records(&run(&db, &request)),
+        [
+            SearchRef::Claim(t),
+            SearchRef::Claim(b),
+            SearchRef::Claim(a),
+        ]
+    );
+    request.known_at = None;
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Claim(t),
+            SearchRef::Claim(c),
+            SearchRef::Claim(b),
+            SearchRef::Claim(a),
+        ]
+    );
+    let SearchRecord::Claim {
+        claim,
+        topics,
+        entities,
+        ..
+    } = &output.hits[1].record
+    else {
+        panic!("expected Claim reached by transitive identity");
+    };
+    assert_eq!(claim.text, "third statement");
+    assert_eq!(claim.evidence.len(), 1);
+    assert_eq!(
+        (topics[0].id, topics[0].title.as_str()),
+        (other_topic, "Deployment details")
+    );
+    assert_eq!(
+        (entities[0].id, entities[0].name.as_str()),
+        (entity_c, "Alternate")
+    );
+    request.scope.kinds = vec![RecordKind::Topic, RecordKind::Entity];
+    assert_eq!(
+        records(&run(&db, &request)),
+        [SearchRef::Topic(topic), SearchRef::Entity(entity_a)]
+    );
+}
+
+#[test]
+fn vectors_find_claims_directly_and_through_entity_name_or_description() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let direct = db.claim(scope, "direct", &[db.memory(scope, "other")]);
+    let rel = db.claim(scope, "related", &[db.memory(scope, "other")]);
+    let entity = db.entity(scope, "alias", Some("equipment"), &[(rel, true)]);
+    let target = target();
+    db.vector(&target, VectorSubjectId::Claim(direct), &[1.0, 0.0]);
+    db.vector(&target, VectorSubjectId::EntityName(entity), &[0.0, 1.0]);
+    db.vector(
+        &target,
+        VectorSubjectId::EntityDescription(entity),
+        &[1.0, 0.0],
+    );
+    let mut request = input(scope, "unrelated");
+    request.query_vector = Some(vector(target));
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [SearchRef::Claim(rel), SearchRef::Claim(direct)]
+    );
+    assert_eq!(output.hits[0].similarity, None);
+    assert_eq!(output.hits[1].similarity, Some(1.0));
+}
+
+#[test]
+fn uses_half_open_correction_and_withdrawal_history() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let old = db.claim(
+        scope,
+        "needle original advice",
+        &[db.memory(scope, "original")],
+    );
+    let correcting = db.claim(scope, "replacement", &[db.memory(scope, "newer")]);
+    let withdrawing = db.claim(scope, "retraction", &[db.memory(scope, "other")]);
+    let before = last_write(&db);
+    db.claim_judgment(correcting, old, ClaimDecision::Corrects);
+    let corrected_at = last_write(&db);
+    db.claim_judgment(withdrawing, old, ClaimDecision::Withdraws);
+    let withdrawn_at = last_write(&db);
+    // TestDb can insert judgments. Close one at a later write to exercise its history.
+    db.write(&Cancel::new(), |writer| {
+        writer.execute(
+            "UPDATE claim_judgment SET known_to = ?
+             WHERE source_claim_row_id = (SELECT row_id FROM claim WHERE claim_id = ?)",
+            params![writer.now(), correcting],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let closed_at = last_write(&db);
+    let mut request = input(scope, "needle");
+    for (at, expected) in [
+        (before, vec![]),
+        (corrected_at, vec![ClaimChange::CorrectedBy(correcting)]),
+        (
+            withdrawn_at,
+            vec![
+                ClaimChange::WithdrawnBy(withdrawing),
+                ClaimChange::CorrectedBy(correcting),
+            ],
+        ),
+        (closed_at, vec![ClaimChange::WithdrawnBy(withdrawing)]),
+    ] {
+        request.known_at = Some(at);
+        let output = run(&db, &request);
+        assert_eq!(records(&output), [SearchRef::Claim(old)]);
+        let SearchRecord::Claim { changes, .. } = &output.hits[0].record else {
+            panic!("expected changed Claim");
+        };
+        assert_eq!(*changes, expected);
+    }
+    request.scope.include_changed_claims = false;
+    assert_eq!(run(&db, &request).candidates, 0);
+    request.known_at = Some(before);
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(old)]);
+}
+
+#[test]
+fn searches_and_displays_shared_profile_only_during_its_open_history() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let claim = db.claim(scope, "statement", &[db.memory(scope, "evidence")]);
+    let a = db.entity(scope, "first name", None, &[(claim, true)]);
+    let b = db.entity(scope, "second name", Some("casing"), &[(claim, false)]);
+    db.entity_judgment(a, b, EntityDecision::Same);
+    let before = last_write(&db);
+    db.profile(scope, "alias", Some("nebula assembly"), &[a, b]);
+    let opened = last_write(&db);
+    // TestDb does not close profiles or replace identity judgments.
+    db.write(&Cancel::new(), |writer| {
+        writer.execute("UPDATE entity_profile SET known_to = ?", [writer.now()])?;
+        writer.execute("UPDATE entity_judgment SET known_to = ?", [writer.now()])?;
+        Ok(())
+    })
+    .unwrap();
+    let closed = last_write(&db);
+    let mut request = input(scope, "nebula");
+    request.scope.kinds = vec![RecordKind::Entity];
+    for at in [before, closed] {
+        request.known_at = Some(at);
+        assert_eq!(run(&db, &request).candidates, 0);
+    }
+    request.known_at = Some(opened);
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [SearchRef::Entity(b), SearchRef::Entity(a)]
+    );
+    let SearchRecord::Entity {
+        entity,
+        profile: Some(profile),
+        description,
+        ..
+    } = &output.hits[0].record
+    else {
+        panic!("expected Entity with an open profile");
+    };
+    assert_eq!(description.as_deref(), Some("casing"));
+    assert_eq!(entity.name, "second name");
+    assert_eq!(profile.name, "alias");
+    assert_eq!(profile.description.as_deref(), Some("nebula assembly"));
+    assert_eq!(profile.members, [a, b]);
+    request.scope = SearchScope::default();
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(claim)]);
+    request.scope.kinds = vec![RecordKind::Entity];
+    request.conditions.related_to = Some(SearchRef::Entity(a));
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Entity(b)]);
+    request.query = "casing".into();
+    request.known_at = Some(closed);
+    assert_eq!(
+        run(&db, &request).candidates,
+        0,
+        "closed identity is not a neighbor"
+    );
+    request.conditions.related_to = None;
+    let output = run(&db, &request);
+    assert!(matches!(
+        output.hits[0].record,
+        SearchRecord::Entity { profile: None, .. }
+    ));
+}
+
+#[test]
+fn explicit_relation_is_one_hop_and_requires_a_visible_anchor() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let inaccessible = db.scope("inaccessible");
+    let m = db.memory(scope, "needle evidence");
+    let other_m = db.memory(inaccessible, "needle evidence");
+    let a = db.claim(scope, "needle specific", &[m]);
+    let b = db.claim(scope, "needle second", &[db.memory(scope, "evidence")]);
+    let _other = db.claim(inaccessible, "needle private", &[other_m]);
+    let entity = db.entity(scope, "needle Subject", None, &[(a, true)]);
+    let e2 = db.entity(scope, "needle Alias", None, &[(b, true)]);
+    let topic = db.topic(scope, "needle Subject", &[a]);
+    db.entity_judgment(entity, e2, EntityDecision::Same);
+    let mut request = input(scope, "needle");
+    request
+        .scope
+        .kinds
+        .extend([RecordKind::Topic, RecordKind::Entity]);
+    request.scope.include_represented = true;
+    request.conditions.related_to = Some(SearchRef::Memory(m));
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(a)]);
+    request.conditions.related_to = Some(SearchRef::Memory(other_m));
+    assert_eq!(run(&db, &request).candidates, 0);
+    request.conditions.related_to = Some(SearchRef::Entity(entity));
+    assert_eq!(
+        records(&run(&db, &request)),
+        [
+            SearchRef::Claim(a),
+            SearchRef::Topic(topic),
+            SearchRef::Entity(e2),
+        ]
+    );
+}
+
+#[test]
+fn applies_to_checks_transitive_targets_and_distinguishes_related_entities() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let a = db.claim(scope, "needle first", &[db.memory(scope, "evidence")]);
+    let b = db.claim(scope, "needle second", &[db.memory(scope, "evidence")]);
+    let c = db.claim(scope, "needle third", &[db.memory(scope, "evidence")]);
+    let other = db.claim(scope, "needle fourth", &[db.memory(scope, "evidence")]);
+    let unknown = db.claim(scope, "needle fifth", &[db.memory(scope, "evidence")]);
+    let root = db.entity(scope, "origin", None, &[(a, true)]);
+    let alias = db.entity(scope, "alias", None, &[(b, true)]);
+    let alt = db.entity(scope, "alternate", None, &[(c, true)]);
+    let _different = db.entity(scope, "different", None, &[(other, true)]);
+    let _related = db.entity(scope, "related", None, &[(unknown, false)]);
+    db.entity_judgment(root, alias, EntityDecision::Same);
+    let before = last_write(&db);
+    db.entity_judgment(alias, alt, EntityDecision::Same);
+    let mut request = input(scope, "needle");
+    request.conditions.applies_to = Some(root);
+    request.conditions.include_unknown = false;
+    request.known_at = Some(before);
+    assert_eq!(
+        records(&run(&db, &request)),
+        [SearchRef::Claim(b), SearchRef::Claim(a)]
+    );
+    request.known_at = None;
+    request.conditions.include_unknown = true;
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Claim(c),
+            SearchRef::Claim(b),
+            SearchRef::Claim(a),
+            SearchRef::Claim(unknown),
+        ]
+    );
+    assert!(!output.hits[0].unverified);
+    assert!(output.hits[3].unverified);
+}
+
+fn resolved(at: i64) -> TimeBound {
+    TimeBound::Absolute {
+        value: "1970-01-01T00:00:00Z".into(),
+        basis: None,
+        resolved_at: Some(at),
+    }
+}
+
+#[test]
+fn validity_and_position_prioritize_verified_hits_and_known_mismatches() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let approved = |text: &str| {
+        db.claim_with(&TestClaim {
+            position: Some(Position::Approved),
+            ..TestClaim::new(scope, text, &[db.memory(scope, "evidence")])
+        })
+    };
+    let matches = approved("needle");
+    db.claim_time(matches, TimeAxis::ValidFrom, &resolved(10));
+    db.claim_time(matches, TimeAxis::ValidTo, &resolved(20));
+    let open = approved("needle");
+    db.claim_time(open, TimeAxis::ValidFrom, &TimeBound::Unbounded);
+    db.claim_time(open, TimeAxis::ValidTo, &resolved(10));
+    let unknown = db.claim(scope, "needle supplies", &[db.memory(scope, "evidence")]);
+    let reversed = approved("needle supplies");
+    db.claim_time(reversed, TimeAxis::ValidFrom, &resolved(30));
+    db.claim_time(reversed, TimeAxis::ValidTo, &resolved(10));
+    let outside = approved("needle supplies");
+    db.claim_time(outside, TimeAxis::ValidTo, &resolved(10));
+    let _wrong_position = db.claim_with(&TestClaim {
+        position: Some(Position::Proposed),
+        ..TestClaim::new(scope, "needle supplies", &[db.memory(scope, "evidence")])
+    });
+    let original = db.memory(scope, "needle supplies");
+    let mut request = input(scope, "needle supplies");
+    request.conditions.validity = Some(SearchValidity::At(10));
+    request.conditions.position = Some(Position::Approved);
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Claim(matches),
+            SearchRef::Memory(original),
+            SearchRef::Claim(reversed),
+            SearchRef::Claim(unknown),
+        ]
+    );
+    assert_eq!(output.candidates, 4);
+    assert!(!output.hits[0].unverified);
+    assert!(output.hits[1..].iter().all(|hit| hit.unverified));
+    request.conditions.include_unknown = false;
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(matches)]);
+    request.conditions.validity = Some(SearchValidity::At(20));
+    assert_eq!(run(&db, &request).candidates, 0);
+    for (from, to, mode, expected) in [
+        (5, 10, ValidPeriodMode::Covers, Some(open)),
+        (5, 11, ValidPeriodMode::Covers, None),
+        (10, 20, ValidPeriodMode::Covers, Some(matches)),
+        (19, 21, ValidPeriodMode::Overlap, Some(matches)),
+        (20, 21, ValidPeriodMode::Overlap, None),
+    ] {
+        request.conditions.validity = Some(SearchValidity::Period {
+            range: SearchTimeRange { from, to },
+            mode,
+        });
+        assert_eq!(
+            records(&run(&db, &request)),
+            expected.map(SearchRef::Claim).as_slice()
+        );
+    }
+}
+
+#[test]
+fn occurrence_requires_full_containment_and_keeps_partial_or_missing_bounds_unverified() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let occurrence = |from, to| {
+        let claim = db.claim(scope, "needle", &[db.memory(scope, "evidence")]);
+        db.claim_time(claim, TimeAxis::OccurredFrom, &resolved(from));
+        db.claim_time(claim, TimeAxis::OccurredTo, &resolved(to));
+        claim
+    };
+    let within = occurrence(10, 20);
+    let partial = occurrence(15, 25);
+    let _before = occurrence(5, 10);
+    let _after = occurrence(20, 25);
+    let unknown = db.claim(scope, "needle", &[db.memory(scope, "evidence")]);
+    let mut request = input(scope, "needle");
+    request.conditions.occurred_period = Some(SearchTimeRange { from: 10, to: 20 });
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Claim(within),
+            SearchRef::Claim(unknown),
+            SearchRef::Claim(partial),
+        ]
+    );
+    assert!(!output.hits[0].unverified);
+    assert!(output.hits[1..].iter().all(|hit| hit.unverified));
+}
+
+#[test]
+fn equal_fused_scores_use_newest_evidence_then_kind_and_row_id() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let conversation_id = Some(ConversationId::from_bytes([1; 16]));
+    let memory_at = |body, at| {
+        db.memory_with(&TestMemory {
+            conversation_id,
+            occurred_at: Some(at),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let a = memory_at("needle", 30);
+    let b = memory_at("needle", 30);
+    let claim = db.claim(
+        scope,
+        "statement",
+        &[memory_at("older", 10), memory_at("latest", 30)],
+    );
+    let target = target();
+    db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    let mut request = input(scope, "needle");
+    request.query_vector = Some(vector(target));
+    let output = run(&db, &request);
+    assert_eq!(
+        records(&output),
+        [
+            SearchRef::Memory(b),
+            SearchRef::Claim(claim),
+            SearchRef::Memory(a)
+        ]
+    );
+    assert!(output.hits.iter().all(|hit| hit.at == 30));
+}
+
+#[test]
+fn counts_all_candidates_with_default_and_maximum_limits() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    for _ in 0..101 {
+        let _ = db.memory(scope, "needle");
+    }
+    let mut request = input(scope, "needle");
+    let output = run(&db, &request);
+    assert_eq!((output.candidates, output.hits.len()), (101, 20));
+    request.limit = Some(100);
+    let output = run(&db, &request);
+    assert_eq!((output.candidates, output.hits.len()), (101, 100));
+    request.query = "the and it".into();
+    assert_eq!(run(&db, &request).candidates, 0);
+}
