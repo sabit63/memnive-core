@@ -6,9 +6,9 @@ use crate::text::index::KnowledgeText;
 use crate::vector::VectorSubjectId;
 use crate::{
     AliasKind, ClaimDecision, EntityDecision, FindInput, KnowledgeRef, LlmCallResult,
-    LlmInputRequest, LlmUsageRecord, Period, PromptFingerprint, SaveInput, SaveLlmOutcome,
-    SaveVectorsOutcome, ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis,
-    TimeBound, TopicCategory, VectorRejection, VectorSubject, VectorTarget,
+    LlmInputRequest, LlmUsageRecord, Period, SaveInput, SaveLlmOutcome, SaveVectorsOutcome,
+    ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis, TimeBound,
+    TopicCategory, VectorRejection, VectorSubject, VectorTarget,
 };
 use rusqlite::types::Value;
 use std::cell::Cell;
@@ -695,12 +695,10 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     let published = graph(&db, scope, memory, "harbor");
     let pending = db.memory(scope, "harbor pending");
     let group = db.group_of(pending);
-    let prompt = PromptFingerprint::from_bytes([1; 32]);
     let request = LlmInputRequest {
         stage: Stage::Plan,
         scope_id: scope,
         target_key: TargetKey::of_group(group),
-        prompt,
         input_limit_bytes: 65_536,
     };
     let ticket = db
@@ -793,7 +791,7 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     unknown(db.forget(scope, &[memory], &cancel));
     unknown(db.get_knowledge(scope, KnowledgeRef::Claim(published.claim), 0, &cancel));
     unknown(db.missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 10, &cancel));
-    unknown(db.list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel));
+    unknown(db.list_llm_work(Stage::Plan, &[scope], 10, &cancel));
     unknown(db.prepare_llm_input(&request, &cancel));
     unknown(db.rebuild_conversation(scope, group, &cancel));
     unknown(db.rebuild_topic(scope, published.topic, &cancel));
@@ -1162,7 +1160,7 @@ fn purging_hidden_rows_does_not_repeat_a_read() {
 
 #[test]
 fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
-    use crate::{LlmInputRequest, PromptFingerprint};
+    use crate::LlmInputRequest;
 
     let db = TestDb::new();
     let scope = db.scope("finished and pending");
@@ -1184,9 +1182,8 @@ fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
 
     // A Memory saved afterwards is read by the next `plan`.
     let _ = conversation_memory(&db, scope, conversation, "said afterwards");
-    let prompt = PromptFingerprint::from_bytes([1; 32]);
     let work = db
-        .list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
+        .list_llm_work(Stage::Plan, &[scope], 10, &cancel)
         .unwrap();
     assert_eq!(work.len(), 1);
     let prepared = db
@@ -1195,14 +1192,13 @@ fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
                 stage: Stage::Plan,
                 scope_id: scope,
                 target_key: work[0].target_key,
-                prompt,
                 input_limit_bytes: 65_536,
             },
             &cancel,
         )
         .unwrap()
         .unwrap();
-    assert!(prepared.markdown.unwrap().contains("said afterwards"));
+    assert!(prepared.request.unwrap().input.contains("said afterwards"));
     assert_integrity(&db);
 }
 

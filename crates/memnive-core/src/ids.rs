@@ -175,10 +175,6 @@ digest_id!(
     TargetId
 );
 digest_id!(
-    /// The fingerprint of the prompt the caller uses for one stage.
-    PromptFingerprint
-);
-digest_id!(
     /// The key of one unit of LLM work inside a Scope and stage.
     TargetKey
 );

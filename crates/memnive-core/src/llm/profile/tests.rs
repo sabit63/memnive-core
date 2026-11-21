@@ -1,32 +1,23 @@
 use super::super::entity::judge::Pair;
-use super::super::entity::judge::fixtures::{
-    NEW_PROMPT, PROMPT, entity, list, prepare, request, row, save,
-};
-use crate::llm::{LlmInput, SaveLlmOutcome::*};
+use super::super::entity::judge::fixtures::{built, entity, list, prepare, request, row, save};
+use crate::llm::{Built, SaveLlmOutcome::*};
 use crate::testing::TestDb;
 use crate::{Cancel, EntityDecision, EntityId, ScopeId, Stage};
 use serde_json::json;
 
 const PROFILE: &str = r#"{"name":"Beacon","description":"A monitoring service"}"#;
 
-fn entity_request(
-    db: &TestDb,
-    scope: ScopeId,
-    a: EntityId,
-    b: EntityId,
-    new_prompt: bool,
-) -> crate::LlmInputRequest {
+fn entity_request(db: &TestDb, scope: ScopeId, a: EntityId, b: EntityId) -> crate::LlmInputRequest {
     let pair = Pair::ordered(
         row(db, "entity", "entity_id", a.as_bytes()),
         row(db, "entity", "entity_id", b.as_bytes()),
     );
-    let prompt = if new_prompt { NEW_PROMPT } else { PROMPT };
-    let work = list(db, Stage::Entity, scope, prompt);
+    let work = list(db, Stage::Entity, scope);
     let pair = work
         .iter()
         .find(|work| work.target_key == pair.key())
         .unwrap();
-    request(Stage::Entity, pair, prompt)
+    request(Stage::Entity, pair)
 }
 
 fn open_count(db: &TestDb) -> i64 {
@@ -44,9 +35,9 @@ fn transitive_profile_is_versioned_and_indexed_and_uses_only_its_own_input_finge
     db.entity_judgment(a, b, EntityDecision::Same);
     db.entity_judgment(b, c, EntityDecision::Same);
 
-    let work = list(&db, Stage::Profile, scope, PROMPT);
+    let work = list(&db, Stage::Profile, scope);
     assert_eq!(work.len(), 1);
-    let mut request = request(Stage::Profile, &work[0], PROMPT);
+    let mut request = request(Stage::Profile, &work[0]);
     let prepared = prepare(&db, &request);
     assert_eq!(prepare(&db, &request), prepared);
     let mut originals = [
@@ -62,8 +53,11 @@ fn transitive_profile_is_versioned_and_indexed_and_uses_only_its_own_input_finge
             json!({"id":format!("e{}", index + 1),"name":name,"description":description})
         })
         .collect::<Vec<_>>();
+    let Built::Profile(structured) = built(&db, &prepared) else {
+        panic!("expected a shared profile");
+    };
     assert_eq!(
-        serde_json::to_value(&prepared.input).unwrap(),
+        serde_json::to_value(&structured.input).unwrap(),
         json!({"entities":expected})
     );
     assert_eq!(db.count("entity_profile"), 0);
@@ -71,10 +65,20 @@ fn transitive_profile_is_versioned_and_indexed_and_uses_only_its_own_input_finge
     assert_eq!(save(&db, &prepared.ticket, PROFILE), Stale);
     assert_eq!(open_count(&db), 1);
     assert_eq!(db.count("entity_profile_member"), 3);
-    assert!(list(&db, Stage::Profile, scope, PROMPT).is_empty());
+    assert!(list(&db, Stage::Profile, scope).is_empty());
 
-    assert_eq!(list(&db, Stage::Profile, scope, NEW_PROMPT), work);
-    request.prompt = NEW_PROMPT;
+    db.write(&Cancel::new(), |writer| {
+        assert_eq!(
+            writer.execute(
+                "UPDATE entity_profile SET input_fingerprint = zeroblob(32)",
+                []
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(list(&db, Stage::Profile, scope), work);
     request.input_limit_bytes -= 1;
     let next = prepare(&db, &request);
     assert_eq!(
@@ -85,7 +89,7 @@ fn transitive_profile_is_versioned_and_indexed_and_uses_only_its_own_input_finge
         ),
         Published
     );
-    assert!(list(&db, Stage::Profile, scope, NEW_PROMPT).is_empty());
+    assert!(list(&db, Stage::Profile, scope).is_empty());
     assert_eq!(open_count(&db), 1);
     assert_eq!(db.count("entity_profile"), 2);
     assert_eq!(db.count("entity_profile_member"), 6);
@@ -112,9 +116,9 @@ fn growing_a_component_and_adding_an_internal_different_each_close_its_profile()
     db.entity_judgment(a, b, EntityDecision::Same);
     db.profile(scope, "Beacon", Some("Old"), &[a, b]);
 
-    let old_work = list(&db, Stage::Profile, scope, PROMPT);
-    let old = prepare(&db, &request(Stage::Profile, &old_work[0], PROMPT));
-    let connects = prepare(&db, &entity_request(&db, scope, b, c, false));
+    let old_work = list(&db, Stage::Profile, scope);
+    let old = prepare(&db, &request(Stage::Profile, &old_work[0]));
+    let connects = prepare(&db, &entity_request(&db, scope, b, c));
     assert_eq!(
         save(
             &db,
@@ -125,14 +129,16 @@ fn growing_a_component_and_adding_an_internal_different_each_close_its_profile()
     );
     assert_eq!(open_count(&db), 0);
     assert_eq!(save(&db, &old.ticket, PROFILE), Stale);
-    let expanded = list(&db, Stage::Profile, scope, PROMPT);
+    let expanded = list(&db, Stage::Profile, scope);
     assert_eq!(expanded.len(), 1);
     assert_ne!(expanded[0].target_key, old_work[0].target_key);
-    let expanded = prepare(&db, &request(Stage::Profile, &expanded[0], PROMPT));
-    assert!(matches!(&expanded.input, Some(LlmInput::Profile(input)) if input.entities.len() == 3));
+    let expanded = prepare(&db, &request(Stage::Profile, &expanded[0]));
+    assert!(
+        matches!(built(&db, &expanded), Built::Profile(profile) if profile.input.entities.len() == 3)
+    );
     assert_eq!(save(&db, &expanded.ticket, PROFILE), Published);
 
-    let conflicts = prepare(&db, &entity_request(&db, scope, a, c, false));
+    let conflicts = prepare(&db, &entity_request(&db, scope, a, c));
     assert_eq!(
         save(
             &db,
@@ -142,7 +148,7 @@ fn growing_a_component_and_adding_an_internal_different_each_close_its_profile()
         Published
     );
     assert_eq!(open_count(&db), 0);
-    assert!(list(&db, Stage::Profile, scope, NEW_PROMPT).is_empty());
+    assert!(list(&db, Stage::Profile, scope).is_empty());
     assert_eq!(
         db.query_i64(
             "SELECT count(*) FROM entity_profile AS p JOIN entity_judgment AS j
@@ -163,16 +169,17 @@ fn replacing_a_same_edge_can_split_the_component_and_close_the_profile() {
     db.entity_judgment(b, c, EntityDecision::Same);
     db.profile(scope, "Beacon", Some("Old"), &[a, b, c]);
 
-    let split = prepare(&db, &entity_request(&db, scope, b, c, true));
+    let split = prepare(&db, &entity_request(&db, scope, b, c));
     assert_eq!(save(&db, &split.ticket, r#"{"judgments":[]}"#), Published);
     assert_eq!(open_count(&db), 0);
-    let work = list(&db, Stage::Profile, scope, PROMPT);
+    let work = list(&db, Stage::Profile, scope);
     assert_eq!(work.len(), 1);
-    let smaller = prepare(&db, &request(Stage::Profile, &work[0], PROMPT));
-    let Some(LlmInput::Profile(input)) = smaller.input else {
+    let smaller = prepare(&db, &request(Stage::Profile, &work[0]));
+    let Built::Profile(smaller) = built(&db, &smaller) else {
         panic!("expected smaller profile")
     };
-    let mut descriptions = input
+    let mut descriptions = smaller
+        .input
         .entities
         .iter()
         .map(|entity| entity.description.as_deref())
@@ -192,8 +199,8 @@ fn responses_validate_original_names_nullable_descriptions_and_limits() {
     let a = db.entity(scope, &name, Some("A"), &[(claim, true)]);
     let b = db.entity(scope, "Beacon", None, &[(claim, true)]);
     db.entity_judgment(a, b, EntityDecision::Same);
-    let work = list(&db, Stage::Profile, scope, PROMPT);
-    let prepared = prepare(&db, &request(Stage::Profile, &work[0], PROMPT));
+    let work = list(&db, Stage::Profile, scope);
+    let prepared = prepare(&db, &request(Stage::Profile, &work[0]));
 
     for response in [
         json!({"name":"Unlisted","description":null}),
@@ -225,21 +232,21 @@ fn failure_clearing_and_forgetting_members_keep_the_profile_ticket_contract() {
     let (memory, _, a) = entity(&db, scope, "Beacon", None);
     let (_, _, b) = entity(&db, scope, "Other", None);
     db.entity_judgment(a, b, EntityDecision::Same);
-    let work = list(&db, Stage::Profile, scope, PROMPT);
-    let prepared = prepare(&db, &request(Stage::Profile, &work[0], PROMPT));
+    let work = list(&db, Stage::Profile, scope);
+    let prepared = prepare(&db, &request(Stage::Profile, &work[0]));
     let cancel = Cancel::new();
     assert_eq!(save(&db, &prepared.ticket, PROFILE), Invalid);
     assert!(
         db.mark_llm_failed(&prepared.ticket, "invalid-response", &cancel)
             .unwrap()
     );
-    assert!(list(&db, Stage::Profile, scope, NEW_PROMPT).is_empty());
+    assert!(list(&db, Stage::Profile, scope).is_empty());
     assert_eq!(
         db.clear_llm_failures(Stage::Profile, scope, &cancel)
             .unwrap(),
         1
     );
-    assert_eq!(list(&db, Stage::Profile, scope, PROMPT), work);
+    assert_eq!(list(&db, Stage::Profile, scope), work);
     db.forget(scope, &[memory], &cancel).unwrap();
     assert_eq!(
         save(

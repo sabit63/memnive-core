@@ -1,0 +1,252 @@
+use super::{Invalid, Published, Saved, claim, list, save};
+use crate::llm::entity::judge::fixtures::target;
+use crate::testing::TestDb;
+use crate::{Cancel, ClaimId, LlmInputRequest, SaveLlmOutcome, ScopeId, Stage, VectorSubjectId};
+use serde_json::{Value, json};
+
+fn assert_schema_objects(schema: &Value, instructions: &str) {
+    if schema["type"] == "object" {
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let properties = schema["properties"].as_object().unwrap();
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), properties.len(), "{schema}");
+        for (key, field) in properties {
+            assert!(
+                instructions.contains(key.as_str()),
+                "instructions omit {key}"
+            );
+            assert!(required.contains(&json!(key)), "{schema}");
+            assert_schema_objects(field, instructions);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        assert_schema_objects(items, instructions);
+    }
+    if let Some(choices) = schema.get("anyOf") {
+        for choice in choices.as_array().unwrap() {
+            assert_schema_objects(choice, instructions);
+        }
+    }
+}
+
+fn assert_example(
+    schema: &Value,
+    sample: &Value,
+    path: &mut Vec<String>,
+    remove_required: &mut impl FnMut(&[String], &str),
+) {
+    if let Some(choices) = schema.get("anyOf") {
+        let kind = if sample.is_object() {
+            "object"
+        } else if sample.is_null() {
+            "null"
+        } else {
+            "string"
+        };
+        let choice = choices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|choice| {
+                choice["type"] == kind
+                    && choice["properties"]["kind"]
+                        .get("const")
+                        .is_none_or(|tag| *tag == sample["kind"])
+            })
+            .expect("the schema declares the response variant");
+        assert_example(choice, sample, path, remove_required);
+        return;
+    }
+    if let Some(fields) = sample.as_object() {
+        let properties = schema["properties"].as_object().unwrap();
+        assert!(
+            fields.len() == properties.len()
+                && fields.keys().all(|key| properties.contains_key(key)),
+            "{path:?}: expected keys {:?}, got {:?}",
+            properties.keys().collect::<Vec<_>>(),
+            fields.keys().collect::<Vec<_>>(),
+        );
+        for key in schema["required"].as_array().unwrap() {
+            remove_required(path, key.as_str().unwrap());
+        }
+        for (key, value) in fields {
+            path.push(key.clone());
+            assert_example(&properties[key], value, path, remove_required);
+            path.pop();
+        }
+    } else if let Some(items) = sample.as_array() {
+        assert_eq!(schema["type"], "array", "{path:?}");
+        let len = items.len() as u64;
+        assert!(len >= schema["minItems"].as_u64().unwrap_or(0), "{path:?}");
+        assert!(
+            len <= schema["maxItems"].as_u64().unwrap_or(u64::MAX),
+            "{path:?}"
+        );
+        for (index, value) in items.iter().enumerate() {
+            path.push(index.to_string());
+            assert_example(&schema["items"], value, path, remove_required);
+            path.pop();
+        }
+    } else if let Some(values) = schema["enum"].as_array() {
+        assert!(values.contains(sample), "{path:?}: {sample}");
+    }
+}
+
+fn assert_stage_contract(
+    db: &TestDb,
+    scope: ScopeId,
+    stage: Stage,
+    markers: &[(&str, &str)],
+    example: &Value,
+    expected: SaveLlmOutcome,
+) {
+    let work = list(db, stage, &[scope], 10);
+    assert_eq!(work.len(), 1, "{stage:?}");
+    let prepared = db
+        .prepare_llm_input(
+            &LlmInputRequest {
+                stage,
+                scope_id: scope,
+                target_key: work[0].target_key,
+                input_limit_bytes: 65_536,
+            },
+            &Cancel::new(),
+        )
+        .unwrap()
+        .unwrap();
+    let request = prepared.request.as_ref().unwrap();
+    let schema: Value = serde_json::from_str(request.response_schema).unwrap();
+    assert_eq!(schema["type"], "object", "{stage:?}");
+    assert_schema_objects(&schema, request.instructions);
+    for (in_instruction, in_body) in markers {
+        assert!(
+            request.instructions.contains(in_instruction),
+            "{stage:?} instructions omit {in_instruction}"
+        );
+        assert!(
+            request.input.contains(in_body),
+            "{stage:?} input omits {in_body}: {}",
+            request.input
+        );
+    }
+
+    assert_example(&schema, example, &mut Vec::new(), &mut |path, key| {
+        let mut invalid = example.clone();
+        let mut object = &mut invalid;
+        for part in path {
+            object = if object.is_array() {
+                &mut object[part.parse::<usize>().unwrap()]
+            } else {
+                &mut object[part.as_str()]
+            };
+        }
+        object.as_object_mut().unwrap().remove(key).unwrap();
+        assert_eq!(
+            save(db, &prepared.ticket, invalid.to_string()),
+            Invalid,
+            "{stage:?} accepted a missing {key} at {path:?}"
+        );
+    });
+    assert_eq!(
+        save(db, &prepared.ticket, example.to_string()),
+        expected,
+        "{stage:?}"
+    );
+}
+
+#[test]
+fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
+    let db = TestDb::new();
+    let scope = db.scope("contract");
+    let _ = db.memory(
+        scope,
+        "Beacon started on 2026-11-22. Beacon is a monitoring service.",
+    );
+
+    let mut first = claim("c1", "Beacon started on 2026-11-22.", &["m1"]);
+    first["validTime"] = json!({
+        "from":{"kind":"relative","basisMemoryId":"m1","offsetDays":0},
+        "to":{"kind":"unbounded"}
+    });
+    first["occurredTime"] = json!({"from":"2026-11-22","to":"2026-11-23","basisMemoryId":"m1"});
+    let mut second = claim("c2", "Beacon is a monitoring service.", &["m1"]);
+    second["position"] = json!("asserted");
+    second["validTime"]["from"] = json!({"kind":"absolute","value":"2026-11-22"});
+    assert_stage_contract(
+        &db,
+        scope,
+        Stage::Plan,
+        &[
+            ("`memories`", "## ` memories `"),
+            ("`carryoverMemoryIds`", "## ` carryoverMemoryIds `"),
+            ("m1", "**` id `**: ` m1 `"),
+        ],
+        &json!({"claims":[first,second],"carryoverMemoryIds":[]}),
+        Saved,
+    );
+    assert_stage_contract(
+        &db,
+        scope,
+        Stage::Contents,
+        &[("`claims`", "## ` claims `"), ("c1", "**` id `**: ` c1 `")],
+        &json!({
+            "topics":[{"id":"d1","title":"Beacon","category":"semantic","claimIds":["c1","c2"]}],
+            "entities":[
+                {"id":"e1","name":"Beacon","description":null,"claimIds":["c1"],"targetClaimIds":[]},
+                {"id":"e2","name":"Beacon","description":"Monitoring service","claimIds":["c2"],"targetClaimIds":["c2"]}
+            ]
+        }),
+        Published,
+    );
+    assert_stage_contract(
+        &db,
+        scope,
+        Stage::Entity,
+        &[
+            ("`source`", "## ` source `"),
+            ("`candidates`", "## ` candidates `"),
+            ("`contextTexts`", "` contextTexts `"),
+            ("e1", "**` id `**: ` e1 `"),
+            ("e2", "**` id `**: ` e2 `"),
+        ],
+        &json!({"judgments":[{"entityIds":["e1","e2"],"decision":"same"}]}),
+        Published,
+    );
+    assert_stage_contract(
+        &db,
+        scope,
+        Stage::Profile,
+        &[
+            ("`entities`", "## ` entities `"),
+            ("e1", "**` id `**: ` e1 `"),
+        ],
+        &json!({"name":"Beacon","description":"Monitoring service"}),
+        Published,
+    );
+
+    let claims = db
+        .read(&Cancel::new(), |reader| {
+            let mut query = reader.prepare("SELECT claim_id FROM claim ORDER BY row_id")?;
+            let rows = query.query_map([], |row| row.get::<_, ClaimId>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    for claim in claims {
+        db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    }
+    assert_stage_contract(
+        &db,
+        scope,
+        Stage::Claim,
+        &[
+            ("`source`", "## ` source `"),
+            ("`candidates`", "## ` candidates `"),
+            ("`claim`", "#### ` claim `"),
+            ("p1", "**` pair `**: ` p1 `"),
+            ("c1", "**` id `**: ` c1 `"),
+            ("c2", "**` id `**: ` c2 `"),
+        ],
+        &json!({"judgments":[{"pair":"p1","decision":"outside","notes":"","supportClaims":["c1","c2"]}]}),
+        Published,
+    );
+}

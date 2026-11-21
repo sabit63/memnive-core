@@ -27,46 +27,46 @@ const CLAIM_TEXT_BYTES: usize = 16 * 1024;
 /// The next chunk of input for Claim extraction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PlanInput {
+pub(in crate::llm) struct PlanInput {
     /// Whether more text remains in this extraction round.
-    pub has_more: bool,
+    pub(in crate::llm) has_more: bool,
     /// The short IDs of retained ranges, including whole Memories.
-    pub carryover_memory_ids: Vec<String>,
+    pub(in crate::llm) carryover_memory_ids: Vec<String>,
     /// The Memory ranges, with retained ranges first.
-    pub memories: Vec<PlanMemory>,
+    pub(in crate::llm) memories: Vec<PlanMemory>,
 }
 
 /// One Memory range presented under a short ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PlanMemory {
+pub(in crate::llm) struct PlanMemory {
     /// The range's short ID within this input.
-    pub id: String,
+    pub(in crate::llm) id: String,
     /// The speaker, if recorded.
-    pub speaker: Option<String>,
+    pub(in crate::llm) speaker: Option<String>,
     /// The recorded utterance time as RFC 3339, if available.
-    pub observed_at: Option<String>,
+    pub(in crate::llm) observed_at: Option<String>,
     /// The original text of this range.
-    pub text: String,
+    pub(in crate::llm) text: String,
     /// The location of a range that covers part of a Memory.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fragment: Option<PlanFragment>,
+    pub(in crate::llm) fragment: Option<PlanFragment>,
 }
 
 /// Continuation information for a partial Memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PlanFragment {
+pub(in crate::llm) struct PlanFragment {
     /// A short ID shared by ranges of this Memory within this input.
-    pub part: String,
+    pub(in crate::llm) part: String,
     /// The starting UTF-8 byte offset in the Memory.
-    pub start_byte: usize,
+    pub(in crate::llm) start_byte: usize,
     /// Whether the Memory has text before this range.
-    pub continues_before: bool,
+    pub(in crate::llm) continues_before: bool,
     /// Whether the Memory has text after this range.
-    pub continues_after: bool,
+    pub(in crate::llm) continues_after: bool,
     /// Whether this range was retained from a previous chunk.
-    pub retained: bool,
+    pub(in crate::llm) retained: bool,
 }
 
 #[derive(Deserialize)]
@@ -388,7 +388,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     };
     let (read_row, read_char) = draft.as_ref().map_or((0, 0), |d| (d.read_row, d.read_char));
     let mut chunk = Chunk::new()?;
-    let limit = ticket.input_limit_bytes as usize;
+    let limit = ticket.markdown_limit();
     let selected = load_carryover(db, ticket.scope_id, group, &mut chunk, limit)?
         && read_chunk(
             db,
@@ -718,7 +718,7 @@ fn carryover_fits(
     }
     let db = ReadView::Writer(writer);
     let scope = ticket.scope_id;
-    let limit = ticket.input_limit_bytes as usize;
+    let limit = ticket.markdown_limit();
     let mut chunk = Chunk::new()?;
     let mut memory = db.prepare_cached(
         "SELECT row_id, scope_id, input_id, content_hash, speaker, body, occurred_at, saved_time_zone

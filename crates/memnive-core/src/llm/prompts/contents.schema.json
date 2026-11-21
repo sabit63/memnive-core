@@ -1,0 +1,108 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "entities": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "claimIds": {
+            "items": {
+              "pattern": "^c[1-9][0-9]*$",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384,
+                "pattern": "^[^\\u0000]*$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "pattern": "^e[1-9][0-9]*$",
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[^\\u0000]*$"
+          },
+          "targetClaimIds": {
+            "items": {
+              "pattern": "^c[1-9][0-9]*$",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "claimIds",
+          "targetClaimIds"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "topics": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "enum": [
+              "episodic",
+              "semantic",
+              "procedural"
+            ],
+            "type": "string"
+          },
+          "claimIds": {
+            "items": {
+              "pattern": "^c[1-9][0-9]*$",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "id": {
+            "pattern": "^d[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": {
+            "minLength": 1,
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[^\\u0000]*$"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "category",
+          "claimIds"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "topics",
+    "entities"
+  ],
+  "type": "object"
+}

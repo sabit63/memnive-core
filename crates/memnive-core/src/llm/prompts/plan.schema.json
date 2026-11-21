@@ -1,0 +1,257 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "carryoverMemoryIds": {
+      "items": {
+        "pattern": "^m[1-9][0-9]*$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "claims": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^c[1-9][0-9]*$",
+            "type": "string"
+          },
+          "memoryIds": {
+            "items": {
+              "pattern": "^m[1-9][0-9]*$",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "occurredTime": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "basisMemoryId": {
+                    "pattern": "^m[1-9][0-9]*$",
+                    "type": "string"
+                  },
+                  "from": {
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+                    "type": "string"
+                  },
+                  "to": {
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to",
+                  "basisMemoryId"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "position": {
+            "anyOf": [
+              {
+                "enum": [
+                  "asserted",
+                  "proposed",
+                  "planned",
+                  "approved",
+                  "performed",
+                  "withdrawn",
+                  "unconfirmed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "minLength": 1,
+            "type": "string",
+            "maxLength": 16384,
+            "pattern": "^[^\\u0000]*$"
+          },
+          "validTime": {
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "unbounded",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "absolute",
+                        "type": "string"
+                      },
+                      "value": {
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "basisMemoryId": {
+                        "pattern": "^m[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "relative",
+                        "type": "string"
+                      },
+                      "offsetDays": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "basisMemoryId",
+                      "kind",
+                      "offsetDays"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "to": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "unbounded",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "absolute",
+                        "type": "string"
+                      },
+                      "value": {
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "basisMemoryId": {
+                        "pattern": "^m[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "relative",
+                        "type": "string"
+                      },
+                      "offsetDays": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "basisMemoryId",
+                      "kind",
+                      "offsetDays"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "text",
+          "position",
+          "validTime",
+          "occurredTime",
+          "memoryIds",
+          "id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "claims",
+    "carryoverMemoryIds"
+  ],
+  "type": "object"
+}

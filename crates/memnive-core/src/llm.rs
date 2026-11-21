@@ -2,9 +2,9 @@
 //! of a response.
 //!
 //! The caller calls the LLM. The core decides from its data what is not yet
-//! processed, returns a structured input with a preparation ticket, and
-//! validates and stores the response the ticket belongs to. There is no job
-//! table: nothing is leased, counted or scheduled.
+//! processed and returns the instructions, Markdown, response schema and preparation
+//! ticket for a call. It validates and stores the response the ticket belongs to.
+//! There is no job table: nothing is leased, counted or scheduled.
 
 mod claim;
 mod contents;
@@ -13,17 +13,13 @@ mod extraction;
 mod markdown;
 mod plan;
 mod profile;
+mod prompt;
 mod target;
 mod ticket;
 
 #[cfg(test)]
 mod tests;
 
-pub use claim::{ClaimCandidate, ClaimInput, ClaimValidity, ComparedClaim};
-pub use contents::{ContentsClaim, ContentsInput};
-pub use entity::{EntityComparison, EntityInput};
-pub use plan::{PlanFragment, PlanInput, PlanMemory};
-pub use profile::{ProfileEntity, ProfileInput};
 pub use ticket::Ticket;
 
 #[cfg(any(test, feature = "testing"))]
@@ -33,7 +29,7 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
-use crate::ids::{PromptFingerprint, ScopeId, TargetKey};
+use crate::ids::{ScopeId, TargetKey};
 use crate::text::validate_text;
 use crate::types::{LIMIT_RANGE, Stage};
 
@@ -67,44 +63,26 @@ pub struct LlmInputRequest {
     pub scope_id: ScopeId,
     /// The unit of work, as returned by `list_llm_work`.
     pub target_key: TargetKey,
-    /// The fingerprint of the prompt the caller will use.
-    pub prompt: PromptFingerprint,
-    /// The most UTF-8 bytes the Markdown body may take.
+    /// The total UTF-8 byte limit for instructions, input and response schema.
     pub input_limit_bytes: u32,
-}
-
-/// The structured input of one LLM call.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum LlmInput {
-    /// Raw Memory ranges for Claim extraction.
-    Plan(PlanInput),
-    /// Claims to organize into one section or to use to rebuild a section.
-    Contents(ContentsInput),
-    /// Entity identity comparisons.
-    Entity(EntityInput),
-    /// A shared profile for a group of Entities.
-    Profile(ProfileInput),
-    /// Claim correction and withdrawal comparisons.
-    Claim(ClaimInput),
 }
 
 /// Model-facing validity bounds, reused from the extraction response in the contents input.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct LlmValidTime {
+struct LlmValidTime {
     /// Inclusive start of the period.
     #[serde(deserialize_with = "object")]
-    pub from: LlmTimeBoundary,
+    from: LlmTimeBoundary,
     /// Exclusive end of the period.
     #[serde(deserialize_with = "object")]
-    pub to: LlmTimeBoundary,
+    to: LlmTimeBoundary,
 }
 
 /// A validity boundary as written in the model contract.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum LlmTimeBoundary {
+enum LlmTimeBoundary {
     /// The boundary cannot be determined.
     Unknown {},
     /// The period is open on this side.
@@ -126,14 +104,23 @@ pub enum LlmTimeBoundary {
 }
 
 /// What `prepare_llm_input` returns.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedLlmInput {
     /// The ticket to pass back with the response or a failure mark.
     pub ticket: Ticket,
-    /// The input, or `None` when it does not fit the given limit.
-    pub input: Option<LlmInput>,
-    /// The measured Markdown body, present whenever the structured input fits.
-    pub markdown: Option<String>,
+    /// The request to send, or `None` when it exceeds the given byte limit.
+    pub request: Option<LlmRequest>,
+}
+
+/// The model-facing parts of one request, ready for the caller's provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmRequest {
+    /// Instructions for this stage.
+    pub instructions: &'static str,
+    /// The input data formatted as Markdown.
+    pub input: String,
+    /// The JSON Schema for the model response.
+    pub response_schema: &'static str,
 }
 
 /// What `save_llm_response` did.
@@ -161,7 +148,6 @@ impl Core {
         &self,
         stage: Stage,
         scope_ids: &[ScopeId],
-        prompt: PromptFingerprint,
         limit: u32,
         cancel: &Cancel,
     ) -> Result<Vec<LlmWork>> {
@@ -178,9 +164,9 @@ impl Core {
             }
             match stage {
                 Stage::Plan | Stage::Contents => extraction::list(reader, stage, &scopes, limit),
-                Stage::Entity => entity::list(reader, &scopes, prompt, limit),
-                Stage::Profile => profile::list(reader, &scopes, prompt, limit),
-                Stage::Claim => claim::list(reader, &scopes, prompt, limit),
+                Stage::Entity => entity::list(reader, &scopes, limit),
+                Stage::Profile => profile::list(reader, &scopes, limit),
+                Stage::Claim => claim::list(reader, &scopes, limit),
             }
         })
     }
@@ -201,7 +187,6 @@ impl Core {
                 stage: request.stage,
                 scope_id: request.scope_id,
                 target_key: request.target_key,
-                prompt: request.prompt,
                 input_limit_bytes: request.input_limit_bytes,
                 input_fingerprint: [0; 32],
                 max_input_row_id: None,
@@ -211,15 +196,15 @@ impl Core {
             };
             ticket.input_fingerprint = rebuilt.fingerprint;
             ticket.max_input_row_id = rebuilt.max_input_row_id;
-            let (input, markdown) = rebuilt
-                .input
-                .map(|built| (built.input.into_input(), built.markdown))
-                .unzip();
-            Ok(Some(PreparedLlmInput {
-                ticket,
-                input,
-                markdown,
-            }))
+            let request = rebuilt.input.map(|built| {
+                let prompt = prompt::for_stage(ticket.stage);
+                LlmRequest {
+                    instructions: prompt.instructions,
+                    input: built.markdown,
+                    response_schema: prompt.response_schema,
+                }
+            });
+            Ok(Some(PreparedLlmInput { ticket, request }))
         })
     }
 
@@ -244,7 +229,7 @@ impl Core {
                 Some(Built::Contents(input)) => contents::save(writer, ticket, input, response)?,
                 Some(Built::Entity(input)) => entity::save(writer, ticket, input, response)?,
                 Some(Built::Profile(input)) => profile::save(writer, ticket, input, response)?,
-                Some(Built::Claim(input)) => claim::save(writer, ticket, input, response)?,
+                Some(Built::Claim(input)) => claim::save(writer, input, response)?,
                 None => SaveLlmOutcome::Invalid,
             };
             // Group publication and section rebuild use this write's known_from.
@@ -322,18 +307,6 @@ enum Built {
     Entity(entity::Prepared),
     Profile(profile::Prepared),
     Claim(claim::Prepared),
-}
-
-impl Built {
-    fn into_input(self) -> LlmInput {
-        match self {
-            Self::Plan(p) => LlmInput::Plan(p.input),
-            Self::Contents(p) => LlmInput::Contents(p.input),
-            Self::Entity(p) => LlmInput::Entity(p.input),
-            Self::Profile(p) => LlmInput::Profile(p.input),
-            Self::Claim(p) => LlmInput::Claim(p.input),
-        }
-    }
 }
 
 /// The same preparation code runs for a read and for revalidation inside a write.
@@ -416,7 +389,7 @@ fn input_hasher(ticket: &Ticket) -> FieldHasher {
         .text(ticket.stage.as_str())
         .bytes(ticket.scope_id.as_bytes())
         .bytes(ticket.target_key.as_bytes())
-        .bytes(ticket.prompt.as_bytes())
+        .bytes(&prompt::for_stage(ticket.stage).fingerprint())
         .int(i64::from(ticket.input_limit_bytes));
     hasher
 }

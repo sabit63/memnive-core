@@ -21,24 +21,24 @@ const NAME_CHARS: usize = 512;
 
 /// The Claims submitted together for Topic and Entity creation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ContentsInput {
+pub(in crate::llm) struct ContentsInput {
     /// Claims in extraction order.
-    pub claims: Vec<ContentsClaim>,
+    pub(in crate::llm) claims: Vec<ContentsClaim>,
 }
 
 /// A Claim as presented to the Topic and Entity creation stage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContentsClaim {
+pub(in crate::llm) struct ContentsClaim {
     /// The Claim's short ID in this extraction round or rebuild.
-    pub id: String,
+    pub(in crate::llm) id: String,
     /// The Claim as originally extracted.
-    pub text: String,
+    pub(in crate::llm) text: String,
     /// The Claim's position, if there is one.
     #[serde(serialize_with = "serialize_position")]
-    pub position: Option<Position>,
+    pub(in crate::llm) position: Option<Position>,
     /// The validity boundaries as written by the extraction response.
-    pub valid_time: LlmValidTime,
+    pub(in crate::llm) valid_time: LlmValidTime,
 }
 
 fn serialize_position<S: Serializer>(
@@ -153,7 +153,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let mut claim_rows = Vec::new();
     let mut input = ContentsInput { claims: Vec::new() };
     let mut bytes = markdown::format(&markdown::value(&input)?).len() - markdown::EMPTY_ARRAY.len();
-    let limit = ticket.input_limit_bytes as usize;
+    let limit = ticket.markdown_limit();
     let mut memory_ids = HashMap::new();
     let mut has_more = false;
     while let Some(row) = rows.next()? {

@@ -11,9 +11,8 @@
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
     Cancel, ClaimId, ConversationId, EntityId, FindInput, FindTargets, GroupId, InputId,
-    KnowledgeRef, LlmInput, LlmInputRequest, Period, PromptFingerprint, QueryVector, SaveInput,
-    SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, VectorSubject,
-    VectorTarget,
+    KnowledgeRef, LlmInputRequest, Period, QueryVector, SaveInput, SaveVectorsOutcome, ScopeId,
+    SearchInput, Stage, SubjectVectors, TargetId, VectorSubject, VectorTarget,
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -451,17 +450,33 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
 fn llm(db: &TestDb, data: &Data) {
     let cancel = Cancel::new();
     let scope = data.scope;
-    let prompt = PromptFingerprint::from_bytes([3; 32]);
     let list = |stage, limit| {
-        db.list_llm_work(stage, &[scope], prompt, limit, &cancel)
+        db.list_llm_work(stage, &[scope], limit, &cancel)
             .expect("list the work")
     };
-    let request = |stage, work: &memnive_core::LlmWork| LlmInputRequest {
-        stage,
-        scope_id: scope,
-        target_key: work.target_key,
-        prompt,
-        input_limit_bytes: 65_536,
+    let request = |stage, work: &memnive_core::LlmWork| {
+        // Keep the previous 64 KiB Markdown budget for the measured calls.
+        let overhead = match stage {
+            Stage::Entity => {
+                include_str!("../src/llm/prompts/entity.txt").len()
+                    + include_str!("../src/llm/prompts/entity.schema.json").len()
+            }
+            Stage::Profile => {
+                include_str!("../src/llm/prompts/profile.txt").len()
+                    + include_str!("../src/llm/prompts/profile.schema.json").len()
+            }
+            Stage::Claim => {
+                include_str!("../src/llm/prompts/claim.txt").len()
+                    + include_str!("../src/llm/prompts/claim.schema.json").len()
+            }
+            Stage::Plan | Stage::Contents => unreachable!("only judgment stages are prepared"),
+        };
+        LlmInputRequest {
+            stage,
+            scope_id: scope,
+            target_key: work.target_key,
+            input_limit_bytes: 65_536 + u32::try_from(overhead).expect("prompt size"),
+        }
     };
 
     for stage in [Stage::Plan, Stage::Contents] {
@@ -525,23 +540,30 @@ fn llm(db: &TestDb, data: &Data) {
                 .expect("prepare")
                 .expect("Claim work is pending")
         });
-        let Some(LlmInput::Claim(input)) = prepared.input else {
-            panic!("the Claim comparisons should fit in the request");
-        };
-        println!("    pairs: {}", input.candidates.len());
-        let response = input
-            .candidates
-            .iter()
-            .map(|candidate| {
+        let request = prepared.request.expect("the Claim comparisons fit");
+        // The synthetic benchmark text contains no Markdown fields. Use the
+        // presented pair IDs and their corresponding call-local Claim IDs.
+        let judgments: Vec<_> = request
+            .input
+            .lines()
+            .filter_map(|line| line.strip_prefix("- **` pair `**: ` "))
+            .map(|field| {
+                let pair = field.strip_suffix(" `").expect("Markdown pair value");
+                let index: usize = pair
+                    .strip_prefix('p')
+                    .expect("pair prefix")
+                    .parse()
+                    .expect("pair index");
                 serde_json::json!({
-                    "pair": candidate.pair,
+                    "pair": pair,
                     "decision": "outside",
                     "notes": "",
-                    "supportClaims": [input.source.id.as_str(), candidate.claim.id.as_str()],
+                    "supportClaims": ["c1", format!("c{}", index + 1)],
                 })
             })
-            .collect::<Vec<_>>();
-        let response = serde_json::to_string(&response).expect("encode the Claim judgments");
+            .collect();
+        println!("    pairs: {}", judgments.len());
+        let response = serde_json::json!({"judgments": judgments}).to_string();
         let (outcome, time) = timed(|| {
             db.save_llm_response(&prepared.ticket, &response, &cancel)
                 .expect("save the Claim judgments")

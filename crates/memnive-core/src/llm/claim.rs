@@ -5,14 +5,16 @@ mod input;
 #[cfg(test)]
 mod tests;
 
-pub use input::{ClaimCandidate, ClaimInput, ClaimValidity, ComparedClaim};
+use input::{ClaimCandidate, ClaimInput};
 
 use super::entity::judge;
-use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, json_len, markdown};
+use super::{
+    LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, json_len, markdown, prompt,
+};
 use crate::db::{Reader, Writer, known_at};
 use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::ids::{PromptFingerprint, ScopeId, TargetKey};
+use crate::ids::{ScopeId, TargetKey};
 use crate::model::ClaimDecision;
 use crate::text::validate_text;
 use crate::types::Stage;
@@ -42,20 +44,22 @@ pub(super) struct Prepared {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct ClaimResponse {
+    judgments: Vec<Object<ClaimJudgment>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaimJudgment {
     pair: String,
     decision: String,
     notes: String,
     support_claims: [String; 2],
 }
 
-pub(super) fn list(
-    reader: &Reader<'_>,
-    scopes: &[ScopeId],
-    prompt: PromptFingerprint,
-    limit: u32,
-) -> Result<Vec<LlmWork>> {
+pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
+    let prompt = prompt::for_stage(Stage::Claim).fingerprint();
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
@@ -104,7 +108,12 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
          AND source.scope_id = ?3 AND c.source_claim_row_id = ?4
          ORDER BY c.candidate_claim_row_id"
     ))?;
-    let mut rows = pending.query(params![at, ticket.prompt, scope, source])?;
+    let mut rows = pending.query(params![
+        at,
+        prompt::for_stage(Stage::Claim).fingerprint(),
+        scope,
+        source
+    ])?;
     let Some(mut row) = rows.next()? else {
         return Ok(None);
     };
@@ -117,6 +126,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     records.bytes(source_id.as_bytes());
     let mut candidate_rows = Vec::new();
     let mut bytes = markdown::format(&markdown::value(&input)?).len() - markdown::EMPTY_ARRAY.len();
+    let limit = ticket.markdown_limit();
     loop {
         db.check()?;
         let candidate_row = row.get(0)?;
@@ -129,7 +139,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
             claim,
         };
         bytes += markdown::array_item_len(&markdown::value(&candidate)?, index, 3);
-        let fits = bytes <= ticket.input_limit_bytes as usize;
+        let fits = bytes <= limit;
         if !fits && index > 0 {
             break;
         }
@@ -157,7 +167,7 @@ fn decisions(
     response: &str,
     input: &ClaimInput,
 ) -> Result<Option<Vec<ClaimDecision>>> {
-    let Ok(judgments) = serde_json::from_str::<Vec<Object<ClaimResponse>>>(response) else {
+    let Ok(Object(ClaimResponse { judgments })) = serde_json::from_str(response) else {
         return Ok(None);
     };
     if judgments.len() != input.candidates.len() {
@@ -196,7 +206,6 @@ fn decisions(
 
 pub(super) fn save(
     writer: &Writer<'_>,
-    ticket: &Ticket,
     prepared: Prepared,
     response: &str,
 ) -> Result<SaveLlmOutcome> {
@@ -212,6 +221,7 @@ pub(super) fn save(
         "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, decision,
             prompt_fingerprint, known_from) VALUES (?, ?, ?, ?, ?)",
     )?;
+    let prompt = prompt::for_stage(Stage::Claim).fingerprint();
     for (candidate, decision) in prepared.candidate_rows.into_iter().zip(decisions) {
         writer.check()?;
         close.execute(params![now, prepared.source, candidate])?;
@@ -219,7 +229,7 @@ pub(super) fn save(
             prepared.source,
             candidate,
             decision.as_str(),
-            ticket.prompt,
+            prompt,
             now
         ])?;
     }

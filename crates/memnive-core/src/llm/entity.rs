@@ -12,11 +12,11 @@ mod tests;
 pub(crate) use candidates::write_name_candidates;
 pub(super) use graph::Graph;
 
-use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket};
+use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, prompt};
 use crate::db::{Reader, Writer, known_at};
 use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::ids::{ClaimId, EntityId, PromptFingerprint, ScopeId};
+use crate::ids::{ClaimId, EntityId, ScopeId};
 use crate::model::EntityDecision;
 use crate::types::Stage;
 use judge::Pair;
@@ -36,24 +36,24 @@ const JUDGMENT_EXISTS: &str = "SELECT 1 FROM entity_judgment AS j
 /// An Entity and the published Claim texts that provide its context.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EntityComparison {
+pub(in crate::llm) struct EntityComparison {
     /// The call-local Entity ID.
-    pub id: &'static str,
+    pub(in crate::llm) id: &'static str,
     /// The original name.
-    pub name: String,
+    pub(in crate::llm) name: String,
     /// The original description.
-    pub description: Option<String>,
+    pub(in crate::llm) description: Option<String>,
     /// The related Claim texts in row order.
-    pub context_texts: Vec<String>,
+    pub(in crate::llm) context_texts: Vec<String>,
 }
 
 /// The structured input for one Entity identity judgment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct EntityInput {
+pub(in crate::llm) struct EntityInput {
     /// The first Entity in the pair.
-    pub source: EntityComparison,
+    pub(in crate::llm) source: EntityComparison,
     /// The other Entity in the pair.
-    pub candidates: [EntityComparison; 1],
+    pub(in crate::llm) candidates: [EntityComparison; 1],
 }
 
 pub(super) struct Prepared {
@@ -74,12 +74,8 @@ struct EntityJudgment {
     decision: String,
 }
 
-pub(super) fn list(
-    reader: &Reader<'_>,
-    scopes: &[ScopeId],
-    prompt: PromptFingerprint,
-    limit: u32,
-) -> Result<Vec<LlmWork>> {
+pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
+    let prompt = prompt::for_stage(Stage::Entity).fingerprint();
     let db = ReadView::Reader(reader);
     let at = known_at(reader, None)?;
     let mut pending = Vec::new();
@@ -110,7 +106,7 @@ pub(super) fn list(
     Ok(pending)
 }
 
-fn current(db: &ReadView<'_>, pair: Pair) -> Result<Option<(i64, PromptFingerprint)>> {
+fn current(db: &ReadView<'_>, pair: Pair) -> Result<Option<(i64, [u8; 32])>> {
     Ok(db
         .prepare_cached(
             "SELECT row_id, prompt_fingerprint FROM entity_judgment
@@ -127,7 +123,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         return Ok(None);
     };
     let prior = current(db, pair)?;
-    if prior.is_some_and(|(_, prompt)| prompt == ticket.prompt) {
+    if prior.is_some_and(|(_, prompt)| prompt == prompt::for_stage(Stage::Entity).fingerprint()) {
         return Ok(None);
     }
     let at = known_at(db, None)?;
@@ -233,7 +229,13 @@ pub(super) fn save(
     writer.execute(
         "INSERT INTO entity_judgment(left_entity_row_id, right_entity_row_id, decision,
             prompt_fingerprint, known_from) VALUES (?, ?, ?, ?, ?)",
-        params![first, second, decision.as_str(), ticket.prompt, now],
+        params![
+            first,
+            second,
+            decision.as_str(),
+            prompt::for_stage(Stage::Entity).fingerprint(),
+            now
+        ],
     )?;
     super::profile::close_invalid(writer, ticket.scope_id, known_at(writer, None)?, now)?;
     Ok(SaveLlmOutcome::Published)

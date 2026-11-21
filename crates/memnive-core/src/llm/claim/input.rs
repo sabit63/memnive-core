@@ -10,46 +10,44 @@ use serde::{Serialize, Serializer};
 
 /// The structured input for judgments from one source Claim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ClaimInput {
+pub(in crate::llm) struct ClaimInput {
     /// The Claim that might correct or withdraw the candidates.
-    pub source: ComparedClaim,
+    pub(in crate::llm) source: ComparedClaim,
     /// The candidates included in this request, oldest first.
-    pub candidates: Vec<ClaimCandidate>,
+    pub(in crate::llm) candidates: Vec<ClaimCandidate>,
 }
 
 /// One candidate and the ID the response uses for its comparison with the source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ClaimCandidate {
+pub(in crate::llm) struct ClaimCandidate {
     /// The call-local pair ID, starting with `p1`.
-    pub pair: String,
+    pub(in crate::llm) pair: String,
     /// The Claim that might be corrected or withdrawn.
-    pub claim: ComparedClaim,
+    pub(in crate::llm) claim: ComparedClaim,
 }
 
 /// A Claim and its validity bounds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ComparedClaim {
+pub(in crate::llm) struct ComparedClaim {
     /// The call-local Claim ID.
-    pub id: String,
+    pub(in crate::llm) id: String,
     /// The full original Claim text.
-    pub text: String,
-    /// Whether the text is complete. The core always sends the full Claim.
-    pub complete: bool,
+    pub(in crate::llm) text: String,
     /// The stated position, if any.
     #[serde(serialize_with = "serialize_position")]
-    pub position: Option<Position>,
+    pub(in crate::llm) position: Option<Position>,
     /// The model-facing validity boundaries.
-    pub valid_time: ClaimValidity,
+    pub(in crate::llm) valid_time: ClaimValidity,
 }
 
 /// Known dates, timestamps or unbounded sides of the Claim's validity period.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ClaimValidity {
+pub(in crate::llm) struct ClaimValidity {
     /// The inclusive start, or `None` if unknown.
-    pub from: Option<String>,
+    pub(in crate::llm) from: Option<String>,
     /// The exclusive end, or `None` if unknown.
-    pub to: Option<String>,
+    pub(in crate::llm) to: Option<String>,
 }
 
 fn serialize_position<S: Serializer>(
@@ -84,7 +82,6 @@ pub(super) fn comparison(
         ComparedClaim {
             id,
             text,
-            complete: true,
             position,
             valid_time: ClaimValidity {
                 from: boundary(db, scope, row, TimeAxis::ValidFrom)?,

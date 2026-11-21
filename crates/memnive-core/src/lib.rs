@@ -36,8 +36,8 @@ pub use cancel::Cancel;
 pub use db::Core;
 pub use error::{Error, Invalid, InvalidReason, Result};
 pub use ids::{
-    CallId, ClaimId, ConversationId, EntityId, GroupId, InputId, InvalidId, PromptFingerprint,
-    ScopeId, TargetId, TargetKey, TopicId,
+    CallId, ClaimId, ConversationId, EntityId, GroupId, InputId, InvalidId, ScopeId, TargetId,
+    TargetKey, TopicId,
 };
 pub use model::{
     ClaimDecision, EntityDecision, EvidenceSpan, MemoryAttributes, Position, TimeAxis, TimeBound,
@@ -50,7 +50,7 @@ pub use types::{
 
 pub use find::*;
 pub use knowledge::*;
-pub use llm::*;
+pub use llm::{LlmInputRequest, LlmRequest, LlmWork, PreparedLlmInput, SaveLlmOutcome, Ticket};
 pub use memory::*;
 pub use scope::*;
 pub use search::*;

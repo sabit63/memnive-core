@@ -1,0 +1,53 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "judgments": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "corrects",
+              "withdraws",
+              "outside",
+              "indeterminate"
+            ],
+            "type": "string"
+          },
+          "notes": {
+            "maxLength": 8190,
+            "type": "string",
+            "pattern": "^[^\\u0000]*$"
+          },
+          "pair": {
+            "pattern": "^p[1-9][0-9]*$",
+            "type": "string"
+          },
+          "supportClaims": {
+            "items": {
+              "pattern": "^c[1-9][0-9]*$",
+              "type": "string"
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "uniqueItems": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "pair",
+          "decision",
+          "notes",
+          "supportClaims"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "judgments"
+  ],
+  "type": "object"
+}

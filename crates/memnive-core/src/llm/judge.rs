@@ -93,7 +93,7 @@ pub(in crate::llm) fn rebuilt<I: Serialize, T>(
         .text(&value.to_string())
         .finish();
     Ok(Some(Rebuilt {
-        input: (markdown.len() <= ticket.input_limit_bytes as usize).then(|| Rendered {
+        input: (markdown.len() <= ticket.markdown_limit()).then(|| Rendered {
             input: prepare(input),
             markdown,
         }),
@@ -106,12 +106,13 @@ pub(in crate::llm) fn rebuilt<I: Serialize, T>(
 pub(in crate::llm) mod fixtures {
     use super::{LlmWork, ScopeId, Stage};
     use crate::VectorTarget;
-    use crate::llm::{LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket};
+    use crate::llm::{
+        Built, LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket, prompt, rebuild,
+    };
     use crate::testing::TestDb;
-    use crate::{Cancel, ClaimId, EntityId, InputId, PromptFingerprint, TargetId};
+    use crate::{Cancel, ClaimId, EntityId, InputId, TargetId};
 
-    pub(in crate::llm) const PROMPT: PromptFingerprint = PromptFingerprint::from_bytes([1; 32]);
-    pub(in crate::llm) const NEW_PROMPT: PromptFingerprint = PromptFingerprint::from_bytes([2; 32]);
+    pub(in crate::llm) const PREVIOUS_PROMPT: [u8; 32] = [1; 32];
     pub(in crate::llm) const LIMIT: u32 = 65_536;
 
     pub(in crate::llm) fn target(seed: u8) -> VectorTarget {
@@ -145,27 +146,17 @@ pub(in crate::llm) mod fixtures {
         .unwrap()
     }
 
-    pub(in crate::llm) fn list(
-        db: &TestDb,
-        stage: Stage,
-        scope: ScopeId,
-        prompt: PromptFingerprint,
-    ) -> Vec<LlmWork> {
-        db.list_llm_work(stage, &[scope], prompt, 100, &Cancel::new())
+    pub(in crate::llm) fn list(db: &TestDb, stage: Stage, scope: ScopeId) -> Vec<LlmWork> {
+        db.list_llm_work(stage, &[scope], 100, &Cancel::new())
             .unwrap()
     }
 
-    pub(in crate::llm) fn request(
-        stage: Stage,
-        work: &LlmWork,
-        prompt: PromptFingerprint,
-    ) -> LlmInputRequest {
+    pub(in crate::llm) fn request(stage: Stage, work: &LlmWork) -> LlmInputRequest {
         LlmInputRequest {
             stage,
             scope_id: work.scope_id,
             target_key: work.target_key,
-            prompt,
-            input_limit_bytes: LIMIT,
+            input_limit_bytes: total_limit(stage, LIMIT),
         }
     }
 
@@ -173,6 +164,35 @@ pub(in crate::llm) mod fixtures {
         db.prepare_llm_input(request, &Cancel::new())
             .unwrap()
             .unwrap()
+    }
+
+    pub(in crate::llm) fn total_limit(stage: Stage, markdown_bytes: u32) -> u32 {
+        markdown_bytes + u32::try_from(prompt::for_stage(stage).byte_len()).unwrap()
+    }
+
+    pub(in crate::llm) fn built(db: &TestDb, prepared: &PreparedLlmInput) -> Built {
+        let (fingerprint, built) = db
+            .read(&Cancel::new(), |reader| {
+                let rebuilt = rebuild(&super::ReadView::Reader(reader), &prepared.ticket)?
+                    .expect("the work is pending");
+                Ok((rebuilt.fingerprint, rebuilt.input.expect("the input fits")))
+            })
+            .unwrap();
+        assert_eq!(fingerprint, prepared.ticket.input_fingerprint);
+        assert_eq!(built.markdown, prepared.request.as_ref().unwrap().input);
+        built.input
+    }
+
+    pub(in crate::llm) fn age_judgments(db: &TestDb, table: &str) {
+        db.write(&Cancel::new(), |writer| {
+            let changed = writer.execute(
+                &format!("UPDATE {table} SET prompt_fingerprint = ? WHERE known_to IS NULL"),
+                [PREVIOUS_PROMPT],
+            )?;
+            assert!(changed > 0);
+            Ok(())
+        })
+        .unwrap();
     }
 
     pub(in crate::llm) fn save(db: &TestDb, ticket: &Ticket, response: &str) -> SaveLlmOutcome {

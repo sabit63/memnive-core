@@ -362,9 +362,7 @@ fn scope_deletion_finishes_after_the_database_is_reopened() {
 
 #[test]
 fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
-    use memnive_core::{
-        ConversationId, GroupId, LlmInputRequest, PromptFingerprint, SaveLlmOutcome, Stage,
-    };
+    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome, Stage};
 
     let db = Fixture::new("rebuild");
     let cancel = Cancel::new();
@@ -382,10 +380,9 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     )
     .unwrap();
 
-    let prompt = PromptFingerprint::from_bytes([1; 32]);
     let prepare = || {
         let work = core
-            .list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
+            .list_llm_work(Stage::Plan, &[scope], 10, &cancel)
             .unwrap();
         assert_eq!(work.len(), 1, "the conversation waits for extraction");
         core.prepare_llm_input(
@@ -393,7 +390,6 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
                 stage: Stage::Plan,
                 scope_id: scope,
                 target_key: work[0].target_key,
-                prompt,
                 input_limit_bytes: 65_536,
             },
             &cancel,
@@ -411,7 +407,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
         SaveLlmOutcome::Published
     );
     assert!(
-        core.list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
+        core.list_llm_work(Stage::Plan, &[scope], 10, &cancel)
             .unwrap()
             .is_empty()
     );
@@ -443,9 +439,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
 
 #[test]
 fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
-    use memnive_core::{
-        ConversationId, GroupId, LlmInputRequest, PromptFingerprint, SaveLlmOutcome, Stage,
-    };
+    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome, Stage};
 
     let db = Fixture::new("reset");
     let cancel = Cancel::new();
@@ -461,17 +455,13 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     core.save(&in_conversation("The first thing said."), &cancel)
         .unwrap();
 
-    let prompt = PromptFingerprint::from_bytes([2; 32]);
     let request = |stage| {
-        let work = core
-            .list_llm_work(stage, &[scope], prompt, 10, &cancel)
-            .unwrap();
+        let work = core.list_llm_work(stage, &[scope], 10, &cancel).unwrap();
         assert_eq!(work.len(), 1);
         LlmInputRequest {
             stage,
             scope_id: scope,
             target_key: work[0].target_key,
-            prompt,
             input_limit_bytes: 65_536,
         }
     };
@@ -525,7 +515,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     )
     .unwrap();
     assert_eq!(
-        core.list_llm_work(Stage::Plan, &[scope], prompt, 10, &cancel)
+        core.list_llm_work(Stage::Plan, &[scope], 10, &cancel)
             .unwrap()
             .len(),
         1,

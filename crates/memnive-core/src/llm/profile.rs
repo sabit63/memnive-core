@@ -4,11 +4,11 @@
 mod tests;
 
 use super::entity::{Graph, judge};
-use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, nullable};
+use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, nullable, prompt};
 use crate::db::{Reader, Writer, known_at};
 use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::ids::{EntityId, PromptFingerprint, ScopeId};
+use crate::ids::{EntityId, ScopeId};
 use crate::text::index::{KnowledgeText, index_knowledge};
 use crate::text::validate_text;
 use crate::types::Stage;
@@ -21,20 +21,20 @@ const DESCRIPTION_BYTES: usize = 16 * 1024;
 
 /// The original wording of an Entity in the profile's component.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ProfileEntity {
+pub(in crate::llm) struct ProfileEntity {
     /// The call-local Entity ID.
-    pub id: String,
+    pub(in crate::llm) id: String,
     /// The original name.
-    pub name: String,
+    pub(in crate::llm) name: String,
     /// The original description.
-    pub description: Option<String>,
+    pub(in crate::llm) description: Option<String>,
 }
 
 /// The structured input for one shared Entity profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ProfileInput {
+pub(in crate::llm) struct ProfileInput {
     /// All members of the component, in persistent Entity ID order.
-    pub entities: Vec<ProfileEntity>,
+    pub(in crate::llm) entities: Vec<ProfileEntity>,
 }
 
 pub(super) struct Prepared {
@@ -60,12 +60,8 @@ struct OpenProfile {
 
 type OpenProfiles = BTreeMap<Vec<i64>, Vec<OpenProfile>>;
 
-pub(super) fn list(
-    reader: &Reader<'_>,
-    scopes: &[ScopeId],
-    prompt: PromptFingerprint,
-    limit: u32,
-) -> Result<Vec<LlmWork>> {
+pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
+    let prompt = prompt::for_stage(Stage::Profile).fingerprint();
     let db = ReadView::Reader(reader);
     let at = known_at(reader, None)?;
     let mut pending = Vec::new();
@@ -100,13 +96,14 @@ pub(super) fn list(
 
 pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Prepared>>> {
     let at = known_at(db, None)?;
+    let prompt = prompt::for_stage(Stage::Profile).fingerprint();
     let graph = Graph::load(db, ticket.scope_id, at)?;
     for members in graph.groups() {
         db.check()?;
         if judge::profile_key(db, members)? != ticket.target_key {
             continue;
         }
-        let (input, fingerprint) = profile_input(db, ticket.scope_id, at, members, ticket.prompt)?;
+        let (input, fingerprint) = profile_input(db, ticket.scope_id, at, members, prompt)?;
         let previous = open_profiles(db, ticket.scope_id)?
             .remove(members)
             .unwrap_or_default();
@@ -137,7 +134,7 @@ fn profile_input(
     scope: ScopeId,
     at: i64,
     members: &[i64],
-    prompt: PromptFingerprint,
+    prompt: [u8; 32],
 ) -> Result<(ProfileInput, [u8; 32])> {
     let mut statement = db.prepare_cached(
         "SELECT entity_id, name, description FROM entity
@@ -154,7 +151,7 @@ fn profile_input(
     }
     originals.sort_unstable_by_key(|(id, ..)| *id.as_bytes());
     let mut fingerprint = FieldHasher::new("entity-profile-input");
-    fingerprint.bytes(prompt.as_bytes());
+    fingerprint.bytes(&prompt);
     let mut entities = Vec::with_capacity(members.len());
     for (index, (id, member, name, description)) in originals.into_iter().enumerate() {
         db.check()?;

@@ -6,7 +6,8 @@
 //! input using the ticket and its current data. A fingerprint mismatch makes
 //! the ticket stale.
 
-use crate::ids::{PromptFingerprint, ScopeId, TargetKey};
+use super::prompt;
+use crate::ids::{ScopeId, TargetKey};
 use crate::types::Stage;
 
 /// What one prepared LLM input was built from.
@@ -15,7 +16,6 @@ pub struct Ticket {
     pub(crate) stage: Stage,
     pub(crate) scope_id: ScopeId,
     pub(crate) target_key: TargetKey,
-    pub(crate) prompt: PromptFingerprint,
     pub(crate) input_limit_bytes: u32,
     /// The fingerprint of the input: the IDs and content hashes of what was
     /// read, the read position, the draft's ID and revision, and the prompt.
@@ -26,6 +26,10 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    pub(super) fn markdown_limit(&self) -> usize {
+        (self.input_limit_bytes as usize).saturating_sub(prompt::for_stage(self.stage).byte_len())
+    }
+
     /// The stage of the work.
     #[must_use]
     pub const fn stage(&self) -> Stage {
