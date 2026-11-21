@@ -8,6 +8,7 @@ use memnive_core::{
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// A word that appears in every body and nowhere else in the database.
 const MARKER: &str = "quillwort";
@@ -245,4 +246,72 @@ fn operations_from_many_threads_leave_a_sound_database() {
     }
     drop(raw);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn another_scope_accepts_writes_between_deletion_batches() {
+    let directory = directory("scope-deletion");
+    let core = Core::open(directory.join("core.db")).unwrap();
+    let cancel = Cancel::new();
+    let old = core
+        .create_scope(ScopeKind::Project, "remove", &[], &cancel)
+        .unwrap();
+    let keep = core
+        .create_scope(ScopeKind::Project, "keep", &[], &cancel)
+        .unwrap();
+    let inputs: Vec<_> = (0..700)
+        .map(|entry| SaveInput {
+            scope_id: old,
+            body: (0..60)
+                .map(|word| format!("entry{entry}word{word}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            speaker: None,
+            occurred_at: None,
+            source_tag: None,
+            conversation_id: None,
+            dedupe_key: None,
+        })
+        .collect();
+    let outcomes = core.save_many(&inputs, &cancel).unwrap();
+    assert_eq!(outcomes.len(), 700);
+    assert_eq!(core.delete_scope(old, &cancel).unwrap(), 700);
+
+    let first = save(&core, keep, 0);
+    assert_eq!(core.pending_scope_deletions(&cancel).unwrap(), 1);
+    let saved: Vec<_> = std::thread::scope(|threads| {
+        let writers: Vec<_> = (0..3)
+            .map(|writer| {
+                let core = &core;
+                threads.spawn(move || {
+                    (1..=5)
+                        .map(|index| save(core, keep, writer * 5 + index))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        std::iter::once(first)
+            .chain(
+                writers
+                    .into_iter()
+                    .flat_map(|writer| writer.join().unwrap()),
+            )
+            .collect()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while core.pending_scope_deletions(&cancel).unwrap() != 0 {
+        assert!(Instant::now() < deadline, "Scope deletion did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let exported = core
+        .export_memories(keep, 100, None, &cancel)
+        .unwrap()
+        .memories;
+    assert_eq!(exported.len(), saved.len());
+    for id in saved {
+        assert!(core.get(keep, id, &cancel).unwrap().is_some());
+    }
+    drop(core);
+    std::fs::remove_dir_all(directory).unwrap();
 }

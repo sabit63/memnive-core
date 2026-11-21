@@ -18,6 +18,7 @@ use crate::vector::math::encode;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A database in its own directory under `target/`, removed when dropped.
 ///
@@ -168,6 +169,36 @@ impl TestDb {
     pub fn reopen(&mut self) {
         self.core = None;
         self.core = Some(Core::open(self.db_path()).expect("reopen the test database"));
+    }
+
+    /// Waits for every hidden Scope to be removed.
+    ///
+    /// # Panics
+    /// Panics if the count cannot be read or a Scope remains after 30 seconds.
+    pub fn wait_for_scope_deletions(&self) {
+        let cancel = Cancel::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let pending = self
+                .pending_scope_deletions(&cancel)
+                .expect("read the pending Scope deletion count");
+            if pending == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{pending} Scope deletions still pending"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_scope_sweeper(&mut self) {
+        self.core
+            .as_mut()
+            .expect("the test database is open")
+            .stop_scope_sweeper();
     }
 
     fn put<T>(&self, put: impl FnOnce(&Writer<'_>) -> rusqlite::Result<T>) -> T {

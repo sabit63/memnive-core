@@ -1,11 +1,12 @@
 //! Flows across operations, through the public API only.
 
 use memnive_core::{
-    AliasKind, Cancel, Core, Error, InputId, SaveInput, SaveManyOutcome, SaveVectorsOutcome,
-    ScopeAlias, ScopeId, ScopeKind, SubjectVectors, TargetId, VectorSubject, VectorSubjectId,
-    VectorTarget,
+    AliasKind, CallId, Cancel, Core, Error, FindInput, InputId, LlmCallResult, LlmUsageRecord,
+    Period, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeAlias, ScopeId, ScopeKind, Stage,
+    SubjectVectors, TargetId, TargetKey, VectorSubject, VectorSubjectId, VectorTarget,
 };
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A database in its own directory under the target directory.
 struct Fixture {
@@ -37,6 +38,14 @@ impl Fixture {
     fn reopen(&mut self) {
         self.core = None;
         self.core = Some(Core::open(self.directory.join("core.db")).unwrap());
+    }
+
+    fn wait_for_scope_deletions(&self, cancel: &Cancel) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.core().pending_scope_deletions(cancel).unwrap() != 0 {
+            assert!(Instant::now() < deadline, "Scope deletion did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Whether the database file or its WAL holds the bytes.
@@ -239,11 +248,116 @@ fn scopes_keep_their_records_apart_until_they_are_deleted() {
     assert!(core.get(global, in_global, &cancel).unwrap().is_some());
     assert!(db.files_contain(b"kelpforest"), "the Global copy stays");
 
+    db.wait_for_scope_deletions(&cancel);
     assert_eq!(core.clear_scope(global, &cancel).unwrap(), 1);
+    db.wait_for_scope_deletions(&cancel);
     assert!(!db.files_contain(b"kelpforest"));
     let scopes = core.list_scopes(&cancel).unwrap();
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].id, global);
+}
+
+#[test]
+fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
+    let db = Fixture::new("clear-scope");
+    let core = db.core();
+    let cancel = Cancel::new();
+    let aliases = [ScopeAlias {
+        kind: AliasKind::ProjectPath,
+        value: "/work/cormorant".into(),
+    }];
+    let scope = core
+        .create_scope(ScopeKind::Project, "cormorant", &aliases, &cancel)
+        .unwrap();
+    let old = core
+        .save(&input(scope, "driftwoodarchive"), &cancel)
+        .unwrap();
+    core.record_llm_usage(
+        &LlmUsageRecord {
+            call_id: CallId::from_bytes([9; 16]),
+            stage: Stage::Plan,
+            scope_id: scope,
+            target_key: TargetKey::from_bytes([8; 32]),
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+            started_at: 0,
+            duration_ms: 1,
+            result: LlmCallResult::Completed,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            reasoning_output_tokens: None,
+        },
+        &cancel,
+    )
+    .unwrap();
+    let usage = core.llm_usage(scope, Period::default(), &cancel).unwrap();
+    assert_eq!(usage.len(), 1);
+    let scopes = core.list_scopes(&cancel).unwrap();
+    assert_eq!(scopes[0].aliases, aliases);
+    let find = |word: &str| {
+        core.find(
+            &FindInput {
+                scope_ids: vec![scope],
+                words: Some(word.into()),
+                ..FindInput::default()
+            },
+            &cancel,
+        )
+        .unwrap()
+        .hits
+    };
+    assert_eq!(find("driftwoodarchive").len(), 1);
+    assert!(db.files_contain(b"driftwoodarchive"));
+    assert_eq!(core.clear_scope(scope, &cancel).unwrap(), 1);
+    assert_eq!(core.list_scopes(&cancel).unwrap(), scopes);
+    assert!(find("driftwoodarchive").is_empty());
+    assert!(core.get(scope, old, &cancel).unwrap().is_none());
+    assert_eq!(
+        core.llm_usage(scope, Period::default(), &cancel).unwrap(),
+        usage
+    );
+    let new = core.save(&input(scope, "sanderlings"), &cancel).unwrap();
+    assert_eq!(find("sanderlings").len(), 1);
+
+    db.wait_for_scope_deletions(&cancel);
+    assert!(!db.files_contain(b"driftwoodarchive"));
+    assert_eq!(
+        core.get(scope, new, &cancel).unwrap().unwrap().body,
+        "sanderlings"
+    );
+    let empty = core
+        .create_scope(ScopeKind::Project, "empty", &[], &cancel)
+        .unwrap();
+    assert_eq!(core.clear_scope(empty, &cancel).unwrap(), 0);
+    assert_eq!(core.pending_scope_deletions(&cancel).unwrap(), 0);
+}
+
+#[test]
+fn scope_deletion_finishes_after_the_database_is_reopened() {
+    let mut db = Fixture::new("resume-scope-deletion");
+    let cancel = Cancel::new();
+    let core = db.core();
+    let scope = core
+        .create_scope(ScopeKind::Project, "remove", &[], &cancel)
+        .unwrap();
+    let keep = core
+        .create_scope(ScopeKind::Project, "keep", &[], &cancel)
+        .unwrap();
+    let old = vec![input(scope, "wigeonarchive"); 501];
+    let count = core.save_many(&old, &cancel).unwrap().len();
+    assert!(db.files_contain(b"wigeonarchive"));
+    let kept = core.save(&input(keep, "oystercatcher"), &cancel).unwrap();
+
+    assert_eq!(core.delete_scope(scope, &cancel).unwrap(), count as u64);
+    db.reopen();
+    db.wait_for_scope_deletions(&cancel);
+    assert!(!db.files_contain(b"wigeonarchive"));
+    assert_eq!(db.core().list_scopes(&cancel).unwrap()[0].id, keep);
+    assert_eq!(
+        db.core().get(keep, kept, &cancel).unwrap().unwrap().body,
+        "oystercatcher"
+    );
 }
 
 #[test]

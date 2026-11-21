@@ -517,8 +517,46 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
             .expect("rebuild")
     });
     report("rebuild_conversation: 20 Memories", time);
-    let (_, time) = timed(|| db.clear_scope(scope, &cancel).expect("clear"));
-    report("clear_scope: everything that is left", time);
+    let foreground_scope = db.scope("writes during deletion");
+    let started = Instant::now();
+    db.clear_scope(scope, &cancel).expect("clear");
+    report("clear_scope: returns", started.elapsed());
+
+    let (slowest, finished) = std::thread::scope(|threads| {
+        let saves = threads.spawn(|| {
+            let mut slowest = Duration::ZERO;
+            for _ in 0..50 {
+                let input = SaveInput {
+                    scope_id: foreground_scope,
+                    speaker: None,
+                    body: random.sentence(60),
+                    occurred_at: None,
+                    source_tag: None,
+                    conversation_id: None,
+                    dedupe_key: None,
+                };
+                // Give the sweeper a chance to start a batch between saves.
+                std::thread::sleep(Duration::from_millis(2));
+                let (_, elapsed) = timed(|| db.save(&input, &cancel).expect("save"));
+                slowest = slowest.max(elapsed);
+            }
+            slowest
+        });
+        while db
+            .pending_scope_deletions(&cancel)
+            .expect("count deletions")
+            != 0
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = started.elapsed();
+        (saves.join().expect("measure foreground saves"), finished)
+    });
+    report("save during the deletion (slowest of 50)", slowest);
+    report(
+        "clear_scope: until the thread has removed everything",
+        finished,
+    );
     let _ = &data.entities;
 }
 

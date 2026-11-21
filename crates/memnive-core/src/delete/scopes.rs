@@ -1,0 +1,199 @@
+//! Hiding Scopes, then removing their contents in transaction-sized batches.
+
+use super::{delete_rows, records, row_ids};
+use crate::cancel::Cancel;
+use crate::db::{Core, Writer, require_scope};
+use crate::error::{Error, Result};
+use crate::ids::ScopeId;
+use crate::scope::ScopeKind;
+use rusqlite::{OptionalExtension, params};
+
+const BATCH_SIZE: i64 = 100;
+
+impl Core {
+    /// Hides a project Scope and schedules removal of its records and LLM usage.
+    /// Returns the number of Memories in the Scope when it was hidden.
+    ///
+    /// # Errors
+    /// - [`Error::UnknownScope`] for an unknown Scope.
+    /// - [`Error::GlobalScopeUndeletable`] for the Global Scope.
+    pub fn delete_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
+        let count = self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            let is_global: bool = w
+                .prepare_cached("SELECT kind = ? FROM scope WHERE scope_id = ?")?
+                .query_row(params![ScopeKind::Global.as_str(), scope_id], |r| r.get(0))?;
+            if is_global {
+                return Err(Error::GlobalScopeUndeletable);
+            }
+            let count = memory_count(w, scope_id)?;
+            w.prepare_cached("UPDATE scope SET name = NULL WHERE scope_id = ?")?
+                .execute([scope_id])?;
+            w.prepare_cached("DELETE FROM scope_alias WHERE scope_id = ?")?
+                .execute([scope_id])?;
+            w.mark_deleted();
+            Ok(count)
+        })?;
+        self.wake_scope_sweeper();
+        Ok(count)
+    }
+
+    /// Empties a Scope and schedules removal of its former contents.
+    /// Its name, aliases and LLM usage stay available. Returns the number
+    /// of Memories the Scope held.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnknownScope`] for an unknown Scope.
+    pub fn clear_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
+        let count = self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            let count = memory_count(w, scope_id)?;
+            let hidden = ScopeId::random();
+            w.prepare_cached(
+                "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, NULL, ?)",
+            )?
+            .execute(params![hidden, ScopeKind::Project.as_str(), w.now()])?;
+
+            delete_extraction_state(w, scope_id)?;
+            let mut moved = 0;
+            for sql in [
+                "UPDATE memory_input SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE section SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE claim SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE topic SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE entity SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE entity_profile SET scope_id = ? WHERE scope_id = ?",
+            ] {
+                w.check()?;
+                moved += w.prepare_cached(sql)?.execute(params![hidden, scope_id])?;
+            }
+            if moved == 0 {
+                w.prepare_cached("DELETE FROM scope WHERE scope_id = ?")?
+                    .execute([hidden])?;
+                w.mark_deleted_if_purged();
+            } else {
+                w.mark_deleted();
+            }
+            Ok(count)
+        })?;
+        self.wake_scope_sweeper();
+        Ok(count)
+    }
+
+    /// Counts Scopes whose records still await removal by the deletion thread.
+    ///
+    /// # Errors
+    /// Returns an error if the read fails.
+    pub fn pending_scope_deletions(&self, cancel: &Cancel) -> Result<u64> {
+        self.read(cancel, |r| {
+            let count: i64 = r
+                .prepare_cached("SELECT count(*) FROM scope WHERE name IS NULL")?
+                .query_row([], |row| row.get(0))?;
+            Ok(count.unsigned_abs())
+        })
+    }
+}
+
+fn memory_count(w: &Writer<'_>, scope: ScopeId) -> Result<u64> {
+    let count: i64 = w
+        .prepare_cached("SELECT count(*) FROM memory_input WHERE scope_id = ?")?
+        .query_row([scope], |row| row.get(0))?;
+    Ok(count.unsigned_abs())
+}
+
+fn delete_extraction_state(w: &Writer<'_>, scope: ScopeId) -> Result<()> {
+    delete_rows(
+        w,
+        [scope],
+        &[
+            "DELETE FROM extraction_carryover WHERE scope_id = ?",
+            "DELETE FROM extraction_draft WHERE scope_id = ?",
+            "DELETE FROM llm_failure WHERE scope_id = ?",
+        ],
+    )
+}
+
+pub(crate) enum Batch {
+    Idle,
+    More(ScopeId),
+    Finished,
+}
+
+type DeleteRecord = fn(&Writer<'_>, i64) -> Result<()>;
+
+const KNOWLEDGE: [(&str, DeleteRecord); 4] = [
+    (
+        "SELECT row_id FROM entity_profile WHERE scope_id = ? LIMIT ?",
+        records::delete_profile,
+    ),
+    (
+        "SELECT row_id FROM topic WHERE scope_id = ? LIMIT ?",
+        records::delete_topic,
+    ),
+    (
+        "SELECT row_id FROM entity WHERE scope_id = ? LIMIT ?",
+        records::delete_entity,
+    ),
+    (
+        "SELECT row_id FROM claim WHERE scope_id = ? LIMIT ?",
+        records::delete_claim,
+    ),
+];
+
+pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batch> {
+    let scope = if let Some(scope) = scope {
+        scope
+    } else {
+        let next = w
+            .prepare_cached("SELECT scope_id FROM scope WHERE name IS NULL LIMIT 1")?
+            .query_row([], |row| row.get(0))
+            .optional()?;
+        let Some(scope) = next else {
+            return Ok(Batch::Idle);
+        };
+        delete_extraction_state(w, scope)?;
+        scope
+    };
+
+    let mut remaining = BATCH_SIZE;
+    for (sql, delete) in KNOWLEDGE {
+        let ids = row_ids(w, sql, params![scope, remaining])?;
+        remaining -= ids.len() as i64;
+        for id in ids {
+            delete(w, id)?;
+        }
+        if remaining == 0 {
+            return Ok(Batch::More(scope));
+        }
+    }
+    delete_rows(
+        w,
+        [scope],
+        &[
+            "DELETE FROM section_rebuild WHERE section_row_id IN \
+             (SELECT row_id FROM section WHERE scope_id = ?)",
+            "DELETE FROM section WHERE scope_id = ?",
+        ],
+    )?;
+    let memories = row_ids(
+        w,
+        "SELECT row_id FROM memory_input WHERE scope_id = ? LIMIT ?",
+        params![scope, remaining],
+    )?;
+    let full = memories.len() as i64 == remaining;
+    for memory in memories {
+        records::delete_memory(w, memory)?;
+    }
+    if full {
+        return Ok(Batch::More(scope));
+    }
+    delete_rows(
+        w,
+        [scope],
+        &[
+            "DELETE FROM llm_usage WHERE scope_id = ?",
+            "DELETE FROM scope WHERE scope_id = ?",
+        ],
+    )?;
+    Ok(Batch::Finished)
+}

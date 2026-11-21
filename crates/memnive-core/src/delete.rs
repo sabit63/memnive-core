@@ -4,13 +4,14 @@
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::ids::{GroupId, InputId, ScopeId, TargetKey, TopicId};
 use crate::types::Stage;
 use rusqlite::{OptionalExtension, Params, params};
 
 mod forget;
 mod records;
+pub(crate) mod scopes;
 
 #[cfg(test)]
 mod tests;
@@ -30,52 +31,9 @@ impl Core {
     ) -> Result<Vec<InputId>> {
         self.write(cancel, |w| {
             require_scope(w, scope_id)?;
-            forget::forget(w, scope_id, input_ids)
-        })
-    }
-
-    /// Deletes a Scope: its Memories, knowledge, LLM usage, name and
-    /// aliases. Returns the number of Memories deleted.
-    ///
-    /// # Errors
-    /// - [`crate::Error::UnknownScope`] for an unknown Scope.
-    /// - [`crate::Error::GlobalScopeUndeletable`] for the Global Scope.
-    pub fn delete_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
-        self.write(cancel, |w| {
-            require_scope(w, scope_id)?;
-            let is_global: bool = w.query_row(
-                "SELECT kind = 'global' FROM scope WHERE scope_id = ?",
-                [scope_id],
-                |row| row.get(0),
-            )?;
-            if is_global {
-                return Err(Error::GlobalScopeUndeletable);
-            }
-
-            let memories = clear_scope_contents(w, scope_id)?;
-            delete_rows(
-                w,
-                [scope_id],
-                &[
-                    "DELETE FROM llm_usage WHERE scope_id = ?",
-                    "DELETE FROM scope_alias WHERE scope_id = ?",
-                    "DELETE FROM scope WHERE scope_id = ?",
-                ],
-            )?;
-            Ok(memories)
-        })
-    }
-
-    /// Deletes the Memories and knowledge of a Scope and keeps the Scope,
-    /// its name, its aliases and its LLM usage. Returns the number of
-    /// Memories deleted.
-    ///
-    /// # Errors
-    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
-    pub fn clear_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
-        self.write(cancel, |w| {
-            require_scope(w, scope_id)?;
-            clear_scope_contents(w, scope_id)
+            let deleted = forget::forget(w, scope_id, input_ids)?;
+            w.mark_deleted_if_purged();
+            Ok(deleted)
         })
     }
 
@@ -101,9 +59,11 @@ impl Core {
                     |row| row.get(0),
                 )
                 .optional()?;
-            group_id
+            let deleted = group_id
                 .map(|group_id| rebuild_group(w, scope_id, group_id))
-                .transpose()
+                .transpose()?;
+            w.mark_deleted_if_purged();
+            Ok(deleted)
         })
     }
 
@@ -121,59 +81,11 @@ impl Core {
     ) -> Result<u64> {
         self.write(cancel, |w| {
             require_scope(w, scope_id)?;
-            rebuild_group(w, scope_id, group_id)
+            let deleted = rebuild_group(w, scope_id, group_id)?;
+            w.mark_deleted_if_purged();
+            Ok(deleted)
         })
     }
-}
-
-fn clear_scope_contents(w: &Writer<'_>, scope_id: ScopeId) -> Result<u64> {
-    delete_rows(
-        w,
-        [scope_id],
-        &[
-            "DELETE FROM extraction_carryover WHERE scope_id = ?",
-            "DELETE FROM extraction_draft WHERE scope_id = ?",
-            "DELETE FROM llm_failure WHERE scope_id = ?",
-        ],
-    )?;
-    for profile in row_ids(
-        w,
-        "SELECT row_id FROM entity_profile WHERE scope_id = ?",
-        [scope_id],
-    )? {
-        records::delete_profile(w, profile)?;
-    }
-    for topic in row_ids(w, "SELECT row_id FROM topic WHERE scope_id = ?", [scope_id])? {
-        records::delete_topic(w, topic)?;
-    }
-    for entity in row_ids(
-        w,
-        "SELECT row_id FROM entity WHERE scope_id = ?",
-        [scope_id],
-    )? {
-        records::delete_entity(w, entity)?;
-    }
-    for claim in row_ids(w, "SELECT row_id FROM claim WHERE scope_id = ?", [scope_id])? {
-        records::delete_claim(w, claim)?;
-    }
-    delete_rows(
-        w,
-        [scope_id],
-        &[
-            "DELETE FROM section_rebuild WHERE section_row_id IN \
-             (SELECT row_id FROM section WHERE scope_id = ?)",
-            "DELETE FROM section WHERE scope_id = ?",
-        ],
-    )?;
-    let memories = row_ids(
-        w,
-        "SELECT row_id FROM memory_input WHERE scope_id = ?",
-        [scope_id],
-    )?;
-    for &memory in &memories {
-        records::delete_memory(w, memory)?;
-    }
-    Ok(memories.len() as u64)
 }
 
 fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<u64> {
@@ -315,7 +227,7 @@ fn delete_rows(w: &Writer<'_>, bindings: impl Params + Copy, statements: &[&str]
     for sql in statements {
         w.check()?;
         if w.prepare_cached(sql)?.execute(bindings)? != 0 {
-            w.mark_deleted();
+            w.mark_purged();
         }
     }
     Ok(())

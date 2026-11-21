@@ -6,6 +6,7 @@
 
 mod backup;
 mod open;
+mod sweeper;
 
 use crate::cancel::Cancel;
 use crate::error::{Error, Invalid, InvalidReason, Result};
@@ -16,7 +17,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::cell::Cell;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -35,8 +36,14 @@ const READERS: usize = 2;
 /// threads: writes run one at a time, reads run in parallel on two
 /// connections.
 pub struct Core {
+    db: Arc<Database>,
+    sweeper: sweeper::Sweeper,
+}
+
+struct Database {
     path: PathBuf,
     writer: Mutex<Conn>,
+    waiting_writers: AtomicUsize,
     readers: Mutex<Vec<Conn>>,
     reader_returned: Condvar,
     /// Odd while a deleting transaction commits; advanced twice per deletion.
@@ -50,7 +57,7 @@ pub struct Core {
 impl std::fmt::Debug for Core {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Core")
-            .field("path", &self.path)
+            .field("path", &self.db.path)
             .finish_non_exhaustive()
     }
 }
@@ -152,6 +159,7 @@ pub(crate) struct Writer<'a> {
     last_write_at: i64,
     now: Cell<Option<i64>>,
     deleted: Cell<bool>,
+    purged: Cell<bool>,
 }
 
 impl Deref for Writer<'_> {
@@ -184,6 +192,18 @@ impl Writer<'_> {
     /// afterwards so the deleted content leaves the files.
     pub(crate) fn mark_deleted(&self) {
         self.deleted.set(true);
+    }
+
+    /// Requests WAL truncation after physically removing already hidden rows.
+    pub(crate) fn mark_purged(&self) {
+        self.purged.set(true);
+    }
+
+    /// Repeats overlapping reads if the transaction removed visible rows.
+    pub(crate) fn mark_deleted_if_purged(&self) {
+        if self.purged.get() {
+            self.mark_deleted();
+        }
     }
 
     /// Stops with [`Error::Cancelled`] once the cancel flag is raised. Call
@@ -239,7 +259,9 @@ pub(crate) fn known_at(db: &Connection, requested: Option<i64>) -> Result<i64> {
 /// Returns an error if SQLite fails.
 pub(crate) fn scope_exists(db: &Connection, scope: ScopeId) -> Result<bool> {
     Ok(db
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM scope WHERE scope_id = ?)")?
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM scope WHERE scope_id = ? AND name IS NOT NULL)",
+        )?
         .query_row([scope], |row| row.get(0))?)
 }
 
@@ -261,7 +283,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A reader connection on loan from the pool.
 struct Lease<'a> {
-    core: &'a Core,
+    pool: &'a Database,
     conn: Option<Conn>,
 }
 
@@ -277,8 +299,8 @@ impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             conn.settle();
-            lock(&self.core.readers).push(conn);
-            self.core.reader_returned.notify_one();
+            lock(&self.pool.readers).push(conn);
+            self.pool.reader_returned.notify_one();
         }
     }
 }
@@ -287,15 +309,50 @@ impl Core {
     /// The path this database was opened at.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.db.path
     }
 
+    pub(crate) fn wake_scope_sweeper(&self) {
+        self.sweeper.wake();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_scope_sweeper(&mut self) {
+        self.sweeper.stop();
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        cancel: &Cancel,
+        read: impl FnMut(&Reader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.db.read(cancel, read)
+    }
+
+    pub(crate) fn write<T>(
+        &self,
+        cancel: &Cancel,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
+        cancel.check()?;
+        self.db
+            .write_locked(&self.db.writer_for_foreground(), cancel, write)
+    }
+
+    /// Whether a deletion still waits for its WAL truncation.
+    #[cfg(test)]
+    pub(crate) fn truncate_is_pending(&self) -> bool {
+        self.db.truncate_pending.load(Ordering::SeqCst)
+    }
+}
+
+impl Database {
     fn lease(&self) -> Lease<'_> {
         let mut readers = lock(&self.readers);
         loop {
             if let Some(conn) = readers.pop() {
                 return Lease {
-                    core: self,
+                    pool: self,
                     conn: Some(conn),
                 };
             }
@@ -327,7 +384,7 @@ impl Core {
     /// # Errors
     /// Returns [`Error::Cancelled`] if the cancel flag was raised, or the
     /// error `read` returned.
-    pub(crate) fn read<T>(
+    fn read<T>(
         &self,
         cancel: &Cancel,
         mut read: impl FnMut(&Reader<'_>) -> Result<T>,
@@ -376,19 +433,19 @@ impl Core {
     /// # Errors
     /// Returns [`Error::Cancelled`] if the cancel flag was raised in time, or
     /// the error `write` or the commit returned.
-    pub(crate) fn write<T>(
+    fn write_locked<T>(
         &self,
+        conn: &Conn,
         cancel: &Cancel,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
         cancel.check()?;
-        let conn = lock(&self.writer);
         conn.settle();
         conn.arm(cancel);
-        let result = self.write_in_transaction(&conn, cancel, write);
+        let result = self.write_in_transaction(conn, cancel, write);
         conn.settle();
         if self.truncate_pending.load(Ordering::SeqCst) {
-            self.truncate(&conn);
+            self.truncate(conn);
         }
         result.map_err(|error| cancelled_or(error, cancel))
     }
@@ -406,6 +463,7 @@ impl Core {
             last_write_at: core_state(&conn.db)?.last_write_at,
             now: Cell::new(None),
             deleted: Cell::new(false),
+            purged: Cell::new(false),
         };
         let value = write(&writer)?;
         if let Some(now) = writer.now.get() {
@@ -421,10 +479,14 @@ impl Core {
         if deleted {
             self.delete_seq.fetch_add(1, Ordering::SeqCst);
         }
+        // A read can see the committed rows before the writer releases
+        // the connection. Publish the checkpoint request before that.
+        if deleted || writer.purged.get() {
+            self.truncate_pending.store(true, Ordering::SeqCst);
+        }
         let committed = conn.db.execute_batch("COMMIT");
         if deleted {
             self.delete_seq.fetch_add(1, Ordering::SeqCst);
-            self.truncate_pending.store(true, Ordering::SeqCst);
         }
         committed?;
         Ok(value)
@@ -446,25 +508,26 @@ impl Core {
     /// until the next operation.
     fn retry_truncate(&self) {
         if self.truncate_pending.load(Ordering::SeqCst) {
-            let conn = lock(&self.writer);
-            conn.settle();
-            self.truncate(&conn);
+            let conn = self.writer_for_foreground();
+            if self.truncate_pending.load(Ordering::SeqCst) {
+                conn.settle();
+                self.truncate(&conn);
+            }
         }
     }
 
-    /// Whether a deletion still waits for its WAL truncation.
-    #[cfg(test)]
-    pub(crate) fn truncate_is_pending(&self) -> bool {
-        self.truncate_pending.load(Ordering::SeqCst)
+    fn writer_for_foreground(&self) -> MutexGuard<'_, Conn> {
+        self.waiting_writers.fetch_add(1, Ordering::SeqCst);
+        let conn = lock(&self.writer);
+        self.waiting_writers.fetch_sub(1, Ordering::SeqCst);
+        conn
     }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
-        let conn = self
-            .writer
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
+        self.sweeper.stop();
+        let conn = lock(&self.db.writer);
         conn.settle();
         let _ = truncate_wal(&conn.db);
     }

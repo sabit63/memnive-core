@@ -132,7 +132,7 @@ impl Core {
         if copied.is_err() {
             discard(&temporary);
         }
-        self.retry_truncate();
+        self.db.retry_truncate();
         copied
     }
 
@@ -144,7 +144,7 @@ impl Core {
         )?;
         copy.pragma_update(None, "synchronous", "FULL")?;
         {
-            let source = self.lease();
+            let source = self.db.lease();
             let backup = Backup::new(&source.db, &mut copy)?;
             loop {
                 cancel.check()?;

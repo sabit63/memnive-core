@@ -114,7 +114,8 @@ impl SubjectStorage {
 
     pub(super) fn subject_row_sql(&self) -> String {
         format!(
-            "SELECT s.row_id FROM {} AS s WHERE s.{} = ? AND {}",
+            "SELECT s.row_id FROM {} AS s JOIN scope ON scope.scope_id = s.scope_id \
+             WHERE s.{} = ? AND scope.name IS NOT NULL AND {}",
             self.table, self.id, self.eligible
         )
     }
@@ -122,7 +123,8 @@ impl SubjectStorage {
     pub(super) fn subject_text_sql(&self) -> String {
         format!(
             "SELECT s.row_id, CASE WHEN NOT {has_vector} THEN s.{text} END \
-             FROM {table} AS s WHERE s.{id} = ?2 AND {eligible}",
+             FROM {table} AS s JOIN scope ON scope.scope_id = s.scope_id \
+             WHERE s.{id} = ?2 AND scope.name IS NOT NULL AND {eligible}",
             has_vector = self.exists_sql(self.vectors),
             text = self.text,
             table = self.table,

@@ -115,7 +115,10 @@ impl Query<'_> {
         let sql = format!(
             "SELECT row_id, at FROM (
                  SELECT r.row_id, {at} AS at FROM {table} AS r
-                 WHERE r.scope_id IN (SELECT unhex(value, '-') FROM json_each(:scopes))
+                 WHERE r.scope_id IN (
+                     SELECT scope.scope_id FROM json_each(:scopes)
+                     JOIN scope ON scope.scope_id = unhex(value, '-') AND scope.name IS NOT NULL
+                 )
                    AND {visible} {match_filter}
              )
              WHERE at IS NOT NULL AND (:from IS NULL OR at >= :from) AND (:to IS NULL OR at < :to)

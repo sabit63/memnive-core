@@ -1,6 +1,6 @@
 //! Opening a database: the lock file, a new database, and the marks.
 
-use super::{Conn, Core, READERS, truncate_wal};
+use super::{Conn, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
 use crate::schema::{APPLICATION_ID, SCHEMA, SCHEMA_VERSION};
 use rusqlite::Connection;
@@ -8,8 +8,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The oldest SQLite with FTS5 `secure-delete` (3.42.0).
 const MIN_SQLITE_VERSION: i32 = 3_042_000;
@@ -198,14 +198,17 @@ impl Core {
         let readers = (0..READERS)
             .map(|_| Conn::reader(path))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
+        let db = Arc::new(Database {
             path: path.to_path_buf(),
             writer: Mutex::new(writer),
+            waiting_writers: AtomicUsize::new(0),
             readers: Mutex::new(readers),
             reader_returned: Condvar::new(),
             delete_seq: AtomicU64::new(0),
             truncate_pending: AtomicBool::new(!truncated),
             _lock: lock,
-        })
+        });
+        let sweeper = Sweeper::start(Arc::clone(&db))?;
+        Ok(Self { db, sweeper })
     }
 }

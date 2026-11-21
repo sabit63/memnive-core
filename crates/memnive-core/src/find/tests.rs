@@ -360,7 +360,8 @@ fn cursor_freezes_memory_row_ids_and_clamped_knowledge_time() {
 
 #[test]
 fn continuation_survives_forget_of_the_anchor_and_delete_of_a_scope() {
-    let db = TestDb::new();
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
     let kept = db.scope("kept");
     let dropped = db.scope("dropped");
     let last = memory_at(&db, kept, "alpha", 50);
@@ -387,6 +388,7 @@ fn continuation_survives_forget_of_the_anchor_and_delete_of_a_scope() {
         [anchor, removed]
     );
     assert_eq!(db.delete_scope(dropped, &cancel).unwrap(), 1);
+    assert!(db.memory_row(in_dropped).is_some());
     for id in [first_survivor, last] {
         let page = db.find(&input, &cancel).unwrap();
         assert_eq!(memory_ids(&page), [id]);

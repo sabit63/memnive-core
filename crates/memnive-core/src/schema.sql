@@ -58,7 +58,7 @@ CREATE INDEX vector_failure_by_input ON vector_failure(input_row_id);
 CREATE TABLE scope (
     scope_id BLOB PRIMARY KEY CHECK (length(scope_id) = 16),
     kind TEXT NOT NULL CHECK (kind IN ('global', 'project')),
-    name TEXT NOT NULL UNIQUE CHECK (length(name) BETWEEN 1 AND 64),
+    name TEXT UNIQUE CHECK (name IS NULL OR length(name) BETWEEN 1 AND 64),
     created_at INTEGER NOT NULL CHECK (created_at >= 0)
 ) STRICT, WITHOUT ROWID;
 

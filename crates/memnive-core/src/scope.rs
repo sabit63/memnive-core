@@ -17,7 +17,7 @@ pub enum ScopeKind {
 }
 
 impl ScopeKind {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
             Self::Project => "project",
@@ -165,6 +165,7 @@ impl Core {
             let mut statement = reader.prepare_cached(
                 "SELECT s.scope_id, s.kind, s.name, a.kind, a.value FROM scope AS s \
                  LEFT JOIN scope_alias AS a ON a.scope_id = s.scope_id \
+                 WHERE s.name IS NOT NULL \
                  ORDER BY s.name, a.kind, a.value",
             )?;
             let mut rows = statement.query([])?;

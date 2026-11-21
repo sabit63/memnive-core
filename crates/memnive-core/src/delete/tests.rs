@@ -1,9 +1,15 @@
 use super::*;
+use crate::error::Error;
 use crate::ids::{CallId, ClaimId, ConversationId, EntityId, TargetId};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::text::index::KnowledgeText;
 use crate::vector::VectorSubjectId;
-use crate::{ClaimDecision, EntityDecision, TimeAxis, TimeBound, TopicCategory, VectorTarget};
+use crate::{
+    AliasKind, ClaimDecision, EntityDecision, FindInput, KnowledgeRef, LlmCallResult,
+    LlmInputRequest, LlmUsageRecord, Period, PromptFingerprint, SaveInput, SaveLlmOutcome,
+    SaveVectorsOutcome, ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis,
+    TimeBound, TopicCategory, VectorRejection, VectorSubject, VectorTarget,
+};
 use rusqlite::types::Value;
 use std::cell::Cell;
 use std::sync::mpsc;
@@ -619,6 +625,7 @@ fn check_scope_erasure(clear: bool) {
     } else {
         assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 4);
     }
+    db.wait_for_scope_deletions();
     let own_after = snapshot(&db, Some(scope));
     for ((table, before), (_, after)) in own_before.iter().zip(&own_after) {
         if clear && ["scope", "scope_alias", "llm_usage"].contains(table) {
@@ -628,6 +635,13 @@ fn check_scope_erasure(clear: bool) {
         }
     }
     assert_eq!(snapshot(&db, Some(f.foreign)), foreign_before);
+    for &(table, _) in SCOPED {
+        assert_eq!(
+            db.count(table),
+            (scope_count(&foreign_before, table) + scope_count(&own_after, table)) as i64,
+            "no unowned rows remain in {table}"
+        );
+    }
     assert_eq!(db.count("vector_target"), 4);
     assert_integrity(&db);
 }
@@ -640,6 +654,191 @@ fn clear_scope_erases_a_global_scopes_contents_and_keeps_its_metadata() {
 #[test]
 fn delete_scope_erases_every_owned_row() {
     check_scope_erasure(false);
+}
+
+#[test]
+fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
+    let mut db = TestDb::new();
+    // Leave the physical rows in place throughout the visibility checks.
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let alias = ScopeAlias {
+        kind: AliasKind::DisplayName,
+        value: "Harbor alias".into(),
+    };
+    let create = || {
+        db.create_scope(
+            ScopeKind::Project,
+            "harbor",
+            std::slice::from_ref(&alias),
+            &cancel,
+        )
+        .unwrap()
+    };
+    let scope = create();
+    let input = SaveInput {
+        scope_id: scope,
+        speaker: None,
+        body: "harbor lighthouse".into(),
+        occurred_at: None,
+        source_tag: None,
+        conversation_id: None,
+        dedupe_key: None,
+    };
+    let memory = db.save(&input, &cancel).unwrap();
+    let published = graph(&db, scope, memory, "harbor");
+    let pending = db.memory(scope, "harbor pending");
+    let group = db.group_of(pending);
+    let prompt = PromptFingerprint::from_bytes([1; 32]);
+    let request = LlmInputRequest {
+        stage: Stage::Plan,
+        scope_id: scope,
+        target_key: TargetKey::of_group(group),
+        prompt,
+        input_limit_bytes: 65_536,
+        vector_target: None,
+    };
+    let ticket = db
+        .prepare_llm_input(&request, &cancel)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    let usage = LlmUsageRecord {
+        call_id: CallId::random(),
+        stage: Stage::Plan,
+        scope_id: scope,
+        target_key: request.target_key,
+        provider_id: "provider".into(),
+        model_id: "model".into(),
+        started_at: 0,
+        duration_ms: 1,
+        result: LlmCallResult::Completed,
+        input_tokens: None,
+        output_tokens: None,
+        cached_input_tokens: None,
+        reasoning_output_tokens: None,
+    };
+    db.record_llm_usage(&usage, &cancel).unwrap();
+    let target = VectorTarget {
+        id: TargetId::from_bytes([5; 32]),
+        dimensions: 2,
+        max_chars: 64,
+    };
+    let missing = db
+        .missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 10, &cancel)
+        .unwrap();
+    assert_eq!(missing.len(), 2);
+    let mut vectors: Vec<_> = missing
+        .into_iter()
+        .map(|subject| SubjectVectors {
+            subject: subject.subject,
+            vectors: subject.chunks.iter().map(|_| vec![1.0, 0.0]).collect(),
+        })
+        .collect();
+    for subject in [
+        VectorSubjectId::Claim(published.claim),
+        VectorSubjectId::EntityName(published.entity),
+        VectorSubjectId::EntityDescription(published.entity),
+    ] {
+        vectors.push(SubjectVectors {
+            subject,
+            vectors: vec![vec![1.0, 0.0]],
+        });
+    }
+
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 2);
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    assert_eq!(db.count("memory_input"), 2);
+    assert!(db.list_scopes(&cancel).unwrap().is_empty());
+    let replacement = create();
+    assert_ne!(replacement, scope);
+    let before = snapshot(&db, None);
+
+    fn unknown<T: std::fmt::Debug>(result: Result<T>) {
+        let error = result.expect_err("the hidden Scope must be rejected");
+        assert!(matches!(error, Error::UnknownScope), "{error:?}");
+    }
+    unknown(db.save(&input, &cancel));
+    let absent_input = SaveInput {
+        scope_id: ScopeId::random(),
+        ..input.clone()
+    };
+    assert_eq!(
+        db.save_many(&[input], &cancel).unwrap(),
+        db.save_many(&[absent_input], &cancel).unwrap()
+    );
+    unknown(db.get(scope, memory, &cancel));
+    unknown(db.find(
+        &FindInput {
+            scope_ids: vec![replacement, scope],
+            words: Some("harbor".into()),
+            ..FindInput::default()
+        },
+        &cancel,
+    ));
+    unknown(db.search(
+        &SearchInput {
+            scope_ids: vec![replacement, scope],
+            query: "harbor".into(),
+            ..SearchInput::default()
+        },
+        &cancel,
+    ));
+    unknown(db.export_memories(scope, 10, None, &cancel));
+    unknown(db.forget(scope, &[memory], &cancel));
+    unknown(db.get_knowledge(scope, KnowledgeRef::Claim(published.claim), 0, &cancel));
+    unknown(db.missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 10, &cancel));
+    unknown(db.list_llm_work(Stage::Plan, &[scope], prompt, None, 10, &cancel));
+    unknown(db.prepare_llm_input(&request, &cancel));
+    unknown(db.rebuild_conversation(scope, group, &cancel));
+    unknown(db.rebuild_topic(scope, published.topic, &cancel));
+    unknown(db.clear_scope(scope, &cancel));
+    unknown(db.delete_scope(scope, &cancel));
+    unknown(db.update_scope(scope, &ScopeUpdate::default(), &cancel));
+    unknown(db.record_llm_usage(&usage, &cancel));
+    unknown(db.llm_usage(scope, Period::default(), &cancel));
+    unknown(db.clear_llm_failures(Stage::Plan, scope, &cancel));
+
+    assert_eq!(
+        db.save_llm_response(&ticket, "{}", &cancel).unwrap(),
+        SaveLlmOutcome::Stale
+    );
+    assert!(!db.mark_llm_failed(&ticket, "failed", &cancel).unwrap());
+    assert_eq!(
+        db.save_vectors(&target, &vectors, &cancel).unwrap(),
+        vec![SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing); vectors.len()]
+    );
+    for vector in vectors {
+        db.mark_vector_failed(&target, vector.subject, "failed", &cancel)
+            .unwrap();
+    }
+    assert_eq!(snapshot(&db, None), before);
+}
+
+#[test]
+fn reopening_resumes_a_partially_purged_scope() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let scope = db.scope("partial");
+    for _ in 0..321 {
+        let _ = db.memory(scope, "text to purge");
+    }
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 321);
+    db.write(&cancel, |w| {
+        assert!(matches!(scopes::purge_batch(w, None)?, scopes::Batch::More(id) if id == scope));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.count("memory_input"), 221);
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    db.close();
+    db.reopen();
+    db.wait_for_scope_deletions();
+    assert_eq!(db.count("memory_input"), 0);
+    assert_eq!(db.count("memory_fts"), 0);
+    assert_eq!(db.count("scope"), 0);
+    assert_integrity(&db);
 }
 
 fn check_rebuild(by_topic: bool) {
@@ -930,8 +1129,34 @@ fn a_read_retries_only_when_an_operation_deletes_rows() {
             assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 0);
         }),
         2,
-        "deleting an empty Scope still deletes the Scope row"
+        "hiding an empty Scope still invalidates snapshots"
     );
+}
+
+#[test]
+fn purging_hidden_rows_does_not_repeat_a_read() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let scope = db.scope("purged");
+    let _ = db.memory(scope, "purge this");
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 1);
+    assert_eq!(
+        read_runs_during(&db, || {
+            db.write(&cancel, |w| {
+                assert!(matches!(
+                    scopes::purge_batch(w, None)?,
+                    scopes::Batch::Finished
+                ));
+                Ok(())
+            })
+            .unwrap();
+            assert!(db.truncate_is_pending());
+        }),
+        1
+    );
+    assert!(!db.truncate_is_pending());
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 0);
 }
 
 #[test]
