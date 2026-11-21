@@ -1,0 +1,247 @@
+//! Flows across operations, through the public API only.
+
+use memnive_core::{
+    AliasKind, Cancel, Core, Error, InputId, SaveInput, SaveManyOutcome, SaveVectorsOutcome,
+    ScopeAlias, ScopeId, ScopeKind, SubjectVectors, TargetId, VectorSubject, VectorSubjectId,
+    VectorTarget,
+};
+use std::path::{Path, PathBuf};
+
+/// A database in its own directory under the target directory.
+struct Fixture {
+    core: Option<Core>,
+    directory: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let core = Core::open(directory.join("core.db")).unwrap();
+        Self {
+            core: Some(core),
+            directory,
+        }
+    }
+
+    fn core(&self) -> &Core {
+        self.core.as_ref().unwrap()
+    }
+
+    fn reopen(&mut self) {
+        self.core = None;
+        self.core = Some(Core::open(self.directory.join("core.db")).unwrap());
+    }
+
+    /// Whether the database file or its WAL holds the bytes.
+    fn files_contain(&self, needle: &[u8]) -> bool {
+        ["core.db", "core.db-wal"].iter().any(|name| {
+            std::fs::read(self.directory.join(name))
+                .unwrap_or_default()
+                .windows(needle.len())
+                .any(|window| window == needle)
+        })
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.core = None;
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn input(scope_id: ScopeId, body: &str) -> SaveInput {
+    SaveInput {
+        scope_id,
+        speaker: None,
+        body: body.to_owned(),
+        occurred_at: None,
+        source_tag: None,
+        conversation_id: None,
+        dedupe_key: None,
+    }
+}
+
+fn target() -> VectorTarget {
+    VectorTarget {
+        id: TargetId::from_bytes([3; 32]),
+        dimensions: 2,
+        max_chars: 40,
+    }
+}
+
+/// Embeds every Memory the core reports as missing, the way a Worker would.
+fn embed_missing(core: &Core, scope: ScopeId) -> Vec<InputId> {
+    let cancel = Cancel::new();
+    let missing = core
+        .missing_vector_chunks(&target(), VectorSubject::Memory, &[scope], 100, &cancel)
+        .unwrap();
+    let vectors = missing
+        .iter()
+        .map(|subject| SubjectVectors {
+            subject: subject.subject,
+            vectors: subject
+                .chunks
+                .iter()
+                .map(|chunk| vec![1.0, chunk.text.chars().count() as f32])
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    let outcomes = core.save_vectors(&target(), &vectors, &cancel).unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| *outcome == SaveVectorsOutcome::Saved)
+    );
+    missing
+        .iter()
+        .map(|subject| match subject.subject {
+            VectorSubjectId::Memory(id) => id,
+            other => panic!("unexpected subject {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_forgotten_memory_leaves_no_trace_and_its_key_can_be_used_again() {
+    let mut db = Fixture::new("forget");
+    let cancel = Cancel::new();
+    let core = db.core();
+    let scope = core
+        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .unwrap();
+
+    let secret = SaveInput {
+        dedupe_key: Some(b"request-1".to_vec()),
+        speaker: Some("Aoi".to_owned()),
+        ..input(
+            scope,
+            "The vault code is quillfeather-9. It changes next spring, after the audit.",
+        )
+    };
+    let kept = core
+        .save(&input(scope, "The lighthouse keeps its lamp lit."), &cancel)
+        .unwrap();
+    let forgotten = core.save(&secret, &cancel).unwrap();
+    assert_eq!(core.save(&secret, &cancel).unwrap(), forgotten, "a resend");
+
+    // The long body is cut into several chunks; both Memories get Vectors.
+    let embedded = embed_missing(core, scope);
+    assert_eq!(embedded, [kept, forgotten]);
+    assert!(embed_missing(core, scope).is_empty());
+    assert!(db.files_contain(b"quillfeather"));
+
+    assert_eq!(
+        core.forget(scope, &[forgotten, forgotten], &cancel)
+            .unwrap(),
+        [forgotten]
+    );
+    assert!(
+        core.forget(scope, &[forgotten], &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(core.get(scope, forgotten, &cancel).unwrap().is_none());
+    assert!(core.get(scope, kept, &cancel).unwrap().is_some());
+    assert!(!db.files_contain(b"quillfeather"), "body, index and WAL");
+    assert_eq!(
+        core.export_memories(scope, 10, None, &cancel)
+            .unwrap()
+            .memories
+            .len(),
+        1
+    );
+
+    // The key went with the row: the same request is a new input now.
+    let again = core.save(&secret, &cancel).unwrap();
+    assert_ne!(again, forgotten);
+    assert_eq!(embed_missing(core, scope), [again]);
+
+    db.reopen();
+    let core = db.core();
+    assert!(core.get(scope, again, &cancel).unwrap().is_some());
+    assert!(embed_missing(core, scope).is_empty());
+    // One chunk for the short body, two for the long one.
+    assert_eq!(core.delete_vectors(target().id, &cancel).unwrap(), 3);
+    assert_eq!(embed_missing(core, scope).len(), 2);
+}
+
+#[test]
+fn scopes_keep_their_records_apart_until_they_are_deleted() {
+    let db = Fixture::new("scopes");
+    let cancel = Cancel::new();
+    let core = db.core();
+    let global = core
+        .create_scope(ScopeKind::Global, "global", &[], &cancel)
+        .unwrap();
+    let project = core
+        .create_scope(
+            ScopeKind::Project,
+            "harbor",
+            &[ScopeAlias {
+                kind: AliasKind::ProjectPath,
+                value: "/work/harbor".to_owned(),
+            }],
+            &cancel,
+        )
+        .unwrap();
+
+    let same_key = |scope| SaveInput {
+        dedupe_key: Some(b"shared".to_vec()),
+        ..input(scope, "kelpforest tide tables")
+    };
+    let outcomes = core
+        .save_many(
+            &[
+                same_key(global),
+                same_key(project),
+                same_key(project),
+                SaveInput {
+                    body: "another body".to_owned(),
+                    ..same_key(project)
+                },
+                input(project, ""),
+            ],
+            &cancel,
+        )
+        .unwrap();
+    let (in_global, in_project) = match &outcomes[..] {
+        [
+            SaveManyOutcome::Saved(in_global),
+            SaveManyOutcome::Saved(in_project),
+            SaveManyOutcome::Duplicate(duplicate),
+            SaveManyOutcome::Conflict,
+            SaveManyOutcome::Invalid(_),
+        ] => {
+            assert_eq!(duplicate, in_project);
+            (*in_global, *in_project)
+        }
+        other => panic!("unexpected outcomes {other:?}"),
+    };
+    assert!(core.get(global, in_project, &cancel).unwrap().is_none());
+
+    assert!(matches!(
+        core.delete_scope(global, &cancel),
+        Err(Error::GlobalScopeUndeletable)
+    ));
+    assert_eq!(core.delete_scope(project, &cancel).unwrap(), 1);
+    assert!(matches!(
+        core.get(project, in_project, &cancel),
+        Err(Error::UnknownScope)
+    ));
+    assert!(core.get(global, in_global, &cancel).unwrap().is_some());
+    assert!(db.files_contain(b"kelpforest"), "the Global copy stays");
+
+    assert_eq!(core.clear_scope(global, &cancel).unwrap(), 1);
+    assert!(!db.files_contain(b"kelpforest"));
+    let scopes = core.list_scopes(&cancel).unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].id, global);
+}
