@@ -712,7 +712,8 @@ fn check_rebuild(by_topic: bool) {
         ("entity_profile_member", 2),
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
-        ("extraction_draft", 0),
+        // The rebuild leaves one empty draft with a new ID in place of the old one.
+        ("extraction_draft", 1),
         ("extraction_carryover", 0),
         ("extraction_done", 1),
         ("llm_failure", 3),
@@ -778,6 +779,19 @@ fn a_memory_without_a_conversation_is_its_own_group() {
         1
     );
 
+    // The rebuild left an empty draft; replace it with one that is under way.
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM extraction_draft
+             WHERE revision = 1 AND read_input_row_id IS NULL AND read_complete = 0"
+        ),
+        1
+    );
+    db.write(&cancel, |w| {
+        w.execute("DELETE FROM extraction_draft", [])?;
+        Ok(())
+    })
+    .unwrap();
     draft(&db, scope, solo, solo);
     group_failures(&db, scope, group);
     assert_eq!(
@@ -877,7 +891,8 @@ fn a_read_retries_only_when_an_operation_deletes_rows() {
         read_runs_during(&db, || {
             assert_eq!(db.rebuild_conversation(scope, group, &cancel).unwrap(), 0);
         }),
-        1
+        2,
+        "a second rebuild replaces the empty draft the first one left"
     );
     assert_eq!(
         read_runs_during(&db, || {

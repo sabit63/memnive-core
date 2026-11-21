@@ -208,7 +208,34 @@ fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result
               WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2
           )"],
     )?;
+    start_over(w, scope_id, group_id)?;
     Ok(topics)
+}
+
+/// Leaves an empty draft with a new random ID for a rebuilt group.
+///
+/// A first `plan` ticket carries no draft ID, so a ticket prepared before
+/// the rebuild would otherwise match the group again once its knowledge and
+/// marks are gone, and its old response would be published. With a draft in
+/// place that ticket is stale. The draft also fixes what the next round
+/// reads: Memories saved after the rebuild wait for the round after it.
+fn start_over(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
+    let has_memories: bool = w
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM memory_input WHERE scope_id = ?1
+               AND (conversation_id = ?2 OR (conversation_id IS NULL AND input_id = ?2)))",
+        )?
+        .query_row(params![scope_id, group_id], |row| row.get(0))?;
+    if !has_memories {
+        return Ok(());
+    }
+    w.prepare_cached(
+        "INSERT INTO extraction_draft(scope_id, group_id, draft_id, revision,
+             max_input_row_id, read_complete)
+         SELECT ?, ?, ?, 1, max(row_id), 0 FROM memory_input",
+    )?
+    .execute(params![scope_id, group_id, GroupId::random()])?;
+    Ok(())
 }
 
 fn delete_draft(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
