@@ -3,10 +3,17 @@
 //! Both indexes store the extracted words of a text, joined by spaces, in an
 //! ordinary FTS5 table with `secure-delete`, so deleting a row removes its
 //! words from the index at once.
+//!
+//! A word goes into the index as a token of ASCII lowercase letters and
+//! digits. FTS5's `unicode61` tokenizer would otherwise cut a word at its
+//! punctuation (`can't` into `can` and `t`) and drop diacritics (`café` to
+//! `cafe`), and a match would no longer be a whole word as ICU segments it.
+//! With the encoding a match is always an exact word, case aside.
 
 use super::words::words;
 use crate::error::{Error, Result};
 use rusqlite::{Connection, params};
+use std::fmt::Write;
 
 /// The kinds of knowledge text kept in `knowledge_fts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +46,34 @@ impl KnowledgeText {
     }
 }
 
+/// One extracted word as the token the index stores for it.
+///
+/// `a` to `y` and digits stand for themselves. Every other character is
+/// written as `z`, its code point in hexadecimal, and `z` again, so two
+/// different words never share a token.
+fn token(word: &str) -> String {
+    let mut token = String::with_capacity(word.len());
+    for character in word.chars() {
+        if matches!(character, 'a'..='y' | '0'..='9') {
+            token.push(character);
+        } else {
+            write!(token, "z{:x}z", u32::from(character)).expect("writing to a String cannot fail");
+        }
+    }
+    token
+}
+
 /// The words of `text` as stored in the `terms` column.
 ///
 /// # Errors
 /// Returns [`Error::Segmentation`] if ICU fails.
 pub(crate) fn index_terms(text: &str) -> Result<String> {
-    Ok(words(text).map_err(Error::Segmentation)?.join(" "))
+    Ok(words(text)
+        .map_err(Error::Segmentation)?
+        .iter()
+        .map(|word| token(word))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 /// Indexes the body of the Memory stored at `row_id`.
@@ -132,7 +161,7 @@ pub(crate) fn match_expression(terms: &[String], combine: Combine) -> Option<Str
     Some(
         terms
             .iter()
-            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .map(|term| format!("\"{}\"", token(term)))
             .collect::<Vec<_>>()
             .join(joiner),
     )
@@ -147,12 +176,56 @@ mod tests {
         let terms = ["v1.2".to_owned(), "say \"hi\"".to_owned()];
         assert_eq!(
             match_expression(&terms, Combine::All).unwrap(),
-            "\"v1.2\" AND \"say \"\"hi\"\"\""
+            "\"v1z2ez2\" AND \"sayz20zz22zhiz22z\""
         );
         assert_eq!(
             match_expression(&terms[..1], Combine::Any).unwrap(),
-            "\"v1.2\""
+            "\"v1z2ez2\""
         );
         assert_eq!(match_expression(&[], Combine::Any), None);
+    }
+
+    #[test]
+    fn tokens_are_plain_and_never_shared_by_two_words() {
+        for (word, expected) in [
+            ("lighthouse", "lighthouse"),
+            ("can't", "canz27zt"),
+            ("café", "cafze9z"),
+            ("cafe", "cafe"),
+            ("zebra", "z7azebra"),
+            ("東京", "z6771zz4eacz"),
+        ] {
+            assert_eq!(token(word), expected);
+            assert!(
+                token(word)
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            );
+        }
+        // A literal run can never be read as an escape, or the reverse.
+        assert_ne!(token("z7az"), token("zz"));
+        assert_ne!(token("27"), token("'"));
+    }
+
+    #[test]
+    fn the_index_matches_whole_words_only() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SCHEMA).unwrap();
+        for (row_id, body) in [(1, "I can't stay"), (2, "yes we can"), (3, "a café table")] {
+            index_memory(&db, row_id, body).unwrap();
+        }
+        let rows = |word: &str| -> Vec<i64> {
+            let expression = match_expression(&[word.to_owned()], Combine::All).unwrap();
+            db.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rowid")
+                .unwrap()
+                .query_map([expression], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(rows("can"), [2]);
+        assert_eq!(rows("can't"), [1]);
+        assert_eq!(rows("café"), [3]);
+        assert!(rows("cafe").is_empty());
     }
 }

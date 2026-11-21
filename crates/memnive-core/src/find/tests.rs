@@ -175,20 +175,39 @@ fn excerpt_is_contiguous_and_centered_on_the_first_matching_word() {
 }
 
 #[test]
-fn excerpt_uses_the_first_word_even_when_fts_folds_accents() {
+fn a_match_is_a_whole_word_with_its_accents_and_punctuation() {
     let db = TestDb::new();
     let scope = db.scope("accent");
-    let body = format!("{}café. {}cafe", "😀".repeat(1_200), "界".repeat(1_500));
+    let body = format!(
+        "{}café. {}cafe can't",
+        "😀".repeat(1_200),
+        "界".repeat(1_500)
+    );
     let _ = db.memory(scope, &body);
-    let input = FindInput {
-        scope_ids: vec![scope],
-        words: Some("cafe".into()),
-        ..FindInput::default()
+    let find = |words: &str| {
+        db.find(
+            &FindInput {
+                scope_ids: vec![scope],
+                words: Some(words.into()),
+                ..FindInput::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap()
+        .hits
     };
-    let page = db.find(&input, &Cancel::new()).unwrap();
-    assert_eq!(page.hits.len(), 1);
-    assert_eq!(page.hits[0].excerpt.start, 702);
-    assert!(page.hits[0].excerpt.text.contains("café"));
+    // The excerpt sits on the word that was asked for, not on its look-alike.
+    let plain = find("cafe");
+    assert_eq!(plain.len(), 1);
+    assert!(plain[0].excerpt.text.ends_with("cafe can't"));
+    let accented = find("café");
+    assert_eq!(accented.len(), 1);
+    assert_eq!(accented[0].excerpt.start, 702);
+    assert!(accented[0].excerpt.text.contains("café"));
+    // A part of a word is not a word.
+    assert_eq!(find("can't").len(), 1);
+    assert!(find("can").is_empty());
+    assert!(find("caf").is_empty());
 }
 
 #[test]

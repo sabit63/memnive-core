@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 
-use rusqlite::named_params;
 use rusqlite::types::ToSql;
 
 use super::cursor::PageKey;
@@ -176,7 +175,7 @@ fn match_filter(kind: RecordKind) -> String {
 }
 
 impl PageKey {
-    pub(super) fn read(self, reader: &Reader<'_>, expression: Option<&str>) -> Result<FindHit> {
+    pub(super) fn read(self, reader: &Reader<'_>, terms: &[String]) -> Result<FindHit> {
         reader.check()?;
         let id = [self.row_id];
         let kind = self.kind()?;
@@ -256,12 +255,9 @@ impl PageKey {
                     Ok((row.get(0)?, FindRecord::Entity { id: row.get(1)? }, text))
                 })?,
         };
-        let hit = if let Some(expression) = expression {
-            let terms = highlighted_terms(reader, kind, self.row_id, expression)?;
-            first_match(reader, &text, &terms)?
-        } else {
-            None
-        };
+        // The index matches whole words exactly, so the words of the query
+        // are the words to look for in the text.
+        let hit = first_match(reader, &text, terms)?;
         Ok(FindHit {
             scope_id,
             at: self.at,
@@ -269,50 +265,6 @@ impl PageKey {
             excerpt: excerpt(&text, hit),
         })
     }
-}
-
-fn highlighted_terms(
-    reader: &Reader<'_>,
-    kind: RecordKind,
-    row_id: i64,
-    expression: &str,
-) -> Result<Vec<String>> {
-    let sql = if kind == RecordKind::Memory {
-        String::from(
-            "SELECT highlight(memory_fts, 0, char(1), char(2)) FROM memory_fts
-             WHERE rowid = :row AND memory_fts MATCH :expression",
-        )
-    } else {
-        format!(
-            "SELECT highlight(knowledge_fts, 0, char(1), char(2)) FROM knowledge_text AS k
-             JOIN knowledge_fts ON knowledge_fts.rowid = k.row_id
-             WHERE k.record_row_id = :row AND k.kind IN ({}) AND knowledge_fts MATCH :expression",
-            knowledge_index_fields(kind),
-        )
-    };
-    let mut statement = reader.prepare_cached(&sql)?;
-    let mut rows = statement.query(named_params! { ":row": row_id, ":expression": expression })?;
-    let mut terms = Vec::new();
-    while let Some(row) = rows.next()? {
-        let indexed: String = row.get(0)?;
-        let mut in_match = false;
-        // The index joins ICU words with spaces. Recover whole ICU words even
-        // when unicode61 folds accents or highlights part of an ICU word.
-        const START: char = '\u{1}';
-        const END: char = '\u{2}';
-        for term in indexed.split(' ') {
-            reader.check()?;
-            if in_match || term.contains(START) {
-                terms.push(term.replace([START, END], ""));
-            }
-            if let Some(marker) = term.rfind([START, END]) {
-                in_match = term.as_bytes()[marker] == b'\x01';
-            }
-        }
-    }
-    terms.sort_unstable();
-    terms.dedup();
-    Ok(terms)
 }
 
 fn first_match(

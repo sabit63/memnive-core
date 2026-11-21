@@ -163,7 +163,6 @@ impl Core {
             Vec::new()
         };
         let expression = match_expression(&terms, Combine::All);
-        let excerpt_expression = match_expression(&terms, Combine::Any);
         let scopes = serde_json::to_string(
             &input
                 .scope_ids
@@ -229,7 +228,7 @@ impl Core {
             };
             let hits = candidates
                 .into_iter()
-                .map(|candidate| candidate.read(reader, excerpt_expression.as_deref()))
+                .map(|candidate| candidate.read(reader, &terms))
                 .collect::<Result<Vec<_>>>()?;
             Ok(FindOutput {
                 hits,
