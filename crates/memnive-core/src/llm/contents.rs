@@ -2,8 +2,8 @@
 
 use super::extraction::{Draft, Publication, publish_group, publish_topics_and_entities};
 use super::{
-    LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, input_hasher,
-    json_len, nullable, short_id,
+    LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket,
+    input_hasher, markdown, nullable, short_id,
 };
 use crate::db::Writer;
 use crate::error::{Error, Result};
@@ -152,7 +152,8 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let mut rows = statement.query(params![scope, group, row])?;
     let mut claim_rows = Vec::new();
     let mut input = ContentsInput { claims: Vec::new() };
-    let mut bytes = json_len(&input)?;
+    let mut bytes = markdown::format(&markdown::value(&input)?).len() - markdown::EMPTY_ARRAY.len();
+    let limit = ticket.input_limit_bytes as usize;
     let mut memory_ids = HashMap::new();
     let mut has_more = false;
     while let Some(row) = rows.next()? {
@@ -173,8 +174,10 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
             valid_time: load_validity(db, row_id, &mut memory_ids)?,
         };
         hash_claim(db, row_id, id, &claim, &mut hasher)?;
-        bytes += json_len(&claim)? + usize::from(!input.claims.is_empty());
-        if bytes > ticket.input_limit_bytes as usize {
+        if !has_more {
+            bytes += markdown::array_item_len(&markdown::value(&claim)?, input.claims.len(), 3);
+        }
+        if bytes > limit {
             has_more = true;
             // A rebuild must process the entire section in one call. Its ticket still
             // describes all the Claims even when the input does not fit.
@@ -187,15 +190,26 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         }
     }
 
-    let fits = !input.claims.is_empty() && (!has_more || matches!(context, Context::Draft { .. }));
-    hasher.int(i64::from(fits)).int(i64::from(has_more));
+    let rendered =
+        if !input.claims.is_empty() && (!has_more || matches!(context, Context::Draft { .. })) {
+            let markdown = markdown::format(&markdown::value(&input)?);
+            (markdown.len() <= limit).then_some(Rendered {
+                input: Prepared {
+                    input,
+                    claims: claim_rows,
+                    context,
+                    has_more,
+                },
+                markdown,
+            })
+        } else {
+            None
+        };
+    hasher
+        .int(i64::from(rendered.is_some()))
+        .int(i64::from(has_more));
     Ok(Some(Rebuilt {
-        input: fits.then_some(Prepared {
-            input,
-            claims: claim_rows,
-            context,
-            has_more,
-        }),
+        input: rendered,
         fingerprint: hasher.finish(),
         max_input_row_id: None,
     }))

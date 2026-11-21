@@ -21,6 +21,7 @@ pub(super) fn list(
     )?;
     for &scope_id in scopes {
         reader.check()?;
+        let scope_start = result.len();
         let mut statement = reader.prepare_cached(match stage {
             Stage::Plan => {
                 "SELECT coalesce(m.conversation_id, m.input_id) AS extraction_group, min(m.saved_at)
@@ -30,7 +31,7 @@ pub(super) fn list(
                  WHERE m.scope_id = ?1 AND coalesce(d.read_complete, 0) = 0
                    AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
                  GROUP BY extraction_group
-                 ORDER BY min(m.saved_at), min(m.row_id), extraction_group"
+                 ORDER BY min(m.saved_at), extraction_group"
             }
             _ => {
                 "SELECT group_id, NULL FROM extraction_draft
@@ -47,6 +48,13 @@ pub(super) fn list(
                     target_key,
                     first_pending_saved_at: row.get(1)?,
                 });
+                if stage == Stage::Plan {
+                    // Each Scope can contribute at most the requested number of items.
+                    if result.len() - scope_start == limit as usize {
+                        break;
+                    }
+                    continue;
+                }
                 if result.len() == limit as usize {
                     return Ok(result);
                 }
@@ -73,6 +81,16 @@ pub(super) fn list(
                 }
             }
         }
+    }
+    if stage == Stage::Plan {
+        result.sort_unstable_by_key(|work| {
+            (
+                work.first_pending_saved_at,
+                *work.scope_id.as_bytes(),
+                *work.target_key.as_bytes(),
+            )
+        });
+        result.truncate(limit as usize);
     }
     Ok(result)
 }

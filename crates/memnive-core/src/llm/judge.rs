@@ -1,6 +1,6 @@
 //! Work keys, ticket fingerprints and data shared by the judgment stages.
 
-use super::super::{LlmWork, ReadView, Rebuilt, Ticket, input_hasher};
+use super::super::{LlmWork, ReadView, Rebuilt, Rendered, Ticket, input_hasher, markdown};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{ScopeId, TargetId, TargetKey};
@@ -96,14 +96,18 @@ pub(in crate::llm) fn rebuilt<I: Serialize, T>(
     previous: Option<i64>,
     prepare: impl FnOnce(I) -> T,
 ) -> Result<Option<Rebuilt<T>>> {
-    let json = serde_json::to_vec(&input).map_err(|_| Error::Corrupt("LLM input encoding"))?;
+    let value = markdown::value(&input)?;
+    let markdown = markdown::format(&value);
     let fingerprint = input_hasher(ticket)
         .bytes(&records.finish())
         .optional_int(previous)
-        .bytes(&json)
+        .text(&value.to_string())
         .finish();
     Ok(Some(Rebuilt {
-        input: (json.len() <= ticket.input_limit_bytes as usize).then(|| prepare(input)),
+        input: (markdown.len() <= ticket.input_limit_bytes as usize).then(|| Rendered {
+            input: prepare(input),
+            markdown,
+        }),
         fingerprint,
         max_input_row_id: None,
     }))
@@ -283,7 +287,9 @@ pub(in crate::llm) mod fixtures {
     }
 
     pub(in crate::llm) fn prepare(db: &TestDb, request: &LlmInputRequest) -> PreparedLlmInput {
-        db.prepare_llm_input(request, &Cancel::new()).unwrap()
+        db.prepare_llm_input(request, &Cancel::new())
+            .unwrap()
+            .unwrap()
     }
 
     pub(in crate::llm) fn save(db: &TestDb, ticket: &Ticket, response: &str) -> SaveLlmOutcome {

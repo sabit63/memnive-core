@@ -286,6 +286,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
             &cancel,
         )
         .unwrap()
+        .unwrap()
     };
     let no_claims = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
 

@@ -2,8 +2,8 @@
 
 use super::extraction::{Draft, body_hash, publish_group};
 use super::{
-    LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, input_hasher,
-    json_len, nullable, object, short_id,
+    LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket,
+    input_hasher, markdown, nullable, object, short_id,
 };
 use crate::db::Writer;
 use crate::error::{Error, Result};
@@ -16,7 +16,7 @@ use crate::text::{
     validate_text,
 };
 use crate::time::bounds::{resolve_absolute, resolve_relative};
-use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -29,6 +29,8 @@ const CLAIM_TEXT_BYTES: usize = 16 * 1024;
 pub struct PlanInput {
     /// Whether more text remains in this extraction round.
     pub has_more: bool,
+    /// The short IDs of retained ranges, including whole Memories.
+    pub carryover_memory_ids: Vec<String>,
     /// The Memory ranges, with retained ranges first.
     pub memories: Vec<PlanMemory>,
 }
@@ -172,7 +174,7 @@ impl Memory {
     }
 }
 
-// Use the same fields for measurement and serialization, without copying text to measure it.
+// Use the same fields for measuring a slice and serializing a PlanMemory.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MemoryView<'a> {
@@ -227,27 +229,36 @@ impl Entry<'_> {
 struct Chunk {
     input: PlanInput,
     spans: Vec<Span>,
-    // The bytes of the encoded memories and their separating commas.
-    bytes: usize,
-    empty_more: usize,
-    empty_last: usize,
+    memory_bytes: usize,
+    carryover_bytes: usize,
+    header_more: usize,
+    header_last: usize,
+}
+
+#[derive(Clone, Copy)]
+struct EntryBytes {
+    memory: usize,
+    carryover: usize,
 }
 
 impl Chunk {
     fn new() -> Result<Self> {
         let mut input = PlanInput {
             has_more: true,
+            carryover_memory_ids: Vec::new(),
             memories: Vec::new(),
         };
-        let empty_more = json_len(&input)?;
+        let placeholders = 2 * markdown::EMPTY_ARRAY.len();
+        let header_more = markdown::format(&markdown::value(&input)?).len() - placeholders;
         input.has_more = false;
-        let empty_last = json_len(&input)?;
+        let header_last = markdown::format(&markdown::value(&input)?).len() - placeholders;
         Ok(Self {
             input,
             spans: Vec::new(),
-            bytes: 0,
-            empty_more,
-            empty_last,
+            memory_bytes: 0,
+            carryover_bytes: 0,
+            header_more,
+            header_last,
         })
     }
 
@@ -275,19 +286,49 @@ impl Chunk {
         }
     }
 
-    fn size_with(&self, entry_bytes: usize, more: bool) -> usize {
-        let empty = if more {
-            self.empty_more
+    fn entry_bytes(&self, entry: &Entry<'_>, text: &str) -> Result<EntryBytes> {
+        let memory = markdown::array_item_len(
+            &markdown::value(&entry.view(text))?,
+            self.input.memories.len(),
+            3,
+        );
+        let carryover = if entry.retained {
+            markdown::array_item_len(
+                &markdown::value(&entry.id)?,
+                self.input.carryover_memory_ids.len(),
+                3,
+            )
         } else {
-            self.empty_last
+            0
         };
-        empty + self.bytes + usize::from(!self.spans.is_empty()) + entry_bytes
+        Ok(EntryBytes { memory, carryover })
     }
 
-    fn push(&mut self, entry: &Entry<'_>, text: &str, bytes: usize) {
+    fn size_with(&self, entry: EntryBytes, more: bool) -> usize {
+        let header = if more {
+            self.header_more
+        } else {
+            self.header_last
+        };
+        let carryover = self.carryover_bytes + entry.carryover;
+        header
+            + self.memory_bytes
+            + entry.memory
+            + if carryover == 0 {
+                markdown::EMPTY_ARRAY.len()
+            } else {
+                carryover
+            }
+    }
+
+    fn push(&mut self, entry: &Entry<'_>, text: &str, bytes: EntryBytes) {
         let view = entry.view(text);
         let memory = entry.memory;
-        self.bytes += usize::from(!self.spans.is_empty()) + bytes;
+        self.memory_bytes += bytes.memory;
+        self.carryover_bytes += bytes.carryover;
+        if entry.retained {
+            self.input.carryover_memory_ids.push(entry.id.clone());
+        }
         self.spans.push(Span {
             row: memory.row,
             scope: memory.scope,
@@ -349,7 +390,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let (read_row, read_char) = draft.as_ref().map_or((0, 0), |d| (d.read_row, d.read_char));
     let mut chunk = Chunk::new()?;
     let limit = ticket.input_limit_bytes as usize;
-    let fits = load_carryover(db, ticket.scope_id, group, &mut chunk, limit)?
+    let selected = load_carryover(db, ticket.scope_id, group, &mut chunk, limit)?
         && read_chunk(
             db,
             ticket.scope_id,
@@ -359,8 +400,14 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
             &mut chunk,
             limit,
         )?;
+    let markdown = if selected {
+        let markdown = markdown::format(&markdown::value(&chunk.input)?);
+        (markdown.len() <= limit).then_some(markdown)
+    } else {
+        None
+    };
     hasher
-        .int(i64::from(fits))
+        .int(i64::from(markdown.is_some()))
         .int(i64::from(chunk.input.has_more));
     for (span, memory) in chunk.spans.iter().zip(&chunk.input.memories) {
         db.check()?;
@@ -369,12 +416,15 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     }
     let max_input_row_id = draft.is_none().then_some(max_row);
     Ok(Some(Rebuilt {
-        input: fits.then_some(Prepared {
-            input: chunk.input,
-            group,
-            draft,
-            max_row,
-            spans: chunk.spans,
+        input: markdown.map(|markdown| Rendered {
+            input: Prepared {
+                input: chunk.input,
+                group,
+                draft,
+                max_row,
+                spans: chunk.spans,
+            },
+            markdown,
         }),
         fingerprint: hasher.finish(),
         max_input_row_id,
@@ -431,17 +481,31 @@ fn load_carryover(
         let memory = Memory::read(row)?;
         let start = row.get::<_, u32>(8)? as usize;
         let end = row.get::<_, u32>(9)? as usize;
-        let (from, to) = scalar_range(&memory.body, start, end)
-            .filter(|(from, to)| from < to && memory.scope == scope)
-            .ok_or(Error::Corrupt("extraction carryover range"))?;
-        let entry = chunk.entry(&memory, from, start, true);
-        let text = &memory.body[from..to];
-        let size = json_len(&entry.view(text))?;
-        if chunk.size_with(size, true) > limit {
+        if !add_carryover(chunk, &memory, scope, start, end, limit)? {
             return Ok(false);
         }
-        chunk.push(&entry, text, size);
     }
+    Ok(true)
+}
+
+fn add_carryover(
+    chunk: &mut Chunk,
+    memory: &Memory,
+    scope: ScopeId,
+    start: usize,
+    end: usize,
+    limit: usize,
+) -> Result<bool> {
+    let (from, to) = scalar_range(&memory.body, start, end)
+        .filter(|(from, to)| from < to && memory.scope == scope)
+        .ok_or(Error::Corrupt("extraction carryover range"))?;
+    let entry = chunk.entry(memory, from, start, true);
+    let text = &memory.body[from..to];
+    let bytes = chunk.entry_bytes(&entry, text)?;
+    if chunk.size_with(bytes, true) > limit {
+        return Ok(false);
+    }
+    chunk.push(&entry, text, bytes);
     Ok(true)
 }
 
@@ -482,9 +546,9 @@ fn read_chunk(
         let entry = chunk.entry(&memory, from, start, false);
         let remaining = &memory.body[from..];
         let more = rows.peek().is_some();
-        let size = json_len(&entry.view(remaining))?;
-        if chunk.size_with(size, more) <= limit {
-            chunk.push(&entry, remaining, size);
+        let bytes = chunk.entry_bytes(&entry, remaining)?;
+        if chunk.size_with(bytes, more) <= limit {
+            chunk.push(&entry, remaining, bytes);
             chunk.input.has_more = more;
             continue;
         }
@@ -492,18 +556,21 @@ fn read_chunk(
         if chunk.spans.len() > carried {
             break;
         }
-        let alone = Chunk::new()?;
-        let alone_entry = alone.entry(&memory, from, start, false);
-        if alone.size_with(json_len(&alone_entry.view(remaining))?, more) <= limit {
-            return Ok(false);
+        if carried != 0 {
+            let alone = Chunk::new()?;
+            let alone_entry = alone.entry(&memory, from, start, false);
+            let bytes = alone.entry_bytes(&alone_entry, remaining)?;
+            if alone.size_with(bytes, more) <= limit {
+                return Ok(false);
+            }
         }
         let pieces = split(remaining, |text| {
             // Only the first piece is sent now. Let the splitter leave the suffix intact.
             !std::ptr::eq(text.as_ptr(), remaining.as_ptr())
                 || (db.check().is_ok()
                     && text.len() <= limit
-                    && json_len(&entry.view(text)).is_ok_and(|size| {
-                        chunk.size_with(size, more || text.len() < remaining.len()) <= limit
+                    && chunk.entry_bytes(&entry, text).is_ok_and(|bytes| {
+                        chunk.size_with(bytes, more || text.len() < remaining.len()) <= limit
                     }))
         });
         db.check()?;
@@ -515,7 +582,8 @@ fn read_chunk(
             Err(SplitError::DoesNotFit) => return Ok(false),
             Err(SplitError::Segmentation(code)) => return Err(Error::Segmentation(code)),
         };
-        chunk.push(&entry, piece, json_len(&entry.view(piece))?);
+        let bytes = chunk.entry_bytes(&entry, piece)?;
+        chunk.push(&entry, piece, bytes);
         break;
     }
     Ok(chunk.spans.len() > carried)
@@ -530,7 +598,7 @@ pub(super) fn save(
     let Ok(Object(response)) = serde_json::from_str::<Object<PlanResponse>>(response) else {
         return Ok(SaveLlmOutcome::Invalid);
     };
-    let Some(accepted) = Accepted::validate(writer, prepared, ticket.scope_id, response)? else {
+    let Some(accepted) = Accepted::validate(writer, prepared, ticket, response)? else {
         return Ok(SaveLlmOutcome::Invalid);
     };
     let scope = ticket.scope_id;
@@ -599,7 +667,7 @@ impl<'a> Accepted<'a> {
     fn validate(
         writer: &Writer<'_>,
         prepared: &'a Prepared,
-        scope: ScopeId,
+        ticket: &Ticket,
         response: PlanResponse,
     ) -> Result<Option<Self>> {
         if !prepared.input.has_more && !response.carryover_memory_ids.is_empty() {
@@ -617,6 +685,9 @@ impl<'a> Accepted<'a> {
             }
             carryover.push(span);
         }
+        if !carryover_fits(writer, prepared, ticket, &carryover)? {
+            return Ok(None);
+        }
         let mut ids = HashSet::new();
         let mut claims = Vec::new();
         for Object(claim) in response.claims {
@@ -624,7 +695,8 @@ impl<'a> Accepted<'a> {
             if !short_id(&claim.id, 'c') || !ids.insert(claim.id.clone()) {
                 return Ok(None);
             }
-            let Some(claim) = AcceptedClaim::validate(writer, prepared, scope, claim)? else {
+            let Some(claim) = AcceptedClaim::validate(writer, prepared, ticket.scope_id, claim)?
+            else {
                 return Ok(None);
             };
             // A claim with only retained evidence cannot add new knowledge in this chunk.
@@ -634,6 +706,45 @@ impl<'a> Accepted<'a> {
         }
         Ok(Some(Self { claims, carryover }))
     }
+}
+
+fn carryover_fits(
+    writer: &Writer<'_>,
+    prepared: &Prepared,
+    ticket: &Ticket,
+    carryover: &[&Span],
+) -> Result<bool> {
+    if carryover.is_empty() {
+        return Ok(true);
+    }
+    let db = ReadView::Writer(writer);
+    let scope = ticket.scope_id;
+    let limit = ticket.input_limit_bytes as usize;
+    let mut chunk = Chunk::new()?;
+    let mut memory = db.prepare_cached(
+        "SELECT row_id, scope_id, input_id, content_hash, speaker, body, occurred_at, saved_time_zone
+         FROM memory_input WHERE row_id = ?",
+    )?;
+    for span in carryover {
+        db.check()?;
+        let retained = memory.query_row([span.row], Memory::read)?;
+        if !add_carryover(&mut chunk, &retained, scope, span.start, span.end, limit)? {
+            return Ok(false);
+        }
+    }
+    let last = prepared
+        .spans
+        .last()
+        .ok_or(Error::Corrupt("empty plan chunk"))?;
+    read_chunk(
+        &db,
+        scope,
+        prepared.group,
+        prepared.max_row,
+        (last.row, last.end),
+        &mut chunk,
+        limit,
+    )
 }
 
 impl Prepared {
@@ -766,6 +877,14 @@ fn resolve_times(
             offset_days,
         } => {
             let (basis, span) = basis(&basis_memory_id)?;
+            // With no basis date, reject offsets that cannot fit between any two
+            // representable dates. The resolver checks the actual date when known.
+            let max_days = NaiveDate::MAX
+                .signed_duration_since(NaiveDate::MIN)
+                .num_days();
+            if !(-max_days..=max_days).contains(&offset_days) {
+                return None;
+            }
             let resolved_at =
                 resolve_relative(span.occurred_at, Some(&span.zone), offset_days).ok()?;
             Some(TimeBound::Relative {

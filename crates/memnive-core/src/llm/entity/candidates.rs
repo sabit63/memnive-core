@@ -33,6 +33,7 @@ impl Candidates {
             db.check()?;
             let id = row.get(0)?;
             let name: String = row.get(1)?;
+            let name = normalize_name(&name);
             by_name.entry(name.clone()).or_default().push(id);
             names.insert(id, name);
         }
@@ -79,7 +80,7 @@ impl Candidates {
             .get(&source)
             .and_then(|name| self.by_name.get(name))
         {
-            // Literal name matches are reciprocal. Enumerate them on the lower side only.
+            // Name matches are reciprocal. Enumerate them on the lower side only.
             for &row in &rows[rows.partition_point(|&row| row <= source)..] {
                 db.check()?;
                 candidates.insert(row);
@@ -150,4 +151,11 @@ impl Candidates {
         }
         Ok(candidates)
     }
+}
+
+fn normalize_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }

@@ -10,6 +10,7 @@ mod claim;
 mod contents;
 mod entity;
 mod extraction;
+mod markdown;
 mod plan;
 mod profile;
 mod target;
@@ -65,14 +66,13 @@ pub struct LlmInputRequest {
     pub target_key: TargetKey,
     /// The fingerprint of the prompt the caller will use.
     pub prompt: PromptFingerprint,
-    /// The most UTF-8 bytes the input may take when serialized as compact JSON.
+    /// The most UTF-8 bytes the Markdown body may take.
     pub input_limit_bytes: u32,
     /// The target used to choose candidates, for the stages that choose any.
     pub vector_target: Option<VectorTarget>,
 }
 
-/// The structured input of one LLM call. The caller writes the prompt and
-/// formats this for its Provider.
+/// The structured input of one LLM call.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum LlmInput {
@@ -131,6 +131,8 @@ pub struct PreparedLlmInput {
     pub ticket: Ticket,
     /// The input, or `None` when it does not fit the given limit.
     pub input: Option<LlmInput>,
+    /// The measured Markdown body, present whenever the structured input fits.
+    pub markdown: Option<String>,
 }
 
 /// What `save_llm_response` did.
@@ -182,16 +184,16 @@ impl Core {
         })
     }
 
-    /// Builds the input of one LLM call and its ticket. Only reads.
+    /// Builds the input of one LLM call and its ticket. Returns `None` when
+    /// the target no longer exists for the requested stage or the key is malformed.
     ///
     /// # Errors
-    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope and
-    /// [`crate::Error::Invalid`] when the key no longer names pending work.
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
     pub fn prepare_llm_input(
         &self,
         request: &LlmInputRequest,
         cancel: &Cancel,
-    ) -> Result<PreparedLlmInput> {
+    ) -> Result<Option<PreparedLlmInput>> {
         self.read(cancel, |reader| {
             require_scope(reader, request.scope_id)?;
             let mut ticket = Ticket {
@@ -204,14 +206,20 @@ impl Core {
                 input_fingerprint: [0; 32],
                 max_input_row_id: None,
             };
-            let rebuilt = rebuild(&ReadView::Reader(reader), &ticket)?
-                .ok_or_else(|| Invalid::new("target_key", InvalidReason::Reserved))?;
+            let Some(rebuilt) = rebuild(&ReadView::Reader(reader), &ticket)? else {
+                return Ok(None);
+            };
             ticket.input_fingerprint = rebuilt.fingerprint;
             ticket.max_input_row_id = rebuilt.max_input_row_id;
-            Ok(PreparedLlmInput {
+            let (input, markdown) = rebuilt
+                .input
+                .map(|built| (built.input.into_input(), built.markdown))
+                .unzip();
+            Ok(Some(PreparedLlmInput {
                 ticket,
-                input: rebuilt.input.map(Built::into_input),
-            })
+                input,
+                markdown,
+            }))
         })
     }
 
@@ -230,7 +238,7 @@ impl Core {
             let Some(rebuilt) = revalidate(writer, ticket)? else {
                 return Ok(SaveLlmOutcome::Stale);
             };
-            match rebuilt.input {
+            match rebuilt.input.map(|built| built.input) {
                 Some(Built::Plan(input)) => plan::save(writer, ticket, &input, response),
                 Some(Built::Contents(input)) => contents::save(writer, ticket, input, response),
                 Some(Built::Entity(input)) => entity::save(writer, ticket, input, response),
@@ -338,16 +346,24 @@ impl ReadView<'_> {
 
 struct Rebuilt<T> {
     /// Absent if the work exists but an input will not fit.
-    input: Option<T>,
+    input: Option<Rendered<T>>,
     fingerprint: [u8; 32],
     /// Set only for the first plan ticket.
     max_input_row_id: Option<i64>,
 }
 
+struct Rendered<T> {
+    input: T,
+    markdown: String,
+}
+
 impl<T> Rebuilt<T> {
     fn map<U>(self, wrap: impl FnOnce(T) -> U) -> Rebuilt<U> {
         Rebuilt {
-            input: self.input.map(wrap),
+            input: self.input.map(|rendered| Rendered {
+                input: wrap(rendered.input),
+                markdown: rendered.markdown,
+            }),
             fingerprint: self.fingerprint,
             max_input_row_id: self.max_input_row_id,
         }

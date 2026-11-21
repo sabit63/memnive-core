@@ -69,9 +69,28 @@ fn only_first_identity_judgments_block_both_endpoints_and_claims_without_candida
         db.mark_llm_failed(&comparison.ticket, "provider", &cancel)
             .unwrap()
     );
-    assert_eq!(list(&db, Stage::Claim, scope, PROMPT, None), work);
-    db.clear_llm_failures(Stage::Entity, scope, &cancel)
+    let unblocked = list(&db, Stage::Claim, scope, PROMPT, None);
+    assert_eq!(unblocked.len(), 12);
+    let waiting = claim_row(&db, waiting_a);
+    let unblocked_work = unblocked
+        .iter()
+        .find(|work| pair(work).first == waiting)
         .unwrap();
+    let unblocked_request = request(Stage::Claim, unblocked_work, PROMPT, None);
+    let prepared = prepare(&db, &unblocked_request);
+    assert!(prepared.input.is_some());
+    assert_eq!(
+        db.clear_llm_failures(Stage::Entity, scope, &cancel)
+            .unwrap(),
+        1
+    );
+    assert_eq!(list(&db, Stage::Claim, scope, PROMPT, None), work);
+    assert!(
+        db.prepare_llm_input(&unblocked_request, &cancel)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(save(&db, &prepared.ticket, OUTSIDE), Stale);
     assert_eq!(save(&db, &comparison.ticket, DIFFERS), Published);
 
     assert_eq!(
@@ -240,11 +259,14 @@ fn full_length_claims_fit_one_request_and_small_limits_return_only_a_ticket() {
                 "validTime":{"from":"1970-01-01T00:00:01.000Z","to":null}}
         })
     );
-    request.input_limit_bytes = u32::try_from(serde_json::to_vec(input).unwrap().len()).unwrap();
-    assert_eq!(prepare(&db, &request).input, ready.input);
+    request.input_limit_bytes = u32::try_from(ready.markdown.as_ref().unwrap().len()).unwrap();
+    let exact = prepare(&db, &request);
+    assert_eq!(exact.input, ready.input);
+    assert_eq!(exact.markdown, ready.markdown);
     request.input_limit_bytes -= 1;
     let small = prepare(&db, &request);
     assert!(small.input.is_none());
+    assert!(small.markdown.is_none());
     assert_eq!(prepare(&db, &request), small);
     assert_eq!(save(&db, &small.ticket, OUTSIDE), Invalid);
 

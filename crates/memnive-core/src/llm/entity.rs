@@ -116,6 +116,7 @@ pub(super) fn pending_entities(
     vector_target: Option<&VectorTarget>,
 ) -> Result<BTreeSet<i64>> {
     let candidates = Candidates::load(db, scope, at, vector_target)?;
+    let failed = judge::failures(db, scope, Stage::Entity)?;
     let mut pending = BTreeSet::new();
     let mut judged = db.prepare_cached(JUDGMENT_EXISTS)?;
     for source in candidates.rows() {
@@ -124,6 +125,7 @@ pub(super) fn pending_entities(
             db.check()?;
             let pair = Pair::ordered(source, candidate);
             if !(pending.contains(&source) && pending.contains(&candidate))
+                && !failed.contains(&pair.key(PairKind::Entity))
                 && !judged.exists(params![pair.first, pair.second])?
             {
                 pending.extend([source, candidate]);
@@ -144,13 +146,17 @@ pub(super) fn has_pending_entity(
         return Ok(false);
     }
     let candidates = Candidates::load(db, scope, at, vector_target)?;
+    let failed = judge::failures(db, scope, Stage::Entity)?;
     let mut judged = db.prepare_cached(JUDGMENT_EXISTS)?;
     for &entity in entities {
         db.check()?;
         for peer in candidates.possible_peers(db, entity)? {
             db.check()?;
             let pair = Pair::ordered(entity, peer);
-            if !judged.exists(params![pair.first, pair.second])? && candidates.contains(db, pair)? {
+            if !failed.contains(&pair.key(PairKind::Entity))
+                && !judged.exists(params![pair.first, pair.second])?
+                && candidates.contains(db, pair)?
+            {
                 return Ok(true);
             }
         }

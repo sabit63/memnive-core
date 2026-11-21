@@ -36,7 +36,8 @@ fn names_and_the_top_five_for_each_field_are_unioned_in_scope() {
         let (_, _, id) = entity(&db, scope, "Beacon", None);
         names.insert(entity_row(&db, id));
     }
-    entity(&db, scope, "beacon", None);
+    let (_, _, lower_case) = entity(&db, scope, "beacon", None);
+    names.insert(entity_row(&db, lower_case));
     entity(&db, outside, "Beacon", None);
     let (_, _, unpublished) = entity(&db, scope, "Beacon", None);
     db.write(&Cancel::new(), |writer| {
@@ -95,6 +96,25 @@ fn names_and_the_top_five_for_each_field_are_unioned_in_scope() {
             .iter()
             .all(|work| work.scope_id == scope && work.first_pending_saved_at.is_none())
     );
+}
+
+#[test]
+fn name_matches_normalize_unicode_whitespace_without_rewriting_input() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let original = "  Béacon\u{3000}\tSERVICE  ";
+    entity(&db, scope, original, None);
+    entity(&db, scope, "béacon service", None);
+    entity(&db, scope, "béaconservice", None);
+
+    let work = list(&db, Stage::Entity, scope, PROMPT, None);
+    assert_eq!(work.len(), 1);
+    let prepared = prepare(&db, &request(Stage::Entity, &work[0], PROMPT, None));
+    let Some(LlmInput::Entity(input)) = prepared.input else {
+        panic!("expected an Entity comparison");
+    };
+    assert_eq!(input.source.name, original);
+    assert_eq!(input.candidates[0].name, "béacon service");
 }
 
 #[test]
