@@ -3,11 +3,18 @@
 //! tombstone.
 
 use crate::cancel::Cancel;
-use crate::db::Core;
-use crate::error::Result;
-use crate::ids::{GroupId, InputId, ScopeId, TopicId};
+use crate::db::{Core, Writer, require_scope};
+use crate::error::{Error, Result};
+use crate::ids::{GroupId, InputId, ScopeId, TargetKey, TopicId};
+use crate::types::Stage;
+use rusqlite::{OptionalExtension, Params, params};
 
-#[expect(unused_variables, reason = "implemented by stream B")]
+mod forget;
+mod records;
+
+#[cfg(test)]
+mod tests;
+
 impl Core {
     /// Deletes the given Memories of a Scope together with the knowledge
     /// made from them, in one transaction. Returns the input IDs it deleted;
@@ -21,7 +28,10 @@ impl Core {
         input_ids: &[InputId],
         cancel: &Cancel,
     ) -> Result<Vec<InputId>> {
-        todo!()
+        self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            forget::forget(w, scope_id, input_ids)
+        })
     }
 
     /// Deletes a Scope: its Memories, knowledge, LLM usage, name and
@@ -31,7 +41,29 @@ impl Core {
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
     /// - [`crate::Error::GlobalScopeUndeletable`] for the Global Scope.
     pub fn delete_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
-        todo!()
+        self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            let is_global: bool = w.query_row(
+                "SELECT kind = 'global' FROM scope WHERE scope_id = ?",
+                [scope_id],
+                |row| row.get(0),
+            )?;
+            if is_global {
+                return Err(Error::GlobalScopeUndeletable);
+            }
+
+            let memories = clear_scope_contents(w, scope_id)?;
+            delete_rows(
+                w,
+                [scope_id],
+                &[
+                    "DELETE FROM llm_usage WHERE scope_id = ?",
+                    "DELETE FROM scope_alias WHERE scope_id = ?",
+                    "DELETE FROM scope WHERE scope_id = ?",
+                ],
+            )?;
+            Ok(memories)
+        })
     }
 
     /// Deletes the Memories and knowledge of a Scope and keeps the Scope,
@@ -41,7 +73,10 @@ impl Core {
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
     pub fn clear_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
-        todo!()
+        self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            clear_scope_contents(w, scope_id)
+        })
     }
 
     /// Rebuilds the conversation a Topic belongs to. Returns the number of
@@ -55,7 +90,21 @@ impl Core {
         topic_id: TopicId,
         cancel: &Cancel,
     ) -> Result<Option<u64>> {
-        todo!()
+        self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            let group_id = w
+                .query_row(
+                    "SELECT section.group_id FROM topic \
+                     JOIN section ON section.row_id = topic.section_row_id \
+                     WHERE topic.scope_id = ? AND topic.topic_id = ?",
+                    params![scope_id, topic_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            group_id
+                .map(|group_id| rebuild_group(w, scope_id, group_id))
+                .transpose()
+        })
     }
 
     /// Deletes the knowledge of one conversation and lets the usual
@@ -70,6 +119,163 @@ impl Core {
         group_id: GroupId,
         cancel: &Cancel,
     ) -> Result<u64> {
-        todo!()
+        self.write(cancel, |w| {
+            require_scope(w, scope_id)?;
+            rebuild_group(w, scope_id, group_id)
+        })
     }
+}
+
+fn clear_scope_contents(w: &Writer<'_>, scope_id: ScopeId) -> Result<u64> {
+    delete_rows(
+        w,
+        [scope_id],
+        &[
+            "DELETE FROM extraction_carryover WHERE scope_id = ?",
+            "DELETE FROM extraction_draft WHERE scope_id = ?",
+            "DELETE FROM llm_failure WHERE scope_id = ?",
+        ],
+    )?;
+    for profile in row_ids(
+        w,
+        "SELECT row_id FROM entity_profile WHERE scope_id = ?",
+        [scope_id],
+    )? {
+        records::delete_profile(w, profile)?;
+    }
+    for topic in row_ids(w, "SELECT row_id FROM topic WHERE scope_id = ?", [scope_id])? {
+        records::delete_topic(w, topic)?;
+    }
+    for entity in row_ids(
+        w,
+        "SELECT row_id FROM entity WHERE scope_id = ?",
+        [scope_id],
+    )? {
+        records::delete_entity(w, entity)?;
+    }
+    for claim in row_ids(w, "SELECT row_id FROM claim WHERE scope_id = ?", [scope_id])? {
+        records::delete_claim(w, claim)?;
+    }
+    delete_rows(
+        w,
+        [scope_id],
+        &[
+            "DELETE FROM section_rebuild WHERE section_row_id IN \
+             (SELECT row_id FROM section WHERE scope_id = ?)",
+            "DELETE FROM section WHERE scope_id = ?",
+        ],
+    )?;
+    let memories = row_ids(
+        w,
+        "SELECT row_id FROM memory_input WHERE scope_id = ?",
+        [scope_id],
+    )?;
+    for &memory in &memories {
+        records::delete_memory(w, memory)?;
+    }
+    Ok(memories.len() as u64)
+}
+
+fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<u64> {
+    delete_draft(w, scope_id, group_id)?;
+    clear_group_failures(w, scope_id, group_id)?;
+    let mut topics = 0;
+    let sections = row_ids(
+        w,
+        "SELECT row_id FROM section WHERE scope_id = ? AND group_id = ?",
+        params![scope_id, group_id],
+    )?;
+    for &section in &sections {
+        topics += records::delete_section_contents(w, section)?;
+    }
+    for claim in row_ids(
+        w,
+        "SELECT row_id FROM claim WHERE scope_id = ? AND group_id = ?",
+        params![scope_id, group_id],
+    )? {
+        records::delete_claim(w, claim)?;
+    }
+    for section in sections {
+        delete_section(w, scope_id, section)?;
+    }
+    delete_rows(
+        w,
+        params![scope_id, group_id],
+        &["DELETE FROM extraction_done WHERE input_row_id IN (
+              SELECT row_id FROM memory_input WHERE scope_id = ?1 AND conversation_id = ?2
+              UNION ALL
+              SELECT row_id FROM memory_input
+              WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2
+          )"],
+    )?;
+    Ok(topics)
+}
+
+fn delete_draft(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
+    delete_rows(
+        w,
+        params![scope_id, group_id],
+        &[
+            "DELETE FROM extraction_carryover WHERE scope_id = ? AND group_id = ?",
+            "DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?",
+        ],
+    )
+}
+
+fn clear_group_failures(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
+    delete_rows(
+        w,
+        params![
+            scope_id,
+            TargetKey::of_group(group_id),
+            Stage::Plan.as_str(),
+            Stage::Contents.as_str()
+        ],
+        &["DELETE FROM llm_failure WHERE scope_id = ? AND target_key = ? AND stage IN (?, ?)"],
+    )
+}
+
+fn clear_section_failure(w: &Writer<'_>, scope_id: ScopeId, section: i64) -> Result<()> {
+    delete_rows(
+        w,
+        params![
+            scope_id,
+            TargetKey::of_section(section),
+            Stage::Contents.as_str()
+        ],
+        &["DELETE FROM llm_failure WHERE scope_id = ? AND target_key = ? AND stage = ?"],
+    )
+}
+
+fn delete_section(w: &Writer<'_>, scope_id: ScopeId, section: i64) -> Result<()> {
+    clear_section_failure(w, scope_id, section)?;
+    delete_rows(
+        w,
+        [section],
+        &[
+            "DELETE FROM section_rebuild WHERE section_row_id = ?",
+            "DELETE FROM section WHERE row_id = ?",
+        ],
+    )
+}
+
+fn row_ids(w: &Writer<'_>, sql: &str, bindings: impl Params) -> Result<Vec<i64>> {
+    let mut statement = w.prepare_cached(sql)?;
+    let mut rows = statement.query(bindings)?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        w.check()?;
+        ids.push(row.get(0)?);
+    }
+    Ok(ids)
+}
+
+fn delete_rows(w: &Writer<'_>, bindings: impl Params + Copy, statements: &[&str]) -> Result<()> {
+    for sql in statements {
+        w.check()?;
+        if w.prepare_cached(sql)?.execute(bindings)? != 0 {
+            w.mark_deleted();
+        }
+    }
+    Ok(())
 }
