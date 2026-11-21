@@ -1,5 +1,6 @@
 //! Small types shared by several operations.
 
+use crate::error::{Invalid, InvalidReason};
 use crate::ids::TargetId;
 
 /// The smallest and largest number of results one call may ask for.
@@ -23,6 +24,15 @@ impl Period {
     #[must_use]
     pub fn contains(&self, at: i64) -> bool {
         self.from.is_none_or(|from| at >= from) && self.to.is_none_or(|to| at < to)
+    }
+
+    /// Refuses a period whose start is at or after its end.
+    pub(crate) fn require_ordered(&self) -> Result<(), Invalid> {
+        if self.from.zip(self.to).is_some_and(|(from, to)| from >= to) {
+            Err(Invalid::new("period", InvalidReason::OutOfRange))
+        } else {
+            Ok(())
+        }
     }
 }
 

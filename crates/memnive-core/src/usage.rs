@@ -161,13 +161,7 @@ impl Core {
         period: Period,
         cancel: &Cancel,
     ) -> Result<Vec<LlmUsageSummary>> {
-        if period
-            .from
-            .zip(period.to)
-            .is_some_and(|(from, to)| from >= to)
-        {
-            return Err(Invalid::new("period", InvalidReason::OutOfRange).into());
-        }
+        period.require_ordered()?;
         self.read(cancel, |reader| {
             require_scope(reader, scope_id)?;
             let mut statement = reader.prepare_cached(

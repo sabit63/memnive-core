@@ -140,13 +140,7 @@ impl Core {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
         }
         let period = input.period.unwrap_or_default();
-        if period
-            .from
-            .zip(period.to)
-            .is_some_and(|(from, to)| from >= to)
-        {
-            return Err(Invalid::new("period", InvalidReason::OutOfRange).into());
-        }
+        period.require_ordered()?;
         let cursor = input
             .cursor
             .as_deref()
