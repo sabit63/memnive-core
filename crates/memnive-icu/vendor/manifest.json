@@ -1,0 +1,60 @@
+{
+  "version": "78.3",
+  "sourceUrl": "https://github.com/unicode-org/icu/releases/download/release-78.3/icu4c-78.3-sources.tgz",
+  "sourceSha256": "3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0",
+  "dataItems": [
+    "brkitr/burmesedict.dict",
+    "brkitr/char.brk",
+    "brkitr/cjdict.dict",
+    "brkitr/de.res",
+    "brkitr/el.res",
+    "brkitr/en.res",
+    "brkitr/en_US.res",
+    "brkitr/en_US_POSIX.res",
+    "brkitr/es.res",
+    "brkitr/fr.res",
+    "brkitr/it.res",
+    "brkitr/ja.res",
+    "brkitr/khmerdict.dict",
+    "brkitr/ko.res",
+    "brkitr/laodict.dict",
+    "brkitr/line.brk",
+    "brkitr/line_cj.brk",
+    "brkitr/line_loose.brk",
+    "brkitr/line_loose_cj.brk",
+    "brkitr/line_loose_phrase_cj.brk",
+    "brkitr/line_normal.brk",
+    "brkitr/line_normal_cj.brk",
+    "brkitr/line_normal_phrase_cj.brk",
+    "brkitr/line_phrase_cj.brk",
+    "brkitr/pt.res",
+    "brkitr/res_index.res",
+    "brkitr/root.res",
+    "brkitr/ru.res",
+    "brkitr/sent.brk",
+    "brkitr/sent_el.brk",
+    "brkitr/thaidict.dict",
+    "brkitr/title.brk",
+    "brkitr/word.brk",
+    "brkitr/word_POSIX.brk",
+    "brkitr/zh.res",
+    "brkitr/zh_Hant.res",
+    "nfkc.nrm",
+    "nfkc_cf.nrm",
+    "nfkc_scf.nrm"
+  ],
+  "files": {
+    "icu-common-78.3.tar.gz": {
+      "sha256": "96bc9b384ceba039b5a71fdc7e1044427587dc60722a194c44560568d6ea5c2e",
+      "bytes": 1838588
+    },
+    "icudt78l.dat.gz": {
+      "sha256": "998a869bdd125e11480e9a00d5362998e0560527eac2eec7d25d24ed44ef4155",
+      "bytes": 2466050
+    },
+    "LICENSE": {
+      "sha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af",
+      "bytes": 27718
+    }
+  }
+}
