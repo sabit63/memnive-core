@@ -220,7 +220,7 @@ INSERT INTO core_state VALUES (1, 0, 0);
 
 ヒットごとに、Scope ID・入力ID・話者（あれば）・発言日時（あれば）・保存時刻とそのタイムゾーン・Sourceタグ（あれば）と、抜粋を返します。抜粋は、本文と、開始と終わりの位置、本文全体の字数、前と後ろを省いたかどうかを持ちます。一致の割合も返し、検索語のVectorがあるときは似ている度合いも返します。`get` との違いは、本文が抜粋か全文かだけです。同点の順は今と変わります。今は片の鍵で決め、ここでは `row_id` で決めます。 [現行の字句照合と抜粋](../../memnive/crates/memnive-core/src/search.rs#L18) · [抜粋の文字数上限](../../memnive/crates/memnive-core/src/search.rs#L367) · [現行の並べ方](../../memnive/crates/memnive-core/src/retrieval.rs#L205)
 
-`search` は、近い順の上位を、件数上限まで返します。続きのページはなく、cursorは持ちません。候補の数は、いつも結果に付けます。返った件数と比べれば、まだ先があるかが分かります。その先を見たいときは、条件を絞るか、`find` で漏れなく辿ります。採点の前に候補を絞る上限は、実装して測ってから決めます。今のWorkerは、並べた後の先頭1,000件までを続きのページで返すので、ここは今と変わります。 [現行の候補の上限](../../memnive/crates/memnive/src/application/memory/search_items.rs#L8)
+`search` は、近い順の上位を、件数上限まで返します。続きのページはなく、cursorは持ちません。候補の数は、いつも結果に付けます。返った件数と比べれば、まだ先があるかが分かります。その先を見たいときは、条件を絞るか、`find` で漏れなく辿ります。採点の前に候補を絞る上限は、持ちません。語に一致した全件を採点するので、結果と候補の数は正確です。時間は、一致した件数に比例します。合成データで測ると、よくある語の検索は、Memory 8,000件のScopeで約0.09秒、40,000件で約0.5秒でした。実際のデータで遅いと分かったら、そのときに上限を入れます。今のWorkerは、並べた後の先頭1,000件までを続きのページで返すので、ここは今と変わります。 [現行の候補の上限](../../memnive/crates/memnive/src/application/memory/search_items.rs#L8)
 
 同じ会話の前後の発言を読む操作は、最初の版には入れません。
 
@@ -258,7 +258,7 @@ TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見�
 
 公開済みの記録は、上の範囲で消します。同じ組のほかのClaimは、消すMemoryを根拠に持たなければ、IDと、Claimどうしの訂正・撤回の判断を保ちます。LLMには今と同じく、主張の解釈に使った文脈のMemoryも根拠に含めさせるので、根拠が消すClaimの範囲を決めます。消した知識は、過去の `knownAt` でも戻りません。Claimが残った組には、同じトランザクションで作り直しの印を付け、残ったClaimからTopicとEntityを作り直します（「作り直し」の小節）。印を付け直すときは、その組の失敗の印も外します。Claimが1件も残らなかった組は、組ごと消します。組を消すときは、その組の作り直しの印と、`contents` の失敗の印も消します。原文は読み直しません。
 
-`delete_scope` は、Scopeの次の行をすべて消します。`clear_scope` は、このうち「Scope」の3つの表を残して、ほかをすべて消します。Scopeが残るので、LLMの使用量の記録も残ります。
+`delete_scope` は、Scopeの次の行をすべて消します。`clear_scope` は、このうち「Scope」の3つの表を残して、ほかをすべて消します。Scopeが残るので、LLMの使用量の記録も残ります。どちらも、1つのトランザクションで消します。途中の状態は外から見えません。削除の時間は、Memory 1件あたり約1ミリ秒です。全文索引から語を1つずつ取り除く時間で、Memory 40,000件のScopeでは約42秒かかります。その間、ほかの書込みは終わるまで待ち、読取りは待ちません。
 
 - **原文**: `memory_input`・`memory_fts`・`memory_vector`・`vector_failure`・`extraction_done`
 - **知識**: 組（`section`）、Claim（`claim`・`claim_evidence`・`claim_time`）、Topic（`topic`・`topic_member`）、Entity（`entity`・`entity_claim`）、判断（`entity_judgment`・`claim_judgment`）、共通プロフィール（`entity_profile`・`entity_profile_member`）、知識の索引（`knowledge_text`・`knowledge_fts`）、知識のVectorと失敗の印（`claim_vector`・`entity_vector`・`claim_vector_failure`・`entity_vector_failure`）
@@ -510,7 +510,7 @@ ClaimとEntityは、失効させません。消すか、消して作り直すだ
 
 - **同一性判断**: 2つのEntityが、同じ対象（`same`）か、別の対象（`different`）か、決められないか（`indeterminate`）を判断します。LLMには、各Entityの呼称・説明と、関係するClaimの本文を渡します。判断は、2つのEntityがどちらも残っている間は有効です。Topicに属するEntityと属さないEntityを、同じやり方で扱います。候補は、同じScopeのEntityのうち、名前が一致するもの全部と、名前のVectorが近い上位5件と、説明のVectorが近い上位5件です。名前の一致は、今と同じく、空白を整えて小文字にした値で比べます。
 - **共通プロフィール**: `same` でつながる集合全体に、共通の名前と説明を作ります。集合に `different` や矛盾があれば作らず、各Entityの呼称で表示します。集合の入力の指紋が変わったときだけ作り直します。入力の指紋には、プロンプトの指紋も含めます。判断を保存して、プロフィールのメンバーの集合が成り立たなくなったときは、同じトランザクションで、そのプロフィールに `known_to` を入れて閉じます。代わりを作れなくても閉じます。
-- **訂正・撤回の調査**: 調査元のClaimが候補のClaimを、訂正するか（`corrects`）、撤回するか（`withdraws`）、どちらでもないか（`outside`）、決められないか（`indeterminate`）を、組ごとに判断します。候補は、Topicに属さないものも含めた、同じScopeの全Claimです。並べる順だけを、同じEntityにつながるか・語の一致数・ClaimのVectorの近さで決めます。関係するEntityに、まだ一度も同一性判断をしていない候補の組があるClaimは、処理中として、調査元からも候補からも外します。候補の組は、渡されたVectorの接続先で、同一性判断と同じ選び方で作ります。Entityが組のどちら側にいても、そのEntityに関係するClaimを外します。同一性判断が済んだら、対象に入ります。プロンプトを変えた後の比べ直し待ちと、失敗の印の付いた組は、処理中に数えません。Scope全体の同一性判断は待ちません。今は、Scopeの同一性判断が済むのを待つので、ここは今と変わります。
+- **訂正・撤回の調査**: 調査元のClaimが候補のClaimを、訂正するか（`corrects`）、撤回するか（`withdraws`）、どちらでもないか（`outside`）、決められないか（`indeterminate`）を、組ごとに判断します。候補は、Topicに属さないものも含めた、同じScopeの全Claimです。並べる順だけを、同じEntityにつながるか・語の一致数・ClaimのVectorの近さで決めます。関係するEntityに、まだ一度も同一性判断をしていない候補の組があるClaimは、処理中として、調査元からも候補からも外します。候補の組は、渡されたVectorの接続先で、同一性判断と同じ選び方で作ります。Entityが組のどちら側にいても、そのEntityに関係するClaimを外します。同一性判断が済んだら、対象に入ります。プロンプトを変えた後の比べ直し待ちと、失敗の印の付いた組は、処理中に数えません。Scope全体の同一性判断は待ちません。処理中のEntityを知るために、この一覧は、ScopeのEntityどうしをVectorで総当たりに比べます。時間はEntityの数の二乗で増え、合成データでは、Entity 800件で約0.85秒、4,000件で約17秒でした。結果を覚えておく仕組みは持ちません。Workerは、最後の書込みの時刻が変わらない間は、一覧を呼び直しません。今は、Scopeの同一性判断が済むのを待つので、ここは今と変わります。
 
 Entityの名前と説明、Claimの本文のVectorは、Memoryと同じ仕組みで持ちます。接続先ごとに持ち、足りないものの一覧を `core` が返して、Workerが作ります。知識を意味で探すときにも使います。 [現行の同一性判断](../../memnive/docs/knowledge-graph-llm-execution.md#3-entity同一性判断) · [現行の未所属の調査](../../memnive/docs/knowledge-graph-llm-execution.md#independent-object-review)
 
