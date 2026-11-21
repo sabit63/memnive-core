@@ -213,10 +213,6 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     );
     assert_eq!(input.memories[1].text, "後から話した");
     assert_eq!(prepared, prepare(&db, Stage::Plan, scope, key, LIMIT));
-    assert_eq!(
-        Ticket::from_bytes(&prepared.ticket.to_bytes()).unwrap(),
-        prepared.ticket
-    );
     assert_eq!(db.count("extraction_draft"), 0);
     assert_eq!(db.count("claim"), 0);
 
@@ -1049,12 +1045,6 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
     let mut wrong_fingerprint = prepared.ticket.clone();
     wrong_fingerprint.input_fingerprint = [0; 32];
     assert_eq!(save(&db, &wrong_fingerprint, EMPTY_PLAN), Stale);
-    let mut bad_max = prepared.ticket.clone();
-    bad_max.max_input_row_id = Some(0);
-    assert!(matches!(
-        db.mark_llm_failed(&bad_max, "malformed", &cancel),
-        Err(Error::InvalidTicket)
-    ));
     assert!(
         db.mark_llm_failed(&prepared.ticket, &"界".repeat(64), &cancel)
             .unwrap()

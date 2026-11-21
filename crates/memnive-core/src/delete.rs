@@ -31,9 +31,7 @@ impl Core {
     ) -> Result<Vec<InputId>> {
         self.write(cancel, |w| {
             require_scope(w, scope_id)?;
-            let deleted = forget::forget(w, scope_id, input_ids)?;
-            w.mark_deleted_if_purged();
-            Ok(deleted)
+            forget::forget(w, scope_id, input_ids)
         })
     }
 
@@ -59,11 +57,9 @@ impl Core {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let deleted = group_id
+            group_id
                 .map(|group_id| rebuild_group(w, scope_id, group_id))
-                .transpose()?;
-            w.mark_deleted_if_purged();
-            Ok(deleted)
+                .transpose()
         })
     }
 
@@ -81,9 +77,7 @@ impl Core {
     ) -> Result<u64> {
         self.write(cancel, |w| {
             require_scope(w, scope_id)?;
-            let deleted = rebuild_group(w, scope_id, group_id)?;
-            w.mark_deleted_if_purged();
-            Ok(deleted)
+            rebuild_group(w, scope_id, group_id)
         })
     }
 }
@@ -227,7 +221,7 @@ fn delete_rows(w: &Writer<'_>, bindings: impl Params + Copy, statements: &[&str]
     for sql in statements {
         w.check()?;
         if w.prepare_cached(sql)?.execute(bindings)? != 0 {
-            w.mark_purged();
+            w.mark_deleted();
         }
     }
     Ok(())

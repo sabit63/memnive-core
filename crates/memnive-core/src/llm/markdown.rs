@@ -136,10 +136,6 @@ fn render_item(output: &mut String, item: &Value, index: usize, depth: usize) {
 }
 
 pub(super) fn format(value: &Value) -> String {
-    // Existing callers may already supply a rendered Markdown document.
-    if let Some(text) = value.as_str().filter(|text| text.starts_with('#')) {
-        return text.to_owned();
-    }
     let mut output = "# Input data\n".to_owned();
     render(&mut output, value, 2);
     output
@@ -196,10 +192,6 @@ mod tests {
         ] {
             assert!(rendered.contains(expected), "{expected}");
         }
-        assert_eq!(
-            format(&json!("# Already Markdown\n\nOriginal.")),
-            "# Already Markdown\n\nOriginal."
-        );
         assert_eq!(
             format(&json!("{\"original\":true}")),
             "# Input data\n```text\n{\"original\":true}\n```\n\n"

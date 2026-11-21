@@ -81,8 +81,6 @@ pub enum Error {
     KnownAtMismatch,
     /// The vector target was registered with other dimensions or chunk size.
     VectorTargetMismatch,
-    /// The preparation ticket is malformed.
-    InvalidTicket,
     /// The destination of a backup already exists.
     DestinationExists,
     /// ICU failed to segment text; carries the ICU error code.
@@ -120,7 +118,6 @@ impl fmt::Display for Error {
             Self::VectorTargetMismatch => {
                 f.write_str("the vector target was registered with other parameters")
             }
-            Self::InvalidTicket => f.write_str("invalid preparation ticket"),
             Self::DestinationExists => f.write_str("the destination already exists"),
             Self::Segmentation(code) => write!(f, "ICU segmentation failed ({code})"),
             Self::Io(error) => write!(f, "I/O error: {error}"),

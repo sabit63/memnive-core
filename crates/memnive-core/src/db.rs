@@ -165,7 +165,6 @@ pub(crate) struct Writer<'a> {
     last_write_at: i64,
     now: Cell<Option<i64>>,
     deleted: Cell<bool>,
-    purged: Cell<bool>,
 }
 
 impl Deref for Writer<'_> {
@@ -192,24 +191,12 @@ impl Writer<'_> {
         now
     }
 
-    /// Declares that this transaction deletes Memories, knowledge or Vectors.
+    /// Declares that this transaction deletes or hides records.
     ///
-    /// Reads that overlap the commit are repeated, and the WAL is truncated
-    /// afterwards so the deleted content leaves the files.
+    /// Requests WAL truncation after the commit. A foreground write also
+    /// causes overlapping reads to repeat.
     pub(crate) fn mark_deleted(&self) {
         self.deleted.set(true);
-    }
-
-    /// Requests WAL truncation after physically removing already hidden rows.
-    pub(crate) fn mark_purged(&self) {
-        self.purged.set(true);
-    }
-
-    /// Repeats overlapping reads if the transaction removed visible rows.
-    pub(crate) fn mark_deleted_if_purged(&self) {
-        if self.purged.get() {
-            self.mark_deleted();
-        }
     }
 
     /// Stops with [`Error::Cancelled`] once the cancel flag is raised. Call
@@ -312,12 +299,6 @@ impl Drop for Lease<'_> {
 }
 
 impl Core {
-    /// The path this database was opened at.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.db.path
-    }
-
     pub(crate) fn wake_scope_sweeper(&self) {
         self.sweeper.wake();
     }
@@ -359,8 +340,12 @@ impl Core {
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
         cancel.check()?;
-        self.db
-            .write_locked(&self.db.writer_for_foreground(), cancel, write)
+        self.db.write_locked(
+            &self.db.writer_for_foreground(),
+            cancel,
+            WriteSource::Foreground,
+            write,
+        )
     }
 
     /// Whether a deletion still waits for its WAL truncation.
@@ -368,6 +353,12 @@ impl Core {
     pub(crate) fn truncate_is_pending(&self) -> bool {
         self.db.truncate_pending.load(Ordering::SeqCst)
     }
+}
+
+#[derive(Clone, Copy)]
+enum WriteSource {
+    Foreground,
+    ScopeSweep,
 }
 
 impl Database {
@@ -380,6 +371,8 @@ impl Database {
                     conn: Some(conn),
                 };
             }
+            #[cfg(test)]
+            tests::notify_reader_waiting();
             readers = self
                 .reader_returned
                 .wait(readers)
@@ -416,6 +409,7 @@ impl Database {
         cancel.check()?;
         let result = {
             let conn = self.lease();
+            cancel.check()?;
             conn.arm(cancel);
             loop {
                 let before = self.settled_delete_seq();
@@ -461,12 +455,13 @@ impl Database {
         &self,
         conn: &Conn,
         cancel: &Cancel,
+        source: WriteSource,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
         cancel.check()?;
         conn.settle();
         conn.arm(cancel);
-        let result = self.write_in_transaction(conn, cancel, write);
+        let result = self.write_in_transaction(conn, cancel, source, write);
         conn.settle();
         if self.truncate_pending.load(Ordering::SeqCst) {
             self.truncate(conn);
@@ -478,6 +473,7 @@ impl Database {
         &self,
         conn: &Conn,
         cancel: &Cancel,
+        source: WriteSource,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
         conn.db.execute_batch("BEGIN IMMEDIATE")?;
@@ -487,7 +483,6 @@ impl Database {
             last_write_at: core_state(&conn.db)?.last_write_at,
             now: Cell::new(None),
             deleted: Cell::new(false),
-            purged: Cell::new(false),
         };
         let value = write(&writer)?;
         if let Some(now) = writer.now.get() {
@@ -496,20 +491,21 @@ impl Database {
                 .execute([now])?;
         }
         let deleted = writer.deleted.get();
+        let repeat_reads = deleted && matches!(source, WriteSource::Foreground);
         conn.disarm();
         // The commit starts here. This is the last look at the cancel flag:
         // a flag raised after it has no effect.
         cancel.check()?;
-        if deleted {
+        if repeat_reads {
             self.delete_seq.fetch_add(1, Ordering::SeqCst);
         }
         // A read can see the committed rows before the writer releases
         // the connection. Publish the checkpoint request before that.
-        if deleted || writer.purged.get() {
+        if deleted {
             self.truncate_pending.store(true, Ordering::SeqCst);
         }
         let committed = conn.db.execute_batch("COMMIT");
-        if deleted {
+        if repeat_reads {
             self.delete_seq.fetch_add(1, Ordering::SeqCst);
         }
         committed?;

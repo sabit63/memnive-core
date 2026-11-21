@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
 use crate::types::RecordKind;
 
-const PREFIX: &str = "find-v1:";
+const PREFIX: &str = "find:";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

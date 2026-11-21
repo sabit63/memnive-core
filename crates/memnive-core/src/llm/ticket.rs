@@ -1,16 +1,13 @@
 //! The preparation ticket: everything needed to rebuild one LLM input.
 //!
-//! The core records no prepared input. A ticket travels with the input, and
-//! comes back with the response or a failure mark. The core rebuilds the
-//! input from the ticket and its current data; if the fingerprint differs,
-//! the ticket is stale. A ticket grants nothing, so it is not signed.
+//! Pass the ticket returned by [`Core::prepare_llm_input`](crate::Core::prepare_llm_input)
+//! directly to [`Core::save_llm_response`](crate::Core::save_llm_response) or
+//! [`Core::mark_llm_failed`](crate::Core::mark_llm_failed). The core rebuilds the
+//! input using the ticket and its current data. A fingerprint mismatch makes
+//! the ticket stale.
 
-use crate::error::{Error, Result};
 use crate::ids::{PromptFingerprint, ScopeId, TargetKey};
 use crate::types::Stage;
-
-/// The layout version of an encoded ticket.
-const VERSION: u8 = 2;
 
 /// What one prepared LLM input was built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,116 +42,5 @@ impl Ticket {
     #[must_use]
     pub const fn target_key(&self) -> TargetKey {
         self.target_key
-    }
-
-    /// The bytes to carry between `prepare_llm_input` and the calls that
-    /// take a ticket.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![VERSION, self.stage as u8];
-        out.extend_from_slice(self.scope_id.as_bytes());
-        out.extend_from_slice(self.target_key.as_bytes());
-        out.extend_from_slice(self.prompt.as_bytes());
-        out.extend_from_slice(&self.input_limit_bytes.to_le_bytes());
-        out.extend_from_slice(&self.input_fingerprint);
-        match self.max_input_row_id {
-            Some(row_id) => {
-                out.push(1);
-                out.extend_from_slice(&row_id.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        out
-    }
-
-    /// Reads a ticket made by [`Ticket::to_bytes`].
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidTicket`] for any other bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut input = Input(bytes);
-        if input.byte()? != VERSION {
-            return Err(Error::InvalidTicket);
-        }
-        let stage = *Stage::ALL
-            .get(usize::from(input.byte()?))
-            .ok_or(Error::InvalidTicket)?;
-        let ticket = Self {
-            stage,
-            scope_id: ScopeId::from_bytes(input.array()?),
-            target_key: TargetKey::from_bytes(input.array()?),
-            prompt: PromptFingerprint::from_bytes(input.array()?),
-            input_limit_bytes: u32::from_le_bytes(input.array()?),
-            input_fingerprint: input.array()?,
-            max_input_row_id: input.optional(|input| Ok(i64::from_le_bytes(input.array()?)))?,
-        };
-        if input.0.is_empty() {
-            Ok(ticket)
-        } else {
-            Err(Error::InvalidTicket)
-        }
-    }
-}
-
-struct Input<'a>(&'a [u8]);
-
-impl Input<'_> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let (head, rest) = self
-            .0
-            .split_first_chunk::<N>()
-            .ok_or(Error::InvalidTicket)?;
-        self.0 = rest;
-        Ok(*head)
-    }
-
-    fn byte(&mut self) -> Result<u8> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    fn optional<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
-        match self.byte()? {
-            0 => Ok(None),
-            1 => read(self).map(Some),
-            _ => Err(Error::InvalidTicket),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ticket(max_input_row_id: Option<i64>) -> Ticket {
-        Ticket {
-            stage: Stage::Contents,
-            scope_id: ScopeId::from_bytes([1; 16]),
-            target_key: TargetKey::from_bytes([2; 32]),
-            prompt: PromptFingerprint::from_bytes([3; 32]),
-            input_limit_bytes: 65_536,
-            input_fingerprint: [4; 32],
-            max_input_row_id,
-        }
-    }
-
-    #[test]
-    fn tickets_round_trip_through_bytes() {
-        for ticket in [ticket(None), ticket(Some(42))] {
-            assert_eq!(Ticket::from_bytes(&ticket.to_bytes()).unwrap(), ticket);
-        }
-    }
-
-    #[test]
-    fn other_bytes_are_refused() {
-        let bytes = ticket(None).to_bytes();
-        let mut longer = bytes.clone();
-        longer.push(0);
-        let mut versioned = bytes.clone();
-        versioned[0] = 1;
-        let mut staged = bytes.clone();
-        staged[1] = 5;
-        for bad in [&bytes[..bytes.len() - 1], &longer, &versioned, &staged, &[]] {
-            assert!(matches!(Ticket::from_bytes(bad), Err(Error::InvalidTicket)));
-        }
     }
 }

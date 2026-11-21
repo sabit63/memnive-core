@@ -197,7 +197,7 @@ impl Snapshot<'_> {
 
     pub(super) fn changes(&self, candidate: i64) -> Result<Vec<ClaimChange>> {
         let sql = format!(
-            "SELECT p.claim_id, j.decision FROM claim_judgment AS j
+            "SELECT p.claim_id, j.decision = :corrects FROM claim_judgment AS j
              JOIN claim AS r ON r.row_id = j.candidate_claim_row_id
              JOIN claim AS p ON p.row_id = j.source_claim_row_id AND p.scope_id = r.scope_id
              WHERE j.candidate_claim_row_id = :row AND j.decision IN (:corrects, :withdraws)
@@ -208,15 +208,15 @@ impl Snapshot<'_> {
         self.collect(&sql, named_params! {
             ":row": candidate, ":known_at": self.known_at,
             ":corrects": ClaimDecision::Corrects.as_str(), ":withdraws": ClaimDecision::Withdraws.as_str(),
-        }, |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
+        }, |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)))?
             .into_iter()
-            .map(|(id, decision)| {
+            .map(|(id, corrects)| {
                 self.reader.check()?;
-                match ClaimDecision::from_stored(&decision) {
-                    Some(ClaimDecision::Corrects) => Ok(ClaimChange::CorrectedBy(id)),
-                    Some(ClaimDecision::Withdraws) => Ok(ClaimChange::WithdrawnBy(id)),
-                    _ => Err(Error::Corrupt("unexpected search Claim change")),
-                }
+                Ok(if corrects {
+                    ClaimChange::CorrectedBy(id)
+                } else {
+                    ClaimChange::WithdrawnBy(id)
+                })
             })
             .collect()
     }

@@ -1151,14 +1151,7 @@ fn purging_hidden_rows_does_not_repeat_a_read() {
     assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 1);
     assert_eq!(
         read_runs_during(&db, || {
-            db.write(&cancel, |w| {
-                assert!(matches!(
-                    scopes::purge_batch(w, None)?,
-                    scopes::Batch::Finished
-                ));
-                Ok(())
-            })
-            .unwrap();
+            db.sweep_hidden_scopes(&cancel).unwrap();
             assert!(db.truncate_is_pending());
         }),
         1

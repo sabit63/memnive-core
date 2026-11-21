@@ -29,23 +29,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_is_the_sql_of_the_design_document() {
+    fn schema_matches_the_design_document_and_executes() {
         assert_eq!(SCHEMA, design_sql());
-    }
-
-    #[test]
-    fn schema_creates_every_table_and_index() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(SCHEMA).unwrap();
-        let count = |kind: &str| -> i64 {
-            db.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = ? \
-                 AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%\\_fts\\_%' ESCAPE '\\'",
-                [kind],
-                |row| row.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!((count("table"), count("index")), (34, 34));
+        let _db = crate::testing::TestDb::new();
     }
 }

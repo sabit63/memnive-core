@@ -70,7 +70,6 @@ impl Core {
             if moved == 0 {
                 w.prepare_cached("DELETE FROM scope WHERE scope_id = ?")?
                     .execute([hidden])?;
-                w.mark_deleted_if_purged();
             } else {
                 w.mark_deleted();
             }

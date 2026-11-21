@@ -24,7 +24,7 @@ macro_rules! uuid_id {
             }
 
             /// Issues a new random identifier.
-            #[allow(dead_code, reason = "not every identifier is issued by the core yet")]
+            #[allow(dead_code, reason = "some identifier types are assigned by callers")]
             pub(crate) fn random() -> Self {
                 Self(*uuid::Uuid::new_v4().as_bytes())
             }

@@ -4,8 +4,8 @@
 //! lexical search (FTS5), vector search and retrieval over them. The Worker
 //! and embedders never touch SQLite; they call the operations of this crate.
 //!
-//! Open a database with [`Core::open`]. Every operation is a method of
-//! [`Core`] and takes a [`Cancel`] flag.
+//! Open a database with [`Core::open`] and restore a backup with [`Core::restore`].
+//! Operations on an open [`Core`] take a [`Cancel`] flag.
 
 mod cancel;
 mod db;
@@ -48,8 +48,6 @@ pub use types::{
     DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, Stage, VectorSubject, VectorTarget,
 };
 
-#[allow(unused_imports, reason = "the module exports no types of its own yet")]
-pub use delete::*;
 pub use find::*;
 pub use knowledge::*;
 pub use llm::*;

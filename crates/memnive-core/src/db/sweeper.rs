@@ -1,6 +1,6 @@
 //! Runs bounded Scope deletions on the shared writer.
 
-use super::{Conn, Database};
+use super::{Conn, Database, WriteSource};
 use crate::cancel::Cancel;
 use crate::delete::scopes::{Batch, purge_batch};
 use crate::error::Result;
@@ -53,11 +53,20 @@ impl Sweeper {
     }
 }
 
+#[cfg(test)]
+impl super::Core {
+    pub(crate) fn sweep_hidden_scopes(&self, cancel: &Cancel) -> Result<()> {
+        sweep(&self.db, cancel)
+    }
+}
+
 fn sweep(db: &Database, cancel: &Cancel) -> Result<()> {
     let mut scope: Option<ScopeId> = None;
     loop {
         let writer = writer_for_sweep(db, cancel)?;
-        match db.write_locked(&writer, cancel, |w| purge_batch(w, scope))? {
+        match db.write_locked(&writer, cancel, WriteSource::ScopeSweep, |w| {
+            purge_batch(w, scope)
+        })? {
             Batch::Idle => return Ok(()),
             Batch::More(id) => scope = Some(id),
             Batch::Finished => scope = None,

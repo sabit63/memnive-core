@@ -54,40 +54,53 @@ pub(super) fn claim(
             })
         },
     )?;
-    let mut times = reader.prepare_cached(
-        "SELECT axis, kind, value, basis_position, offset_days, resolved_at
-         FROM claim_time WHERE claim_row_id = ?",
-    )?;
-    let mut rows = times.query([row_id])?;
-    let (mut valid_from, mut valid_to, mut occurred_from, mut occurred_to) =
-        (None, None, None, None);
-    while let Some(row) = rows.next()? {
-        reader.check()?;
-        let axis: String = row.get(0)?;
-        let slot = match TimeAxis::from_stored(&axis) {
-            Some(TimeAxis::ValidFrom) => &mut valid_from,
-            Some(TimeAxis::ValidTo) => &mut valid_to,
-            Some(TimeAxis::OccurredFrom) => &mut occurred_from,
-            Some(TimeAxis::OccurredTo) => &mut occurred_to,
-            None => return Err(Error::Corrupt("unknown Claim time axis")),
-        };
-        *slot = Some(time_bound(row)?);
-    }
-    let occurred = match (occurred_from, occurred_to) {
-        (None, None) => None,
-        (Some(from), Some(to)) => Some((from, to)),
-        _ => return Err(Error::Corrupt("incomplete Claim occurrence boundaries")),
-    };
+    let (valid_from, valid_to, occurred) = reader.claim_times(row_id)?;
     Ok(Some(ClaimView {
         id,
         text,
         position,
-        valid_from: valid_from.ok_or(Error::Corrupt("missing Claim validity start"))?,
-        valid_to: valid_to.ok_or(Error::Corrupt("missing Claim validity end"))?,
+        valid_from,
+        valid_to,
         occurred,
         evidence,
         known_from,
     }))
+}
+
+type ClaimTimes = (TimeBound, TimeBound, Option<(TimeBound, TimeBound)>);
+
+impl Reader<'_> {
+    pub(crate) fn claim_times(&self, row_id: i64) -> Result<ClaimTimes> {
+        let mut times = self.prepare_cached(
+            "SELECT axis, kind, value, basis_position, offset_days, resolved_at
+             FROM claim_time WHERE claim_row_id = ?",
+        )?;
+        let mut rows = times.query([row_id])?;
+        let (mut valid_from, mut valid_to, mut occurred_from, mut occurred_to) =
+            (None, None, None, None);
+        while let Some(row) = rows.next()? {
+            self.check()?;
+            let axis: String = row.get(0)?;
+            let slot = match TimeAxis::from_stored(&axis) {
+                Some(TimeAxis::ValidFrom) => &mut valid_from,
+                Some(TimeAxis::ValidTo) => &mut valid_to,
+                Some(TimeAxis::OccurredFrom) => &mut occurred_from,
+                Some(TimeAxis::OccurredTo) => &mut occurred_to,
+                None => return Err(Error::Corrupt("unknown Claim time axis")),
+            };
+            *slot = Some(time_bound(row)?);
+        }
+        let occurred = match (occurred_from, occurred_to) {
+            (None, None) => None,
+            (Some(from), Some(to)) => Some((from, to)),
+            _ => return Err(Error::Corrupt("incomplete Claim occurrence boundaries")),
+        };
+        Ok((
+            valid_from.ok_or(Error::Corrupt("missing Claim validity start"))?,
+            valid_to.ok_or(Error::Corrupt("missing Claim validity end"))?,
+            occurred,
+        ))
+    }
 }
 
 fn time_bound(row: &Row<'_>) -> Result<TimeBound> {

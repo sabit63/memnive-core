@@ -437,7 +437,12 @@ fn cursor_reports_invalid_conditions_known_at_mismatch_and_restore_separately() 
         ..FindInput::default()
     };
     input.cursor = db.find(&input, &cancel).unwrap().next_cursor;
-    assert!(input.cursor.is_some());
+    assert!(
+        input
+            .cursor
+            .as_deref()
+            .is_some_and(|cursor| cursor.starts_with("find:"))
+    );
     // The Scopes are a set: another order, or a repeat, continues the same find.
     let reordered = FindInput {
         scope_ids: vec![other, scope, other],
@@ -469,7 +474,7 @@ fn cursor_reports_invalid_conditions_known_at_mismatch_and_restore_separately() 
             ..input.clone()
         },
         FindInput {
-            cursor: Some("find-v1:{}".into()),
+            cursor: Some("find:{}".into()),
             ..input.clone()
         },
     ] {

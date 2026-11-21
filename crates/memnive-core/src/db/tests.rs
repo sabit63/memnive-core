@@ -4,6 +4,17 @@ use crate::schema::{APPLICATION_ID, SCHEMA_VERSION};
 use crate::testing::TestDb;
 use std::fs;
 use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{self, Sender};
+
+thread_local! {
+    static READER_WAITING: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+}
+
+pub(super) fn notify_reader_waiting() {
+    if let Some(notify) = READER_WAITING.take() {
+        notify.send(()).unwrap();
+    }
+}
 
 fn bytes_of(path: &Path) -> Vec<u8> {
     fs::read(path).unwrap_or_default()
@@ -184,6 +195,33 @@ fn a_failed_or_cancelled_write_leaves_nothing() {
 
     db.write(&Cancel::new(), insert).unwrap();
     assert_eq!(db.count("scope"), 1);
+}
+
+#[test]
+fn a_read_cancelled_while_waiting_for_a_connection_returns_cancelled() {
+    let db = &TestDb::new();
+    let cancel = &Cancel::new();
+    let result = std::thread::scope(|threads| {
+        let waiting_read = db
+            .read(&Cancel::new(), |_| {
+                db.read(&Cancel::new(), |_| {
+                    let (notify, waiting) = mpsc::channel();
+                    let read = threads.spawn(move || {
+                        READER_WAITING.set(Some(notify));
+                        db.read(cancel, |reader| {
+                            Ok(reader.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?)
+                        })
+                    });
+                    waiting.recv().unwrap();
+                    cancel.cancel();
+                    Ok(read)
+                })
+            })
+            .unwrap();
+        waiting_read.join().unwrap()
+    });
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(lock(&db.db.readers).len(), READERS);
 }
 
 #[test]

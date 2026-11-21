@@ -21,9 +21,9 @@ mod tests;
 
 pub use claim::{ClaimCandidate, ClaimInput, ClaimValidity, ComparedClaim};
 pub use contents::{ContentsClaim, ContentsInput};
-pub use entity::EntityInput;
+pub use entity::{EntityComparison, EntityInput};
 pub use plan::{PlanFragment, PlanInput, PlanMemory};
-pub use profile::ProfileInput;
+pub use profile::{ProfileEntity, ProfileInput};
 pub use ticket::Ticket;
 
 #[cfg(any(test, feature = "testing"))]
@@ -155,6 +155,7 @@ impl Core {
     /// carry a failure mark.
     ///
     /// # Errors
+    /// Returns [`crate::Error::Invalid`] if the limit is outside 1–100.
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
     pub fn list_llm_work(
         &self,
@@ -226,7 +227,8 @@ impl Core {
     /// stores it.
     ///
     /// # Errors
-    /// Returns [`crate::Error::InvalidTicket`] for a malformed ticket.
+    /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
+    /// error if rebuilding the input or saving the response fails.
     pub fn save_llm_response(
         &self,
         ticket: &Ticket,
@@ -268,8 +270,10 @@ impl Core {
     /// matches the data.
     ///
     /// # Errors
-    /// - [`crate::Error::InvalidTicket`] for a malformed ticket.
-    /// - [`crate::Error::Invalid`] for a reason code out of range.
+    /// Returns [`crate::Error::Invalid`] if the reason code is empty, contains
+    /// a NUL, or exceeds 64 Unicode scalars. Returns [`crate::Error::Cancelled`]
+    /// if cancelled before commit, or an error if rebuilding the input or
+    /// storing the failure mark fails.
     pub fn mark_llm_failed(&self, ticket: &Ticket, reason: &str, cancel: &Cancel) -> Result<bool> {
         validate_text("reason", reason, 64)?;
         self.write(cancel, |writer| {
@@ -397,11 +401,6 @@ fn rebuild(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Built>>>
 fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Built>>> {
     if !scope_exists(writer, ticket.scope_id)? {
         return Ok(None);
-    }
-    if ticket.max_input_row_id.is_some_and(|max| max < 1)
-        || (ticket.stage != Stage::Plan && ticket.max_input_row_id.is_some())
-    {
-        return Err(Error::InvalidTicket);
     }
     Ok(
         rebuild(&ReadView::Writer(writer), ticket)?.filter(|rebuilt| {

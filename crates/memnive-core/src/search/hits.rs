@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::ids::ScopeId;
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::knowledge::{ClaimView, ProfileView};
-use crate::model::{EvidenceSpan, MemoryAttributes, Position, TimeAxis, TimeBound, TopicCategory};
+use crate::model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
 use crate::text::lexical::excerpt;
 use crate::types::RecordKind::{Claim, Entity, Memory, Topic};
 
@@ -146,48 +146,10 @@ impl Snapshot<'_> {
     }
 
     pub(super) fn claim_times(&self, row_id: i64) -> Result<ClaimTimes> {
-        let mut statement = self.reader.prepare_cached(
-            "SELECT axis, kind, value, basis_position, offset_days, resolved_at
-             FROM claim_time WHERE claim_row_id = ?",
-        )?;
-        let mut rows = statement.query([row_id])?;
-        let (mut valid_from, mut valid_to, mut occurred_from, mut occurred_to) =
-            (None, None, None, None);
-        while let Some(row) = rows.next()? {
-            self.reader.check()?;
-            let axis: String = row.get(0)?;
-            let target = match TimeAxis::from_stored(&axis) {
-                Some(TimeAxis::ValidFrom) => &mut valid_from,
-                Some(TimeAxis::ValidTo) => &mut valid_to,
-                Some(TimeAxis::OccurredFrom) => &mut occurred_from,
-                Some(TimeAxis::OccurredTo) => &mut occurred_to,
-                None => return Err(Error::Corrupt("unknown Claim time axis")),
-            };
-            let kind: String = row.get(1)?;
-            *target = Some(match kind.as_str() {
-                "unknown" => TimeBound::Unknown,
-                "unbounded" => TimeBound::Unbounded,
-                "absolute" => TimeBound::Absolute {
-                    value: row.get(2)?,
-                    basis: row.get(3)?,
-                    resolved_at: row.get(5)?,
-                },
-                "relative" => TimeBound::Relative {
-                    basis: row.get(3)?,
-                    offset_days: row.get(4)?,
-                    resolved_at: row.get(5)?,
-                },
-                _ => return Err(Error::Corrupt("unknown Claim time boundary kind")),
-            });
-        }
-        let occurred = match (occurred_from, occurred_to) {
-            (None, None) => None,
-            (Some(from), Some(to)) => Some((from, to)),
-            _ => return Err(Error::Corrupt("incomplete Claim occurrence boundaries")),
-        };
+        let (valid_from, valid_to, occurred) = self.reader.claim_times(row_id)?;
         Ok(ClaimTimes {
-            valid_from: valid_from.ok_or(Error::Corrupt("missing Claim validity start"))?,
-            valid_to: valid_to.ok_or(Error::Corrupt("missing Claim validity end"))?,
+            valid_from,
+            valid_to,
             occurred,
         })
     }
