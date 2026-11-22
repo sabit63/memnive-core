@@ -172,10 +172,6 @@ pub(super) fn publish_group(
         params![scope, group, max_row],
     )?;
     writer.execute(
-        "DELETE FROM extraction_carryover WHERE scope_id = ? AND group_id = ?",
-        params![scope, group],
-    )?;
-    writer.execute(
         "DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?",
         params![scope, group],
     )?;

@@ -1,13 +1,6 @@
 {
   "additionalProperties": false,
   "properties": {
-    "carryoverMemoryIds": {
-      "items": {
-        "pattern": "^m[1-9][0-9]*$",
-        "type": "string"
-      },
-      "type": "array"
-    },
     "claims": {
       "items": {
         "additionalProperties": false,
@@ -248,8 +241,7 @@
     }
   },
   "required": [
-    "claims",
-    "carryoverMemoryIds"
+    "claims"
   ],
   "type": "object"
 }

@@ -1,4 +1,4 @@
-use super::{Invalid, Published, Saved, claim, list, save};
+use super::{Invalid, Published, Saved, claim, list, model_value, prepare, save};
 use crate::llm::entity::judge::fixtures::target;
 use crate::testing::TestDb;
 use crate::{Cancel, ClaimId, LlmInputRequest, SaveLlmOutcome, ScopeId, Stage, VectorSubjectId};
@@ -178,10 +178,12 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         Stage::Plan,
         &[
             ("`memories`", "## ` memories `"),
-            ("`carryoverMemoryIds`", "## ` carryoverMemoryIds `"),
+            ("speaker", "**` speaker `**: null"),
+            ("observedAt", "**` observedAt `**: null"),
+            ("`text`", "#### ` text `"),
             ("m1", "**` id `**: ` m1 `"),
         ],
-        &json!({"claims":[first,second],"carryoverMemoryIds":[]}),
+        &json!({"claims":[first,second]}),
         Saved,
     );
     assert_stage_contract(
@@ -249,4 +251,39 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         &json!({"judgments":[{"pair":"p1","decision":"outside","notes":"","supportClaims":["c1","c2"]}]}),
         Published,
     );
+}
+
+#[test]
+fn plan_fragment_contract_matches_the_prepared_input() {
+    let db = TestDb::new();
+    let scope = db.scope("contract");
+    let prefix = "先に読んだ文。".repeat(12) + "\n\n";
+    let body = prefix.clone() + &"まだ読んでいない文。".repeat(12);
+    let id = db.memory(scope, &body);
+    let key = crate::TargetKey::of_group(id.into());
+    let expected = json!({
+        "memories":[{
+            "id":"m1", "speaker":null, "observedAt":null, "text":prefix,
+            "fragment":{"continuesBefore":false,"continuesAfter":true}
+        }]
+    });
+    let markdown = crate::llm::markdown::format(&expected);
+    let prepared = prepare(
+        &db,
+        Stage::Plan,
+        scope,
+        key,
+        markdown.len().try_into().unwrap(),
+    );
+    let request = prepared.request.as_ref().unwrap();
+    assert_eq!(model_value(&db, &prepared), expected);
+    assert_eq!(request.input, markdown);
+    for (field, section) in [
+        ("`fragment`", "#### ` fragment `"),
+        ("`continuesBefore`", "**` continuesBefore `**: false"),
+        ("`continuesAfter`", "**` continuesAfter `**: true"),
+    ] {
+        assert!(request.instructions.contains(field), "{field}");
+        assert!(request.input.contains(section), "{section}");
+    }
 }

@@ -68,7 +68,6 @@ fn render(output: &mut String, value: &Value, depth: usize) {
                 "memoryIds",
                 "chunk",
                 "rebuilding",
-                "carryoverMemoryIds",
                 "speaker",
                 "observedAt",
                 "input",
@@ -150,7 +149,7 @@ mod tests {
     #[test]
     fn preserves_source_occurrences_metadata_and_topic_context() {
         let original = "  原文\r\n```\n# Fake heading\n```\n末尾\n";
-        let data = json!({"topic":{"id":"d1","title":"対象","body":"判断対象。","memoryIds":["m1"]},"memories":[{"id":"m1","speaker":"A\nB","observedAt":"2026-10-10T12:00:00+05:30","input":true,"text":original,"splitGroupId":"g1","splitIndex":0,"splitCount":2},{"id":"m2","speaker":"A\nB","observedAt":"2026-10-10T12:00:00+05:30","input":false,"text":original,"splitGroupId":"g1","splitIndex":1,"splitCount":2}],"chunk":{"hasMore":true},"carryoverMemoryIds":[],"rebuilding":false});
+        let data = json!({"topic":{"id":"d1","title":"対象","body":"判断対象。","memoryIds":["m1"]},"memories":[{"id":"m1","speaker":"A\nB","observedAt":"2026-10-10T12:00:00+05:30","input":true,"text":original,"splitGroupId":"g1","splitIndex":0,"splitCount":2},{"id":"m2","speaker":"A\nB","observedAt":"2026-10-10T12:00:00+05:30","input":false,"text":original,"splitGroupId":"g1","splitIndex":1,"splitCount":2}],"chunk":{"hasMore":true},"claims":[],"rebuilding":false});
         let rendered = format(&data);
         assert!(rendered.starts_with("# Input data\n"));
         assert_eq!(rendered.matches(original).count(), 2);

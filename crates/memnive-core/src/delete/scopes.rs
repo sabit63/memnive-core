@@ -105,7 +105,6 @@ fn delete_extraction_state(w: &Writer<'_>, scope: ScopeId) -> Result<()> {
         w,
         [scope],
         &[
-            "DELETE FROM extraction_carryover WHERE scope_id = ?",
             "DELETE FROM extraction_draft WHERE scope_id = ?",
             "DELETE FROM llm_failure WHERE scope_id = ?",
         ],
@@ -153,16 +152,12 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batc
         scope
     };
 
-    // Drafts point at Claims and Memories, and carryover points at drafts.
+    // Drafts point at Claims and Memories.
     let mut remaining = delete_bounded_rows(
         w,
         scope,
         BATCH_SIZE,
         &[
-            "DELETE FROM extraction_carryover WHERE (scope_id, group_id, position) IN (
-                 SELECT scope_id, group_id, position FROM extraction_carryover
-                 WHERE scope_id = ? LIMIT ?
-             )",
             "DELETE FROM extraction_draft WHERE (scope_id, group_id) IN (
                  SELECT scope_id, group_id FROM extraction_draft WHERE scope_id = ? LIMIT ?
              )",

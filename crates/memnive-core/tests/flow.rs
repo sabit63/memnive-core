@@ -401,7 +401,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
         .unwrap()
         .unwrap()
     };
-    let no_claims = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
+    let no_claims = r#"{"claims":[]}"#;
 
     // The first round: no Claims, so the conversation is published at once.
     let first = prepare();
@@ -469,7 +469,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
             input_limit_bytes: 65_536,
         }
     };
-    let no_claims = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
+    let no_claims = r#"{"claims":[]}"#;
 
     // A ticket is prepared and its response is held back.
     let early = core

@@ -138,7 +138,7 @@ fn scope_metadata(db: &TestDb, scope: ScopeId, group: GroupId, alias: &str) {
     .unwrap();
 }
 
-fn draft(db: &TestDb, scope: ScopeId, pending: InputId, carryover: InputId) {
+fn draft(db: &TestDb, scope: ScopeId, pending: InputId, read: InputId) {
     let organized = db.claim_with(&TestClaim {
         published: false,
         ..TestClaim::new(scope, "private organized claim", &[pending])
@@ -149,7 +149,7 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, carryover: InputId) {
     });
     let group = db.group_of(pending);
     let pending_row = db.memory_row(pending).unwrap();
-    let carryover_row = db.memory_row(carryover).unwrap();
+    let read_row = db.memory_row(read).unwrap();
     db.write(&Cancel::new(), |w| {
         w.execute("INSERT INTO section(scope_id, group_id) VALUES (?, ?)", params![scope, group])?;
         let section = w.last_insert_rowid();
@@ -175,11 +175,7 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, carryover: InputId) {
         )?;
         w.execute(
             "INSERT INTO extraction_draft VALUES (?, ?, randomblob(16), 1, ?, ?, 1, 1, ?)",
-            params![scope, group, pending_row.max(carryover_row), carryover_row, claim],
-        )?;
-        w.execute(
-            "INSERT INTO extraction_carryover VALUES (?, ?, 0, ?, 0, 1)",
-            params![scope, group, carryover_row],
+            params![scope, group, pending_row.max(read_row), read_row, claim],
         )?;
         Ok(())
     })
@@ -292,7 +288,6 @@ const SCOPED: &[(&str, &str)] = &[
     ("vector_failure", "input_row_id IN inputs"),
     ("extraction_done", "input_row_id IN inputs"),
     ("extraction_draft", "scope_id = ?1"),
-    ("extraction_carryover", "scope_id = ?1"),
     ("section", "scope_id = ?1"),
     ("section_rebuild", "section_row_id IN sections"),
     ("llm_failure", "scope_id = ?1"),
@@ -536,7 +531,6 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("entity_vector_failure", 4),
         // The draft under way is gone; an empty one with a new ID replaces it.
         ("extraction_draft", 1),
-        ("extraction_carryover", 0),
         ("extraction_done", 2),
         ("memory_vector", 4),
         ("vector_failure", 4),
@@ -988,7 +982,6 @@ fn check_rebuild(by_topic: bool) {
         ("entity_vector_failure", 4),
         // The rebuild leaves one empty draft with a new ID in place of the old one.
         ("extraction_draft", 1),
-        ("extraction_carryover", 0),
         ("extraction_done", 1),
         ("llm_failure", 3),
         ("section", 1),
@@ -1073,7 +1066,6 @@ fn a_memory_without_a_conversation_is_its_own_group() {
         [other, solo]
     );
     assert_eq!(db.count("extraction_draft"), 0);
-    assert_eq!(db.count("extraction_carryover"), 0);
     assert_eq!(db.count("section"), 0);
     assert_eq!(db.count("llm_failure"), 0);
     assert_integrity(&db);

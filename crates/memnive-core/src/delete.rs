@@ -162,10 +162,7 @@ fn delete_draft(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<
     delete_rows(
         w,
         params![scope_id, group_id],
-        &[
-            "DELETE FROM extraction_carryover WHERE scope_id = ? AND group_id = ?",
-            "DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?",
-        ],
+        &["DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?"],
     )
 }
 

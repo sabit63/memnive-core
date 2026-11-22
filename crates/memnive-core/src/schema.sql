@@ -289,17 +289,6 @@ CREATE TABLE extraction_draft (
     PRIMARY KEY (scope_id, group_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE extraction_carryover (
-    scope_id BLOB NOT NULL,
-    group_id BLOB NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
-    start_char INTEGER NOT NULL CHECK (start_char >= 0),
-    end_char INTEGER NOT NULL CHECK (end_char > start_char),
-    PRIMARY KEY (scope_id, group_id, position),
-    FOREIGN KEY (scope_id, group_id) REFERENCES extraction_draft(scope_id, group_id)
-) STRICT, WITHOUT ROWID;
-
 CREATE TABLE section_rebuild (
     section_row_id INTEGER PRIMARY KEY REFERENCES section(row_id)
 ) STRICT;
@@ -345,7 +334,6 @@ CREATE TABLE entity_vector_failure (
     PRIMARY KEY (target_id, entity_row_id, field)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX extraction_carryover_by_input ON extraction_carryover(input_row_id);
 CREATE INDEX llm_failure_by_scope ON llm_failure(scope_id);
 CREATE INDEX claim_vector_by_claim ON claim_vector(claim_row_id);
 CREATE INDEX entity_vector_by_entity ON entity_vector(entity_row_id);

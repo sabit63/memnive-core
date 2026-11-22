@@ -15,7 +15,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 const LIMIT: u32 = 65_536;
-const EMPTY_PLAN: &str = r#"{"claims":[],"carryoverMemoryIds":[]}"#;
+const EMPTY_PLAN: &str = r#"{"claims":[]}"#;
 const EMPTY_CONTENTS: &str = r#"{"topics":[],"entities":[]}"#;
 
 fn memory(
@@ -87,8 +87,22 @@ fn claim(id: &str, text: &str, evidence: &[&str]) -> Value {
     })
 }
 
-fn extracted(claims: &[Value], carryover: &[&str]) -> String {
-    json!({"claims":claims,"carryoverMemoryIds":carryover}).to_string()
+fn extracted(claims: &[Value]) -> String {
+    json!({"claims":claims}).to_string()
+}
+
+fn assert_extracted(db: &TestDb, expected: &[InputId]) {
+    let mut ids = db.read(&Cancel::new(), |reader| {
+        let mut statement = reader.prepare(
+            "SELECT m.input_id FROM extraction_done e JOIN memory_input m ON m.row_id = e.input_row_id",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<InputId>>>()?)
+    }).unwrap();
+    let mut expected = expected.to_vec();
+    ids.sort_unstable_by_key(|id| *id.as_bytes());
+    expected.sort_unstable_by_key(|id| *id.as_bytes());
+    assert_eq!(ids, expected);
 }
 
 fn organized(id: &str, title: &str) -> String {
@@ -215,7 +229,6 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     let key = TargetKey::of_group(conversation.into());
     let prepared = prepare(&db, Stage::Plan, scope, key, LIMIT);
     let input = plan(&db, &prepared);
-    assert!(!input.has_more);
     assert_eq!(input.memories[0].text, "😀先に話した");
     assert_eq!(
         input.memories[0].observed_at.as_deref(),
@@ -233,7 +246,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
         "to":{"kind":"absolute","value":"2026-11-03T00:00:00Z"},
     });
     timed["occurredTime"] = json!({"from":"2026-11-01","to":"2026-11-02","basisMemoryId":"m1"});
-    let output = extracted(&[timed, claim("c5", "Other finding", &["m2"])], &[]);
+    let output = extracted(&[timed, claim("c5", "Other finding", &["m2"])]);
     assert_eq!(save(&db, &prepared.ticket, &output), Saved);
     assert_eq!(save(&db, &prepared.ticket, &output), Stale);
     assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 1);
@@ -325,7 +338,7 @@ fn bounded_round_leaves_later_rows_for_the_next_round_even_with_earlier_utteranc
         save(
             &db,
             &initial.ticket,
-            extracted(&[claim("c1", "first Claim", &["m1"])], &[])
+            extracted(&[claim("c1", "first Claim", &["m1"])])
         ),
         Saved
     );
@@ -349,7 +362,7 @@ fn bounded_round_leaves_later_rows_for_the_next_round_even_with_earlier_utteranc
         save(
             &db,
             &next.ticket,
-            extracted(&[claim("c1", "another Claim", &["m1"])], &[])
+            extracted(&[claim("c1", "another Claim", &["m1"])])
         ),
         Saved
     );
@@ -369,216 +382,260 @@ fn bounded_round_leaves_later_rows_for_the_next_round_even_with_earlier_utteranc
 }
 
 #[test]
-fn carries_whole_memories_first_and_only_claims_with_fresh_evidence_are_added() {
+fn packs_two_whole_memories_then_reads_the_third_once() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let conversation = ConversationId::from_bytes([4; 16]);
     let a = "文".repeat(50);
     let b = "次".repeat(50);
     let c = "終".repeat(50);
-    let first = memory(&db, scope, conversation, &a, None);
-    let second = memory(&db, scope, conversation, &b, None);
-    memory(&db, scope, conversation, &c, None);
+    let first = memory(&db, scope, conversation, &a, Some(10));
+    let second = memory(&db, scope, conversation, &b, Some(10));
+    let third = memory(&db, scope, conversation, &c, None);
     let key = TargetKey::of_group(conversation.into());
 
-    let limit = 625;
-    let initial = prepare(&db, Stage::Plan, scope, key, limit);
-    assert!(plan(&db, &initial).has_more);
-    assert_eq!(plan(&db, &initial).memories.len(), 1);
-    assert_eq!(plan(&db, &initial).memories[0].text, a);
-    assert!(plan(&db, &initial).memories[0].fragment.is_none());
-    assert_eq!(save(&db, &initial.ticket, extracted(&[], &["m1"])), Saved);
+    let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let mut expected = model_value(&db, &full);
     assert_eq!(
-        db.query_i64("SELECT input_row_id FROM extraction_carryover"),
-        db.memory_row(first).unwrap()
+        expected["memories"].as_array_mut().unwrap().pop().unwrap()["text"],
+        c
+    );
+    let expected = super::markdown::format(&expected);
+    let limit = u32::try_from(expected.len()).unwrap();
+    let initial = prepare(&db, Stage::Plan, scope, key, limit);
+    assert_eq!(initial.request.as_ref().unwrap().input, expected);
+    let input = plan(&db, &initial);
+    assert_eq!(input.memories.len(), 2);
+    for (memory, text) in input.memories.iter().zip([&a, &b]) {
+        assert_eq!(&memory.text, text);
+        assert!(memory.fragment.is_none());
+    }
+    let response = extracted(&[
+        claim("c1", "first claim", &["m1"]),
+        claim("c2", "second claim", &["m2", "m1"]),
+    ]);
+    assert_eq!(save(&db, &initial.ticket, &response), Saved);
+    assert_eq!(save(&db, &initial.ticket, &response), Stale);
+    assert_eq!(
+        db.query_i64("SELECT read_input_row_id FROM extraction_draft"),
+        db.memory_row(second).unwrap()
     );
     assert_eq!(db.query_i64("SELECT read_char FROM extraction_draft"), 50);
+    assert_eq!(
+        db.query_i64("SELECT read_complete FROM extraction_draft"),
+        0
+    );
     assert_eq!(list(&db, Stage::Plan, &[scope], 100).len(), 1);
-    assert!(prepare(&db, Stage::Plan, scope, key, 400).request.is_none());
+
     let next = prepare(&db, Stage::Plan, scope, key, limit);
     assert!(next.ticket.max_input_row_id.is_none());
     assert_eq!(next, prepare(&db, Stage::Plan, scope, key, limit));
-    assert!(plan(&db, &next).has_more);
-    assert_eq!(plan(&db, &next).carryover_memory_ids, ["m1"]);
-    assert!(plan(&db, &next).memories[0].fragment.is_none());
-    assert!(
-        next.request
-            .as_ref()
-            .unwrap()
-            .input
-            .contains("## ` carryoverMemoryIds `\n\n- ` m1 `\n")
-    );
-    assert_eq!(
-        plan(&db, &next)
-            .memories
-            .iter()
-            .map(|m| m.text.as_str())
-            .collect::<Vec<_>>(),
-        [&a, &b]
-    );
-    assert_eq!(
-        save(
-            &db,
-            &next.ticket,
-            extracted(
-                &[
-                    claim("c1", "retained only", &["m1"]),
-                    claim("c2", "new and retained", &["m2", "m1"]),
-                ],
-                &["m2"]
-            )
-        ),
-        Saved
-    );
-    assert_eq!(save(&db, &next.ticket, EMPTY_PLAN), Stale);
+    let input = plan(&db, &next);
+    assert_eq!(input.memories.len(), 1);
+    assert_eq!(input.memories[0].text, c);
+    assert!(input.memories[0].fragment.is_none());
+    let response = extracted(&[claim("c1", "third claim", &["m1"])]);
+    assert_eq!(save(&db, &next.ticket, &response), Saved);
+    assert_eq!(save(&db, &next.ticket, &response), Stale);
     assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 2);
-    assert_eq!(db.count("claim"), 1);
     assert_eq!(
-        db.query_i64("SELECT input_row_id FROM claim_evidence WHERE position = 0"),
-        db.memory_row(second).unwrap()
+        db.query_i64("SELECT count(*) FROM claim WHERE known_from IS NULL"),
+        3
     );
+    assert_eq!(db.count("extraction_done"), 0);
 
-    let last = prepare(&db, Stage::Plan, scope, key, limit);
-    assert!(!plan(&db, &last).has_more);
-    assert_eq!(
-        plan(&db, &last)
-            .memories
-            .iter()
-            .map(|m| m.text.as_str())
-            .collect::<Vec<_>>(),
-        [&b, &c]
-    );
-    assert_eq!(save(&db, &last.ticket, EMPTY_PLAN), Saved);
     let contents = prepare(&db, Stage::Contents, scope, key, LIMIT);
+    assert_eq!(
+        model_value(&db, &contents)["claims"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
     assert_eq!(save(&db, &contents.ticket, EMPTY_CONTENTS), Published);
-    assert_eq!(db.count("extraction_done"), 3);
-    assert_eq!(db.count("extraction_carryover"), 0);
-    assert_eq!(db.count("claim"), 1);
-    assert_eq!(db.count("topic"), 0);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM claim WHERE known_from IS NOT NULL"),
+        3
+    );
+    assert_extracted(&db, &[first, second, third]);
 }
 
 #[test]
-fn oversized_carryover_writes_nothing_and_the_same_ticket_accepts_less() {
+fn rejects_carryover_field_without_invalidating_a_nonfinal_ticket() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let conversation = ConversationId::from_bytes([8; 16]);
-    let first = "a".repeat(150);
-    let middle = "b".repeat(20);
-    let last = "c".repeat(150);
-    for text in [&first, &middle, &last] {
-        memory(&db, scope, conversation, text, None);
+    for text in ["a".repeat(150), "b".repeat(150)] {
+        memory(&db, scope, conversation, &text, None);
     }
     let key = TargetKey::of_group(conversation.into());
-    let limit = 525;
+    let limit = 400;
     let initial = prepare(&db, Stage::Plan, scope, key, limit);
-    assert!(plan(&db, &initial).has_more);
-    assert_eq!(plan(&db, &initial).memories.len(), 2);
-    let claims = [claim("c1", "new knowledge", &["m1"])];
-    assert_eq!(
-        save(&db, &initial.ticket, extracted(&claims, &["m1", "m2"])),
-        Invalid
-    );
-    for table in [
-        "extraction_draft",
-        "extraction_carryover",
-        "claim",
-        "claim_evidence",
-    ] {
-        assert_eq!(db.count(table), 0, "{table}");
+    assert_eq!(plan(&db, &initial).memories.len(), 1);
+    let claims = [claim("c1", "supported", &["m1"])];
+    for carryover in [json!([]), json!(["m1"])] {
+        let response = json!({"claims":claims,"carryoverMemoryIds":carryover});
+        assert_eq!(save(&db, &initial.ticket, response.to_string()), Invalid);
+        for table in [
+            "extraction_draft",
+            "claim",
+            "claim_evidence",
+            "extraction_done",
+        ] {
+            assert_eq!(db.count(table), 0, "{table}");
+        }
     }
     assert_eq!(prepare(&db, Stage::Plan, scope, key, limit), initial);
-    assert_eq!(
-        save(&db, &initial.ticket, extracted(&claims, &["m2"])),
-        Saved
-    );
-    assert_eq!(db.count("claim"), 1);
-
-    let next = prepare(&db, Stage::Plan, scope, key, limit);
-    let input = plan(&db, &next);
-    assert!(!input.has_more);
-    assert_eq!(input.carryover_memory_ids, ["m1"]);
-    assert_eq!(input.memories[0].text, middle);
-    assert_eq!(input.memories[1].text, last);
-    assert!(next.request.as_ref().unwrap().input.len() <= limit as usize);
-    assert_eq!(save(&db, &next.ticket, extracted(&[], &["m1"])), Invalid);
-    assert_eq!(prepare(&db, Stage::Plan, scope, key, limit), next);
-    assert_eq!(save(&db, &next.ticket, EMPTY_PLAN), Saved);
+    assert_eq!(save(&db, &initial.ticket, extracted(&claims)), Saved);
 }
 
 #[test]
-fn carryover_leaves_room_for_a_fragment_of_an_oversized_next_memory() {
+fn defers_a_whole_memory_even_when_its_prefix_would_fit() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let conversation = ConversationId::from_bytes([9; 16]);
-    memory(&db, scope, conversation, "held", None);
-    let body = "次の文。".repeat(60);
-    memory(&db, scope, conversation, &body, None);
+    let first = "first statement";
+    let sentence = "次の文。";
+    let second = sentence.repeat(25);
+    for text in [first, &second] {
+        memory(&db, scope, conversation, text, None);
+    }
     let key = TargetKey::of_group(conversation.into());
+    let limit = 490;
+    let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let mut prefix = model_value(&db, &full);
+    assert!(full.request.as_ref().unwrap().input.len() > limit as usize);
+    prefix["memories"][1]["text"] = json!(sentence);
+    prefix["memories"][1]["fragment"] = json!({"continuesBefore":false,"continuesAfter":true});
+    assert!(super::markdown::format(&prefix).len() <= limit as usize);
 
-    let tight = prepare(&db, Stage::Plan, scope, key, 425);
-    assert_eq!(plan(&db, &tight).memories.len(), 1);
-    let response = extracted(&[], &["m1"]);
-    assert_eq!(save(&db, &tight.ticket, &response), Invalid);
-    assert_eq!(db.count("extraction_draft"), 0);
-
-    let limit = 550;
     let initial = prepare(&db, Stage::Plan, scope, key, limit);
-    assert_eq!(plan(&db, &initial).memories.len(), 1);
-    assert_eq!(save(&db, &initial.ticket, &response), Saved);
+    let input = plan(&db, &initial);
+    assert_eq!(input.memories.len(), 1);
+    assert_eq!(input.memories[0].text, first);
+    assert!(input.memories[0].fragment.is_none());
+    assert_eq!(save(&db, &initial.ticket, EMPTY_PLAN), Saved);
     let next = prepare(&db, Stage::Plan, scope, key, limit);
     let input = plan(&db, &next);
-    assert_eq!(input.carryover_memory_ids, ["m1"]);
-    assert_eq!(input.memories[0].text, "held");
-    assert!(!input.memories[1].text.is_empty());
-    assert!(body.starts_with(&input.memories[1].text));
-    assert!(input.memories[1].fragment.as_ref().unwrap().continues_after);
-    assert!(next.request.as_ref().unwrap().input.len() <= limit as usize);
+    assert_eq!(input.memories.len(), 1);
+    assert_eq!(input.memories[0].text, second);
+    assert!(input.memories[0].fragment.is_none());
+    assert_eq!(save(&db, &next.ticket, EMPTY_PLAN), Published);
+    assert_eq!(db.count("extraction_done"), 2);
 }
 
 #[test]
-fn oversized_memory_resumes_at_scalar_boundaries_without_losing_text() {
+fn oversized_memory_resumes_without_losing_text_and_publishes_all_evidence() {
     let db = TestDb::new();
     let scope = db.scope("project");
-    let body = "😀界。".repeat(69);
-    let id = db.memory(scope, &body);
-    let key = TargetKey::of_group(id.into());
+    let conversation = ConversationId::from_bytes([10; 16]);
+    let paragraph = "😀界。".repeat(29) + "\n\n";
+    let tail = "尾。".repeat(18);
+    let body = paragraph.repeat(3) + &tail;
+    let following = "following Memory";
+    let first = memory(&db, scope, conversation, &body, Some(10));
+    let second = memory(&db, scope, conversation, following, Some(11));
+    let first_row = db.memory_row(first).unwrap();
+    let second_row = db.memory_row(second).unwrap();
+    let key = TargetKey::of_group(conversation.into());
+    let limit = 550;
     let mut rebuilt = String::new();
-    let mut chunks = 0;
-    for _ in 0..20 {
-        let prepared = prepare(&db, Stage::Plan, scope, key, 510);
+    let mut expected_evidence = Vec::new();
+    let pieces = [&paragraph, &paragraph, &paragraph, &tail];
+    for (index, expected) in pieces.into_iter().enumerate() {
+        let last = index + 1 == pieces.len();
+        let prepared = prepare(&db, Stage::Plan, scope, key, limit);
         let input = plan(&db, &prepared);
-        assert!(prepared.request.as_ref().unwrap().input.len() <= 510);
-        let fragment = input.memories[0].fragment.as_ref().unwrap();
-        assert_eq!(fragment.start_byte, rebuilt.len());
-        assert_eq!(fragment.continues_after, input.has_more);
+        assert!(prepared.request.as_ref().unwrap().input.len() <= limit as usize);
+        assert_eq!(input.memories.len(), if last { 2 } else { 1 });
+        let piece = &input.memories[0];
+        assert_eq!(&piece.text, expected);
+        let fragment = piece.fragment.as_ref().unwrap();
+        assert_eq!(fragment.continues_after, !last);
         assert_eq!(fragment.continues_before, !rebuilt.is_empty());
-        rebuilt.push_str(&input.memories[0].text);
-        chunks += 1;
+        let start = rebuilt.chars().count() as i64;
+        rebuilt.push_str(&piece.text);
+        let end = rebuilt.chars().count() as i64;
+        expected_evidence.push((first_row, start, end));
+
+        let mut claims = vec![claim("c1", &piece.text, &["m1"])];
+        let mut read_position = (first_row, end);
+        if last {
+            assert_eq!(input.memories[1].text, following);
+            assert!(input.memories[1].fragment.is_none());
+            claims.push(claim("c2", following, &["m2"]));
+            let end = following.chars().count() as i64;
+            expected_evidence.push((second_row, 0, end));
+            read_position = (second_row, end);
+        }
+        assert_eq!(save(&db, &prepared.ticket, extracted(&claims)), Saved);
         assert_eq!(
-            save(
-                &db,
-                &prepared.ticket,
-                extracted(&[claim("c1", "clause", &["m1"])], &[])
-            ),
-            Saved
+            db.query_i64("SELECT read_input_row_id FROM extraction_draft"),
+            read_position.0
         );
         assert_eq!(
             db.query_i64("SELECT read_char FROM extraction_draft"),
-            rebuilt.chars().count() as i64
+            read_position.1
         );
-        if !input.has_more {
-            break;
-        }
+        assert_eq!(
+            db.query_i64("SELECT read_complete FROM extraction_draft"),
+            i64::from(last)
+        );
     }
-    assert!(chunks > 2);
     assert_eq!(rebuilt, body);
+    assert_eq!(db.count("extraction_done"), 0);
     let contents = prepare(&db, Stage::Contents, scope, key, LIMIT);
-    assert_eq!(save(&db, &contents.ticket, EMPTY_CONTENTS), Published);
-    assert_eq!(db.count("claim_evidence"), chunks);
     assert_eq!(
-        db.query_i64("SELECT sum(end_char - start_char) FROM claim_evidence"),
-        body.chars().count() as i64
+        model_value(&db, &contents)["claims"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
     );
+    assert_eq!(save(&db, &contents.ticket, EMPTY_CONTENTS), Published);
+    let evidence = db
+        .read(&Cancel::new(), |reader| {
+            let mut statement = reader.prepare(
+                "SELECT input_row_id, start_char, end_char FROM claim_evidence
+             ORDER BY claim_row_id, position",
+            )?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<(i64, i64, i64)>>>()?)
+        })
+        .unwrap();
+    assert_eq!(evidence, expected_evidence);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM claim WHERE known_from IS NOT NULL"),
+        5
+    );
+    assert_eq!(db.count("extraction_draft"), 0);
+    assert_extracted(&db, &[first, second]);
+}
+
+#[test]
+fn plan_returns_only_a_ticket_when_even_the_first_grapheme_exceeds_the_limit() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let grapheme = "a".to_owned() + &"\u{0301}".repeat(70);
+    let id = db.memory(scope, &grapheme.repeat(2));
+    let key = TargetKey::of_group(id.into());
+    let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let mut first = model_value(&db, &full);
+    first["memories"][0]["text"] = json!(grapheme);
+    first["memories"][0]["fragment"] = json!({"continuesBefore":false,"continuesAfter":true});
+    let first = super::markdown::format(&first);
+    let limit = u32::try_from(first.len()).unwrap();
+    let exact = prepare(&db, Stage::Plan, scope, key, limit);
+    assert_eq!(exact.request.unwrap().input, first);
+
+    let too_small = prepare(&db, Stage::Plan, scope, key, limit - 1);
+    assert!(too_small.request.is_none());
+    assert_eq!(too_small.ticket.stage(), Stage::Plan);
+    assert_eq!(too_small.ticket.target_key(), key);
+    assert_eq!(save(&db, &too_small.ticket, EMPTY_PLAN), Invalid);
+    assert_eq!(db.count("extraction_draft"), 0);
+    assert_eq!(db.count("extraction_done"), 0);
 }
 
 #[test]
@@ -610,10 +667,7 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
         save(
             &db,
             &prepared.ticket,
-            extracted(
-                &[claim("c8", &text, &["m1"]), claim("c1", &text, &["m1"])],
-                &[]
-            )
+            extracted(&[claim("c8", &text, &["m1"]), claim("c1", &text, &["m1"])])
         ),
         Saved
     );
@@ -691,7 +745,7 @@ fn contents_publication_links_all_normalized_names_in_its_scope() {
         save(
             &db,
             &plan.ticket,
-            extracted(&[claim("c1", "new claim", &["m1"])], &[])
+            extracted(&[claim("c1", "new claim", &["m1"])])
         ),
         Saved
     );
@@ -757,23 +811,20 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
     let mut cases = vec![
         "{".to_owned(),
         "[[],[]]".to_owned(),
-        extracted(
-            &[json!(["c1", "text", null, good["validTime"], null, ["m1"]])],
-            &[],
-        ),
-        extracted(&[claim("c0", "bad ID", &["m1"])], &[]),
-        extracted(&[good.clone(), good.clone()], &[]),
-        extracted(&[claim("c1", "unknown evidence", &["m2"])], &[]),
-        extracted(&[claim("c1", "duplicated evidence", &["m1", "m1"])], &[]),
-        extracted(&[claim("c1", "empty evidence", &[])], &[]),
-        extracted(&[claim("c1", &"界".repeat(5462), &["m1"])], &[]),
-        extracted(&[claim("c1", "text\0text", &["m1"])], &[]),
-        extracted(&[], &["m1"]),
+        extracted(&[json!(["c1", "text", null, good["validTime"], null, ["m1"]])]),
+        extracted(&[claim("c0", "bad ID", &["m1"])]),
+        extracted(&[good.clone(), good.clone()]),
+        extracted(&[claim("c1", "unknown evidence", &["m2"])]),
+        extracted(&[claim("c1", "duplicated evidence", &["m1", "m1"])]),
+        extracted(&[claim("c1", "empty evidence", &[])]),
+        extracted(&[claim("c1", &"界".repeat(5462), &["m1"])]),
+        extracted(&[claim("c1", "text\0text", &["m1"])]),
+        r#"{"claims":[],"carryoverMemoryIds":["m1"]}"#.to_owned(),
     ];
     for removed in ["position", "occurredTime"] {
         let mut bad = good.clone();
         bad.as_object_mut().unwrap().remove(removed);
-        cases.push(extracted(&[bad], &[]));
+        cases.push(extracted(&[bad]));
     }
     for (field, invalid) in [
         ("validTime", json!([{"kind":"unknown"},{"kind":"unknown"}])),
@@ -781,7 +832,7 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
     ] {
         let mut bad = good.clone();
         bad[field] = invalid;
-        cases.push(extracted(&[bad], &[]));
+        cases.push(extracted(&[bad]));
     }
     for invalid_bound in [
         json!(["unknown"]),
@@ -795,7 +846,7 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
     ] {
         let mut bad = good.clone();
         bad["validTime"]["from"] = invalid_bound;
-        cases.push(extracted(&[bad], &[]));
+        cases.push(extracted(&[bad]));
     }
     for response in cases {
         assert_eq!(
@@ -807,7 +858,7 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         assert_eq!(db.count("claim"), 0);
         assert_eq!(db.count("extraction_done"), 0);
     }
-    assert_eq!(save(&db, &prepared.ticket, extracted(&[good], &[])), Saved);
+    assert_eq!(save(&db, &prepared.ticket, extracted(&[good])), Saved);
 }
 
 #[test]
@@ -821,10 +872,7 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         save(
             &db,
             &first.ticket,
-            extracted(
-                &[claim("c1", "one", &["m1"]), claim("c2", "two", &["m1"])],
-                &[]
-            )
+            extracted(&[claim("c1", "one", &["m1"]), claim("c2", "two", &["m1"])])
         ),
         Saved
     );
@@ -1044,7 +1092,7 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
         save(
             &db,
             &other_alpha.ticket,
-            extracted(&[claim("c1", "result", &["m1"])], &[])
+            extracted(&[claim("c1", "result", &["m1"])])
         ),
         Saved
     );
@@ -1079,7 +1127,6 @@ fn first_plan_ticket_stales_when_a_later_memory_in_its_range_is_forgotten() {
     let third = memory(&db, scope, conversation, &text, None);
     let key = TargetKey::of_group(conversation.into());
     let prepared = prepare(&db, Stage::Plan, scope, key, 400);
-    assert!(plan(&db, &prepared).has_more);
     assert_eq!(plan(&db, &prepared).memories.len(), 1);
     assert_eq!(db.forget(scope, &[third], &Cancel::new()).unwrap(), [third]);
     assert_eq!(save(&db, &prepared.ticket, EMPTY_PLAN), Stale);
@@ -1139,14 +1186,18 @@ fn relative_boundary_without_utterance_stays_unresolved() {
         result["validTime"]["to"] =
             json!({"kind":"relative","basisMemoryId":"m1","offsetDays":days});
         assert_eq!(
-            save(&db, &prepared.ticket, extracted(&[result.clone()], &[])),
+            save(
+                &db,
+                &prepared.ticket,
+                extracted(std::slice::from_ref(&result))
+            ),
             Invalid
         );
         assert_eq!(db.count("extraction_draft"), 0);
         assert_eq!(db.count("claim"), 0);
     }
     result["validTime"]["to"] = json!({"kind":"relative","basisMemoryId":"m1","offsetDays":-1.0});
-    let output = extracted(&[result], &[]);
+    let output = extracted(&[result]);
     assert_eq!(save(&db, &prepared.ticket, output), Saved);
     assert_eq!(db.query_i64("SELECT count(*) FROM claim_time WHERE offset_days = -1 AND basis_position = 0 AND resolved_at IS NULL"), 1);
 }
@@ -1180,7 +1231,8 @@ fn assert_exact_markdown(
     // An oversized Plan Memory may fit after splitting.
     if let Some(request) = &too_small.request {
         assert_eq!(stage, Stage::Plan);
-        assert!(plan(db, &too_small).has_more);
+        let input = plan(db, &too_small);
+        assert!(input.memories[0].fragment.as_ref().unwrap().continues_after);
         assert!(overhead + request.input.len() < bytes as usize);
     }
     let exact = with_limit(bytes);
@@ -1220,11 +1272,7 @@ fn plan_and_contents_accept_markdown_that_fits_when_json_does_not() {
             < serde_json::to_vec(&model_value(&db, &plan)).unwrap().len()
     );
     assert_eq!(
-        save(
-            &db,
-            &plan.ticket,
-            extracted(&[claim("c1", &text, &["m1"])], &[])
-        ),
+        save(&db, &plan.ticket, extracted(&[claim("c1", &text, &["m1"])])),
         Saved
     );
 
@@ -1285,7 +1333,7 @@ fn preparation_returns_none_for_forgotten_published_rebuilt_and_malformed_target
     memory(&db, scope, conversation, "extract this", None);
     let work = list(&db, Stage::Plan, &[scope], 1);
     let plan = prepare_work(Stage::Plan, &work[0]).unwrap();
-    let response = extracted(&[claim("c1", "one claim", &["m1"])], &[]);
+    let response = extracted(&[claim("c1", "one claim", &["m1"])]);
     assert_eq!(save(&db, &plan.ticket, &response), Saved);
     let contents_work = list(&db, Stage::Contents, &[scope], 1);
     let contents = prepare_work(Stage::Contents, &contents_work[0]).unwrap();
