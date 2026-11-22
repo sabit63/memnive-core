@@ -251,7 +251,7 @@ Scope IDと入力IDの両方が一致する行から、検索の抜粋に対応�
 - **Entity**: 消すClaimと同じ組のEntityのすべてです。呼称・説明・Vectorと失敗の印・索引と、Claimとの関係、そのEntityを端にする同一性判断を消します。
 - **共通プロフィール**: 消すEntityをメンバーに持つプロフィールです。名前・説明・索引・メンバーを消します。
 - **Topic**: 消すClaimと同じ組のTopicのすべてです。Topicの行・見出し・所属・索引を消します。
-- **進行中の抽出**: 消すMemoryのまとまりで抽出が進行中なら、消すMemoryと関係のない部分も含めて、すべて捨てます。途中の状態（`extraction_draft`・`extraction_carryover`）と、そのまとまりの非公開のClaim・Topic・Entity・組を消します。いつもの抽出が、「済んだ」の印のないMemoryから、最初からやり直します。捨てた後に、そのまとまりに未抽出のMemoryが残っていれば、会話の作り直しと同じく、空の途中の状態を新しい乱数のIDで作ります。捨てる前に準備した札が、後からまた通らないようにするためです。未抽出のMemoryが残っていなければ、作りません。作ると、仕事のない範囲を持つ途中の状態が残り、後から保存されたMemoryを読めなくなるからです。このとき、捨てる前の札は、その範囲に未抽出のMemoryがないので、どのみち通りません。そのまとまりの `plan` と `contents` の失敗の印（`llm_failure`）も外します。入力が変わったので、もう一度試せるようにするためです。抽出が進行中でなくても、消すMemoryのまとまりの `plan` と `contents` の失敗の印は、同じ理由で外します。
+- **進行中の抽出**: 消すMemoryのまとまりで抽出が進行中なら、消すMemoryと関係のない部分も含めて、すべて捨てます。途中の状態（`extraction_draft`）と、そのまとまりの非公開のClaim・Topic・Entity・組を消します。いつもの抽出が、「済んだ」の印のないMemoryから、最初からやり直します。捨てた後に、そのまとまりに未抽出のMemoryが残っていれば、会話の作り直しと同じく、空の途中の状態を新しい乱数のIDで作ります。捨てる前に準備した札が、後からまた通らないようにするためです。未抽出のMemoryが残っていなければ、作りません。作ると、仕事のない範囲を持つ途中の状態が残り、後から保存されたMemoryを読めなくなるからです。このとき、捨てる前の札は、その範囲に未抽出のMemoryがないので、どのみち通りません。そのまとまりの `plan` と `contents` の失敗の印（`llm_failure`）も外します。入力が変わったので、もう一度試せるようにするためです。抽出が進行中でなくても、消すMemoryのまとまりの `plan` と `contents` の失敗の印は、同じ理由で外します。
 
 TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見出し・呼称・説明が、所属や関係のないClaimの内容を写していることがあるので、組のTopicとEntityをすべて消します。
 
@@ -262,7 +262,7 @@ TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見�
 削除の時間は、Memory 1件あたり約1ミリ秒です。全文索引から語を1つずつ取り除く時間で、Memory 40,000件のScopeでは約42秒かかります。その間、ほかのScopeの書込みを待たせないように、どちらの操作も、短い書込みを1回だけ行って戻り、中身は専用のスレッドが後から消します。
 
 - **`delete_scope`**: Scopeの名前をNULLにし、別名を消します。名前のないScopeは、消している途中のScopeです。この書込みが確定した時点から、すべての操作が、このScopeを知らないScopeとして拒みます。同じ名前・同じ別名のScopeは、すぐに作れます。
-- **`clear_scope`**: 名前のない新しいScope（隠しScope）を作り、原文と知識の持ち主を、そのScopeに付け替えます。付け替えるのは、`scope_id` を持つ `memory_input`・`section`・`claim`・`topic`・`entity`・`entity_profile` の行です。ほかの行は、これらの行から行番号でたどるので、一緒に移ります。途中の状態と印（`extraction_draft`・`extraction_carryover`・`llm_failure`）は、小さいので、この書込みの中で消します。元のScopeは、この書込みが確定した時点で空になり、拒まずにそのまま使えます。隠しScopeのIDは外に出しません。
+- **`clear_scope`**: 名前のない新しいScope（隠しScope）を作り、原文と知識の持ち主を、そのScopeに付け替えます。付け替えるのは、`scope_id` を持つ `memory_input`・`section`・`claim`・`topic`・`entity`・`entity_profile` の行です。ほかの行は、これらの行から行番号でたどるので、一緒に移ります。途中の状態と印（`extraction_draft`・`llm_failure`）は、小さいので、この書込みの中で消します。元のScopeは、この書込みが確定した時点で空になり、拒まずにそのまま使えます。隠しScopeのIDは外に出しません。
 - どちらも、その時点でScopeにあったMemoryの件数を返します。
 - 入力IDや知識のIDだけで記録を指す操作（`save_vectors` など）と、Scopeをまたいで集計する操作は、名前のないScopeの記録を、ない記録として扱います。
 
@@ -274,7 +274,7 @@ TopicとEntityは、組のClaimをまとめてLLMに渡して作ります。見�
 
 - **原文**: `memory_input`・`memory_fts`・`memory_vector`・`vector_failure`・`extraction_done`
 - **知識**: 組（`section`）、Claim（`claim`・`claim_evidence`・`claim_time`）、Topic（`topic`・`topic_member`）、Entity（`entity`・`entity_claim`）、候補の組（`entity_candidate`・`claim_candidate`）、判断（`entity_judgment`・`claim_judgment`）、共通プロフィール（`entity_profile`・`entity_profile_member`）、知識の索引（`knowledge_text`・`knowledge_fts`）、知識のVectorと失敗の印（`claim_vector`・`entity_vector`・`claim_vector_failure`・`entity_vector_failure`）
-- **途中の状態と印**: `extraction_draft`・`extraction_carryover`・`section_rebuild`・`llm_failure`
+- **途中の状態と印**: `extraction_draft`・`section_rebuild`・`llm_failure`
 - **Scope**: `llm_usage`・`scope_alias`・`scope`
 
 `forget`・`delete_scope`・`clear_scope` は、外部キーに反しないように、指す側の行から先に消します。
@@ -317,7 +317,7 @@ Claim・Topic・Entityを作るときの生成LLMのAPIは、Vectorと同じく�
 
 作業の段階は、Claim抽出（`plan`）・Topic・Entity作成（`contents`）・同一性判断（`entity`）・共通プロフィール（`profile`）・訂正と撤回の調査（`claim`）の5つです。今の計測の名前と同じで、段階ごとにプロンプトが1つ決まります。`list_llm_work` が未処理の対象を返し、`prepare_llm_input` が指示文・入力の本文・応答のSchema・準備の札を返し、`save_llm_response` が札と応答を受け取って、検証して保存します。会話は、途中の状態が示す段階の一覧に出ます。途中の状態がない会話と、読んでいる途中の会話は、未抽出のMemoryがあれば `plan` の一覧に出ます。読み終えた会話は、公開するまで `contents` の一覧に出ます。`contents` の一覧は、忘却の後に作り直しの印が付いた組も返します。一覧が返す対象の鍵は、そのまま `prepare_llm_input` と `record_llm_usage` に渡せます。一度に返す件数の上限は1〜100です。`plan` の一覧は、渡されたScopeをまたいで、最初の未処理のMemoryが古い会話から返します。待つ長さを過ぎた会話が、先に並びます。失敗の印と使用量の記録も、同じ5つの段階で持ちます。 [現行のLLMの呼出し](../../memnive/docs/knowledge-graph-llm-execution.md)
 
-Claim抽出が済んだかどうかは、Memoryごとの「済んだ」の印（`extraction_done`）で決めます。印は、まとまりを公開するときに、その回に読んだMemoryのすべてに付けます。Claimが0件でも同じです。保存を分けないので、長いMemoryは何回かに分けて抽出します。途中の読んだ位置（Memoryと文字の位置）は、公開前の途中の状態が持ちます。モデルやプロンプトを変えても、済んだMemoryは作り直しません。作り直したいときは、明示の作り直しで読み直します（「作り直し」の小節）。 [再設計で決めた抽出の完了の記録](../../memnive/docs/issues/write-read-redesign.md#cの処理の記録の細部)
+Claim抽出が済んだかどうかは、Memoryごとの「済んだ」の印（`extraction_done`）で決めます。印は、まとまりを公開するときに、その回に読んだMemoryのすべてに付けます。Claimが0件でも同じです。保存を分けないので、1件で入力の上限に収まらないMemoryは、何回かに分けて抽出します。途中の読んだ位置（Memoryと文字の位置）は、公開前の途中の状態が持ちます。モデルやプロンプトを変えても、済んだMemoryは作り直しません。作り直したいときは、明示の作り直しで読み直します（「作り直し」の小節）。 [再設計で決めた抽出の完了の記録](../../memnive/docs/issues/write-read-redesign.md#cの処理の記録の細部)
 
 Claim抽出より後の段階も、今と同じ考え方にします。Topic・Entity作成は、抽出と同じく作り直しません。同一性判断と、訂正と撤回の調査は、比べた組ごとにプロンプトの指紋を持ち、指紋が変われば、比べ直します。比べるClaimとEntityは、公開した後に変わらないので、入力の指紋は持ちません。共通プロフィールは、メンバーが変わるので、入力の指紋を持ち、プロンプトの指紋もそこに含めます。プロンプトの指紋は、`core` が、その段階の指示文と応答のSchemaから作ります。`core` を新しくしてプロンプトが変わると、指紋も変わります。未処理の一覧には、プロンプトの指紋もVectorの接続先も渡しません。候補は、Vectorを保存したときに決まっているからです。`core` は、指紋の違う判断も、未処理として返します。印は、知識グラフの「判断」の小節にある判断の記録です。 [現行のプロンプトを変えたときの動作](../../memnive/docs/knowledge-graph-llm-execution.md#プロンプトschemaを変えたとき)
 
@@ -325,7 +325,7 @@ Claim抽出は、同じScope・同じ会話のMemoryを1つのまとまりとし
 
 1回の抽出が読む範囲は、最初の準備のときに固定します。最初の準備は、そのときの最大の `row_id` を、準備の札に入れて返します。最初の応答を保存するときに、札の値で途中の状態を作り、その回は、`row_id` がそれ以下の未処理のMemoryだけを読みます。準備は、読むだけの操作のままです。会話の作り直しの後は、作り直しが作った空の途中の状態が、読む範囲を持ちます（「作り直し」の小節）。行は書き換えないので、読む集合と順は途中で変わりません。後から保存されたMemoryは、ただの未抽出のMemoryとして残り、発言日時が古くても、公開の後の次の回が読みます。次の回は、その回に出たClaimだけでTopicとEntityを作り、前の回のTopicとEntityは変えません。同じ対象のEntityは、別の会話と同じく、公開後の同一性判断で結び付けます。
 
-1つのまとまりを何回かに分けて抽出するときは、`core` が、まとまりごとに読んだ位置・持ち越すMemory・非公開のClaimを途中の状態として持ち、次の準備はそこから続けます。持ち越すMemoryは、次の入力の前に並べます。応答が指定した持ち越しが大きく、次の入力に、持ち越しと次のMemoryが収まらなくなるときは、今と同じく、その応答を不正として保存しません。全部読み終えたら、Topic・Entity作成の入力を返します。Claimが多くて1回で送れないときは、今と同じく、先頭から収まるだけのClaimを1グループにして送り、残りは次の回に送ります。途中の状態が、どのClaimまで送ったかを持ちます。一緒に送ったClaimが、1つの組になります（「知識グラフ」の節）。別の組の同じ対象のEntityは統合せず、公開後の同一性判断に回します。すべてのグループの応答を保存したら、まとまりのClaim・Topic・Entityをまとめて公開します。Claimが0件のときは、Topic・Entity作成を呼ばずに公開します。公開するまで、途中の知識は検索に出ません。途中の状態はJobではなくデータで、リースや再試行の回数は持ちません。 [現行の抽出の続き](../../memnive/docs/knowledge-graph-llm-execution.md#検証と後続処理)
+まとまりが1回の入力に収まらないときは、`core` が区切って、何回かに分けて抽出します。分け方は `core` が決め、どのMemoryも1回だけLLMに読ませます。1回の入力には、読む順に、次のMemoryが丸ごと収まる限り足します。Memoryは、なるべく分割しません。入力の先頭のMemoryが、1件で上限に収まらないときだけ、そのMemoryを文の境目で分け、収まるだけを入れます。続きは次の回に読みます。LLMは、渡された範囲からClaimを作って返すだけで、返ってきたClaimは、検証を通ればすべて保存します。LLMが内容を保留して次の回に回す仕組み（持ち越し）は持ちません。保留させると、`core` が保留を覚え、同じMemoryを2回読ませ、重なったClaimを見分ける規則が要り、その規則で内容が落ちることがあるためです。区切りをまたぐ内容（区切りの直後の発言が直前の発言に付ける条件や、直前の発言を指す言葉）は、抽出では補いません。区切りの前後のClaimは、別の会話のClaimと同じく、公開後の訂正と撤回の調査が比べます。`core` は、まとまりごとに、読んだ位置と非公開のClaimを途中の状態として持ち、次の準備はそこから続けます。今は、LLMが持ち越すMemoryを指定するので、ここは今と変わります。全部読み終えたら、Topic・Entity作成の入力を返します。Claimが多くて1回で送れないときは、今と同じく、先頭から収まるだけのClaimを1グループにして送り、残りは次の回に送ります。途中の状態が、どのClaimまで送ったかを持ちます。一緒に送ったClaimが、1つの組になります（「知識グラフ」の節）。別の組の同じ対象のEntityは統合せず、公開後の同一性判断に回します。すべてのグループの応答を保存したら、まとまりのClaim・Topic・Entityをまとめて公開します。Claimが0件のときは、Topic・Entity作成を呼ばずに公開します。公開するまで、途中の知識は検索に出ません。途中の状態はJobではなくデータで、リースや再試行の回数は持ちません。 [現行の抽出の続き](../../memnive/docs/knowledge-graph-llm-execution.md#検証と後続処理)
 
 `core` は、抽出を始める時機を期限として保存しません。未処理のまとまりごとに、最初の未処理のMemoryの保存時刻を返します。Workerは、待つ長さ（今は24時間）や、待たずに始めるかを決めて、準備を頼みます。 [現行の生成の期限](../../memnive/docs/memory-knowledge-graph-architecture.md)
 
@@ -665,17 +665,6 @@ CREATE TABLE extraction_draft (
     PRIMARY KEY (scope_id, group_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE extraction_carryover (
-    scope_id BLOB NOT NULL,
-    group_id BLOB NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
-    start_char INTEGER NOT NULL CHECK (start_char >= 0),
-    end_char INTEGER NOT NULL CHECK (end_char > start_char),
-    PRIMARY KEY (scope_id, group_id, position),
-    FOREIGN KEY (scope_id, group_id) REFERENCES extraction_draft(scope_id, group_id)
-) STRICT, WITHOUT ROWID;
-
 CREATE TABLE section_rebuild (
     section_row_id INTEGER PRIMARY KEY REFERENCES section(row_id)
 ) STRICT;
@@ -721,7 +710,6 @@ CREATE TABLE entity_vector_failure (
     PRIMARY KEY (target_id, entity_row_id, field)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX extraction_carryover_by_input ON extraction_carryover(input_row_id);
 CREATE INDEX llm_failure_by_scope ON llm_failure(scope_id);
 CREATE INDEX claim_vector_by_claim ON claim_vector(claim_row_id);
 CREATE INDEX entity_vector_by_entity ON entity_vector(entity_row_id);
@@ -741,7 +729,7 @@ INSERT INTO knowledge_fts(knowledge_fts, rank) VALUES ('secure-delete', 1);
 ```
 
 - **`extraction_done`**: 抽出が済んだMemoryの印です。行があれば済んでいます。まとまりを公開するときに、同じトランザクションで、その回に読んだMemoryのすべてに付けます。検索は、この表を見ません。原文を検索から外す判定は、Claimの根拠で決まります（「知識の検索」の小節）。
-- **`extraction_draft`・`extraction_carryover`**: まとまりごとの公開前の途中の状態です。読む範囲（`max_input_row_id`）・読んだ位置・読み終えたか・Topic・Entity作成でどのClaimまで送ったか（`organized_claim_row_id`）・持ち越す区切りを持ちます。`draft_id` は作るたびに付ける乱数のID、`revision` は応答を保存するたびに進める版で、どちらも準備の指紋に入れます。非公開のClaim・Topic・Entityは、それぞれの表に `known_from` が `NULL` の行として持ちます。
+- **`extraction_draft`**: まとまりごとの公開前の途中の状態です。読む範囲（`max_input_row_id`）・読んだ位置・読み終えたか・Topic・Entity作成でどのClaimまで送ったか（`organized_claim_row_id`）を持ちます。`draft_id` は作るたびに付ける乱数のID、`revision` は応答を保存するたびに進める版で、どちらも準備の指紋に入れます。非公開のClaim・Topic・Entityは、それぞれの表に `known_from` が `NULL` の行として持ちます。
 - **作り直しの印**: `section_rebuild` は、Topic・Entity作成をやり直す組です。忘却が付け、やり直した応答を保存するときに、同じトランザクションで消します。印は行があることだけで表し、付けた時刻は持ちません。
 - **`llm_failure`**: 5つの作業の段階のどれも、段階・Scope・対象の鍵（まとまり・組・調査元のClaimから作った32バイト）で失敗の印を付けます。
 - **知識のVector**: Claim用とEntity用に表を分け、外部キーで元の記録を指します。元の記録だけを消してVectorが残る誤りを、DBが拒みます。作れなかったときの印も、Memoryの `vector_failure` と同じ形で、Claim用とEntity用に持ちます。足りない一覧は印の付いたものを除き、`clear_vector_failures` と `delete_vectors` は、知識の印も一緒に外します。操作は原文のVectorと同じで、対象の種類（原文・Claim・Entityの呼称・Entityの説明）で分けます。
