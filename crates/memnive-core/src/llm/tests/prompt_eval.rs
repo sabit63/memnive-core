@@ -470,10 +470,7 @@ fn api_key(
     model: GenerationModel,
     get: impl Fn(&str) -> EvalResult<Option<String>>,
 ) -> EvalResult<ApiKey> {
-    let name = match model {
-        GenerationModel::Gpt6Luna => "OPENAI_API_KEY",
-        GenerationModel::ClaudeHaiku55 => "ANTHROPIC_API_KEY",
-    };
+    let name = model.default_api_key_env();
     let value = get(name)?.ok_or_else(|| format!("{name} is required for {}", model.model_id()))?;
     ApiKey::new(value).map_err(|_| format!("{name} must be a nonempty visible ASCII key").into())
 }

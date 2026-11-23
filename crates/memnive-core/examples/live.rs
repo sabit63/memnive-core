@@ -55,11 +55,12 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 fn main() {
     let cancel = Cancel::new();
 
-    let (model, key_name) = match env("MEMNIVE_GENERATION_KIND", "openai").as_str() {
-        "openai" => (GenerationModel::Gpt6Luna, "OPENAI_API_KEY"),
-        "anthropic" => (GenerationModel::ClaudeHaiku55, "ANTHROPIC_API_KEY"),
+    let model = match env("MEMNIVE_GENERATION_KIND", "openai").as_str() {
+        "openai" => GenerationModel::Gpt6Luna,
+        "anthropic" => GenerationModel::ClaudeHaiku55,
         other => panic!("MEMNIVE_GENERATION_KIND {other:?} is neither openai nor anthropic"),
     };
+    let key_name = model.default_api_key_env();
     let key =
         std::env::var(key_name).unwrap_or_else(|_| panic!("set {key_name} to run generation"));
     let key = ApiKey::new(key).unwrap_or_else(|_| panic!("{key_name} is not a valid API key"));

@@ -39,6 +39,16 @@ impl GenerationModel {
         self.spec().model_id
     }
 
+    /// The environment variable that usually holds the Provider's API key,
+    /// such as `OPENAI_API_KEY`, for a caller whose settings name none.
+    ///
+    /// `core` does not look up API keys in the environment; the caller reads
+    /// the variable and passes the key to [`HttpGenerator::new`] as an [`ApiKey`].
+    #[must_use]
+    pub const fn default_api_key_env(self) -> &'static str {
+        self.spec().format.default_api_key_env()
+    }
+
     pub(crate) const fn reasoning_effort(self, stage: Stage) -> Option<&'static str> {
         let efforts = &self.spec().reasoning_effort;
         match stage {
@@ -83,6 +93,13 @@ impl RequestFormat {
         match self {
             Self::OpenAiChatCompletions => "openai",
             Self::AnthropicMessages { .. } => "anthropic",
+        }
+    }
+
+    const fn default_api_key_env(self) -> &'static str {
+        match self {
+            Self::OpenAiChatCompletions => "OPENAI_API_KEY",
+            Self::AnthropicMessages { .. } => "ANTHROPIC_API_KEY",
         }
     }
 
@@ -670,12 +687,13 @@ mod tests {
 
     #[test]
     fn supported_models_use_the_fixed_urls_and_usage_ids() {
-        for (model, url, provider_id, model_id, plan_limit, other_limit, efforts) in [
+        for (model, url, provider_id, model_id, api_key_env, plan_limit, other_limit, efforts) in [
             (
                 GenerationModel::Gpt6Luna,
                 "https://api.openai.com/v1/chat/completions",
                 "openai",
                 "gpt-6-luna",
+                "OPENAI_API_KEY",
                 128 * 1024,
                 256 * 1024,
                 ["medium", "medium", "medium", "medium"],
@@ -685,6 +703,7 @@ mod tests {
                 "https://api.anthropic.com/v1/messages",
                 "anthropic",
                 "claude-haiku-5-5",
+                "ANTHROPIC_API_KEY",
                 48 * 1024,
                 48 * 1024,
                 ["xhigh", "medium", "medium", "medium"],
@@ -695,6 +714,7 @@ mod tests {
             assert_eq!(generator.model(), model);
             assert_eq!(generator.model().provider_id(), provider_id);
             assert_eq!(generator.model().model_id(), model_id);
+            assert_eq!(model.default_api_key_env(), api_key_env);
             for ((stage, limit), effort) in [
                 (Stage::Plan, plan_limit),
                 (Stage::Contents, other_limit),

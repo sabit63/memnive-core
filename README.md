@@ -31,15 +31,24 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 ## ドキュメント
 
-詳細な設計・仕様は [`docs/`](docs) を参照してください。
+詳細な設計・仕様・評価・設計案の全体一覧は [`docs/README.md`](docs/README.md) を参照してください。
+
+### 現行設計（`docs/design/`）
 
 | ドキュメント | 概要 |
 | --- | --- |
-| [Memoryと知識グラフのアーキテクチャ](docs/memory-knowledge-graph-architecture.md) | データモデルと、保存から忘却・再構築までの流れ |
-| [検索構造](docs/search-architecture.md) | `find`・`search`・取得の仕組みと記録時点の扱い |
-| [知識グラフ構築時のLLM呼出し](docs/knowledge-graph-llm-execution.md) | 知識グラフ構築における LLM 呼出しの入出力と検証 |
-| [EmbeddingとLLMのAPIの部品](docs/api-clients.md) | API クライアントの設計と対応モデルの考え方 |
-| [生成モデルの設定の決め方](docs/llm-model-settings.md) | 段階ごとの effort・入力と出力の上限を決めた評価と経緯 |
-| [DBの設計](docs/database.md) | SQLite のファイル・接続・スキーマ・削除・バックアップ設計 |
-| [Workerの責務](docs/worker-responsibilities.md) | `core` の外で Worker が受け持つ責務 |
-| [プロンプトのテスト項目](docs/prompt-tests.md) | 実 LLM を用いたプロンプト評価の基準と手順 |
+| [Memoryと知識グラフのアーキテクチャ](docs/design/memory-and-knowledge-graph.md) | データモデルと、保存から忘却・再構築までの流れ |
+| [検索構造](docs/design/search.md) | `find`・`search`・取得の仕組みと記録時点の扱い |
+| [知識グラフ構築時のLLM呼出し](docs/design/llm-execution.md) | 知識グラフ構築における LLM 呼出しの入出力と検証 |
+| [DBの設計](docs/design/database.md) | SQLite のファイル・接続・スキーマ・削除・バックアップ設計 |
+| [EmbeddingとLLMのAPIの部品](docs/design/api-clients.md) | API クライアントの設計と対応モデルの考え方 |
+| [Workerの責務](docs/design/worker-responsibilities.md) | `core` の外で Worker が受け持つ責務 |
+
+### 評価・設計案・判断記録
+
+| ドキュメント | 概要 |
+| --- | --- |
+| [生成モデルの設定の決め方](docs/evaluation/llm-model-settings.md) | 段階ごとの effort・入力と出力の上限を決めた評価と経緯 |
+| [プロンプトのテスト項目](docs/evaluation/prompt-tests.md) | 実 LLM を用いたプロンプト評価の基準と手順 |
+| [設計案（`docs/proposals/`）](docs/README.md#設計案proposals) | バッチ実行・サーバークライアント型拡張などの未実装設計案 |
+| [判断記録（`docs/reviews/`）](docs/README.md#判断記録reviews) | 過剰実装と判断したレビュー指摘の一覧 |

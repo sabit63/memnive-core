@@ -1,14 +1,29 @@
 # サーバークライアント型時系列知識グラフへの拡張設計（環境別記憶の横断参照）
 
 - **作成日**: 2026-11-22
-- **最終更新**: 2026-11-22
+- **最終更新**: 2026-11-22（2026-11-24 にリンクと現行モデルとの差分注記を整理）
 - **ステータス**: 設計検討中（基本方針・DB ターゲット整理済み）
 - **関連文書**:
-  - [設計書](../design.md)
-  - [Memory と知識グラフのアーキテクチャ](../memory-knowledge-graph-architecture.md)
-  - [検索構造](../search-architecture.md)
-  - [知識グラフ構築時の LLM 呼出し](../knowledge-graph-llm-execution.md)
-  - [Worker の責務](../worker-responsibilities.md)
+  - [Memoryと知識グラフのアーキテクチャ](../design/memory-and-knowledge-graph.md)
+  - [検索構造](../design/search.md)
+  - [知識グラフ構築時のLLM呼出し](../design/llm-execution.md)
+  - [DBの設計](../design/database.md)
+  - [Workerの責務](../design/worker-responsibilities.md)
+
+> [!NOTE]
+> この設計案は、Entity 同一性判断に `entity_judgment`（`same` / `different` の連結成分・矛盾検出）を用いていた時点の検討です。現行の `core` は共通プロフィール方式（`entity_profile`・`entity_profile_member`・`entity_profile_name`、[entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs)）へ移行しているため、実装に着手する際は同期対象やグラフ関係取得を共通プロフィール方式に合わせて見直します。
+
+## 目次
+
+- [1. 目的と確定した前提](#1-目的と確定した前提)
+- [2. 基本アーキテクチャ](#2-基本アーキテクチャ)
+- [3. Scope 連携モデル（サーバー側カタログ層）](#3-scope-連携モデルサーバー側カタログ層)
+- [4. 定期増分アップロードの設計（DB 非依存の同期契約）](#4-定期増分アップロードの設計db-非依存の同期契約)
+- [5. Embedding（`vector_target`）を連携時点で揃える 2 パターン](#5-embeddingvector_targetを連携時点で揃える-2-パターン)
+- [6. サーバー側ストレージ抽象化と DB バックエンド方針](#6-サーバー側ストレージ抽象化と-db-バックエンド方針)
+- [7. 検索・プライバシー・運用の設計](#7-検索プライバシー運用の設計)
+- [8. 段階的ロードマップ（過剰実装を避ける進め方）](#8-段階的ロードマップ過剰実装を避ける進め方)
+- [9. 残っている設計確認事項（Open Questions）](#9-残っている設計確認事項open-questions)
 
 ---
 
@@ -47,7 +62,7 @@
   ├─ Scope(global)    ──定期増分Upload──▶         │
   └─ Scope(private)   (未連携・ローカルのみ)      ▼
                                               DB 非依存ドメイン層
-[クライアント: vps-linux]                     (ICU 字句採点 / 3値時間論理 / RRF / 矛盾検出)
+[クライアント: vps-linux]                     (ICU 字句採点 / 3値時間論理 / RRF)
   ローカル Core (SQLite)                          │
   ├─ Scope(project-A) ──定期増分Upload──▶         ▼
   └─ Scope(global)    ──定期増分Upload──▶     ReplicaStore (差し替え可能)
@@ -60,7 +75,7 @@
 
 - **横断 `search` の単一 RRF**: 論理 Scope に紐づく全環境のレプリカ Scope 群をまとめて 1 クエリで順位付けできる（環境ごとの RRF を後から結合する歪みが起きない）。
 - **横断 `find` の時系列ソートとステートレス cursor**: 複数環境の記録を 1 本の時系列として漏れなく辿れる。
-- **環境間のグラフ汚染が構造的にゼロ**: `claim_judgment`・`entity_judgment`・`entity_profile` はすべて `(論理 Scope × 環境)` の Scope 内に閉じるため、別環境同士の誤撤回や Entity 汚染が起きない。
+- **環境間のグラフ汚染が構造的にゼロ**: `claim_judgment`・`entity_profile`（検討当時の `entity_judgment` を含む）はすべて `(論理 Scope × 環境)` の Scope 内に閉じるため、別環境同士の誤撤回や Entity 汚染が起きない。
 - **結果への環境タグ付けが自明**: 各ヒットが属するサーバー側 `scope_id` から `(logical_scope, environment)` を引き直して返せる。
 - **協調的中断（`Cancel`）**: クライアント切断・タイムアウトをサーバー側のクエリ実行へ伝播できる（[db.rs](../../crates/memnive-core/src/db.rs#L86-L96)）。
 
@@ -100,7 +115,7 @@ SQLite と PostgreSQL（および将来の別バックエンド）のどれで�
 - **アップロード対象**:
   - `memory_input`（確定済み原文）
   - 公開済みの `section` / `claim` / `claim_evidence` / `claim_time` / `topic` / `topic_member` / `entity` / `entity_claim`（`known_from IS NOT NULL`）
-  - `entity_judgment` / `claim_judgment` / `entity_profile` / `entity_profile_member`（`known_from`・`known_to` を含む履歴）
+  - `claim_judgment` / `entity_profile` / `entity_profile_member` / `entity_profile_name`（`known_from`・`known_to` を含む履歴。※検討当時は `entity_judgment` も含んでいたが現行では廃止）
   - 共通 `vector_target` の `memory_vector` / `claim_vector` / `entity_vector`（5 節の採用方式による）
 - **アップロード対象外**:
   - `extraction_draft`・未公開の Claim / Topic / Entity（`known_from IS NULL`）
@@ -109,7 +124,7 @@ SQLite と PostgreSQL（および将来の別バックエンド）のどれで�
 
 ### 4.2 物理削除の伝播：墓標を作らず `delete_epoch` でフル置換へ倒す
 
-`memnive-core` は `forget`・`rebuild_conversation`・`rebuild_topic`・`clear_scope` で墓標を残さず物理削除する（[design.md](../design.md#L248-L256)）。削除 ID ごとの差分同期（CDC）や墓標テーブルを持ち込む代わりに、ローカル Scope ごとに **`delete_epoch`（削除・再構築・復元が起きたらインクリメントする整数）** を 1 列持つ。
+`memnive-core` は `forget`・`rebuild_conversation`・`rebuild_topic`・`clear_scope` で墓標を残さず物理削除する（[Memoryと知識グラフのアーキテクチャ](../design/memory-and-knowledge-graph.md#忘却)）。削除 ID ごとの差分同期（CDC）や墓標テーブルを持ち込む代わりに、ローカル Scope ごとに **`delete_epoch`（削除・再構築・復元が起きたらインクリメントする整数）** を 1 列持つ。
 
 | ローカルの状態変化 | 定期アップロードの方式 |
 | --- | --- |
@@ -143,12 +158,12 @@ SQLite と PostgreSQL の双方を無理なく支え、将来の拡張余地も�
   - ICU トークン抽出・符号化・文単位字句採点・抜粋生成（[text/](../../crates/memnive-core/src/text)）
   - 4 時間軸の境界解決と 3 値論理判定（[conditions.rs](../../crates/memnive-core/src/search/conditions.rs)）
   - RRF スコア合成・並べ替え規則
-  - `same` 連結成分の `different` 矛盾検出（[graph.rs](../../crates/memnive-core/src/llm/entity/graph.rs)）
+  - 共通プロフィール参照ロジック（[entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs)。※検討当時の `same`/`different` 矛盾検出は廃止済み）
   - レプリカ差分フォーマットの型定義・バリデーション
 - **バックエンドごとに実装する `ReplicaStore` 層**
   - 同期適用（増分適用／フル置換・世代切替）
   - 候補抽出（符号化トークン一致、Vector 近傍探索、期間＆Scope 絞込み）
-  - 関係取得（`entity_judgment`・`claim_judgment`・`entity_profile`・`topic_member`）
+  - 関係取得（`claim_judgment`・`entity_profile`・`entity_profile_member`・`entity_profile_name`・`topic_member`）
   - `get` / `get_knowledge` / `find` のページング取得
 
 ### 6.2 ターゲット DB（SQLite / PostgreSQL）の設計マッピング
@@ -157,9 +172,9 @@ SQLite と PostgreSQL の双方を無理なく支え、将来の拡張余地も�
 | --- | --- | --- | --- |
 | **主な用途** | 個人マルチデバイス・軽量セルフホスト・最小運用 | 複数環境からの同時アップロード・チーム共有・大容量運用 | クライアント・API 契約は完全共通 |
 | **カタログ層** | サーバー管理テーブル（同一または隣接 SQLite） | レプリカと同じ PostgreSQL 内のスキーマ | `environment` / `logical_scope` / `scope_binding` |
-| **字句検索（ICU 語完全一致）** | 既存の FTS5（`unicode61` に符号化語を格納、[design.md](../design.md#L84)） | 同じ ICU 符号化語列を `TEXT[]` + GIN（または `simple` 設定の `tsvector` + GIN）へ格納 | 言語別 stemmer を使わず、ICU 符号化語の完全一致で 100% 同じ検索意味論を再現 |
+| **字句検索（ICU 語完全一致）** | 既存の FTS5（`unicode61` に符号化語を格納、[DBの設計](../design/database.md#字句索引)） | 同じ ICU 符号化語列を `TEXT[]` + GIN（または `simple` 設定の `tsvector` + GIN）へ格納 | 言語別 stemmer を使わず、ICU 符号化語の完全一致で 100% 同じ検索意味論を再現 |
 | **Vector 検索** | `memory_vector` 等の全件 cosine 計算 | `pgvector`（`vector` 型 + HNSW / IVFFlat インデックス、Scope・時刻条件との併用） | API の `total_candidates` は ANN 時の概算／下限も許容する契約にしておく |
-| **グラフ関係取得** | `scope_id` 単位のインデックス参照＋Rust 側 BFS | 同左、または `WITH RECURSIVE` による走査 | `same` 成分の `different` 矛盾チェックは共通ドメイン層で統一 |
+| **グラフ関係取得** | `scope_id` 単位のインデックス参照＋Rust 側関係展開 | 同左、または `WITH RECURSIVE` による走査 | 共通プロフィール所属・`claim_judgment` 判定は共通ドメイン層で統一 |
 | **同時実行・ロック** | 単一ライター＋読取り接続プール（`READERS` 設定化） | MVCC による高並列読み書き、Scope 単位の論理時刻管理 | SQLite のグローバル 1 行 `core_state` 依存をサーバー API へ漏らさない |
 
 ### 6.3 Neo4j（参考・将来の選択肢）
@@ -168,7 +183,7 @@ Neo4j は初期実装の対象には含めず、**将来「環境を跨いだ多
 
 - **自然なマッピング**:
   - ノード: `(:Environment)`, `(:LogicalScope)`, `(:Memory)`, `(:Topic)`, `(:Claim)`, `(:Entity)`, `(:EntityProfile)`
-  - リレーション: `[:EVIDENCED_BY]`, `[:IN_TOPIC]`, `[:MENTIONS {is_target}]`, `[:JUDGED_ENTITY {decision, known_from, known_to}]`, `[:JUDGED_CLAIM {decision, known_from, known_to}]`, `[:HAS_MEMBER]`
+  - リレーション: `[:EVIDENCED_BY]`, `[:IN_TOPIC]`, `[:MENTIONS {is_target}]`, `[:JUDGED_CLAIM {decision, known_from, known_to}]`, `[:HAS_MEMBER {known_from, known_to}]`
 - **現実的な組み込み方**:
   - 最大 1MiB の原文（`memory_input.body`）の大量保管や 1 トランザクションでの大規模 Scope 置換はグラフ DB 単体では負荷が高くなりやすいため、**PostgreSQL を正本（原文・カタログ・厳密時系列・同期受口）とし、公開済み知識グラフ部分だけを Neo4j へ非同期投影するハイブリッド構成**が最も扱いやすい。
   - 上記 4 節の公開 UUID 論理契約と世代切替（`generation`）を押さえておけば、後から Neo4j 投影を追加する際もクライアントや同期 API を変更せずに済む。
@@ -183,7 +198,7 @@ Neo4j は初期実装の対象には含めず、**将来「環境を跨いだ多
 - **詳細取得（`get` / `get_knowledge`）**: 検索結果の参照札（`ref`）に `environment_id` を含めることで、別環境のヒットから原文全文や知識詳細をそのまま辿れるようにする。
 
 ### セキュリティとプライバシー境界
-- **伏字化（Redaction）**: 現行どおりクライアント側で保存前に伏字化する原則（[design.md](../design.md#L11)）を維持し、平文の秘密情報がローカル DB・ネットワーク・サーバーのいずれにも出ないようにする。
+- **伏字化（Redaction）**: 現行どおりクライアント側で保存前に伏字化する原則（[Memoryと知識グラフのアーキテクチャ](../design/memory-and-knowledge-graph.md#全体構成)）を維持し、平文の秘密情報がローカル DB・ネットワーク・サーバーのいずれにも出ないようにする。
 - **認証・認可**: サーバー境界で環境／ユーザーごとの認証と `logical_scope`・`scope_binding` に対する ACL（読み取り・アップロード・連携解除）を強制する。
 
 ---
@@ -195,7 +210,7 @@ Neo4j は初期実装の対象には含めず、**将来「環境を跨いだ多
 2. **ローカル側 `memnive-core` 拡張**:
    - Scope ごとの `delete_epoch` 追加（`forget`・`rebuild_*`・`clear_scope`・`restore` で更新）。
    - `(scope_id, since_write_at)` からの増分エクスポートと Scope フルスナップショット出力 API を追加。
-3. **共通ドメインロジックの切り出し整理**: サーバー側でも再利用する ICU 字句処理・3 値時間論理・RRF・矛盾判定の境界を明確にする（[db.rs](../../crates/memnive-core/src/db.rs#L31) の `READERS` 設定化、サーバー側での複数 Global レプリカ許容を含む）。
+3. **共通ドメインロジックの切り出し整理**: サーバー側でも再利用する ICU 字句処理・3 値時間論理・RRF・共通プロフィール参照の境界を明確にする（[db.rs](../../crates/memnive-core/src/db.rs#L31) の `READERS` 設定化、サーバー側での複数 Global レプリカ許容を含む）。
 
 ### Step 2: サーバー（横断参照ハブ）と SQLite バックエンド実装
 1. **カタログ層・認証・Scope 連携 API**: `environment` / `logical_scope` / `scope_binding` 管理と接続時連携フロー。

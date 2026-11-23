@@ -59,7 +59,7 @@ const FILES: [(Option<Stage>, &str); 5] = [
 ];
 const ITEM_LIST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/prompt-tests.md"
+    "/../../docs/evaluation/prompt-tests.md"
 ));
 pub(super) const MODELS: [GenerationModel; 2] =
     [GenerationModel::Gpt6Luna, GenerationModel::ClaudeHaiku55];
