@@ -13,6 +13,9 @@ use crate::types::{DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind};
 mod cursor;
 mod query;
 
+pub(crate) use cursor::{PageKey, deserialize_restore_id, serialize_restore_id};
+pub(crate) use query::ordered_by;
+
 #[cfg(test)]
 mod tests;
 
@@ -109,7 +112,8 @@ pub struct FindHit {
     pub at: i64,
     /// The record.
     pub record: FindRecord,
-    /// A window of the text around the first matching word.
+    /// A window of the text around the first matching word, or from the
+    /// beginning when no words were given.
     pub excerpt: Excerpt,
 }
 

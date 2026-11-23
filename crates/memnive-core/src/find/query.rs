@@ -68,19 +68,7 @@ impl Query<'_> {
         matching: Option<&str>,
         candidates: &mut Vec<PageKey>,
     ) -> Result<()> {
-        let (table, at) = match kind {
-            RecordKind::Memory => ("memory_input", "coalesce(r.occurred_at, r.saved_at)"),
-            // CROSS JOIN fixes the order: the evidence of the Claim first. Left
-            // to choose, SQLite walks every Memory of the Scope for each Claim.
-            RecordKind::Claim => (
-                "claim",
-                "(SELECT max(coalesce(m.occurred_at, m.saved_at))
-                FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
-                WHERE e.claim_row_id = r.row_id AND m.scope_id = r.scope_id)",
-            ),
-            RecordKind::Topic => ("topic", "r.known_from"),
-            RecordKind::Entity => ("entity", "r.known_from"),
-        };
+        let (table, at) = ordered_by(kind);
         let last_at = self.after.map(|key| key.at);
         let last_kind = self.after.map(|key| key.kind);
         let last_row = self.after.map(|key| key.row_id);
@@ -139,6 +127,24 @@ impl Query<'_> {
     }
 }
 
+/// The table of `kind` and the SQL of the time its hits are ordered by, for
+/// its row `r`. The time is NULL for a Claim without evidence in its Scope.
+pub(crate) const fn ordered_by(kind: RecordKind) -> (&'static str, &'static str) {
+    match kind {
+        RecordKind::Memory => ("memory_input", "coalesce(r.occurred_at, r.saved_at)"),
+        // CROSS JOIN fixes the order: the evidence of the Claim first. Left
+        // to choose, SQLite walks every Memory of the Scope for each Claim.
+        RecordKind::Claim => (
+            "claim",
+            "(SELECT max(coalesce(m.occurred_at, m.saved_at))
+                FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
+                WHERE e.claim_row_id = r.row_id AND m.scope_id = r.scope_id)",
+        ),
+        RecordKind::Topic => ("topic", "r.known_from"),
+        RecordKind::Entity => ("entity", "r.known_from"),
+    }
+}
+
 fn knowledge_index_fields(kind: RecordKind) -> String {
     match kind {
         RecordKind::Memory => String::new(),
@@ -180,7 +186,9 @@ fn match_filter(kind: RecordKind) -> String {
 }
 
 impl PageKey {
-    pub(super) fn read(self, reader: &Reader<'_>, terms: &[String]) -> Result<FindHit> {
+    /// Reads the hit of the key. Without terms, the excerpt starts at the
+    /// beginning of the text.
+    pub(crate) fn read(self, reader: &Reader<'_>, terms: &[String]) -> Result<FindHit> {
         reader.check()?;
         let id = [self.row_id];
         let kind = self.kind()?;

@@ -26,6 +26,7 @@ mod find;
 mod knowledge;
 mod llm;
 mod memory;
+mod related;
 mod scope;
 mod search;
 mod usage;
@@ -61,6 +62,7 @@ pub use llm::{
     Ticket,
 };
 pub use memory::*;
+pub use related::*;
 pub use scope::*;
 pub use search::*;
 pub use usage::*;

@@ -417,14 +417,14 @@ pub(super) fn readable(alias: &str) -> String {
     format!("{alias}.scope_id IN (SELECT unhex(value, '-') FROM json_each(:scopes))")
 }
 
-pub(super) fn visible(alias: &str, kind: RecordKind) -> String {
+pub(crate) fn visible(alias: &str, kind: RecordKind) -> String {
     match kind {
         Memory => format!("{alias}.saved_at <= :known_at"),
         Claim | Entity | Topic => published_at(alias),
     }
 }
 
-pub(super) const fn table(kind: RecordKind) -> &'static str {
+pub(crate) const fn table(kind: RecordKind) -> &'static str {
     match kind {
         Memory => "memory_input",
         Claim => "claim",

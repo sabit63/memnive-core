@@ -18,6 +18,9 @@ mod hits;
 mod rank;
 mod relations;
 
+pub(crate) use candidates::{table as record_table, visible as visible_at};
+pub(crate) use relations::{neighbors_sql, require_membership};
+
 #[cfg(test)]
 mod tests;
 
@@ -66,6 +69,39 @@ pub enum SearchRef {
     Topic(TopicId),
     /// An Entity.
     Entity(EntityId),
+}
+
+impl SearchRef {
+    /// The kind of the record.
+    #[must_use]
+    pub const fn kind(&self) -> RecordKind {
+        match self {
+            Self::Memory(_) => RecordKind::Memory,
+            Self::Claim(_) => RecordKind::Claim,
+            Self::Topic(_) => RecordKind::Topic,
+            Self::Entity(_) => RecordKind::Entity,
+        }
+    }
+
+    /// The column of the record's table that holds its ID.
+    pub(crate) const fn id_column(&self) -> &'static str {
+        match self {
+            Self::Memory(_) => "input_id",
+            Self::Claim(_) => "claim_id",
+            Self::Topic(_) => "topic_id",
+            Self::Entity(_) => "entity_id",
+        }
+    }
+
+    /// The bytes of the record's ID.
+    pub(crate) const fn id_bytes(&self) -> &[u8; 16] {
+        match self {
+            Self::Memory(id) => id.as_bytes(),
+            Self::Claim(id) => id.as_bytes(),
+            Self::Topic(id) => id.as_bytes(),
+            Self::Entity(id) => id.as_bytes(),
+        }
+    }
 }
 
 /// A bounded period in UTC Unix milliseconds.

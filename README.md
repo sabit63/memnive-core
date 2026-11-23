@@ -38,7 +38,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 | ドキュメント | 概要 |
 | --- | --- |
 | [Memoryと知識グラフのアーキテクチャ](docs/design/memory-and-knowledge-graph.md) | データモデルと、保存から忘却・再構築までの流れ |
-| [検索構造](docs/design/search.md) | `find`・`search`・取得の仕組みと記録時点の扱い |
+| [検索構造](docs/design/search.md) | `find`・`search`・`related`・取得の仕組みと記録時点の扱い |
 | [知識グラフ構築時のLLM呼出し](docs/design/llm-execution.md) | 知識グラフ構築における LLM 呼出しの入出力と検証 |
 | [DBの設計](docs/design/database.md) | SQLite のファイル・接続・スキーマ・削除・バックアップ設計 |
 | [EmbeddingとLLMのAPIの部品](docs/design/api-clients.md) | API クライアントの設計と対応モデルの考え方 |

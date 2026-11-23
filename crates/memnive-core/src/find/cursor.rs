@@ -11,14 +11,14 @@ const PREFIX: &str = "find:";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PageKey {
-    pub(super) at: i64,
-    pub(super) kind: u8,
-    pub(super) row_id: i64,
+pub(crate) struct PageKey {
+    pub(crate) at: i64,
+    pub(crate) kind: u8,
+    pub(crate) row_id: i64,
 }
 
 impl PageKey {
-    pub(super) fn kind(self) -> Result<RecordKind> {
+    pub(crate) fn kind(self) -> Result<RecordKind> {
         match self.kind {
             0 => Ok(RecordKind::Memory),
             1 => Ok(RecordKind::Claim),
@@ -71,14 +71,14 @@ impl Cursor {
     }
 }
 
-fn serialize_restore_id<S: Serializer>(
+pub(crate) fn serialize_restore_id<S: Serializer>(
     id: &[u8; 16],
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     serializer.collect_str(&Uuid::from_bytes(*id).simple())
 }
 
-fn deserialize_restore_id<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_restore_id<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<[u8; 16], D::Error> {
     let text = String::deserialize(deserializer)?;

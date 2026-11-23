@@ -8,7 +8,7 @@
 ```mermaid
 flowchart LR
     MKG["design/memory-and-knowledge-graph.md<br/>データモデル・保存・忘却・再構築"]
-    SEARCH["design/search.md<br/>find・search・取得・記録時点"]
+    SEARCH["design/search.md<br/>find・search・related・取得・記録時点"]
     LLM["design/llm-execution.md<br/>4段階のLLM呼出し・入出力・検証"]
     DB["design/database.md<br/>SQLiteファイル・接続・索引・削除"]
     API["design/api-clients.md<br/>Embedding / LLM API部品"]
@@ -46,7 +46,7 @@ flowchart LR
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
 | [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) | 知識グラフ・保存処理の開発者 | 全体構成、用語と保存単位、保存から公開・Vector・判断・忘却・再構築・Scope削除までのライフサイクル |
-| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`get`・`get_knowledge`・`export_memories`、RRFと意味の下限、知識の条件、記録時点、Vector/LLMなし時の挙動 |
+| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`related`・`get`・`get_knowledge`・`export_memories`、RRFと意味の下限、知識の条件、記録時点、Vector/LLMなし時の挙動 |
 | [知識グラフ構築時のLLM呼出し](design/llm-execution.md) | プロンプト・LLM連携の開発者 | 4段階（`plan`・`contents`・`entity`・`claim`）の呼出し手順、準備の札と指紋、入力Markdown・出力Schema・検証・保存・作り直し |
 | [DBの設計](design/database.md) | DB・スキーマ・削除処理の開発者 | SQLiteのファイル・排他ロック・スキーマ検証、接続と耐久性、索引と実行計画の工夫、字句索引、secure-delete、バックアップと復元 |
 | [EmbeddingとLLMのAPIの部品](design/api-clients.md) | APIクライアント利用者・拡張者 | `Generator` / `Embedder` トレイトと `HttpGenerator` / `HttpEmbedder` の設計、対応モデルの考え方、要求・通信・取消しの規則 |

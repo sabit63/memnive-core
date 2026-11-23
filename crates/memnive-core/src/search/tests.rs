@@ -54,37 +54,37 @@ fn vector(target: VectorTarget) -> QueryVector {
 }
 
 #[test]
-fn relation_links_keep_the_root_to_peer_query_plan() {
+fn relation_steps_keep_the_root_to_peer_query_plan() {
     let db = TestDb::new();
     let plans = db
         .read(&Cancel::new(), |reader| {
-            let paths = [
-                (RecordKind::Memory, RecordKind::Claim),
-                (RecordKind::Claim, RecordKind::Memory),
-                (RecordKind::Claim, RecordKind::Topic),
-                (RecordKind::Claim, RecordKind::Entity),
-                (RecordKind::Topic, RecordKind::Claim),
-                (RecordKind::Entity, RecordKind::Claim),
-                (RecordKind::Topic, RecordKind::Entity),
-                (RecordKind::Entity, RecordKind::Topic),
+            let kinds = [
+                RecordKind::Memory,
+                RecordKind::Claim,
+                RecordKind::Topic,
+                RecordKind::Entity,
             ];
-            paths
-                .into_iter()
-                .map(|(root, peer)| {
-                    let sql = super::relations::links_sql(root, peer)?;
+            let mut plans = Vec::new();
+            for root in kinds {
+                for peer in kinds {
+                    let Some(sql) = super::relations::neighbors_sql(root, peer)? else {
+                        continue;
+                    };
                     let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                     let rows = statement.query_map(
                         named_params! { ":row": 1_i64, ":known_at": i64::MAX },
                         |row| row.get::<_, String>(3),
                     )?;
-                    Ok((
+                    plans.push((
                         format!("{root:?}->{peer:?}"),
                         rows.collect::<rusqlite::Result<Vec<_>>>()?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()
+                    ));
+                }
+            }
+            Ok(plans)
         })
         .unwrap();
+    assert_eq!(plans.len(), 10, "every step of the related_to table");
 
     let forbidden = [
         "topic_by_scope",

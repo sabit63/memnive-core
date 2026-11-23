@@ -12,9 +12,9 @@ use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
     AcceptedGenerators, CallId, Cancel, ChunkVector, ClaimId, ConversationId, EntityId, FindInput,
     FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef, LlmCallResult, LlmInputRequest,
-    LlmUsageRecord, Period, QueryVector, SaveInput, SaveLlmOutcome, SaveManyOutcome,
-    SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, TargetKey,
-    VectorSubject, VectorTarget,
+    LlmUsageRecord, Period, QueryVector, RecordKind, RelatedInput, SaveInput, SaveLlmOutcome,
+    SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef, Stage, SubjectVectors,
+    TargetId, TargetKey, VectorSubject, VectorTarget,
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -457,6 +457,20 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
         )
         .expect("search")
     };
+    let related = |record: SearchRef| {
+        db.related(&RelatedInput::new(scope, record), &cancel)
+            .expect("related")
+    };
+    measure("related: from one Memory", 5, || {
+        related(SearchRef::Memory(data.memories[middle]))
+    });
+    measure("related: from one Claim", 5, || {
+        related(SearchRef::Claim(data.claims[data.claims.len() / 2]))
+    });
+    measure("related: from one Entity", 5, || {
+        related(SearchRef::Entity(data.entities[data.entities.len() / 2]))
+    });
+
     let rare = format!("memo{middle} claim{}", data.claims.len() / 2);
     let output = measure("search: two rare words, lexical only", 5, || {
         search(&rare, None)
@@ -579,6 +593,62 @@ fn llm(db: &TestDb, data: &Data) {
         println!("    outcome: {outcome:?}");
         assert_eq!(outcome, memnive_core::SaveLlmOutcome::Published);
     }
+}
+
+/// One Entity whose profile holds `members` Entities, the way a subject
+/// named in every conversation grows.
+fn related_in_a_large_profile(members: usize) {
+    let cancel = Cancel::new();
+    let db = TestDb::new();
+    let scope = db.scope("related benchmark");
+    let evidence = db.memory(scope, "Evidence for the profile.");
+    let claim = db.claim(scope, "The subject said something.", &[evidence]);
+    let topic = db.topic(scope, "The subject", &[claim]);
+    let root = db.entity(scope, "subject", None, &[(claim, true)]);
+    for index in 1..members {
+        let entity = db.entity(scope, &format!("subject {index}"), None, &[(claim, true)]);
+        db.join_profile(entity, root);
+    }
+    let page = |kinds: Option<Vec<RecordKind>>, limit: u32, cursor: Option<String>| {
+        db.related(
+            &RelatedInput {
+                kinds,
+                limit: Some(limit),
+                cursor,
+                ..RelatedInput::new(scope, SearchRef::Entity(root))
+            },
+            &cancel,
+        )
+        .expect("related")
+    };
+    let label = |what: &str| format!("related: Entity in a profile of {members}, {what}");
+    measure(&label("page 1 of 100"), 5, || page(None, 100, None));
+    for limit in [100, 20] {
+        let (pages, time) = timed(|| {
+            let mut pages = vec![page(None, limit, None)];
+            while let Some(cursor) = pages.last().and_then(|page| page.next_cursor.clone()) {
+                pages.push(page(None, limit, Some(cursor)));
+            }
+            pages
+        });
+        report(
+            &label(&format!("all {} pages of {limit}", pages.len())),
+            time,
+        );
+        if limit == 100 {
+            let last = pages
+                .len()
+                .checked_sub(2)
+                .and_then(|index| pages[index].next_cursor.clone());
+            measure(&label("last page of 100"), 5, || {
+                page(None, 100, last.clone())
+            });
+        }
+    }
+    let topics = measure(&label("its Topics only"), 5, || {
+        page(Some(vec![RecordKind::Topic]), 100, None)
+    });
+    assert_eq!(topics.hits.len(), 1, "the Topic of {topic:?}");
 }
 
 fn claim_failure_with_many_pairs() {
@@ -883,6 +953,9 @@ fn main() {
         return;
     }
     reads(&db, &mut random, &data, dimensions);
+    // A tenth of the Memories, as many as the Entities; and half of them.
+    related_in_a_large_profile(count / 10);
+    related_in_a_large_profile(count / 2);
     llm(&db, &data);
     claim_failure_with_many_pairs();
     writes(&db, &mut random, &data);

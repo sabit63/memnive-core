@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, named_params};
+use rusqlite::{Connection, OptionalExtension, named_params};
 
 use super::candidates::{Candidate, Key, Snapshot, readable, table, visible};
 use super::{ClaimChange, SearchRef};
@@ -11,49 +11,36 @@ use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
 
 impl Snapshot<'_> {
     pub(super) fn resolve(&self, record: SearchRef) -> Result<Option<Key>> {
-        let (kind, column, id) = match &record {
-            SearchRef::Memory(id) => (Memory, "input_id", id.as_bytes()),
-            SearchRef::Claim(id) => (Claim, "claim_id", id.as_bytes()),
-            SearchRef::Topic(id) => (Topic, "topic_id", id.as_bytes()),
-            SearchRef::Entity(id) => (Entity, "entity_id", id.as_bytes()),
-        };
+        let kind = record.kind();
         let sql = format!(
-            "SELECT r.row_id FROM {} AS r WHERE r.{column} = :id AND {} AND {}",
+            "SELECT r.row_id FROM {} AS r WHERE r.{} = :id AND {} AND {}",
             table(kind),
+            record.id_column(),
             visible("r", kind),
             readable("r")
         );
         Ok(self.reader.prepare_cached(&sql)?.query_row(
-            named_params! { ":id": id.as_slice(), ":known_at": self.known_at, ":scopes": self.scopes },
+            named_params! { ":id": record.id_bytes().as_slice(), ":known_at": self.known_at, ":scopes": self.scopes },
             |row| Ok(Key::new(kind, row.get(0)?)),
         ).optional()?)
     }
 
     pub(super) fn neighbors(&self, root: Key) -> Result<HashSet<Key>> {
-        let kinds: &[RecordKind] = match root.kind {
-            Memory => &[Claim],
-            Claim => &[Memory, Topic, Entity],
-            Topic => &[Claim, Entity],
-            Entity => &[Claim, Topic],
-        };
-        let mut neighbors = HashSet::new();
-        for &kind in kinds {
-            for row in self.links(root, kind)? {
-                self.reader.check()?;
-                neighbors.insert(Key::new(kind, row));
-            }
+        if root.kind == Entity {
+            require_membership(self.reader, root.row, self.known_at)?;
         }
-        let peers = match root.kind {
-            Claim => self.claim_peers(root.row)?,
-            Entity => self.profile_members(root.row)?,
-            Memory | Topic => Vec::new(),
-        };
-        for row in peers {
-            if root.kind == Entity && row == root.row {
-                continue;
-            }
+        let mut neighbors = HashSet::new();
+        for peer in [Memory, Claim, Topic, Entity] {
             self.reader.check()?;
-            neighbors.insert(Key::new(root.kind, row));
+            let Some(sql) = neighbors_sql(root.kind, peer)? else {
+                continue;
+            };
+            let rows = self.collect(
+                &sql,
+                named_params! { ":row": root.row, ":known_at": self.known_at },
+                |row| row.get(0),
+            )?;
+            neighbors.extend(rows.into_iter().map(|row| Key::new(peer, row)));
         }
         Ok(neighbors)
     }
@@ -119,22 +106,6 @@ impl Snapshot<'_> {
         Ok(members)
     }
 
-    fn claim_peers(&self, root: i64) -> Result<Vec<i64>> {
-        let sql = format!(
-            "SELECT p.row_id FROM claim_judgment AS j
-             JOIN claim AS r ON r.row_id = :row
-             JOIN claim AS p ON p.scope_id = r.scope_id AND p.row_id =
-                CASE j.source_claim_row_id WHEN :row THEN j.candidate_claim_row_id ELSE j.source_claim_row_id END
-             WHERE (j.source_claim_row_id = :row OR j.candidate_claim_row_id = :row)
-               AND j.decision IN (:corrects, :withdraws) AND {} AND {}",
-            open_at("j"), published_at("p")
-        );
-        self.collect(&sql, named_params! {
-            ":row": root, ":known_at": self.known_at,
-            ":corrects": ClaimDecision::Corrects.as_str(), ":withdraws": ClaimDecision::Withdraws.as_str(),
-        }, |row| row.get(0))
-    }
-
     pub(super) fn changes(&self, candidate: i64) -> Result<Vec<ClaimChange>> {
         let sql = format!(
             "SELECT p.claim_id, j.decision = :corrects FROM claim_judgment AS j
@@ -175,6 +146,74 @@ impl Snapshot<'_> {
             |row| row.get(0),
         )
     }
+}
+
+/// Selects the rows of `peer` one step from the `root` row `:row`: rows in
+/// the Scope of the root and visible at `:known_at`, through judgments and
+/// profile memberships open at `:known_at`. `None` when no step leads from
+/// `root` to `peer`. The statement binds only `:row` and `:known_at`, and
+/// may return a row more than once.
+///
+/// `search` (`related_to`) and `related` both take their steps from here.
+pub(crate) fn neighbors_sql(root: RecordKind, peer: RecordKind) -> Result<Option<String>> {
+    Ok(match (root, peer) {
+        (Memory, Claim)
+        | (Claim, Memory | Topic | Entity)
+        | (Topic, Claim | Entity)
+        | (Entity, Claim | Topic) => Some(links_sql(root, peer)?),
+        (Claim, Claim) => Some(claim_peers_sql()),
+        (Entity, Entity) => Some(profile_peers_sql()),
+        (Memory, Memory | Topic | Entity) | (Topic, Memory | Topic) | (Entity, Memory) => None,
+    })
+}
+
+/// Refuses a published Entity without a profile membership open at
+/// `known_at`: every published Entity belongs to a profile.
+pub(crate) fn require_membership(db: &Connection, entity_row: i64, known_at: i64) -> Result<()> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM entity_profile_member AS m WHERE m.entity_row_id = :row AND {})",
+        open_at("m")
+    );
+    let open: bool = db.prepare_cached(&sql)?.query_row(
+        named_params! { ":row": entity_row, ":known_at": known_at },
+        |row| row.get(0),
+    )?;
+    if open {
+        Ok(())
+    } else {
+        Err(Error::Corrupt("published Entity membership"))
+    }
+}
+
+/// Claims joined to the root Claim by an open correction or withdrawal, in
+/// either direction.
+fn claim_peers_sql() -> String {
+    format!(
+        "SELECT p.row_id FROM claim_judgment AS j
+         JOIN claim AS r ON r.row_id = :row
+         JOIN claim AS p ON p.scope_id = r.scope_id AND p.row_id =
+            CASE j.source_claim_row_id WHEN :row THEN j.candidate_claim_row_id ELSE j.source_claim_row_id END
+         WHERE (j.source_claim_row_id = :row OR j.candidate_claim_row_id = :row)
+           AND j.decision IN ('{}', '{}') AND {} AND {}",
+        ClaimDecision::Corrects.as_str(),
+        ClaimDecision::Withdraws.as_str(),
+        open_at("j"),
+        published_at("p")
+    )
+}
+
+/// The other members of the profile the root Entity belongs to.
+fn profile_peers_sql() -> String {
+    format!(
+        "SELECT p.row_id FROM entity_profile_member AS root
+         CROSS JOIN entity AS r ON r.row_id = root.entity_row_id
+         CROSS JOIN entity_profile_member AS peer ON peer.profile_row_id = root.profile_row_id
+         CROSS JOIN entity AS p ON p.row_id = peer.entity_row_id AND p.scope_id = r.scope_id
+         WHERE root.entity_row_id = :row AND peer.entity_row_id <> :row AND {} AND {} AND {}",
+        open_at("root"),
+        open_at("peer"),
+        published_at("p")
+    )
 }
 
 pub(super) fn links_sql(root: RecordKind, peer: RecordKind) -> Result<String> {

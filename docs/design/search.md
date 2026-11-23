@@ -1,6 +1,6 @@
 # 検索構造
 
-この文書は、`core` の検索を変更する開発者向けに、読取りの操作、構成ごとに見つかる範囲、`find` と `search` の内部処理、記録時点の扱い、Vector や LLM を使わないときの挙動を説明します。
+この文書は、`core` の検索を変更する開発者向けに、読取りの操作、構成ごとに見つかる範囲、`find`・`search`・`related` の内部処理、記録時点の扱い、Vector や LLM を使わないときの挙動を説明します。
 
 - **関連文書**: 知識の保存モデルと構築の流れは [Memoryと知識グラフのアーキテクチャ](memory-and-knowledge-graph.md)、LLM の呼出しは [知識グラフ構築時のLLM呼出し](llm-execution.md)、呼び出し側の読取り入口と `min_similarity` 設定は [Workerの責務](worker-responsibilities.md#読取りの入口) を参照してください。
 
@@ -15,6 +15,7 @@
   - [意味の下限](#意味の下限)
   - [知識の条件](#知識の条件)
   - [結果](#結果)
+- [たどる（`related`）](#たどるrelated)
 - [記録時点](#記録時点)
 - [取得と書き出し](#取得と書き出し)
 - [読取りの実行](#読取りの実行)
@@ -25,18 +26,19 @@
 
 ## 読取りの操作
 
-`core` の読取りの操作は次の 5 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。ただし `find` の続きの要求だけは、最初のページの後に消された Scope を空として扱います。
+`core` の読取りの操作は次の 6 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。ただし `find` と `related` の続きの要求だけは、最初のページの後に消された Scope を空として扱います。
 
 | 操作 | 答える問い | 返すもの |
 | --- | --- | --- |
 | `find` | この語は、どこに出てくるか | 渡した語をすべて含む記録を、新しい順に、漏れなく。抜粋付き。cursor で続きを辿れます |
 | `search` | この話題について何が分かっているか | 字句・意味・関係の近さを合わせた近い順の上位。続きのページはなく、候補の数を返します |
+| `related` | この記録から関係を 1 歩たどると何があるか | 起点の記録から関係を 1 歩たどった記録を、新しい順に、漏れなく。検索語は使いません。cursor で続きを辿れます |
 | `get` | この原文の全文は | 1 件の Memory の全文と属性 |
 | `get_knowledge` | この Claim・Topic・Entity の中身は | 指定した記録時点で見える 1 件の知識 |
 | `export_memories` | Scope の原文をすべて | Memory を `row_id` の順に、すべての属性と全文で。ページごと |
 
 - `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さに使う検索語の Vector は呼び出し側が Embedding の部品で作って渡し、`core` は検索語を片に区切りません。
-- `core` は読取りの結果を保存しません。`find` の cursor も DB に保存せず文字列にして返します。同じ会話の前後の発言を読む操作は最初の版には入れていません。
+- `core` は読取りの結果を保存しません。`find` と `related` の cursor も DB に保存せず文字列にして返します。同じ会話の前後の発言を読む操作は最初の版には入れていません。
 
 ## 構成と検索対象
 
@@ -74,6 +76,9 @@ flowchart TB
     KF --> S
     KV --> S
     G --> S
+    M --> R["related"]
+    K --> R
+    G --> R
 ```
 
 字句の索引は、原文の `memory_fts` と知識の `knowledge_fts` の 2 つです。知識の索引には Claim の本文、Topic の見出し、Entity の呼称と説明、共通プロフィールの名前を入れます。どちらも語の抽出（ICU の語、Unicode の小文字への変換（ギリシャ文字のシグマは `σ` にそろえます）、ストップワードと 1 文字のひらがなの除外、重なりの除去）を通した語を英小文字と数字だけの符号に直して入れるため、一致はいつも語の単位です（[text/index.rs](../../crates/memnive-core/src/text/index.rs)）。語の途中の文字列は見つかりません。文字列そのままの検索は最初の版には入れていません。Topic には Vector はありません。
@@ -117,7 +122,7 @@ cursor は DB に保存せず、文字列にして返します（[find/cursor.rs
 
 `search` は検索語が必須です（[search.rs](../../crates/memnive-core/src/search.rs)）。空の文字列と NUL を含む文字列は拒みます。件数は 1〜100 で、既定は 20 です。
 
-- **ページングと候補数**: 続きのページはなく、近い順の上位だけを返します。候補の数（`candidates`）は条件（`include_unknown` を含みます）で外した後・件数で切る前の数をいつも返すので、返った件数と比べれば先があるかが分かります。先を見たいときは条件を絞ります。語をすべて含む記録なら `find` で漏れなく辿れますが、意味や関係だけで候補になった記録の続きを取る操作はありません。
+- **ページングと候補数**: 続きのページはなく、近い順の上位だけを返します。候補の数（`candidates`）は条件（`include_unknown` を含みます）で外した後・件数で切る前の数をいつも返すので、返った件数と比べれば先があるかが分かります。先を見たいときは条件を絞ります。語をすべて含む記録なら `find` で、ある記録から関係を 1 歩たどった記録なら `related` で漏れなく辿れますが、意味だけで候補になった記録の続きを取る操作はありません。
 - **全件採点と計測値**: 採点の前に候補を絞る上限は持たず、一致した全件を採点します。そのため結果と候補の数は正確ですが、候補の走査・採点・整列に時間がかかります。合成データで測ると、よくある語の検索は Memory 8,000 件の Scope で約 0.09 秒、40,000 件で約 0.5 秒でした。実際のデータで遅いと分かったら、そのときに上限を入れます。
 
 ### 候補の集め方
@@ -201,7 +206,7 @@ Entity の候補の組の下限は cosine そのままの `0.6` で書いてい�
 | Topic | 所属する Claim、所属する Claim を共有する Entity |
 | Entity | 関係する Claim、関係する Claim を共有する Topic、同じ共通プロフィールに所属する Entity |
 
-1 歩先は、起点と同じ Scope で、記録時点で見える記録だけです。判断は記録時点で開いているもの、Topic と Entity を結ぶ Claim は公開済みのものだけを使います。`related_to` は直接の 1 歩だけを使い、Entity の 1 歩先には同じ共通プロフィールのほかのメンバーが全部入ります。`related_to` は結果を絞るだけなので、Claim を起点に根拠の原文を返すには、その原文が検索語に一致し `include_represented: true` で候補に残る必要があります。
+1 歩先は、起点と同じ Scope で、記録時点で見える記録だけです。判断は記録時点で開いているもの、Topic と Entity を結ぶ Claim は公開済みのものだけを使います。`related_to` は直接の 1 歩だけを使い、Entity の 1 歩先には同じ共通プロフィールのほかのメンバーが全部入ります。`related_to` は結果を絞るだけなので、Claim を起点に根拠の原文を返すには、その原文が検索語に一致し `include_represented: true` で候補に残る必要があります。検索語なしで 1 歩先をすべて読むには `related` を使います（[たどる（`related`）](#たどるrelated)）。
 
 `related_to` と `applies_to` に、記録時点で見えない記録や読取り Scope の外の記録を渡すと結果は空です。
 
@@ -240,13 +245,71 @@ let output = core.search(
 )?;
 ```
 
+## たどる（`related`）
+
+`related` は、検索語を使わずに、1 つの記録から関係を 1 歩たどった記録をすべて一覧します（[related.rs](../../crates/memnive-core/src/related.rs)）。Entity から関係する Topic を続きまで読むときや、関係だけで記録をたどるときに使います。
+
+- **入力**: Scope ID、起点（`SearchRef`。原文・Claim・Topic・Entity の ID）、返す種類（`kinds`）、記録時点（`known_at`）、件数、cursor を渡します。Scope は 1 つです。1 歩先はいつも起点と同じ Scope にあるためです。
+- **返す種類**: 省くとすべての種類です。順と重なりは問いません。空の一覧は拒みます。
+- **件数**: 1〜100 で、既定は 20 です。ページごとに変えられます。
+- **1 歩先**: [知識の条件](#知識の条件)の `related_to` の表と同じで、`search` の `related_to` と同じ SQL（[search/relations.rs](../../crates/memnive-core/src/search/relations.rs) の `neighbors_sql`）で求めます。起点と同じ Scope で、記録時点で見える記録だけです。判断と共通プロフィールの所属は記録時点で開いているもの、Topic と Entity を結ぶ Claim は公開済みのものだけを使います。Entity の 1 歩先には、同じ共通プロフィールのほかのメンバーが全部入り、起点自身は入りません。
+- **使わないもの**: 検索語・Vector・知識の条件・順位は使いません。`search` と違い、知識で代表されている原文も、訂正・撤回された Claim も外しません。
+- **起点が見えないとき**: ほかの Scope の記録・存在しない記録・記録時点で見えない記録を起点にすると、空のページを返します（`get_knowledge` が `None` を返すのと同じ扱いです）。知らない Scope ID は `UnknownScope` で拒みます。
+
+ヒットは `find` と同じ `FindHit`（Scope ID・並べる順に使う時刻・記録・抜粋）です。抜粋は先頭からの連続した最大 1,000 字で、原文は本文、Claim は本文、Topic は見出し、Entity は呼称と説明を改行でつないだ文から取ります。並べる順も `find` と同じで、時刻の新しい順、種類の決まった順（原文・Claim・Topic・Entity）、`row_id` の大きい順です。時刻は [探す（`find`）](#探すfind)の表の「並べる順に使う時刻」です。
+
+```rust
+let page = core.related(
+    &RelatedInput {
+        kinds: Some(vec![RecordKind::Topic]),
+        cursor: previous.next_cursor,
+        ..RelatedInput::new(scope, SearchRef::Entity(entity))
+    },
+    &cancel,
+)?;
+```
+
+### `related` の cursor
+
+cursor の扱いは `find` にそろえています（[related/cursor.rs](../../crates/memnive-core/src/related/cursor.rs)）。cursor は DB に保存せず文字列にして返します。cursor が持つのは、渡された記録時点（省略したかどうかを含みます）、切り詰めた後の記録時点、最後に返した結果の時刻・種類・`row_id`、復元の ID、条件のハッシュです。
+
+条件のハッシュは、Scope ID・起点・返す種類（集合として扱い、省いたときとすべての種類を並べたときは同じです）・渡された記録時点から作ります。続きの要求には最初と同じ入力を渡します。記録時点は最初に渡した値をそのまま渡し、結果の `known_at` に置き換えません。
+
+| 続きの要求の状態 | 結果 |
+| --- | --- |
+| 渡した記録時点が最初と違う | `KnownAtMismatch` |
+| 条件が最初と違う、cursor が壊れている、`find` の cursor を渡した | `InvalidCursor` |
+| 最初のページの後に `restore` で復元した | `CursorExpired`。最初からやり直します |
+| 最初のページの後に Scope が消された、起点が忘却や作り直しで消された | 空のページ |
+
+続きを辿れば、最初のページの記録時点で見えた 1 歩先のすべてに届き、同じ記録を 2 度返しません。
+
+- 固定した記録時点以下の時刻で、後から公開・判断・所属が記録されることはありません（[記録時点](#記録時点)の単調性）。
+- 根拠・Topic の所属・Entity と Claim の関係の行は、Claim・Topic・Entity を作るときに一緒に書き、後から足しません。
+- 消した行は続きから消えるだけで、続きの位置は行そのもので決まるので、消去があっても続けられます。
+
+### `related` の計測値
+
+各ページで、種類ごとに 1 歩先を SQL の中で全件並べ、件数より 1 件多く取ります。続きの位置より前の行も毎回並べ直すので、全ページを読む時間は 1 歩先の数の 2 乗で増えます。1 歩先が多いのは、大きな共通プロフィールに所属する Entity です（同じ相手が会話ごとに Entity になり、1 つのプロフィールに集まるとき）。合成データで、1 つのプロフィールに集めた Entity を起点に測りました（`examples/perf.rs`、40,000 件の Memory での実行）。
+
+| プロフィールの Entity の数 | 1 ページ目（100 件） | 最後のページ（100 件） | 全ページ（100 件ずつ） | 全ページ（既定の 20 件ずつ） |
+| --- | --- | --- | --- | --- |
+| 4,000 | 約 2 ミリ秒 | 約 1.5 ミリ秒 | 約 0.08 秒（41 ページ） | 約 0.36 秒（201 ページ） |
+| 20,000 | 約 11 ミリ秒 | 約 8 ミリ秒 | 約 2.1 秒（201 ページ） | 約 9.9 秒（1,001 ページ） |
+
+- 1 ページの時間は 1 歩先の数に比例し、20,000 でも約 11 ミリ秒です。
+- 返す種類に Entity を入れなければ、プロフィールのメンバーは並べません。同じ Entity から Topic だけを読む 1 ページは約 0.01 ミリ秒です。
+- 合成データの中の 1 件の原文・Claim・Entity からの 1 ページは、約 0.02〜0.04 ミリ秒です。
+
+全ページを読む時間が実際のデータで問題になったら、そのときに、続きの位置から索引で読み始められる並べ方（種類と `row_id` の順など）に変えます。
+
 ## 記録時点
 
 記録時点（`known_at`）は、どの記録が見えるかを決める軸です。原文の発言日時、記録時点、内容の適用期間は別の軸です。
 
-- **既定と切り詰め**: 省略すると、DB に持つ最後の記録の時刻（`core_state` の `last_write_at`）にします。それより後の時刻を渡しても最後の記録の時刻に切り詰めます。負の値は拒みます。`find` と `search` は切り詰めた後の値を結果に付けて返します。
+- **既定と切り詰め**: 省略すると、DB に持つ最後の記録の時刻（`core_state` の `last_write_at`）にします。それより後の時刻を渡しても最後の記録の時刻に切り詰めます。負の値は拒みます。`find`・`search`・`related` は切り詰めた後の値を結果に付けて返します。
 - **知識の可視性**: 記録時点までに公開された Claim・Topic・Entity と、記録時点で開いている判断と共通プロフィールの所属・名前（`known_from` が記録時点以前で、`known_to` がないか記録時点より後のもの）が見えます（[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs)）。
-- **原文の可視性**: `search` は原文も保存時刻が記録時点以前のものだけを見ます。`find` は原文を最初のページの時点の最大の `row_id` で決めます。
+- **原文の可視性**: `search` と `related` は原文も保存時刻が記録時点以前のものだけを見ます。`find` は原文を最初のページの時点の最大の `row_id` で決めます。
 - **単調性**: 記録の時刻を付ける書込み（保存・公開・判断・失効など）は、最後の記録の時刻を同じトランザクションで進め、システムの時計が戻ってもその 1 ミリ秒後以降の時刻で書きます。Scope の名前や別名の更新のように時刻を付けない書込みは進めません。そのため、固定した記録時点以下の時刻で後から公開や失効が記録されることはありません。
 - **削除と Vector**: 忘却と作り直しで消した記録は、過去の記録時点でも戻りません。Vector は記録時点の対象にしないため、後から Vector が届くと同じ記録時点でも意味の順位は変わります。
 
@@ -274,7 +337,7 @@ let output = core.search(
 - **削除の後の読み直し**: 記録を消す書込みは、`COMMIT` の前と後で削除の回数を進めます。
   - 読取りは、試行が成功した後に回数が試行の前と違えば、削除の後の状態で読み直します（確認のときに削除の `COMMIT` が進行中でも読み直します）。読取り自体のエラーは読み直さずにそのまま返します。
   - 専用のスレッドが名前のない Scope の中身を消す書込みは、どの操作からも読めない記録なので読み直しを起こしません。
-  - 対象は `find`・`search`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
+  - 対象は `find`・`search`・`related`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
   - 確認より前に確定した削除は必ず反映され、確認の直後に確定した削除はその読取りには反映されません。返し終えた結果を持ち越さないのは呼び出し側の役目です。
 - **消している途中の Scope**: `delete_scope` と `clear_scope` の中身は専用のスレッドが後から消しますが、名前のない Scope の記録はどの操作からも読めません。
 
@@ -290,6 +353,8 @@ let output = core.search(
 | 検索語の Vector や下限が不正 | 入力の誤り（`Invalid`）です。長さが次元と違う、有限でない値を含む、長さ（ノルム）が 0、下限が 0〜1 の外、最大の字数が 0 のときです |
 | LLM の段階を進めない | 新しい原文から知識は増えません。保存済みの Claim・Topic・Entity・判断はそのまま検索できます |
 
+`related` は Vector を使いません。LLM の段階を進めていなければ知識がないので、原文を起点にした 1 歩先は空です。
+
 意味の近さだけで見つかっていた記録は、検索語の Vector を渡さないと見つからなくなる場合があります。`core` は意味の候補を作れなかったことを結果の値では知らせません。呼び出し側が、Vector を渡したかどうかと Embedding の呼出しが失敗したかどうかを知っています。
 
 ## 実装の入口
@@ -299,6 +364,7 @@ let output = core.search(
 | `find` | [find.rs](../../crates/memnive-core/src/find.rs)、[find/query.rs](../../crates/memnive-core/src/find/query.rs)、[find/cursor.rs](../../crates/memnive-core/src/find/cursor.rs) |
 | `search` の候補と順位 | [search.rs](../../crates/memnive-core/src/search.rs)、[search/candidates.rs](../../crates/memnive-core/src/search/candidates.rs)、[search/rank.rs](../../crates/memnive-core/src/search/rank.rs)、[search/relations.rs](../../crates/memnive-core/src/search/relations.rs) |
 | `search` の条件と結果 | [search/conditions.rs](../../crates/memnive-core/src/search/conditions.rs)、[search/hits.rs](../../crates/memnive-core/src/search/hits.rs) |
+| `related` | [related.rs](../../crates/memnive-core/src/related.rs)、[related/cursor.rs](../../crates/memnive-core/src/related/cursor.rs)。1 歩先の SQL は `related_to` と共通の [search/relations.rs](../../crates/memnive-core/src/search/relations.rs) |
 | 語の抽出・索引・照合・抜粋 | [text/words.rs](../../crates/memnive-core/src/text/words.rs)、[text/index.rs](../../crates/memnive-core/src/text/index.rs)、[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs) |
 | 取得と書き出し | [memory.rs](../../crates/memnive-core/src/memory.rs)、[knowledge.rs](../../crates/memnive-core/src/knowledge.rs)、[knowledge/read.rs](../../crates/memnive-core/src/knowledge/read.rs)、[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs) |
 | 読取りの実行と記録時点 | [db.rs](../../crates/memnive-core/src/db.rs) |
