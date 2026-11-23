@@ -10,7 +10,7 @@ use input::{ClaimCandidate, ClaimInput};
 use super::entity::judge;
 use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, origin};
 use crate::db::{Reader, Writer, known_at};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::hash::FieldHasher;
 use crate::ids::{GeneratorId, ScopeId, TargetKey};
 use crate::model::ClaimDecision;
@@ -18,6 +18,9 @@ use crate::types::Stage;
 use rusqlite::{named_params, params};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+
+// The largest 32-byte BLOB puts failed pairs beyond the pending index ranges.
+const FAILED: [u8; 32] = [0xff; 32];
 
 // Keep this predicate equivalent to the three ranges in pending_claims_sql.
 // The join supplies the previous judgment row ID for the ticket fingerprint.
@@ -27,34 +30,10 @@ const PENDING_CANDIDATES: &str = "
       ON j.source_claim_row_id = c.source_claim_row_id
      AND j.candidate_claim_row_id = c.candidate_claim_row_id AND j.known_to IS NULL
     WHERE c.scope_id = :scope
-      AND (c.judged_mark IS NULL OR c.judged_mark <> :mark)";
+      AND (c.judged_mark IS NULL OR (c.judged_mark <> :mark AND c.judged_mark <> :failed))";
 
-const PENDING_PAIR_IDS: &str = "SELECT candidate_claim_row_id
-     FROM claim_candidate INDEXED BY sqlite_autoindex_claim_candidate_1
-     WHERE scope_id = :scope AND source_claim_row_id = :source
-       AND (judged_mark IS NULL OR judged_mark <> :mark)
-     ORDER BY candidate_claim_row_id";
-
-pub(super) fn pair_digest(db: &ReadView<'_>, ticket: &Ticket) -> Result<[u8; 32]> {
-    let source = ticket
-        .target_key
-        .claim_source()
-        .ok_or(Error::Corrupt("Claim ticket source"))?;
-    let scope = ticket.scope_id;
-    let mark = judge::judgment_mark(db, scope, Stage::Claim)?;
-    let mut select = db.prepare_cached(PENDING_PAIR_IDS)?;
-    let mut rows = select.query(named_params! {
-        ":scope": scope, ":source": source, ":mark": mark,
-    })?;
-    let mut digest = FieldHasher::new("llm-claim-source-pairs");
-    let mut count = 0;
-    while let Some(row) = rows.next()? {
-        db.check()?;
-        digest.int(row.get(0)?);
-        count += 1;
-    }
-    Ok(digest.int(count).finish())
-}
+const UPDATE_MARK: &str = "UPDATE claim_candidate SET judged_mark = ?
+     WHERE source_claim_row_id = ? AND candidate_claim_row_id = ?";
 
 fn pending_claims_sql() -> &'static str {
     "SELECT source_claim_row_id FROM (
@@ -70,7 +49,7 @@ fn pending_claims_sql() -> &'static str {
      UNION ALL
      SELECT source_claim_row_id
      FROM claim_candidate INDEXED BY claim_candidate_by_mark
-     WHERE scope_id = :scope AND judged_mark > :mark"
+     WHERE scope_id = :scope AND judged_mark > :mark AND judged_mark < :failed"
 }
 
 pub(super) struct Prepared {
@@ -94,23 +73,22 @@ struct ClaimJudgment {
 }
 
 pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
-    let db = ReadView::Reader(reader);
     let mut work = Vec::new();
     let mut select = reader.prepare_cached(pending_claims_sql())?;
     for &scope in scopes {
         reader.check()?;
         let mark = judge::judgment_mark(reader, scope, Stage::Claim)?;
-        let failed = judge::failures(&db, scope, Stage::Claim)?;
         let mut seen = HashSet::new();
-        let mut rows = select.query(named_params! { ":scope": scope, ":mark": mark })?;
+        let mut rows = select.query(named_params! {
+            ":scope": scope, ":mark": mark, ":failed": FAILED,
+        })?;
         while let Some(row) = rows.next()? {
             reader.check()?;
             let source = row.get(0)?;
-            let key = TargetKey::of_claim_source(source);
-            if !seen.insert(source) || failed.contains(&key) {
+            if !seen.insert(source) {
                 continue;
             }
-            work.push(judge::work(scope, key));
+            work.push(judge::work(scope, TargetKey::of_claim_source(source)));
             if work.len() == limit as usize {
                 return Ok(work);
             }
@@ -132,7 +110,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     ))?;
     let mark = judge::judgment_mark(db, scope, Stage::Claim)?;
     let mut rows = pending.query(named_params! {
-        ":scope": scope, ":mark": mark, ":source": source
+        ":scope": scope, ":mark": mark, ":failed": FAILED, ":source": source,
     })?;
     let Some(mut row) = rows.next()? else {
         return Ok(None);
@@ -188,6 +166,23 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
             mark,
         }
     })
+}
+
+pub(super) fn mark_failed(writer: &Writer<'_>, prepared: &Prepared) -> Result<()> {
+    let mut update = writer.prepare_cached(UPDATE_MARK)?;
+    for &candidate in &prepared.candidate_rows {
+        writer.check()?;
+        update.execute(params![FAILED, prepared.source, candidate])?;
+    }
+    Ok(())
+}
+
+pub(super) fn clear_failures(writer: &Writer<'_>, scope: ScopeId) -> Result<usize> {
+    Ok(writer
+        .prepare_cached(
+            "UPDATE claim_candidate SET judged_mark = NULL WHERE scope_id = ? AND judged_mark = ?",
+        )?
+        .execute(params![scope, FAILED])?)
 }
 
 fn decisions(
@@ -248,10 +243,7 @@ pub(super) fn save(
         "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, decision,
             origin_row_id, known_from) VALUES (?, ?, ?, ?, ?)",
     )?;
-    let mut update = writer.prepare_cached(
-        "UPDATE claim_candidate SET judged_mark = ?
-         WHERE source_claim_row_id = ? AND candidate_claim_row_id = ?",
-    )?;
+    let mut update = writer.prepare_cached(UPDATE_MARK)?;
     for (candidate, decision) in prepared.candidate_rows.into_iter().zip(decisions) {
         writer.check()?;
         close.execute(params![now, prepared.source, candidate])?;

@@ -642,10 +642,30 @@ fn claim_failure_with_many_pairs() {
 
     let (marked, time) = timed(|| {
         db.mark_llm_failed(&prepared.ticket, &cancel)
-            .expect("mark the Claim source failed")
+            .expect("mark the packed Claim pairs failed")
     });
     assert!(marked);
     report("mark_llm_failed: Claim, 2,000 pending pairs", time);
+
+    assert_eq!(
+        db.list_llm_work(Stage::Claim, &[scope], 2, &cancel)
+            .expect("list the remaining Claim work")
+            .as_slice(),
+        std::slice::from_ref(work),
+    );
+    let next = db
+        .prepare_llm_input(&request, &cancel)
+        .expect("prepare the remaining Claim work")
+        .expect("Claim work is still pending")
+        .request
+        .expect("the next Claim prefix fits");
+    let first_pending = format!("Candidate {packed:04}");
+    assert_eq!(
+        next.input
+            .lines()
+            .find(|line| line.starts_with("Candidate ")),
+        Some(first_pending.as_str()),
+    );
 }
 
 fn outdated_conversations(db: &TestDb) {

@@ -7,8 +7,8 @@ use super::{ChunkVector, math};
 
 use crate::db::Writer;
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::{ScopeId, TargetId, TargetKey};
-use crate::types::{Stage, VectorSubject, VectorTarget};
+use crate::ids::{ScopeId, TargetId};
+use crate::types::{VectorSubject, VectorTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EntityField {
@@ -407,8 +407,7 @@ pub(super) fn write_candidate_pairs(
                  WHERE source_claim_row_id = pair.candidate_id
                    AND candidate_claim_row_id = pair.source_id
              )
-             ON CONFLICT(source_claim_row_id, candidate_claim_row_id) DO NOTHING
-             RETURNING scope_id, source_claim_row_id"
+             ON CONFLICT(source_claim_row_id, candidate_claim_row_id) DO NOTHING"
         ),
         VectorSubject::EntityName | VectorSubject::EntityDescription => {
             let scope = writer
@@ -425,23 +424,9 @@ pub(super) fn write_candidate_pairs(
         }
     };
     let mut insert = writer.prepare_cached(&sql)?;
-    let mut clear = writer.prepare_cached(
-        "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
-    )?;
     for &peer in peers {
         writer.check()?;
-        let inserted = insert
-            .query_row(params![target, peer, row_id], |row| {
-                Ok((row.get::<_, ScopeId>(0)?, row.get(1)?))
-            })
-            .optional()?;
-        if let Some((scope, source)) = inserted {
-            clear.execute(params![
-                Stage::Claim.as_str(),
-                scope,
-                TargetKey::of_claim_source(source)
-            ])?;
-        }
+        insert.execute(params![target, peer, row_id])?;
     }
     Ok(())
 }

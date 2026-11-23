@@ -164,8 +164,8 @@ pub enum SaveLlmOutcome {
 }
 
 impl Core {
-    /// Lists units of work a stage has not processed, without the ones that
-    /// carry a failure mark.
+    /// Lists pending units of work, excluding failed work. A Claim source is
+    /// listed while it has at least one pending pair without a failure mark.
     ///
     /// # Errors
     /// Returns [`crate::Error::Invalid`] if the limit is outside 1–100.
@@ -198,6 +198,7 @@ impl Core {
 
     /// Builds the input of one LLM call and its ticket. Returns `None` when
     /// the target no longer exists for the requested stage or the key is malformed.
+    /// For Claim work, it also returns `None` when no unfailed pending pair remains.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
@@ -288,10 +289,11 @@ impl Core {
         })
     }
 
-    /// Marks the unit of work a ticket describes as failed, so it leaves the
-    /// list. Returns `false`, marking nothing, when the ticket no longer
-    /// matches the data or the source's pairs changed after preparation.
-    /// This includes a new pair or an Entity pair that became pending.
+    /// Marks the work a ticket describes as failed. For Claim work, this
+    /// marks the input pairs, or the first pair if it exceeded the limit.
+    /// The Claim source stays listed while other pending pairs remain.
+    /// Returns `false`, marking nothing, when the ticket no longer matches
+    /// the data or when an Entity source's pairs changed after preparation.
     ///
     /// # Errors
     /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
@@ -299,15 +301,30 @@ impl Core {
     /// failure mark fails.
     pub fn mark_llm_failed(&self, ticket: &Ticket, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |writer| {
-            let current = if ticket.stage == Stage::Entity {
-                scope_exists(writer, ticket.scope_id)? && entity::matches_ticket(writer, ticket)?
-            } else {
-                revalidate(writer, ticket)?.is_some()
+            let current = match ticket.stage {
+                Stage::Entity => {
+                    scope_exists(writer, ticket.scope_id)?
+                        && entity::matches_ticket(writer, ticket)?
+                        && source_pairs_digest(&ReadView::Writer(writer), ticket)?
+                            == ticket.source_pairs_digest
+                }
+                Stage::Claim => {
+                    let Some(rebuilt) = revalidate(writer, ticket)? else {
+                        return Ok(false);
+                    };
+                    let Some(Built::Claim(input)) = rebuilt
+                        .input
+                        .map(|rendered| rendered.input)
+                        .or(rebuilt.oversized_input)
+                    else {
+                        return Err(crate::Error::Corrupt("Claim ticket input"));
+                    };
+                    claim::mark_failed(writer, &input)?;
+                    return Ok(true);
+                }
+                Stage::Plan | Stage::Contents => revalidate(writer, ticket)?.is_some(),
             };
-            if !current
-                || source_pairs_digest(&ReadView::Writer(writer), ticket)?
-                    != ticket.source_pairs_digest
-            {
+            if !current {
                 return Ok(false);
             }
             writer.execute(
@@ -320,7 +337,8 @@ impl Core {
     }
 
     /// Removes every failure mark of a stage in a Scope. Returns how many it
-    /// removed.
+    /// removed. For Claim work, the count includes restored pairs and deleted
+    /// legacy source marks.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
@@ -332,10 +350,13 @@ impl Core {
     ) -> Result<u64> {
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
-            let count = writer.execute(
+            let mut count = writer.execute(
                 "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ?",
                 params![stage.as_str(), scope_id],
             )?;
+            if stage == Stage::Claim {
+                count += claim::clear_failures(writer, scope_id)?;
+            }
             Ok(count as u64)
         })
     }
@@ -403,6 +424,8 @@ impl ReadView<'_> {
 struct Rebuilt<T> {
     /// Absent if the work exists but an input will not fit.
     input: Option<Rendered<T>>,
+    /// Retains the first Claim pair for failure marking when no request fits.
+    oversized_input: Option<T>,
     fingerprint: [u8; 32],
     /// Set only for the first plan ticket.
     max_input_row_id: Option<i64>,
@@ -414,12 +437,13 @@ struct Rendered<T> {
 }
 
 impl<T> Rebuilt<T> {
-    fn map<U>(self, wrap: impl FnOnce(T) -> U) -> Rebuilt<U> {
+    fn map<U>(self, wrap: impl Fn(T) -> U) -> Rebuilt<U> {
         Rebuilt {
             input: self.input.map(|rendered| Rendered {
                 input: wrap(rendered.input),
                 markdown: rendered.markdown,
             }),
+            oversized_input: self.oversized_input.map(wrap),
             fingerprint: self.fingerprint,
             max_input_row_id: self.max_input_row_id,
         }
@@ -450,8 +474,7 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
 fn source_pairs_digest(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<[u8; 32]>> {
     match ticket.stage {
         Stage::Entity => entity::pair_digest(db, ticket).map(Some),
-        Stage::Claim => claim::pair_digest(db, ticket).map(Some),
-        Stage::Plan | Stage::Contents => Ok(None),
+        Stage::Plan | Stage::Contents | Stage::Claim => Ok(None),
     }
 }
 

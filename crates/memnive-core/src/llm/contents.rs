@@ -225,6 +225,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         .int(i64::from(has_more));
     Ok(Some(Rebuilt {
         input: rendered,
+        oversized_input: None,
         fingerprint: hasher.finish(),
         max_input_row_id: None,
     }))

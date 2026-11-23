@@ -5,9 +5,9 @@
 //! [`Core::mark_llm_failed`](crate::Core::mark_llm_failed). The core rebuilds the
 //! input for extraction and Claim work. For an Entity it checks the
 //! membership and candidate matches recorded on the ticket.
-//! Marking a failure also checks whether the source's pairs changed since
-//! preparation. It returns `false` if they changed, for example when a pair
-//! was added or an Entity pair became pending.
+//! Marking an Entity failure also checks whether any of that source's pairs
+//! changed since preparation. A Claim failure applies to the pairs described
+//! by the rebuilt input, including the first pair if it did not fit.
 
 use super::prompt;
 use crate::ids::{ScopeId, TargetKey};
@@ -25,8 +25,8 @@ pub struct Ticket {
     /// fingerprint (for Claim work, the judgment mark of the Scope).
     /// Entity tickets leave this field at its initial value and do not use it.
     pub(crate) input_fingerprint: [u8; 32],
-    /// The source's pair digest at preparation, including pairs outside the
-    /// input. Used when marking Entity or Claim work as failed.
+    /// The Entity source's pair digest at preparation, including pairs outside
+    /// the input. Used when marking Entity work as failed.
     pub(crate) source_pairs_digest: Option<[u8; 32]>,
     /// For the first `plan` ticket of a group: the largest `row_id` at the
     /// preparation, which fixes what this round of extraction reads.

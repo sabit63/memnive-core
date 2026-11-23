@@ -279,7 +279,7 @@ fn run_stage(
             };
             let Some(llm_request) = prepared.request else {
                 println!("{stage:?}: input does not fit; marking failed");
-                core.mark_llm_failed(&prepared.ticket, cancel).unwrap();
+                progressed |= core.mark_llm_failed(&prepared.ticket, cancel).unwrap();
                 continue;
             };
             calls += 1;

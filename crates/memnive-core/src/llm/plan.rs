@@ -368,6 +368,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
             },
             markdown,
         }),
+        oversized_input: None,
         fingerprint: hasher.finish(),
         max_input_row_id,
     }))

@@ -61,11 +61,20 @@ pub(in crate::llm) fn rebuilt<I: Serialize, T>(
         .bytes(&records.finish())
         .bytes(&encoded)
         .finish();
+    let prepared = prepare(input);
+    let (input, oversized_input) = match markdown {
+        Some(markdown) => (
+            Some(Rendered {
+                input: prepared,
+                markdown,
+            }),
+            None,
+        ),
+        None => (None, Some(prepared)),
+    };
     Ok(Some(Rebuilt {
-        input: markdown.map(|markdown| Rendered {
-            input: prepare(input),
-            markdown,
-        }),
+        input,
+        oversized_input,
         fingerprint,
         max_input_row_id: None,
     }))
