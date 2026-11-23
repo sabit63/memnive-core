@@ -746,8 +746,11 @@ fn resolve_times(
             if !(-max_days..=max_days).contains(&offset_days) {
                 return None;
             }
-            let resolved_at =
-                resolve_relative(span.occurred_at, Some(&span.zone), offset_days).ok()?;
+            // Match preparation by treating times invalid in the saved zone as missing.
+            let basis_at = span
+                .occurred_at
+                .filter(|&at| local_time(at, &span.zone).is_ok());
+            let resolved_at = resolve_relative(basis_at, Some(&span.zone), offset_days).ok()?;
             Some(TimeBound::Relative {
                 basis,
                 offset_days,

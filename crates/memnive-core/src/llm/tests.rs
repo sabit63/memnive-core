@@ -2270,6 +2270,39 @@ fn plan_omits_utterance_times_out_of_range_in_the_saved_zone() {
 }
 
 #[test]
+fn relative_boundary_uses_an_unresolved_basis_when_saved_zone_time_is_out_of_range() {
+    const MAX_UTC: i64 = 8_210_266_876_799_999;
+    let db = TestDb::new();
+    let scope = db.scope("time boundaries");
+    let conversation = ConversationId::random();
+    let _ = db.memory_with(&TestMemory {
+        conversation_id: Some(conversation),
+        occurred_at: Some(MAX_UTC),
+        saved_time_zone: "Asia/Tokyo",
+        ..TestMemory::new(scope, "utterance")
+    });
+    let prepared = prepare(
+        &db,
+        Stage::Plan,
+        scope,
+        TargetKey::of_group(conversation.into()),
+        LIMIT,
+    );
+    assert!(plan(&db, &prepared).memories[0].observed_at.is_none());
+
+    let mut result = claim("c1", "claim", &["m1"]);
+    result["validTime"]["from"] = json!({"kind":"relative","basisMemoryId":"m1","offsetDays":0});
+    assert_eq!(save(&db, &prepared.ticket, extracted(&[result])), Saved);
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM claim_time WHERE axis = 'valid_from' AND kind = 'relative' \
+             AND basis_position = 0 AND offset_days = 0 AND resolved_at IS NULL"
+        ),
+        1
+    );
+}
+
+#[test]
 fn plan_rejects_a_relative_boundary_outside_the_utc_range() {
     use chrono::NaiveDate;
 
