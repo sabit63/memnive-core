@@ -8,11 +8,11 @@ mod tests;
 use input::{ClaimCandidate, ClaimInput};
 
 use super::entity::judge;
-use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, origin};
+use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket};
 use crate::db::{Reader, Writer, known_at};
 use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::ids::{GeneratorId, ScopeId, TargetKey};
+use crate::ids::{ScopeId, TargetKey};
 use crate::model::ClaimDecision;
 use crate::types::Stage;
 use rusqlite::{named_params, params};
@@ -228,12 +228,10 @@ pub(super) fn save(
     writer: &Writer<'_>,
     prepared: Prepared,
     response: &str,
-    generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
     let Some(decisions) = decisions(writer, response, &prepared.input)? else {
         return Ok(SaveLlmOutcome::Invalid);
     };
-    let origin = origin::current(writer, Stage::Claim, generator)?;
     let now = writer.now();
     let mut close = writer.prepare_cached(
         "UPDATE claim_judgment SET known_to = ?1
@@ -241,19 +239,13 @@ pub(super) fn save(
     )?;
     let mut insert = writer.prepare_cached(
         "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, decision,
-            origin_row_id, known_from) VALUES (?, ?, ?, ?, ?)",
+            known_from) VALUES (?, ?, ?, ?)",
     )?;
     let mut update = writer.prepare_cached(UPDATE_MARK)?;
     for (candidate, decision) in prepared.candidate_rows.into_iter().zip(decisions) {
         writer.check()?;
         close.execute(params![now, prepared.source, candidate])?;
-        insert.execute(params![
-            prepared.source,
-            candidate,
-            decision.as_str(),
-            origin,
-            now
-        ])?;
+        insert.execute(params![prepared.source, candidate, decision.as_str(), now])?;
         update.execute(params![prepared.mark, prepared.source, candidate])?;
     }
     Ok(SaveLlmOutcome::Published)

@@ -217,7 +217,7 @@ CREATE INDEX entity_candidate_by_mark
 
 CREATE TABLE llm_origin (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents')),
     prompt_fingerprint BLOB NOT NULL CHECK (length(prompt_fingerprint) = 32),
     generator_id BLOB NOT NULL CHECK (length(generator_id) = 32),
     UNIQUE (stage, prompt_fingerprint, generator_id)
@@ -238,7 +238,6 @@ CREATE TABLE claim_judgment (
     candidate_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
     decision TEXT NOT NULL CHECK (decision IN
         ('corrects', 'withdraws', 'outside', 'indeterminate')),
-    origin_row_id INTEGER NOT NULL REFERENCES llm_origin(row_id),
     known_from INTEGER NOT NULL CHECK (known_from >= 0),
     known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from),
     CHECK (source_claim_row_id <> candidate_claim_row_id)
@@ -248,7 +247,6 @@ CREATE UNIQUE INDEX claim_judgment_current
     ON claim_judgment(source_claim_row_id, candidate_claim_row_id) WHERE known_to IS NULL;
 CREATE INDEX claim_judgment_by_source ON claim_judgment(source_claim_row_id);
 CREATE INDEX claim_judgment_by_candidate ON claim_judgment(candidate_claim_row_id);
--- llm_origin rows are never deleted, so the origin_row_id foreign key needs no child index.
 
 CREATE TABLE claim_candidate (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),

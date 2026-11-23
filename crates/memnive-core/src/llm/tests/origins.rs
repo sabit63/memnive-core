@@ -192,10 +192,6 @@ fn outdated_groups_follow_origin_order_and_stage_acceptance() {
         LIMIT,
     );
     assert_eq!(save(&db, &contents.ticket, EMPTY_CONTENTS), Published);
-    // Synthetic links confirm that judgment origins are ignored even if linked to a group.
-    for stage in [Stage::Claim, Stage::Entity] {
-        add_origin(&db, scope, accepted_fallback, stage, [0; 32], GENERATOR);
-    }
     let plan = [ALTERNATE, fallback];
     let contents = [ALTERNATE];
     let accepted = AcceptedGenerators {

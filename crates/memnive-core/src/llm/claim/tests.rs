@@ -159,25 +159,8 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
     );
     assert!(list(&db, Stage::Claim, scope).is_empty());
     let source = claim_row(&db, judged);
-    let saved_origin = db
-        .read(&cancel, |reader| {
-            Ok(reader.query_row(
-                "SELECT o.stage, o.prompt_fingerprint, o.generator_id
-                 FROM claim_judgment j JOIN llm_origin o ON o.row_id = j.origin_row_id
-                 WHERE j.source_claim_row_id = ?",
-                [source],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, [u8; 32]>(1)?,
-                        row.get(2)?,
-                    ))
-                },
-            )?)
-        })
-        .unwrap();
     let prompt = crate::llm::prompt::for_stage(Stage::Claim).fingerprint();
-    assert_eq!(saved_origin, ("claim".into(), prompt, generator));
+    assert_eq!(db.count("llm_origin"), 0);
     assert_eq!(db.count("extraction_origin"), 0);
     let stored_mark = || {
         db.read(&cancel, |reader| {
@@ -192,17 +175,15 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
     let history = || {
         db.read(&cancel, |reader| {
             let mut statement = reader.prepare(
-                "SELECT decision, prompt_fingerprint, known_from, known_to
-                 FROM claim_judgment j JOIN llm_origin o ON o.row_id = j.origin_row_id
-                 WHERE source_claim_row_id = ? ORDER BY j.row_id",
+                "SELECT decision, known_from, known_to FROM claim_judgment
+                 WHERE source_claim_row_id = ? ORDER BY row_id",
             )?;
             Ok(statement
                 .query_map([source], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, [u8; 32]>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -245,14 +226,9 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
     };
     assert_eq!(
         old,
-        &(
-            "corrects".into(),
-            prompt,
-            original_history[0].2,
-            Some(new.2)
-        )
+        &("corrects".into(), original_history[0].1, Some(new.1))
     );
-    assert_eq!((new.0.as_str(), new.1, new.3), ("outside", prompt, None));
+    assert_eq!((new.0.as_str(), new.2), ("outside", None));
 
     db.reopen_llm_judgments(Stage::Claim, scope, &cancel)
         .unwrap();
@@ -959,17 +935,15 @@ fn all_judgments_are_validated_before_saving_and_rejudgment_closes_history() {
         let history = db
             .read(&Cancel::new(), |reader| {
                 let mut statement = reader.prepare(
-                    "SELECT decision, prompt_fingerprint, known_from, known_to
-                 FROM claim_judgment j JOIN llm_origin o ON o.row_id = j.origin_row_id
-                 WHERE source_claim_row_id = ? AND candidate_claim_row_id = ? ORDER BY j.row_id",
+                    "SELECT decision, known_from, known_to FROM claim_judgment
+                     WHERE source_claim_row_id = ? AND candidate_claim_row_id = ? ORDER BY row_id",
                 )?;
                 Ok(statement
                     .query_map(params![source, candidate], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
-                            row.get::<_, [u8; 32]>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -978,18 +952,8 @@ fn all_judgments_are_validated_before_saving_and_rejudgment_closes_history() {
         let [old, new] = history.as_slice() else {
             panic!("unexpected history: {history:?}")
         };
-        assert_eq!(
-            (old.0.as_str(), old.1, old.3),
-            ("outside", PREVIOUS_PROMPT, Some(new.2))
-        );
-        assert_eq!(
-            (new.0.as_str(), new.1, new.3),
-            (
-                expected,
-                crate::llm::prompt::for_stage(Stage::Claim).fingerprint(),
-                None
-            )
-        );
+        assert_eq!((old.0.as_str(), old.2), ("outside", Some(new.1)));
+        assert_eq!((new.0.as_str(), new.2), (expected, None));
     }
     assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
 }

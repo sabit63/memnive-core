@@ -8,14 +8,12 @@
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
-use crate::ids::{
-    ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, ScopeId, TopicId,
-};
-use crate::llm::{origin_row, write_name_candidates};
+use crate::ids::{ClaimId, ConversationId, EntityId, GroupId, InputId, ScopeId, TopicId};
+use crate::llm::write_name_candidates;
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
-use crate::types::{Stage, VectorTarget};
+use crate::types::VectorTarget;
 use crate::vector::{ChunkVector, SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
@@ -577,11 +575,10 @@ impl TestDb {
         self.write(&Cancel::new(), |w| {
             let source = row_id(w, "claim", "claim_id", source.as_bytes());
             let candidate = row_id(w, "claim", "claim_id", candidate.as_bytes());
-            let origin = origin_row(w, Stage::Claim, [0; 32], GeneratorId::from_bytes([0; 32]))?;
             w.execute(
                 "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, \
-                 decision, origin_row_id, known_from) VALUES (?, ?, ?, ?, ?)",
-                params![source, candidate, decision.as_str(), origin, w.now()],
+                 decision, known_from) VALUES (?, ?, ?, ?)",
+                params![source, candidate, decision.as_str(), w.now()],
             )?;
             w.execute(
                 "UPDATE claim_candidate SET judged_mark = zeroblob(32)

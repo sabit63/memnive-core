@@ -29,7 +29,7 @@ pub use ticket::Ticket;
 pub(crate) use entity::write_name_candidates;
 pub(crate) use entity::{insert_pair as insert_entity_candidate, name_key};
 pub(crate) use extraction::group_memory_rows;
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 pub(crate) use origin::origin_row;
 
 use crate::cancel::Cancel;
@@ -215,28 +215,22 @@ impl Core {
                 target_key: request.target_key,
                 input_limit_bytes: request.input_limit_bytes,
                 input_fingerprint: [0; 32],
-                source_pairs_digest: None,
                 max_input_row_id: None,
                 entity_comparison: None,
             };
             let db = ReadView::Reader(reader);
-            let mut prepared = if ticket.stage == Stage::Entity {
-                entity::prepare(&db, ticket)?
-            } else {
-                let Some(rebuilt) = rebuild(&db, &ticket)? else {
-                    return Ok(None);
-                };
-                ticket.input_fingerprint = rebuilt.fingerprint;
-                ticket.max_input_row_id = rebuilt.max_input_row_id;
-                Some(PreparedLlmInput::new(
-                    ticket,
-                    rebuilt.input.map(|built| built.markdown),
-                ))
-            };
-            if let Some(prepared) = &mut prepared {
-                prepared.ticket.source_pairs_digest = source_pairs_digest(&db, &prepared.ticket)?;
+            if ticket.stage == Stage::Entity {
+                return entity::prepare(&db, ticket);
             }
-            Ok(prepared)
+            let Some(rebuilt) = rebuild(&db, &ticket)? else {
+                return Ok(None);
+            };
+            ticket.input_fingerprint = rebuilt.fingerprint;
+            ticket.max_input_row_id = rebuilt.max_input_row_id;
+            Ok(Some(PreparedLlmInput::new(
+                ticket,
+                rebuilt.input.map(|built| built.markdown),
+            )))
         })
     }
 
@@ -244,7 +238,7 @@ impl Core {
     /// stores it.
     ///
     /// Pass the identifier from [`crate::Reply::generator_id`]. The `entity`
-    /// stage accepts the identifier without recording it.
+    /// and `claim` stages accept the identifier without recording it.
     ///
     /// # Errors
     /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
@@ -273,7 +267,7 @@ impl Core {
                     Some(Built::Contents(input)) => {
                         contents::save(writer, ticket, input, response, generator)?
                     }
-                    Some(Built::Claim(input)) => claim::save(writer, input, response, generator)?,
+                    Some(Built::Claim(input)) => claim::save(writer, input, response)?,
                     None => SaveLlmOutcome::Invalid,
                 }
             };
@@ -293,7 +287,7 @@ impl Core {
     /// marks the input pairs, or the first pair if it exceeded the limit.
     /// The Claim source stays listed while other pending pairs remain.
     /// Returns `false`, marking nothing, when the ticket no longer matches
-    /// the data or when an Entity source's pairs changed after preparation.
+    /// the data or when a pair was added to an Entity source after preparation.
     ///
     /// # Errors
     /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
@@ -303,10 +297,15 @@ impl Core {
         self.write(cancel, |writer| {
             let current = match ticket.stage {
                 Stage::Entity => {
+                    let (Some(comparison), Some(source)) =
+                        (&ticket.entity_comparison, ticket.target_key.entity_source())
+                    else {
+                        return Ok(false);
+                    };
                     scope_exists(writer, ticket.scope_id)?
                         && entity::matches_ticket(writer, ticket)?
-                        && source_pairs_digest(&ReadView::Writer(writer), ticket)?
-                            == ticket.source_pairs_digest
+                        && entity::newest_pair_row_id(&ReadView::Writer(writer), source)?
+                            == comparison.newest_pair_row_id
                 }
                 Stage::Claim => {
                     let Some(rebuilt) = revalidate(writer, ticket)? else {
@@ -469,13 +468,6 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
                 && rebuilt.max_input_row_id == ticket.max_input_row_id
         }),
     )
-}
-
-fn source_pairs_digest(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<[u8; 32]>> {
-    match ticket.stage {
-        Stage::Entity => entity::pair_digest(db, ticket).map(Some),
-        Stage::Plan | Stage::Contents | Stage::Claim => Ok(None),
-    }
 }
 
 fn input_hasher(ticket: &Ticket, fingerprint: &[u8; 32]) -> FieldHasher {

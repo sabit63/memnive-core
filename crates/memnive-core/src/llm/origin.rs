@@ -1,4 +1,4 @@
-//! Records the prompt and generator used for a saved response.
+//! Records the prompt and generator used for an extraction response.
 
 use super::prompt;
 use crate::db::Writer;
@@ -6,15 +6,6 @@ use crate::error::Result;
 use crate::ids::{GeneratorId, GroupId, ScopeId};
 use crate::types::Stage;
 use rusqlite::{OptionalExtension, params};
-
-pub(super) fn current(writer: &Writer<'_>, stage: Stage, generator: GeneratorId) -> Result<i64> {
-    origin_row(
-        writer,
-        stage,
-        prompt::for_stage(stage).fingerprint(),
-        generator,
-    )
-}
 
 pub(crate) fn origin_row(
     writer: &Writer<'_>,
@@ -48,7 +39,12 @@ pub(super) fn record_extraction(
     stage: Stage,
     generator: GeneratorId,
 ) -> Result<()> {
-    let origin = current(writer, stage, generator)?;
+    let origin = origin_row(
+        writer,
+        stage,
+        prompt::for_stage(stage).fingerprint(),
+        generator,
+    )?;
     writer
         .prepare_cached(
             "INSERT INTO extraction_origin(scope_id, group_id, origin_row_id) VALUES (?, ?, ?)

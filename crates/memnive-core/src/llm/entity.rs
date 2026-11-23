@@ -14,8 +14,7 @@ pub(crate) use candidates::{insert_pair, write_name_candidates};
 use super::{LlmWork, Object, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, nullable};
 use crate::db::{Reader, Writer};
 use crate::entity_profiles::{self, Membership};
-use crate::error::{Error, Result};
-use crate::hash::FieldHasher;
+use crate::error::Result;
 use crate::ids::{ScopeId, TargetKey};
 use crate::types::Stage;
 use rusqlite::{OptionalExtension, params};
@@ -74,6 +73,9 @@ pub(super) struct ComparisonTicket {
     mark: [u8; 32],
     source: Membership,
     matches: Vec<ProfileMatch>,
+    /// The largest pair row ID for this source at preparation, or `None` if it has no pairs.
+    /// The failure check uses it to detect pairs added after preparation.
+    pub(super) newest_pair_row_id: Option<i64>,
     /// The source Claims quoted in the request. `None` means no request was made.
     source_claims: Option<Vec<i64>>,
 }
@@ -118,42 +120,14 @@ fn readiness_sql() -> String {
     )
 }
 
-fn pair_digest_sql() -> String {
-    // Preserve every pair, even when a join required for readiness fails.
-    format!(
-        "SELECT c.row_id, CASE WHEN p.row_id IS NOT NULL AND n.row_id IS NOT NULL AND {pending}
-                               THEN 1 ELSE 0 END
-         FROM entity_candidate AS c INDEXED BY entity_candidate_by_right
-         LEFT JOIN entity AS s ON s.row_id = c.right_entity_row_id
-                              AND s.scope_id = :scope AND s.known_from IS NOT NULL
-         LEFT JOIN entity_profile_member AS p ON p.entity_row_id = s.row_id AND p.known_to IS NULL
-         LEFT JOIN entity AS e ON e.row_id = c.left_entity_row_id
-                              AND e.scope_id = :scope AND e.known_from IS NOT NULL
-         LEFT JOIN entity_profile_member AS m ON m.entity_row_id = e.row_id AND m.known_to IS NULL
-         LEFT JOIN entity_profile_name AS n ON n.profile_row_id = m.profile_row_id AND n.known_to IS NULL
-         WHERE c.right_entity_row_id = :source
-         ORDER BY c.left_entity_row_id",
-        pending = pending_condition("c", "p", "m"),
-    )
-}
+const NEWEST_PAIR_ROW_ID_SQL: &str =
+    "SELECT max(row_id) FROM entity_candidate INDEXED BY entity_candidate_by_right
+     WHERE right_entity_row_id = ?";
 
-pub(super) fn pair_digest(db: &ReadView<'_>, ticket: &Ticket) -> Result<[u8; 32]> {
-    let (Some(data), Some(source)) = (&ticket.entity_comparison, ticket.target_key.entity_source())
-    else {
-        return Err(Error::Corrupt("Entity comparison ticket"));
-    };
-    let mut select = db.prepare_cached(&pair_digest_sql())?;
-    let mut rows = select.query(rusqlite::named_params! {
-        ":source": source, ":scope": ticket.scope_id, ":mark": data.mark,
-    })?;
-    let mut digest = FieldHasher::new("llm-entity-source-pairs");
-    let mut count = 0;
-    while let Some(row) = rows.next()? {
-        db.check()?;
-        digest.int(row.get(0)?).int(row.get(1)?);
-        count += 1;
-    }
-    Ok(digest.int(count).finish())
+pub(super) fn newest_pair_row_id(db: &ReadView<'_>, source: i64) -> Result<Option<i64>> {
+    Ok(db
+        .prepare_cached(NEWEST_PAIR_ROW_ID_SQL)?
+        .query_row([source], |row| row.get(0))?)
 }
 
 fn ready_matches(
@@ -241,6 +215,7 @@ pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<Pr
         mark,
         source,
         matches,
+        newest_pair_row_id: newest_pair_row_id(db, entity)?,
         source_claims,
     });
     Ok(Some(PreparedLlmInput::new(ticket, markdown)))

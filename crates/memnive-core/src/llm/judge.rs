@@ -85,8 +85,7 @@ pub(in crate::llm) mod fixtures {
     use super::{LlmWork, ScopeId, Stage};
     use crate::VectorTarget;
     use crate::llm::{
-        Built, LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket, origin_row, prompt,
-        rebuild,
+        Built, LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket, prompt, rebuild,
     };
     use crate::testing::TestDb;
     use crate::{Cancel, ClaimId, EntityId, GeneratorId, InputId, TargetId};
@@ -165,16 +164,11 @@ pub(in crate::llm) mod fixtures {
 
     pub(in crate::llm) fn age_judgments(db: &TestDb) {
         db.write(&Cancel::new(), |writer| {
-            let origin = origin_row(writer, Stage::Claim, PREVIOUS_PROMPT, GENERATOR)?;
             let changed = writer.execute(
-                "UPDATE claim_judgment SET origin_row_id = ? WHERE known_to IS NULL",
-                [origin],
-            )?;
-            assert!(changed > 0);
-            writer.execute(
                 "UPDATE claim_candidate SET judged_mark = ? WHERE judged_mark IS NOT NULL",
                 [PREVIOUS_PROMPT],
             )?;
+            assert!(changed > 0);
             Ok(())
         })
         .unwrap();

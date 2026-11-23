@@ -10,9 +10,9 @@ use crate::types::{LIMIT_RANGE, Stage};
 use rusqlite::{Row, params};
 use std::collections::HashSet;
 
-// Scan the small table in row ID order without a sort on the stage index.
+// Scan the small table in row ID order.
 pub(super) const ORIGINS_SQL: &str = "SELECT row_id, stage, prompt_fingerprint, generator_id
-    FROM llm_origin NOT INDEXED WHERE stage IN ('plan', 'contents') ORDER BY row_id";
+    FROM llm_origin NOT INDEXED ORDER BY row_id";
 
 pub(super) const GROUPS_SQL: &str = "SELECT group_id
     FROM extraction_origin INDEXED BY extraction_origin_by_origin
@@ -60,8 +60,7 @@ impl<'a> OutdatedOrigins<'a> {
         let (current, accepted) = match Stage::from_stored(&stage) {
             Some(Stage::Plan) => (self.plan, self.accepted.plan),
             Some(Stage::Contents) => (self.contents, self.accepted.contents),
-            Some(Stage::Entity | Stage::Claim) => return Ok(false),
-            None => return Err(Error::Corrupt("extraction origin stage")),
+            _ => return Err(Error::Corrupt("extraction origin stage")),
         };
         let fingerprint: [u8; 32] = origin.get(2)?;
         let generator: GeneratorId = origin.get(3)?;

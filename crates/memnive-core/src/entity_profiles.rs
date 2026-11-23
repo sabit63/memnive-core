@@ -2,10 +2,9 @@
 
 use crate::db::Writer;
 use crate::error::Result;
-use crate::ids::{ScopeId, TargetKey};
+use crate::ids::ScopeId;
 use crate::llm::name_key;
 use crate::text::index::{KnowledgeText, index_knowledge, unindex_knowledge};
-use crate::types::Stage;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 
@@ -56,40 +55,8 @@ pub(crate) fn leave(writer: &Writer<'_>, source: Membership, entity: i64) -> Res
     writer
         .prepare_cached("UPDATE entity_profile_member SET known_to = ? WHERE row_id = ?")?
         .execute(params![writer.now(), source.row])?;
-    // The current name's owner is a current member. If that invariant is broken,
-    // scanning an empty profile is still correct; it only costs time.
-    let remains = match current_name_version(writer, source.profile, entity)? {
-        Some(version) => hand_over_name(writer, source.profile, version, Departure::Move)?,
-        None => true,
-    };
-    if remains {
-        clear_reopened_pair_failures(writer, entity, source.profile)?;
-    }
-    Ok(())
-}
-
-const REOPENED_PAIR_SOURCES: &str = "SELECT s.scope_id, s.row_id
-     FROM entity AS departing
-     CROSS JOIN entity_candidate AS c INDEXED BY sqlite_autoindex_entity_candidate_1
-       ON c.left_entity_row_id = departing.row_id
-     CROSS JOIN entity AS s ON s.row_id = c.right_entity_row_id AND s.scope_id = departing.scope_id
-     CROSS JOIN entity_profile_member AS m ON m.entity_row_id = s.row_id AND m.known_to IS NULL
-     WHERE departing.row_id = ? AND c.compared_mark IS NULL
-       AND s.known_from IS NOT NULL AND m.profile_row_id = ?";
-
-fn clear_reopened_pair_failures(writer: &Writer<'_>, departing: i64, profile: i64) -> Result<()> {
-    let mut select = writer.prepare_cached(REOPENED_PAIR_SOURCES)?;
-    let mut rows = select.query(params![departing, profile])?;
-    let mut clear = writer.prepare_cached(
-        "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
-    )?;
-    while let Some(row) = rows.next()? {
-        writer.check()?;
-        clear.execute(params![
-            Stage::Entity.as_str(),
-            row.get::<_, ScopeId>(0)?,
-            TargetKey::of_entity_source(row.get(1)?),
-        ])?;
+    if let Some(version) = current_name_version(writer, source.profile, entity)? {
+        hand_over_name(writer, source.profile, version, Departure::Move)?;
     }
     Ok(())
 }
@@ -144,7 +111,7 @@ fn hand_over_name(
     profile: i64,
     version: i64,
     departure: Departure,
-) -> Result<bool> {
+) -> Result<()> {
     match departure {
         Departure::Move => {
             writer
@@ -163,10 +130,8 @@ fn hand_over_name(
         .optional()?;
     if let Some((entity, name)) = next {
         name_version(writer, profile, entity, &name)?;
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    Ok(())
 }
 
 pub(crate) fn delete_name(writer: &Writer<'_>, version: i64) -> Result<()> {
@@ -210,7 +175,7 @@ pub(crate) fn forget(writer: &Writer<'_>, entity: i64) -> Result<()> {
         writer.check()?;
         affected.insert(profile);
         if current {
-            let _ = hand_over_name(writer, profile, version, Departure::Forget)?;
+            hand_over_name(writer, profile, version, Departure::Forget)?;
         } else {
             delete_name(writer, version)?;
         }
@@ -226,34 +191,4 @@ pub(crate) fn forget(writer: &Writer<'_>, entity: i64) -> Result<()> {
         remove_profile.execute([profile])?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::REOPENED_PAIR_SOURCES;
-    use crate::Cancel;
-    use crate::testing::TestDb;
-
-    #[test]
-    fn departure_uses_the_left_entity_unique_index_range() {
-        let db = TestDb::new();
-        let plan = db
-            .read(&Cancel::new(), |reader| {
-                let mut select =
-                    reader.prepare(&format!("EXPLAIN QUERY PLAN {REOPENED_PAIR_SOURCES}"))?;
-                Ok(select
-                    .query_map([1, 1], |row| row.get::<_, String>(3))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .unwrap();
-        assert_eq!(
-            plan,
-            [
-                "SEARCH departing USING INTEGER PRIMARY KEY (rowid=?)",
-                "SEARCH c USING INDEX sqlite_autoindex_entity_candidate_1 (left_entity_row_id=?)",
-                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
-                "SEARCH m USING INDEX entity_profile_member_current (entity_row_id=?)",
-            ]
-        );
-    }
 }
