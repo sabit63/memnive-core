@@ -1,22 +1,108 @@
 mod contract;
+mod markdown;
+mod origins;
+mod prompt_cases;
+mod prompt_eval;
 
-use super::entity::judge::fixtures::{built, total_limit};
-use super::plan::PlanInput;
+use super::entity::judge::fixtures::{GENERATOR, built, total_limit};
+use super::extraction::Publication;
+use super::plan::{PlanFragment, PlanInput};
 use super::{
-    Built, LlmInputRequest, LlmWork, PreparedLlmInput, SaveLlmOutcome,
+    Built, LlmInputRequest, LlmRequest, LlmWork, PreparedLlmInput, SaveLlmOutcome,
     SaveLlmOutcome::{Invalid, Published, Saved, Stale},
     Ticket,
 };
 use crate::ids::{ConversationId, GroupId, InputId, ScopeId, TargetKey};
 use crate::testing::{TestDb, TestMemory};
 use crate::time::bounds::timestamp;
-use crate::{Cancel, EntityDecision, Error, Stage};
+use crate::{
+    Cancel, ClaimId, Error, Invalid as InvalidInput, InvalidReason, Stage, TimeAxis, TimeBound,
+    VectorSubjectId,
+};
 use rusqlite::params;
 use serde_json::{Value, json};
 
 const LIMIT: u32 = 65_536;
 const EMPTY_PLAN: &str = r#"{"claims":[]}"#;
 const EMPTY_CONTENTS: &str = r#"{"topics":[],"entities":[]}"#;
+
+#[test]
+fn reopening_judgments_is_local_to_the_scope_and_stage() {
+    use super::entity::judge::fixtures::{entity, target};
+
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let local = db.scope("local");
+    let foreign = db.scope("foreign");
+    let scopes = [local, foreign];
+    let stages = [
+        (Stage::Entity, r#"{"profileId":"p1","name":null}"#),
+        (
+            Stage::Claim,
+            r#"{"judgments":[{"pair":"p1","decision":"outside"}]}"#,
+        ),
+    ];
+    for scope in scopes {
+        let (_, first, _) = entity(&db, scope, "Shared", None);
+        let (_, second, _) = entity(&db, scope, "Shared", None);
+        for claim in [first, second] {
+            db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+        }
+        for (stage, response) in stages {
+            let work = list(&db, stage, &[scope], 100);
+            assert_eq!(work.len(), 1);
+            let ready = prepare(&db, stage, scope, work[0].target_key, LIMIT);
+            assert_eq!(save(&db, &ready.ticket, response), Published);
+            assert!(list(&db, stage, &[scope], 100).is_empty());
+        }
+    }
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM llm_origin WHERE stage = 'entity'"),
+        0
+    );
+
+    db.reopen_llm_judgments(Stage::Claim, local, &cancel)
+        .unwrap();
+    assert!(list(&db, Stage::Entity, &scopes, 100).is_empty());
+    let claim_work = list(&db, Stage::Claim, &scopes, 100);
+    assert_eq!(claim_work.len(), 1);
+    assert_eq!(claim_work[0].scope_id, local);
+    let claim = prepare(&db, Stage::Claim, local, claim_work[0].target_key, LIMIT);
+
+    db.reopen_llm_judgments(Stage::Entity, local, &cancel)
+        .unwrap();
+    let entity_work = list(&db, Stage::Entity, &scopes, 100);
+    assert_eq!(entity_work.len(), 1);
+    assert_eq!(entity_work[0].scope_id, local);
+    assert_eq!(list(&db, Stage::Claim, &scopes, 100), claim_work);
+    assert_eq!(
+        prepare(&db, Stage::Claim, local, claim_work[0].target_key, LIMIT).ticket,
+        claim.ticket
+    );
+}
+
+#[test]
+fn reopening_judgments_rejects_extraction_stages_and_unknown_scopes() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    for stage in [Stage::Plan, Stage::Contents] {
+        assert!(matches!(
+            db.reopen_llm_judgments(stage, scope, &cancel),
+            Err(Error::Invalid(InvalidInput {
+                field: "stage",
+                reason: InvalidReason::Reserved,
+            }))
+        ));
+    }
+    for stage in [Stage::Entity, Stage::Claim] {
+        assert!(matches!(
+            db.reopen_llm_judgments(stage, ScopeId::random(), &cancel),
+            Err(Error::UnknownScope)
+        ));
+    }
+    assert_eq!(db.count("llm_judgment_round"), 0);
+}
 
 fn memory(
     db: &TestDb,
@@ -67,15 +153,15 @@ fn plan(db: &TestDb, prepared: &PreparedLlmInput) -> PlanInput {
 
 fn model_value(db: &TestDb, prepared: &PreparedLlmInput) -> Value {
     match built(db, prepared) {
-        Built::Plan(prepared) => super::markdown::value(&prepared.input),
-        Built::Contents(prepared) => super::markdown::value(&prepared.input),
-        _ => panic!("expected Plan or Contents input"),
+        Built::Plan(prepared) => serde_json::to_value(&prepared.input),
+        Built::Contents(prepared) => serde_json::to_value(&prepared.input),
+        Built::Claim(_) => panic!("expected Plan or Contents input"),
     }
     .unwrap()
 }
 
 fn save(db: &TestDb, ticket: &Ticket, response: impl AsRef<str>) -> SaveLlmOutcome {
-    db.save_llm_response(ticket, response.as_ref(), &Cancel::new())
+    db.save_llm_response(ticket, response.as_ref(), GENERATOR, &Cancel::new())
         .unwrap()
 }
 
@@ -112,6 +198,158 @@ fn organized(id: &str, title: &str) -> String {
             "claimIds":[id],"targetClaimIds":[id]}],
     })
     .to_string()
+}
+
+/// The table accesses and sorts in the plan of `sql`.
+fn access_paths(db: &TestDb, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+    db.read(&Cancel::new(), |reader| {
+        let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let details = statement.query_map(params, |row| row.get::<_, String>(3))?;
+        Ok(details.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+    .unwrap()
+    .into_iter()
+    .filter(|detail| {
+        ["SEARCH ", "SCAN ", "USE TEMP B-TREE"]
+            .iter()
+            .any(|start| detail.starts_with(start))
+    })
+    .collect()
+}
+
+#[test]
+fn section_rebuild_queries_use_marker_and_section_indexes() {
+    let db = TestDb::new();
+    let scope = db.scope("section plan");
+    let rebuilds = access_paths(&db, super::extraction::SECTION_REBUILDS_SQL, params![scope]);
+    // The whole plan: the queue first, then each Section by its row, and no
+    // sort. Reading `section` first would walk every Section of the database.
+    assert_eq!(
+        rebuilds,
+        ["SCAN r", "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"]
+    );
+
+    let claims = access_paths(
+        &db,
+        super::contents::SECTION_CLAIMS_SQL,
+        params![scope, Option::<i64>::None, 1_i64],
+    );
+    assert!(
+        claims
+            .iter()
+            .any(|detail| detail.contains("claim_by_section")),
+        "Section claims should use claim_by_section: {claims:?}"
+    );
+}
+
+#[test]
+fn group_memories_are_read_by_the_conversation_and_input_id_indexes() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let group = GroupId::random();
+    let by_group = [
+        "SEARCH memory_input USING COVERING INDEX memory_input_by_conversation (scope_id=? AND conversation_id=?)",
+        "SEARCH memory_input USING INDEX sqlite_autoindex_memory_input_1 (input_id=?)",
+        "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+    ];
+    let mut expected = vec!["SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"];
+    expected.extend(by_group);
+    assert_eq!(
+        access_paths(
+            &db,
+            super::plan::HASH_INITIAL_RANGE_SQL,
+            params![scope, group, 1_i64]
+        ),
+        expected
+    );
+    assert_eq!(
+        access_paths(
+            &db,
+            super::extraction::MARK_GROUP_DONE_SQL,
+            params![scope, group, 1_i64]
+        ),
+        expected
+    );
+    // Each branch reads in time order from its index; no body is sorted.
+    let after_last = "SEARCH memory_input USING INTEGER PRIMARY KEY (rowid=?)";
+    let unextracted = "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)";
+    assert_eq!(
+        access_paths(
+            &db,
+            super::plan::READ_CHUNK_SQL,
+            params![scope, group, 1_i64, 0_i64, 0_i64]
+        ),
+        [
+            "SEARCH m USING INDEX memory_input_by_conversation (scope_id=? AND conversation_id=?)",
+            after_last,
+            unextracted,
+            "SEARCH m USING INDEX sqlite_autoindex_memory_input_1 (input_id=?)",
+            after_last,
+            unextracted,
+        ]
+    );
+}
+
+#[test]
+fn publication_finds_topics_and_entities_by_their_sections() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let group = GroupId::random();
+    for (sql, table) in [
+        (super::extraction::PUBLISH_TOPICS_SQL, "topic"),
+        (super::extraction::PUBLISH_ENTITIES_SQL, "entity"),
+    ] {
+        assert_eq!(
+            access_paths(&db, sql, params![1_i64, scope, group, 1_i64]),
+            [
+                format!("SEARCH {table} USING INDEX {table}_by_section (section_row_id=?)"),
+                "SEARCH section USING COVERING INDEX section_by_group (scope_id=? AND group_id=?)"
+                    .into(),
+                "SEARCH section USING INTEGER PRIMARY KEY (rowid=?)".into(),
+            ],
+            "expected the {table} rows of the published Sections, not a walk over the Scope"
+        );
+    }
+}
+
+#[test]
+fn publication_leaves_rows_of_another_scope_that_point_at_its_sections() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let other = db.scope("other");
+    let group = GroupId::random();
+    db.write(&Cancel::new(), |writer| {
+        writer.execute(
+            "INSERT INTO section(scope_id, group_id) VALUES (?, ?)",
+            params![scope, group],
+        )?;
+        let section = writer.last_insert_rowid();
+        // Rust never writes this mismatch; the publication still must not act on it.
+        writer.execute(
+            "INSERT INTO topic(topic_id, scope_id, section_row_id, title, category)
+             VALUES (?, ?, ?, 'beacon', 'semantic')",
+            params![crate::ids::TopicId::random(), other, section],
+        )?;
+        writer.execute(
+            "INSERT INTO entity(entity_id, scope_id, section_row_id, name, name_key)
+             VALUES (?, ?, ?, 'Beacon', 'beacon')",
+            params![crate::EntityId::random(), other, section],
+        )?;
+        for publication in [Publication::Group(group), Publication::Section(section)] {
+            super::extraction::publish_topics_and_entities(writer, scope, publication)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    for table in ["topic", "entity"] {
+        assert_eq!(
+            db.query_i64(&format!(
+                "SELECT count(*) FROM {table} WHERE known_from IS NOT NULL"
+            )),
+            0,
+            "a {table} of another Scope was published"
+        );
+    }
 }
 
 #[test]
@@ -161,6 +399,55 @@ fn list_is_scope_qualified_ordered_limited_and_uses_standalone_groups() {
         ),
         Err(Error::UnknownScope),
     ));
+}
+
+#[test]
+fn listing_rejects_a_limit_over_one_hundred_for_every_stage() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    for stage in Stage::ALL {
+        assert!(
+            matches!(
+                db.list_llm_work(stage, &[scope], 101, &cancel),
+                Err(Error::Invalid(_))
+            ),
+            "{stage:?}"
+        );
+    }
+}
+
+#[test]
+fn listing_with_no_scopes_returns_no_work_for_every_stage() {
+    use super::entity::judge::fixtures::{entity, target};
+
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let draft = db.memory(scope, "Draft Memory");
+    let planned = prepare(
+        &db,
+        Stage::Plan,
+        scope,
+        TargetKey::of_group(draft.into()),
+        LIMIT,
+    );
+    assert_eq!(
+        save(
+            &db,
+            &planned.ticket,
+            extracted(&[claim("c1", "Draft Claim", &["m1"])])
+        ),
+        Saved
+    );
+    let (_, older, _) = entity(&db, scope, "Beacon", None);
+    let (_, newer, _) = entity(&db, scope, "Beacon", None);
+    for claim in [older, newer] {
+        db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    }
+    for stage in Stage::ALL {
+        assert!(!list(&db, stage, &[scope], 100).is_empty(), "{stage:?}");
+        assert!(list(&db, stage, &[], 100).is_empty(), "{stage:?}");
+    }
 }
 
 #[test]
@@ -217,7 +504,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
         scope,
         conversation,
         "後から話した",
-        Some(first_date + 10_000),
+        Some(first_date + 10_125),
     );
     let first = db.memory_with(&TestMemory {
         conversation_id: Some(conversation),
@@ -232,9 +519,13 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     assert_eq!(input.memories[0].text, "😀先に話した");
     assert_eq!(
         input.memories[0].observed_at.as_deref(),
-        Some("2026-11-01T12:00:00+09:00")
+        Some("2026-11-01T12:00:00")
     );
     assert_eq!(input.memories[1].text, "後から話した");
+    assert_eq!(
+        input.memories[1].observed_at.as_deref(),
+        Some("2026-11-01T03:00:10.125")
+    );
     assert_eq!(prepared, prepare(&db, Stage::Plan, scope, key, LIMIT));
     assert_eq!(db.count("extraction_draft"), 0);
     assert_eq!(db.count("claim"), 0);
@@ -243,7 +534,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     timed["position"] = json!("performed");
     timed["validTime"] = json!({
         "from":{"kind":"relative","basisMemoryId":"m1","offsetDays":1},
-        "to":{"kind":"absolute","value":"2026-11-03T00:00:00Z"},
+        "to":{"kind":"absolute","value":"2026-11-03T00:00:00.250"},
     });
     timed["occurredTime"] = json!({"from":"2026-11-01","to":"2026-11-02","basisMemoryId":"m1"});
     let output = extracted(&[timed, claim("c5", "Other finding", &["m2"])]);
@@ -278,38 +569,96 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
         assert_eq!(evidence, [(second, 0, 6), (first, 0, 6)]);
         let when = |axis: &str| reader.query_row(
             "SELECT basis_position, resolved_at FROM claim_time WHERE claim_row_id = ? AND axis = ?",
-            params![first_claim, axis], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+            params![first_claim, axis], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         );
-        assert_eq!(when("valid_from")?, (Some(1), timestamp("2026-11-01T15:00:00Z").unwrap()));
-        assert_eq!(when("valid_to")?, (None, timestamp("2026-11-03T00:00:00Z").unwrap()));
-        assert_eq!(when("occurred_from")?, (Some(1), timestamp("2026-10-31T15:00:00Z").unwrap()));
-        assert_eq!(when("occurred_to")?, (Some(1), timestamp("2026-11-01T15:00:00Z").unwrap()));
+        let stored_value: String = reader.query_row(
+            "SELECT value FROM claim_time WHERE claim_row_id = ? AND axis = 'valid_to'",
+            [first_claim], |r| r.get(0),
+        )?;
+        assert_eq!(stored_value, "2026-11-03T00:00:00.250");
+        assert_eq!(when("valid_from")?, (1, timestamp("2026-11-01T15:00:00Z").unwrap()));
+        assert_eq!(when("valid_to")?, (0, timestamp("2026-11-03T00:00:00.250Z").unwrap()));
+        assert_eq!(when("occurred_from")?, (1, timestamp("2026-10-31T15:00:00Z").unwrap()));
+        assert_eq!(when("occurred_to")?, (1, timestamp("2026-11-01T15:00:00Z").unwrap()));
         Ok(())
     }).unwrap();
     let contents = prepare(&db, Stage::Contents, scope, key, LIMIT);
     let model = model_value(&db, &contents);
     assert_eq!(model["claims"][0]["id"], "c1");
     assert_eq!(model["claims"][0]["position"], "performed");
-    assert_eq!(
-        model["claims"][0]["validTime"]["from"],
-        json!({"kind":"relative","basisMemoryId":"m1","offsetDays":1})
-    );
+    assert_eq!(model["claims"][0]["validFrom"], "2026-11-02");
+    assert_eq!(model["claims"][0]["validTo"], "2026-11-03T00:00:00.250");
+    assert!(model["claims"][0].get("validTime").is_none());
     assert!(model["claims"][0].get("memoryIds").is_none());
     let output = json!({
         "topics":[{"id":"d1","title":"Citrus","category":"episodic","claimIds":["c2","c1"]}],
         "entities":[{"id":"e1","name":"Orchard","description":"Botany","claimIds":["c1","c2"],"targetClaimIds":["c1"]}],
     }).to_string();
-    assert_eq!(save(&db, &contents.ticket, &output), Published);
-    assert_eq!(save(&db, &contents.ticket, output), Stale);
+    assert_eq!(contents, prepare(&db, Stage::Contents, scope, key, LIMIT));
+    db.write(&Cancel::new(), |writer| {
+        writer.execute(
+            "UPDATE claim_time SET resolved_at = resolved_at + 1
+             WHERE claim_row_id = ? AND axis = ?",
+            params![first_claim, crate::TimeAxis::ValidFrom.as_str()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let changed = prepare(&db, Stage::Contents, scope, key, LIMIT);
+    assert_eq!(changed.request, contents.request);
+    assert_ne!(changed.ticket, contents.ticket);
+    assert_eq!(save(&db, &contents.ticket, &output), Stale);
+    assert_eq!(save(&db, &changed.ticket, &output), Published);
+    assert_eq!(save(&db, &changed.ticket, output), Stale);
     assert_eq!(db.count("extraction_done"), 2);
     assert_eq!(db.count("extraction_draft"), 0);
     assert_eq!(db.count("section"), 1);
-    assert_eq!(db.count("knowledge_text"), 5);
-    assert_eq!(db.query_i64("SELECT count(*) FROM knowledge_fts WHERE terms MATCH 'grapefruit OR citrus OR orchard OR botany'"), 4);
-    assert_eq!(
-        db.query_i64("SELECT claim_row_id FROM topic_member WHERE position = 1"),
-        first_claim
-    );
+    assert_eq!(db.count("knowledge_text"), 6);
+    assert_eq!(db.query_i64("SELECT count(*) FROM knowledge_fts WHERE terms MATCH 'grapefruit OR citrus OR orchard OR botany'"), 5);
+    let entity_id = db
+        .read(&Cancel::new(), |reader| {
+            Ok(reader.query_row("SELECT entity_id FROM entity", [], |row| {
+                row.get::<_, crate::EntityId>(0)
+            })?)
+        })
+        .unwrap();
+    let Some(crate::Knowledge::Entity(entity)) = db
+        .get_knowledge(
+            scope,
+            crate::KnowledgeRef::Entity(entity_id),
+            i64::MAX,
+            &Cancel::new(),
+        )
+        .unwrap()
+    else {
+        panic!("expected the published Entity");
+    };
+    assert_eq!(entity.profile.name.as_deref(), Some(entity.name.as_str()));
+    assert_eq!(entity.profile.description, entity.description);
+    assert_eq!(entity.profile.members, [entity_id]);
+    assert!(list(&db, Stage::Entity, &[scope], 100).is_empty());
+    let topic_id = db
+        .read(&Cancel::new(), |reader| {
+            Ok(reader.query_row("SELECT topic_id FROM topic", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    let Some(crate::Knowledge::Topic(topic)) = db
+        .get_knowledge(
+            scope,
+            crate::KnowledgeRef::Topic(topic_id),
+            i64::MAX,
+            &Cancel::new(),
+        )
+        .unwrap()
+    else {
+        panic!("expected the published Topic");
+    };
+    let texts: Vec<_> = topic
+        .claims
+        .iter()
+        .map(|claim| claim.text.as_str())
+        .collect();
+    assert_eq!(texts, ["Grapefruit deployment", "Other finding"]);
     assert_eq!(
         db.query_i64("SELECT claim_row_id FROM entity_claim WHERE is_target = 1"),
         first_claim
@@ -395,12 +744,9 @@ fn packs_two_whole_memories_then_reads_the_third_once() {
     let key = TargetKey::of_group(conversation.into());
 
     let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
-    let mut expected = model_value(&db, &full);
-    assert_eq!(
-        expected["memories"].as_array_mut().unwrap().pop().unwrap()["text"],
-        c
-    );
-    let expected = super::markdown::format(&expected);
+    let mut expected = plan(&db, &full);
+    assert_eq!(expected.memories.pop().unwrap().text, c);
+    let expected = expected.markdown();
     let limit = u32::try_from(expected.len()).unwrap();
     let initial = prepare(&db, Stage::Plan, scope, key, limit);
     assert_eq!(initial.request.as_ref().unwrap().input, expected);
@@ -501,13 +847,16 @@ fn defers_a_whole_memory_even_when_its_prefix_would_fit() {
         memory(&db, scope, conversation, text, None);
     }
     let key = TargetKey::of_group(conversation.into());
-    let limit = 490;
     let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
-    let mut prefix = model_value(&db, &full);
+    let limit = u32::try_from(full.request.as_ref().unwrap().input.len()).unwrap() - 1;
+    let mut prefix = plan(&db, &full);
     assert!(full.request.as_ref().unwrap().input.len() > limit as usize);
-    prefix["memories"][1]["text"] = json!(sentence);
-    prefix["memories"][1]["fragment"] = json!({"continuesBefore":false,"continuesAfter":true});
-    assert!(super::markdown::format(&prefix).len() <= limit as usize);
+    prefix.memories[1].text = sentence.into();
+    prefix.memories[1].fragment = Some(PlanFragment {
+        continues_before: false,
+        continues_after: true,
+    });
+    assert!(prefix.markdown().len() <= limit as usize);
 
     let initial = prepare(&db, Stage::Plan, scope, key, limit);
     let input = plan(&db, &initial);
@@ -614,6 +963,34 @@ fn oversized_memory_resumes_without_losing_text_and_publishes_all_evidence() {
 }
 
 #[test]
+fn oversized_memory_without_a_conversation_resumes_where_the_last_piece_ended() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let paragraph = "😀界。".repeat(29) + "\n\n";
+    let body = paragraph.repeat(2) + &"尾。".repeat(18);
+    let id = db.memory(scope, &body);
+    let key = TargetKey::of_group(id.into());
+    let mut pieces = Vec::new();
+    loop {
+        assert!(pieces.len() < 5, "the read did not finish: {pieces:#?}");
+        let prepared = prepare(&db, Stage::Plan, scope, key, 550);
+        let input = plan(&db, &prepared);
+        assert_eq!(input.memories.len(), 1);
+        pieces.push(input.memories[0].text.clone());
+        match save(&db, &prepared.ticket, EMPTY_PLAN) {
+            Saved => {}
+            outcome => {
+                assert_eq!(outcome, Published);
+                break;
+            }
+        }
+    }
+    assert!(pieces.len() > 1, "the Memory was not split: {pieces:#?}");
+    assert_eq!(pieces.concat(), body);
+    assert_extracted(&db, &[id]);
+}
+
+#[test]
 fn plan_returns_only_a_ticket_when_even_the_first_grapheme_exceeds_the_limit() {
     let db = TestDb::new();
     let scope = db.scope("scope");
@@ -621,10 +998,13 @@ fn plan_returns_only_a_ticket_when_even_the_first_grapheme_exceeds_the_limit() {
     let id = db.memory(scope, &grapheme.repeat(2));
     let key = TargetKey::of_group(id.into());
     let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
-    let mut first = model_value(&db, &full);
-    first["memories"][0]["text"] = json!(grapheme);
-    first["memories"][0]["fragment"] = json!({"continuesBefore":false,"continuesAfter":true});
-    let first = super::markdown::format(&first);
+    let mut first = plan(&db, &full);
+    first.memories[0].text = grapheme;
+    first.memories[0].fragment = Some(PlanFragment {
+        continues_before: false,
+        continues_after: true,
+    });
+    let first = first.markdown();
     let limit = u32::try_from(first.len()).unwrap();
     let exact = prepare(&db, Stage::Plan, scope, key, limit);
     assert_eq!(exact.request.unwrap().input, first);
@@ -684,6 +1064,8 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
         save(&db, &first.ticket, organized("c1", "First section")),
         Saved
     );
+    assert_eq!(db.count("llm_origin"), 2);
+    assert_eq!(db.count("extraction_origin"), 2);
     assert_eq!(save(&db, &first.ticket, EMPTY_CONTENTS), Stale);
     assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 2);
     assert_eq!(
@@ -715,28 +1097,90 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
         save(&db, &second.ticket, organized("c2", "Second section")),
         Published
     );
+    assert_eq!(db.count("llm_origin"), 2);
+    assert_eq!(db.count("extraction_origin"), 2);
     assert_eq!(db.count("section"), 2);
     assert_eq!(db.count("topic"), 2);
     assert_eq!(db.count("entity"), 2);
     assert_eq!(db.count("entity_candidate"), 1);
-    assert_eq!(db.count("knowledge_fts"), 8);
+    assert_eq!(db.count("knowledge_fts"), 10);
     assert_eq!(db.count("extraction_done"), 1);
 }
 
 #[test]
-fn contents_publication_links_all_normalized_names_in_its_scope() {
+fn name_candidates_order_entities_by_publication_not_row() {
+    use super::entity::judge::fixtures::{entity, row};
+
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let id = db.memory(scope, "two sections");
+    let key = TargetKey::of_group(id.into());
+    let prepared = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let text = "large claim ".repeat(92);
+    assert_eq!(
+        save(
+            &db,
+            &prepared.ticket,
+            extracted(&[claim("c1", &text, &["m1"]), claim("c2", &text, &["m1"])])
+        ),
+        Saved
+    );
+    let first = prepare(&db, Stage::Contents, scope, key, 1400);
+    assert_eq!(
+        save(&db, &first.ticket, organized("c1", "First section")),
+        Saved
+    );
+    let late = db.query_i64("SELECT row_id FROM entity WHERE known_from IS NULL");
+    let previous = [(); 6].map(|()| {
+        let (_, _, id) = entity(&db, scope, "Example", None);
+        row(&db, "entity", "entity_id", id.as_bytes())
+    });
+    assert!(late < previous[0]);
+    assert_eq!(db.count("entity_candidate"), 15);
+
+    let second = prepare(&db, Stage::Contents, scope, key, 1400);
+    assert_eq!(save(&db, &second.ticket, EMPTY_CONTENTS), Published);
+    let (_, _, next) = entity(&db, scope, "Example", None);
+    let next = row(&db, "entity", "entity_id", next.as_bytes());
+
+    let pairs = db
+        .read(&Cancel::new(), |reader| {
+            let mut statement = reader.prepare(
+                "SELECT left_entity_row_id, right_entity_row_id FROM entity_candidate
+                 WHERE left_entity_row_id = ?1 OR right_entity_row_id = ?2
+                 ORDER BY left_entity_row_id, right_entity_row_id",
+            )?;
+            let rows =
+                statement.query_map(params![late, next], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    let expected: Vec<_> = previous[1..]
+        .iter()
+        .map(|&peer| (late, peer))
+        .chain([(late, next)])
+        .chain(previous[2..].iter().map(|&peer| (peer, next)))
+        .collect();
+    assert_eq!(pairs, expected);
+}
+
+#[test]
+fn entities_published_together_pair_in_row_order() {
     let db = TestDb::new();
     let scope = db.scope("local");
     let foreign = db.scope("foreign");
-    for seed_scope in [scope, foreign] {
-        let memory = db.memory(seed_scope, "existing evidence");
-        let claim = db.claim(seed_scope, "existing claim", &[memory]);
-        let _ = db.entity(
-            seed_scope,
-            "  EXAMPLE\u{3000}Service ",
-            None,
-            &[(claim, true)],
-        );
+    let older = [
+        "  EXAMPLE\u{3000}Service ",
+        "EXAMPLE SERVICE",
+        " Example Service",
+        "example SERVICE",
+        "Example Service ",
+    ];
+    for (seed_scope, name) in [(foreign, older[0])]
+        .into_iter()
+        .chain(older.map(|name| (scope, name)))
+    {
+        super::entity::judge::fixtures::entity(&db, seed_scope, name, None);
     }
     let memory = db.memory(scope, "new evidence");
     let key = TargetKey::of_group(memory.into());
@@ -772,7 +1216,8 @@ fn contents_publication_links_all_normalized_names_in_its_scope() {
              JOIN entity AS l ON l.row_id = p.left_entity_row_id
              JOIN entity AS r ON r.row_id = p.right_entity_row_id
              WHERE l.scope_id = ? AND r.scope_id = ?
-             ORDER BY p.left_entity_row_id, p.right_entity_row_id",
+                 AND r.name IN ('Example Service', 'example   service')
+             ORDER BY p.right_entity_row_id, p.left_entity_row_id",
             )?;
             Ok(select
                 .query_map([scope, scope], |row| {
@@ -781,18 +1226,15 @@ fn contents_publication_links_all_normalized_names_in_its_scope() {
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .unwrap();
-    assert_eq!(
-        pairs,
-        [
-            ("  EXAMPLE\u{3000}Service ".into(), "Example Service".into()),
-            (
-                "  EXAMPLE\u{3000}Service ".into(),
-                "example   service".into()
-            ),
-            ("Example Service".into(), "example   service".into()),
-        ],
-    );
-    assert_eq!(db.count("entity_candidate"), 3);
+    let expected: Vec<_> = older
+        .into_iter()
+        .map(|name| (name, "Example Service"))
+        .chain(older[1..].iter().map(|&name| (name, "example   service")))
+        .chain([("Example Service", "example   service")])
+        .map(|(left, right)| (left.to_owned(), right.to_owned()))
+        .collect();
+    assert_eq!(pairs, expected);
+    assert_eq!(db.count("entity_candidate"), 20);
 }
 
 #[test]
@@ -817,6 +1259,7 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         extracted(&[claim("c1", "unknown evidence", &["m2"])]),
         extracted(&[claim("c1", "duplicated evidence", &["m1", "m1"])]),
         extracted(&[claim("c1", "empty evidence", &[])]),
+        extracted(&[claim("c1", "", &["m1"])]),
         extracted(&[claim("c1", &"界".repeat(5462), &["m1"])]),
         extracted(&[claim("c1", "text\0text", &["m1"])]),
         r#"{"claims":[],"carryoverMemoryIds":["m1"]}"#.to_owned(),
@@ -827,6 +1270,7 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         cases.push(extracted(&[bad]));
     }
     for (field, invalid) in [
+        ("position", json!("rumored")),
         ("validTime", json!([{"kind":"unknown"},{"kind":"unknown"}])),
         ("occurredTime", json!(["2026-11-01", "2026-11-02", "m1"])),
     ] {
@@ -843,9 +1287,20 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         json!({"kind":"relative","basisMemoryId":"m1","offsetDays":9_007_199_254_740_992_i64}),
         json!({"kind":"absolute","value":"2026-02-30"}),
         json!({"kind":"absolute","value":"2026-03-01t08:00:00z"}),
+        json!({"kind":"absolute","value":"2026-03-01T08:00:00Z"}),
+        json!({"kind":"absolute","value":"2026-03-01T08:00:00.125+09:00"}),
     ] {
         let mut bad = good.clone();
         bad["validTime"]["from"] = invalid_bound;
+        cases.push(extracted(&[bad]));
+    }
+    for (from, to) in [
+        ("2026-03-01T08:00:00Z", "2026-03-02"),
+        ("2026-03-01", "2026-03-02T08:00:00+09:00"),
+        ("2026-03-02", "2026-03-01"),
+    ] {
+        let mut bad = good.clone();
+        bad["occurredTime"] = json!({"from":from,"to":to,"basisMemoryId":"m1"});
         cases.push(extracted(&[bad]));
     }
     for response in cases {
@@ -859,6 +1314,141 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         assert_eq!(db.count("extraction_done"), 0);
     }
     assert_eq!(save(&db, &prepared.ticket, extracted(&[good])), Saved);
+}
+
+#[test]
+fn plan_rejects_time_bases_in_the_input_but_outside_the_claim_evidence() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let conversation = ConversationId::random();
+    memory(&db, scope, conversation, "First Memory", None);
+    memory(&db, scope, conversation, "Second Memory", Some(0));
+    let key = TargetKey::of_group(conversation.into());
+    let prepared = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let input = plan(&db, &prepared);
+    assert_eq!(input.memories.len(), 2);
+    assert_eq!(input.memories[1].id, "m2");
+
+    let good = claim("c1", "supported", &["m1"]);
+    let mut relative = good.clone();
+    relative["validTime"]["from"] = json!({"kind":"relative","basisMemoryId":"m2","offsetDays":1});
+    let mut occurred = good;
+    occurred["occurredTime"] = json!({"from":"2026-03-01","to":"2026-03-02","basisMemoryId":"m2"});
+    for response in [relative, occurred] {
+        assert_eq!(
+            save(
+                &db,
+                &prepared.ticket,
+                extracted(std::slice::from_ref(&response))
+            ),
+            Invalid,
+            "{response}"
+        );
+        assert_eq!(db.count("extraction_draft"), 0);
+        assert_eq!(db.count("claim"), 0);
+        assert_eq!(db.count("extraction_done"), 0);
+    }
+}
+
+#[test]
+fn plan_saves_claim_text_at_the_exact_utf8_byte_limit() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let id = db.memory(scope, "source");
+    let prepared = prepare(
+        &db,
+        Stage::Plan,
+        scope,
+        TargetKey::of_group(id.into()),
+        LIMIT,
+    );
+    let text = "界".repeat(5_461) + "!";
+    assert_eq!(text.len(), 16_384);
+    assert_eq!(
+        save(
+            &db,
+            &prepared.ticket,
+            extracted(&[claim("c1", &text, &["m1"])])
+        ),
+        Saved
+    );
+    let stored: String = db
+        .read(&Cancel::new(), |reader| {
+            Ok(reader.query_row("SELECT text FROM claim", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(stored, text);
+}
+
+#[test]
+fn plan_saves_equal_and_reversed_absolute_validity_bounds() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let id = db.memory_with(&TestMemory {
+        saved_time_zone: "Asia/Tokyo",
+        ..TestMemory::new(scope, "source")
+    });
+    let prepared = prepare(
+        &db,
+        Stage::Plan,
+        scope,
+        TargetKey::of_group(id.into()),
+        LIMIT,
+    );
+    let start = "2026-03-02";
+    let cases = [
+        ("equal", start, "2026-03-01T15:00:00Z"),
+        ("reversed", "2026-03-01", "2026-02-28T15:00:00Z"),
+    ];
+    let claims = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (text, end, _))| {
+            let mut claim = claim(&format!("c{}", index + 1), text, &["m1"]);
+            claim["validTime"] = json!({
+                "from":{"kind":"absolute","value":start},
+                "to":{"kind":"absolute","value":end},
+            });
+            claim
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(save(&db, &prepared.ticket, extracted(&claims)), Saved);
+    db.read(&Cancel::new(), |reader| {
+        let mut query = reader.prepare(
+            "SELECT t.kind, t.value, t.basis_position, t.resolved_at, t.offset_days
+             FROM claim_time t JOIN claim c ON c.row_id = t.claim_row_id
+             WHERE c.text = ? AND t.axis = ?",
+        )?;
+        for (text, end, resolved_end) in cases {
+            for (axis, value, resolved) in [
+                (TimeAxis::ValidFrom, start, "2026-03-01T15:00:00Z"),
+                (TimeAxis::ValidTo, end, resolved_end),
+            ] {
+                let resolved = timestamp(resolved).unwrap();
+                let expected = TimeBound::Absolute {
+                    value: value.into(),
+                    basis: 0,
+                    resolved_at: Some(resolved),
+                };
+                let stored = query.query_row(params![text, axis.as_str()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                })?;
+                assert_eq!(
+                    stored,
+                    (expected.kind().into(), value.into(), 0, resolved, None),
+                    "{text} {axis:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -885,10 +1475,19 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
     ];
     for (pointer, value) in [
         ("/topics/0/title", json!("😀".repeat(513))),
+        ("/topics/0/title", json!("")),
         ("/topics/0/title", json!("one\0two")),
+        ("/topics/0/category", json!("unknown")),
+        ("/topics/0/claimIds", json!([])),
         ("/topics/0/claimIds", json!(["c1", "c1"])),
+        ("/topics/0/id", json!("d0")),
+        ("/topics/0/id", json!("x1")),
         ("/entities/0/name", json!("😀".repeat(513))),
+        ("/entities/0/name", json!("")),
+        ("/entities/0/name", json!("one\0two")),
         ("/entities/0/description", json!("界".repeat(5462))),
+        ("/entities/0/description", json!("")),
+        ("/entities/0/description", json!("one\0two")),
         ("/entities/0/targetClaimIds", json!(["c2"])),
         ("/entities/0/targetClaimIds", json!(["c1", "c1"])),
         ("/entities/0/claimIds", json!(["c9"])),
@@ -910,6 +1509,13 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
     let mut duplicate = good.clone();
     duplicate["topics"] = json!([good["topics"][0], good["topics"][0]]);
     bad.push(duplicate);
+    let mut duplicate = good.clone();
+    duplicate["entities"] = json!([good["entities"][0], good["entities"][0]]);
+    bad.push(duplicate);
+    let mut empty_claims = good.clone();
+    empty_claims["entities"][0]["claimIds"] = json!([]);
+    empty_claims["entities"][0]["targetClaimIds"] = json!([]);
+    bad.push(empty_claims);
     for response in bad {
         assert_eq!(
             save(&db, &prepared.ticket, response.to_string()),
@@ -925,6 +1531,188 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         save(&db, &prepared.ticket, organized("c1", &"😀".repeat(512))),
         Published
     );
+}
+
+#[test]
+fn contents_entity_names_must_share_alphanumeric_characters_with_referenced_claims() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let id = db.memory(scope, "source");
+    let key = TargetKey::of_group(id.into());
+    let plan = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    assert_eq!(
+        save(
+            &db,
+            &plan.ticket,
+            extracted(&[
+                claim("c1", "「汐針」は流量センサーです。", &["m1"]),
+                claim(
+                    "c2",
+                    "2027年2月14日の開館前に、搬入口の非常灯を一斉に点検する予定である。",
+                    &["m1"],
+                ),
+                claim("c3", "vault-p is next to the entrance.", &["m1"]),
+            ])
+        ),
+        Saved
+    );
+    let prepared = prepare(&db, Stage::Contents, scope, key, LIMIT);
+    let Built::Contents(contents) = built(&db, &prepared) else {
+        panic!("expected Contents input");
+    };
+    let accepted = |response: &str| {
+        db.write(&Cancel::new(), |writer| {
+            super::contents::accepts_response(writer, &contents.input, response)
+        })
+        .unwrap()
+    };
+
+    for (name, claim_id) in [
+        ("x", "c1"),
+        (" \t\u{2003}", "c1"),
+        ("q", "c3"),
+        ("９", "c3"),
+    ] {
+        let response = json!({
+            "topics": [],
+            "entities": [{"id":"e1", "name":name, "description":null,
+                          "claimIds":[claim_id], "targetClaimIds":[]}],
+        })
+        .to_string();
+        assert!(!accepted(&response), "{response}");
+        assert_eq!(
+            save(&db, &prepared.ticket, &response),
+            Invalid,
+            "{response}"
+        );
+        assert_eq!(db.count("section"), 0);
+        assert_eq!(db.count("entity"), 0);
+    }
+
+    let response = json!({
+        "topics": [],
+        "entities": [
+            {"id":"e1", "name":"2027年2月14日開館前の非常灯一斉点検", "description":null,
+             "claimIds":["c1", "c2"], "targetClaimIds":[]},
+            {"id":"e2", "name":"VAULT-P", "description":null,
+             "claimIds":["c3"], "targetClaimIds":[]},
+            {"id":"e3", "name":"ＶＡＵＬＴ－Ｐ", "description":null,
+             "claimIds":["c3"], "targetClaimIds":[]},
+            {"id":"e4", "name":"🚧", "description":null,
+             "claimIds":["c1"], "targetClaimIds":[]},
+            {"id":"e5", "name":"２", "description":null,
+             "claimIds":["c2"], "targetClaimIds":[]},
+        ],
+    })
+    .to_string();
+    assert!(accepted(&response), "{response}");
+    assert_eq!(save(&db, &prepared.ticket, &response), Published);
+    assert_eq!(db.count("entity"), 5);
+}
+
+#[test]
+fn a_section_rebuild_returns_no_partial_input_and_its_ticket_tracks_the_second_claim() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let conversation = ConversationId::random();
+    let [original, first, second] = ["Original evidence", "First evidence", "Second evidence"]
+        .map(|text| memory(&db, scope, conversation, text, None));
+    db.mark_extracted(&[original, first, second]);
+    for (text, evidence) in [
+        ("Original Claim", original),
+        ("First remaining Claim", first),
+        ("Second remaining Claim", second),
+    ] {
+        let _ = db.claim(scope, text, &[evidence]);
+    }
+    let key = TargetKey::of_section(db.query_i64("SELECT row_id FROM section"));
+    let cancel = Cancel::new();
+    assert_eq!(db.forget(scope, &[original], &cancel).unwrap(), [original]);
+
+    let full = prepare(&db, Stage::Contents, scope, key, LIMIT);
+    let Built::Contents(full_input) = built(&db, &full) else {
+        panic!("expected a Contents input");
+    };
+    let mut prefix = full_input.input;
+    assert_eq!(
+        prefix
+            .claims
+            .iter()
+            .map(|claim| claim.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First remaining Claim", "Second remaining Claim"]
+    );
+    prefix.claims.truncate(1);
+    let first_only = prefix.markdown();
+    assert!(first_only.len() < full.request.unwrap().input.len());
+    let limit = first_only.len().try_into().unwrap();
+    let partial = prepare(&db, Stage::Contents, scope, key, limit);
+    assert!(partial.request.is_none());
+    // This tighter limit still produces only a ticket after the second Claim is removed.
+    let too_small = prepare(&db, Stage::Contents, scope, key, limit - 1);
+    assert!(too_small.request.is_none());
+
+    assert_eq!(db.forget(scope, &[second], &cancel).unwrap(), [second]);
+    let next = prepare(&db, Stage::Contents, scope, key, limit);
+    assert_eq!(next.request.unwrap().input, first_only);
+    assert!(!db.mark_llm_failed(&partial.ticket, &cancel).unwrap());
+    assert!(
+        prepare(&db, Stage::Contents, scope, key, limit - 1)
+            .request
+            .is_none()
+    );
+    assert!(!db.mark_llm_failed(&too_small.ticket, &cancel).unwrap());
+}
+
+#[test]
+fn contents_lists_ready_drafts_then_rebuilds_within_each_scope_and_truncates_the_result() {
+    let db = TestDb::new();
+    let mut scopes = [db.scope("a"), db.scope("b")];
+    scopes.sort_unstable_by_key(|scope| *scope.as_bytes());
+    let cancel = Cancel::new();
+    let [later, earlier] = [scopes[1], scopes[0]].map(|scope| {
+        let rebuilds = [3, 4].map(|seed| {
+            let conversation = ConversationId::from_bytes([seed; 16]);
+            let removed = memory(&db, scope, conversation, "Removed", None);
+            let kept = memory(&db, scope, conversation, "Kept", None);
+            db.mark_extracted(&[removed, kept]);
+            let _ = db.claim(scope, "Old Claim", &[removed]);
+            let _ = db.claim(scope, "Surviving Claim", &[kept]);
+            let key = TargetKey::of_section(db.query_i64("SELECT max(row_id) FROM section"));
+            assert_eq!(db.forget(scope, &[removed], &cancel).unwrap(), [removed]);
+            key
+        });
+        let [second, first] = [2, 1].map(|seed| {
+            let conversation = ConversationId::from_bytes([seed; 16]);
+            let _ = memory(&db, scope, conversation, "Draft Memory", None);
+            let key = TargetKey::of_group(conversation.into());
+            let plan = prepare(&db, Stage::Plan, scope, key, LIMIT);
+            assert_eq!(
+                save(
+                    &db,
+                    &plan.ticket,
+                    extracted(&[claim("c1", "Draft Claim", &["m1"])])
+                ),
+                Saved
+            );
+            key
+        });
+        [first, second]
+            .into_iter()
+            .chain(rebuilds)
+            .map(|target_key| LlmWork {
+                scope_id: scope,
+                target_key,
+                first_pending_saved_at: None,
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let expected = [earlier, later].concat();
+    let scopes = [scopes[1], scopes[0]];
+    assert_eq!(list(&db, Stage::Contents, &scopes, 100), expected);
+    assert_eq!(list(&db, Stage::Contents, &scopes, 3), expected[..3]);
+    assert_eq!(list(&db, Stage::Contents, &scopes, 5), expected[..5]);
 }
 
 #[test]
@@ -980,6 +1768,7 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
     assert_eq!(db.count("knowledge_fts"), 2);
     assert_eq!(db.forget(scope, &[b], &cancel).unwrap(), [b]);
     assert_eq!(save(&db, &prepared.ticket, EMPTY_CONTENTS), Stale);
+    assert_eq!(db.count("llm_origin"), 0);
     assert!(!db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
     assert_eq!(list(&db, Stage::Contents, &[scope], 100), [mark]);
     let next = prepare(&db, Stage::Contents, scope, key, LIMIT);
@@ -991,6 +1780,14 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
         Published
     );
     assert_eq!(save(&db, &next.ticket, EMPTY_CONTENTS), Stale);
+    assert_eq!(
+        origins::origins(&db, scope, conversation.into()),
+        [(
+            "contents".into(),
+            super::prompt::for_stage(Stage::Contents).fingerprint(),
+            GENERATOR,
+        )]
+    );
     assert_eq!(db.count("section_rebuild"), 0);
     assert_eq!(db.count("extraction_draft"), 0);
     assert_eq!(db.count("claim"), 1);
@@ -1008,7 +1805,7 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
         db.query_i64(
             "SELECT count(*) FROM knowledge_fts WHERE terms MATCH 'new OR example OR summary'"
         ),
-        3
+        4
     );
     assert!(list(&db, Stage::Contents, &[scope], 100).is_empty());
     assert!(list(&db, Stage::Plan, &[scope], 100).is_empty());
@@ -1057,6 +1854,77 @@ fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
     assert_eq!(
         db.query_i64("SELECT count(*) FROM pragma_foreign_key_check"),
         0
+    );
+}
+
+#[test]
+fn rebuilding_an_older_conversation_keeps_the_later_claim_as_the_source() {
+    use super::entity::judge::fixtures::target;
+
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let earlier = ConversationId::from_bytes([1; 16]);
+    let later = ConversationId::from_bytes([2; 16]);
+    let plan_text = "We will launch on Friday.";
+    let withdrawal_text = "We are canceling Friday's launch.";
+    memory(&db, scope, earlier, plan_text, Some(1_000));
+    memory(&db, scope, later, withdrawal_text, Some(2_000));
+    let cancel = Cancel::new();
+    let publish = |conversation: ConversationId, text| {
+        let group = GroupId::from(conversation);
+        let key = TargetKey::of_group(group);
+        let plan = prepare(&db, Stage::Plan, scope, key, LIMIT);
+        assert_eq!(
+            save(&db, &plan.ticket, extracted(&[claim("c1", text, &["m1"])])),
+            Saved
+        );
+        let contents = prepare(&db, Stage::Contents, scope, key, LIMIT);
+        assert_eq!(save(&db, &contents.ticket, EMPTY_CONTENTS), Published);
+        db.read(&cancel, |reader| {
+            Ok(reader.query_row(
+                "SELECT row_id, claim_id FROM claim WHERE group_id = ? AND known_from IS NOT NULL",
+                [group],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, ClaimId>(1)?)),
+            )?)
+        })
+        .unwrap()
+    };
+    let pair = || {
+        assert_eq!(db.count("claim_candidate"), 1);
+        db.read(&cancel, |reader| {
+            Ok(reader.query_row(
+                "SELECT source_claim_row_id, candidate_claim_row_id FROM claim_candidate",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .unwrap()
+    };
+    let target = target(1);
+    let save_vector = |id| db.vector(&target, VectorSubjectId::Claim(id), &[1.0, 0.0]);
+
+    let (earlier_row, earlier_id) = publish(earlier, plan_text);
+    let (later_row, later_id) = publish(later, withdrawal_text);
+    save_vector(earlier_id);
+    save_vector(later_id);
+    assert_eq!(pair(), (later_row, earlier_row));
+
+    db.rebuild_conversation(scope, earlier.into(), &cancel)
+        .unwrap();
+    assert_eq!(db.count("claim_candidate"), 0);
+    let (rebuilt_row, rebuilt_id) = publish(earlier, plan_text);
+    assert!(rebuilt_row > later_row);
+    assert_ne!(rebuilt_id, earlier_id);
+    save_vector(rebuilt_id);
+
+    assert_eq!(pair(), (later_row, rebuilt_row));
+    assert_eq!(
+        list(&db, Stage::Claim, &[scope], 10),
+        [LlmWork {
+            scope_id: scope,
+            target_key: TargetKey::of_claim_source(later_row),
+            first_pending_saved_at: None,
+        }]
     );
 }
 
@@ -1211,6 +2079,7 @@ fn assert_exact_markdown(
 ) -> PreparedLlmInput {
     let all = prepare(db, stage, scope, key, LIMIT);
     let request = all.request.as_ref().unwrap();
+    assert_eq!(request.input_limit_bytes, total_limit(stage, LIMIT));
     let body = &request.input;
     assert!(body.starts_with("# Input data\n"), "{stage:?}");
     assert!(body.contains(expected), "{stage:?}");
@@ -1236,7 +2105,14 @@ fn assert_exact_markdown(
         assert!(overhead + request.input.len() < bytes as usize);
     }
     let exact = with_limit(bytes);
-    assert_eq!(all.request, exact.request, "{stage:?}");
+    assert_eq!(
+        exact.request,
+        Some(LlmRequest {
+            input_limit_bytes: bytes,
+            ..request.clone()
+        }),
+        "{stage:?}"
+    );
     assert_eq!(exact, with_limit(bytes), "{stage:?}");
     let no_body = with_limit(u32::try_from(overhead - 1).unwrap());
     assert!(no_body.request.is_none(), "{stage:?}");
@@ -1292,20 +2168,22 @@ fn all_judgment_stages_return_the_measured_markdown() {
 
     let db = TestDb::new();
     let scope = db.scope("scope");
-    let (_, older, a) = entity(&db, scope, "Beacon", Some("A service"));
-    let (_, newer, b) = entity(&db, scope, "Beacon", None);
+    let (_, older, _) = entity(&db, scope, "Beacon", Some("A service"));
+    let (_, newer, _) = entity(&db, scope, "Beacon", None);
     let work = list(&db, Stage::Entity, &[scope], 1);
-    assert_exact_markdown(&db, Stage::Entity, scope, work[0].target_key, "A service");
-
-    db.entity_judgment(a, b, EntityDecision::Same);
-    let work = list(&db, Stage::Profile, &[scope], 1);
-    assert_exact_markdown(
-        &db,
-        Stage::Profile,
-        scope,
-        work[0].target_key,
-        "## ` entities `",
+    let at_limit = prepare(&db, Stage::Entity, scope, work[0].target_key, LIMIT);
+    let input = at_limit.request.unwrap().input;
+    assert!(input.starts_with("# Input data\n"));
+    assert!(input.contains("A service"));
+    assert!(input.contains("### p1"));
+    assert_eq!(
+        input,
+        prepare(&db, Stage::Entity, scope, work[0].target_key, LIMIT)
+            .request
+            .unwrap()
+            .input
     );
+
     let target = target(1);
     for claim in [older, newer] {
         db.vector(&target, crate::VectorSubjectId::Claim(claim), &[1.0, 0.0]);
@@ -1352,13 +2230,7 @@ fn preparation_returns_none_for_forgotten_published_rebuilt_and_malformed_target
     assert!(prepare_work(Stage::Plan, &work[0]).is_some());
 
     let malformed = TargetKey::from_bytes([255; 32]);
-    for stage in [
-        Stage::Plan,
-        Stage::Contents,
-        Stage::Entity,
-        Stage::Profile,
-        Stage::Claim,
-    ] {
+    for stage in [Stage::Plan, Stage::Contents, Stage::Entity, Stage::Claim] {
         let request = request(stage, scope, malformed, LIMIT);
         assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
     }
@@ -1394,5 +2266,44 @@ fn plan_omits_utterance_times_out_of_range_in_the_saved_zone() {
                 "{at} in {zone}"
             );
         }
+    }
+}
+
+#[test]
+fn plan_rejects_a_relative_boundary_outside_the_utc_range() {
+    use chrono::NaiveDate;
+
+    let db = TestDb::new();
+    let scope = db.scope("time boundaries");
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    let days = NaiveDate::MIN.signed_duration_since(epoch).num_days();
+    for zone in ["+09:00", "Asia/Tokyo"] {
+        let id = db.memory_with(&TestMemory {
+            occurred_at: Some(0),
+            saved_time_zone: zone,
+            ..TestMemory::new(scope, "utterance")
+        });
+        let prepared = prepare(
+            &db,
+            Stage::Plan,
+            scope,
+            TargetKey::of_group(id.into()),
+            LIMIT,
+        );
+        assert!(
+            plan(&db, &prepared).memories[0].observed_at.is_some(),
+            "{zone}"
+        );
+        let mut response = claim("c1", "claim", &["m1"]);
+        response["validTime"]["from"] =
+            json!({"kind":"relative","basisMemoryId":"m1","offsetDays":days});
+        assert_eq!(
+            save(&db, &prepared.ticket, extracted(&[response])),
+            Invalid,
+            "{zone}"
+        );
+        assert_eq!(db.count("extraction_draft"), 0);
+        assert_eq!(db.count("claim"), 0);
+        assert_eq!(db.count("claim_time"), 0);
     }
 }

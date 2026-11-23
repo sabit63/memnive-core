@@ -9,6 +9,7 @@ use crate::scope::ScopeKind;
 use rusqlite::{OptionalExtension, params};
 
 pub(super) const BATCH_SIZE: i64 = 100;
+const FTS_MERGE_PAGES: i64 = 1;
 
 impl Core {
     /// Hides a project Scope and schedules removal of its records and LLM usage.
@@ -50,9 +51,9 @@ impl Core {
             let count = memory_count(w, scope_id)?;
             let hidden = ScopeId::random();
             w.prepare_cached(
-                "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, NULL, ?)",
+                "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, NULL, 0)",
             )?
-            .execute(params![hidden, ScopeKind::Project.as_str(), w.now()])?;
+            .execute(params![hidden, ScopeKind::Project.as_str()])?;
 
             delete_extraction_state(w, scope_id)?;
             let mut moved = 0;
@@ -62,6 +63,8 @@ impl Core {
                 "UPDATE claim SET scope_id = ? WHERE scope_id = ?",
                 "UPDATE topic SET scope_id = ? WHERE scope_id = ?",
                 "UPDATE entity SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE entity_candidate SET scope_id = ? WHERE scope_id = ?",
+                "UPDATE claim_candidate SET scope_id = ? WHERE scope_id = ?",
                 "UPDATE entity_profile SET scope_id = ? WHERE scope_id = ?",
             ] {
                 w.check()?;
@@ -107,6 +110,7 @@ fn delete_extraction_state(w: &Writer<'_>, scope: ScopeId) -> Result<()> {
         &[
             "DELETE FROM extraction_draft WHERE scope_id = ?",
             "DELETE FROM llm_failure WHERE scope_id = ?",
+            "DELETE FROM extraction_origin WHERE scope_id = ?",
         ],
     )
 }
@@ -119,18 +123,14 @@ pub(crate) enum Batch {
 
 type DeleteRecord = fn(&Writer<'_>, i64) -> Result<()>;
 
-const KNOWLEDGE: [(&str, DeleteRecord); 4] = [
-    (
-        "SELECT row_id FROM entity_profile WHERE scope_id = ? LIMIT ?",
-        records::delete_profile,
-    ),
+const KNOWLEDGE: [(&str, DeleteRecord); 3] = [
     (
         "SELECT row_id FROM topic WHERE scope_id = ? LIMIT ?",
         records::delete_topic,
     ),
     (
         "SELECT row_id FROM entity WHERE scope_id = ? LIMIT ?",
-        records::delete_entity,
+        records::delete_entity_row,
     ),
     (
         "SELECT row_id FROM claim WHERE scope_id = ? LIMIT ?",
@@ -138,20 +138,15 @@ const KNOWLEDGE: [(&str, DeleteRecord); 4] = [
     ),
 ];
 
-pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batch> {
-    let scope = if let Some(scope) = scope {
-        scope
-    } else {
-        let next = w
-            .prepare_cached("SELECT scope_id FROM scope WHERE name IS NULL LIMIT 1")?
+pub(crate) fn next_hidden_scope(w: &Writer<'_>) -> Result<Option<ScopeId>> {
+    Ok(
+        w.prepare_cached("SELECT scope_id FROM scope WHERE name IS NULL LIMIT 1")?
             .query_row([], |row| row.get(0))
-            .optional()?;
-        let Some(scope) = next else {
-            return Ok(Batch::Idle);
-        };
-        scope
-    };
+            .optional()?,
+    )
+}
 
+pub(crate) fn purge_batch(w: &Writer<'_>, scope: ScopeId) -> Result<Batch> {
     // Drafts point at Claims and Memories.
     let mut remaining = delete_bounded_rows(
         w,
@@ -164,6 +159,40 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batc
             "DELETE FROM llm_failure WHERE (stage, scope_id, target_key) IN (
                  SELECT stage, scope_id, target_key FROM llm_failure WHERE scope_id = ? LIMIT ?
              )",
+            "DELETE FROM extraction_origin WHERE (scope_id, group_id, origin_row_id) IN (
+                 SELECT scope_id, group_id, origin_row_id FROM extraction_origin
+                 WHERE scope_id = ? LIMIT ?
+             )",
+        ],
+    )?;
+    if remaining == 0 {
+        return Ok(Batch::More(scope));
+    }
+    let names = row_ids(
+        w,
+        "SELECT n.row_id FROM entity_profile AS p
+         CROSS JOIN entity_profile_name AS n ON n.profile_row_id = p.row_id
+         WHERE p.scope_id = ? LIMIT ?",
+        params![scope, remaining],
+    )?;
+    remaining -= names.len() as i64;
+    for name in names {
+        w.check()?;
+        crate::entity_profiles::delete_name(w, name)?;
+    }
+    remaining = delete_bounded_rows(
+        w,
+        scope,
+        remaining,
+        &[
+            "DELETE FROM entity_profile_member WHERE row_id IN (
+             SELECT m.row_id FROM entity_profile AS p
+             CROSS JOIN entity_profile_member AS m ON m.profile_row_id = p.row_id
+             WHERE p.scope_id = ? LIMIT ?
+         )",
+            "DELETE FROM entity_profile WHERE row_id IN (
+             SELECT row_id FROM entity_profile WHERE scope_id = ? LIMIT ?
+         )",
         ],
     )?;
     if remaining == 0 {
@@ -213,11 +242,38 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: Option<ScopeId>) -> Result<Batc
                SELECT row_id FROM llm_usage WHERE scope_id = ? LIMIT ?
            )"],
     )?;
-    if remaining == 0 {
+    // Commit the last deletions before starting the index merges.
+    if remaining < BATCH_SIZE {
         return Ok(Batch::More(scope));
     }
-    delete_rows(w, [scope], &["DELETE FROM scope WHERE scope_id = ?"])?;
+    if merge_indexes(w)? {
+        w.mark_deleted();
+        return Ok(Batch::More(scope));
+    }
+    delete_rows(
+        w,
+        [scope],
+        &[
+            "DELETE FROM llm_judgment_round WHERE scope_id = ?",
+            "DELETE FROM scope WHERE scope_id = ?",
+        ],
+    )?;
     Ok(Batch::Finished)
+}
+
+fn merge_indexes(w: &Writer<'_>) -> Result<bool> {
+    let mut merged = false;
+    for sql in [
+        "INSERT INTO memory_fts(memory_fts, rank) VALUES ('merge', ?)",
+        "INSERT INTO knowledge_fts(knowledge_fts, rank) VALUES ('merge', ?)",
+    ] {
+        w.check()?;
+        let before = w.total_changes();
+        w.prepare_cached(sql)?.execute([-FTS_MERGE_PAGES])?;
+        // FTS5 changes fewer than two rows when there is nothing to merge.
+        merged |= w.total_changes() - before >= 2;
+    }
+    Ok(merged)
 }
 
 fn delete_bounded_rows(

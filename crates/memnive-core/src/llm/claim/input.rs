@@ -1,19 +1,23 @@
 //! The model-facing input of a batch of Claim comparisons.
 
-use super::super::ReadView;
+use super::super::{
+    ReadView, markdown,
+    validity::{self, ClaimValidity, serialize_position},
+};
 use crate::error::{Error, Result};
+use crate::hash::FieldHasher;
 use crate::ids::{ClaimId, ScopeId};
-use crate::model::{Position, TimeAxis, TimeBound};
-use chrono::{DateTime, SecondsFormat};
-use rusqlite::{OptionalExtension, params};
-use serde::{Serialize, Serializer};
+use crate::model::Position;
+use rusqlite::params;
+use serde::Serialize;
+use std::fmt::Write;
 
 /// The structured input for judgments from one source Claim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(in crate::llm) struct ClaimInput {
     /// The Claim that might correct or withdraw the candidates.
     pub(in crate::llm) source: ComparedClaim,
-    /// The candidates included in this request, oldest first.
+    /// The candidates included in this request, in Claim row ID order.
     pub(in crate::llm) candidates: Vec<ClaimCandidate>,
 }
 
@@ -30,31 +34,43 @@ pub(in crate::llm) struct ClaimCandidate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::llm) struct ComparedClaim {
-    /// The call-local Claim ID.
-    pub(in crate::llm) id: String,
     /// The full original Claim text.
     pub(in crate::llm) text: String,
     /// The stated position, if any.
     #[serde(serialize_with = "serialize_position")]
     pub(in crate::llm) position: Option<Position>,
-    /// The model-facing validity boundaries.
-    pub(in crate::llm) valid_time: ClaimValidity,
+    #[serde(flatten)]
+    pub(in crate::llm) validity: ClaimValidity,
 }
 
-/// Known dates, timestamps or unbounded sides of the Claim's validity period.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(in crate::llm) struct ClaimValidity {
-    /// The inclusive start, or `None` if unknown.
-    pub(in crate::llm) from: Option<String>,
-    /// The exclusive end, or `None` if unknown.
-    pub(in crate::llm) to: Option<String>,
+impl ClaimInput {
+    pub(in crate::llm) fn markdown_prefix(&self) -> String {
+        let mut out = String::from(markdown::TITLE);
+        out.push_str("\n## source\n\n");
+        self.source
+            .validity
+            .write_claim(&mut out, self.source.position, &self.source.text);
+        out.push_str("\n## candidates\n");
+        out
+    }
+
+    #[cfg(test)]
+    pub(in crate::llm) fn markdown(&self) -> String {
+        let mut out = self.markdown_prefix();
+        for candidate in &self.candidates {
+            candidate.write_markdown(&mut out);
+        }
+        out
+    }
 }
 
-fn serialize_position<S: Serializer>(
-    position: &Option<Position>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    position.map(Position::as_str).serialize(serializer)
+impl ClaimCandidate {
+    pub(in crate::llm) fn write_markdown(&self, out: &mut String) {
+        writeln!(out, "\n### {}\n", self.pair).expect("writing to a String cannot fail");
+        self.claim
+            .validity
+            .write_claim(out, self.claim.position, &self.claim.text);
+    }
 }
 
 pub(super) fn comparison(
@@ -62,7 +78,7 @@ pub(super) fn comparison(
     scope: ScopeId,
     at: i64,
     row: i64,
-    id: String,
+    record: &mut FieldHasher,
 ) -> Result<(ClaimId, ComparedClaim)> {
     db.check()?;
     let (claim_id, text, position) = db
@@ -80,48 +96,9 @@ pub(super) fn comparison(
     Ok((
         claim_id,
         ComparedClaim {
-            id,
             text,
             position,
-            valid_time: ClaimValidity {
-                from: boundary(db, scope, row, TimeAxis::ValidFrom)?,
-                to: boundary(db, scope, row, TimeAxis::ValidTo)?,
-            },
+            validity: validity::load(db, scope, row, record)?,
         },
     ))
-}
-
-fn boundary(db: &ReadView<'_>, scope: ScopeId, row: i64, axis: TimeAxis) -> Result<Option<String>> {
-    let mut statement = db.prepare_cached(
-        "SELECT t.kind, t.value, t.resolved_at, m.saved_time_zone
-         FROM claim_time AS t
-         LEFT JOIN claim_evidence AS e
-           ON e.claim_row_id = t.claim_row_id AND e.position = t.basis_position
-         LEFT JOIN memory_input AS m ON m.row_id = e.input_row_id AND m.scope_id = ?1
-         WHERE t.claim_row_id = ?2 AND t.axis = ?3",
-    )?;
-    let bound = statement
-        .query_row(params![scope, row, axis.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .optional()?;
-    Ok(bound.and_then(|(kind, value, resolved, zone)| {
-        if kind == TimeBound::Unbounded.kind() {
-            Some(kind)
-        } else if let Some(value) = value {
-            Some(match zone.filter(|_| value.len() == 10) {
-                Some(zone) => format!("{value} ({zone})"),
-                None => value,
-            })
-        } else {
-            resolved
-                .and_then(DateTime::from_timestamp_millis)
-                .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
-        }
-    }))
 }

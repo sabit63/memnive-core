@@ -50,11 +50,13 @@ impl<'a> Filters<'a> {
             None
         };
         let subjects = if let Some(id) = conditions.applies_to {
-            let mut subjects = HashSet::new();
-            if let Some(key) = snapshot.resolve(SearchRef::Entity(id))? {
-                snapshot.same_component(key.row, &mut subjects)?;
-            }
-            Some(subjects)
+            Some(
+                if let Some(key) = snapshot.resolve(SearchRef::Entity(id))? {
+                    snapshot.profile_members(key.row)?.into_iter().collect()
+                } else {
+                    HashSet::new()
+                },
+            )
         } else {
             None
         };

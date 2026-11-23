@@ -1,242 +1,376 @@
-//! Identity judgments between published Entities.
+//! Compares a published Entity with the profiles of its candidate matches.
 
 #[path = "judge.rs"]
 pub(super) mod judge;
 
 mod candidates;
-mod graph;
+pub(super) mod input;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use candidates::write_name_candidates;
-pub(super) use graph::Graph;
+pub(crate) use candidates::{insert_pair, write_name_candidates};
 
-use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, prompt};
-use crate::db::{Reader, Writer, known_at};
+use super::{LlmWork, Object, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, nullable};
+use crate::db::{Reader, Writer};
+use crate::entity_profiles::{self, Membership};
 use crate::error::Result;
-use crate::hash::FieldHasher;
-use crate::ids::{ClaimId, EntityId, ScopeId};
-use crate::model::EntityDecision;
+use crate::ids::{ScopeId, TargetKey};
 use crate::types::Stage;
-use judge::Pair;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-const PUBLISHED_CANDIDATES: &str =
-    "SELECT c.left_entity_row_id, c.right_entity_row_id FROM entity_candidate AS c
-     JOIN entity AS l ON l.row_id = c.left_entity_row_id
-     JOIN entity AS r ON r.row_id = c.right_entity_row_id
-     WHERE l.scope_id = ?1 AND r.scope_id = ?1 AND l.known_from <= ?2 AND r.known_from <= ?2";
-
-const JUDGMENT_EXISTS: &str = "SELECT 1 FROM entity_judgment AS j
-     WHERE j.left_entity_row_id = c.left_entity_row_id
-       AND j.right_entity_row_id = c.right_entity_row_id";
-
-/// An Entity and the published Claim texts that provide its context.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(in crate::llm) struct EntityComparison {
-    /// The call-local Entity ID.
-    pub(in crate::llm) id: &'static str,
-    /// The original name.
-    pub(in crate::llm) name: String,
-    /// The original description.
-    pub(in crate::llm) description: Option<String>,
-    /// The related Claim texts in row order.
-    pub(in crate::llm) context_texts: Vec<String>,
+/// Normalizes an Entity or profile name for exact name matching.
+pub(crate) fn name_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
-/// The structured input for one Entity identity judgment.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(in crate::llm) struct EntityInput {
-    /// The first Entity in the pair.
-    pub(in crate::llm) source: EntityComparison,
-    /// The other Entity in the pair.
-    pub(in crate::llm) candidates: [EntityComparison; 1],
+fn pending_condition(pair: &str, source_membership: &str, match_membership: &str) -> String {
+    format!(
+        "(({pair}.compared_mark IS NULL
+              AND {source_membership}.profile_row_id <> {match_membership}.profile_row_id)
+           OR {pair}.compared_mark <> :mark)"
+    )
 }
 
-pub(super) struct Prepared {
-    pub(super) input: EntityInput,
-    pair: Pair,
+fn pending_entities_sql() -> &'static str {
+    "SELECT right_entity_row_id FROM (
+         SELECT right_entity_row_id
+         FROM entity_candidate INDEXED BY entity_candidate_by_mark
+         WHERE scope_id = :scope AND compared_mark IS NULL
+         ORDER BY right_entity_row_id
+     )
+     UNION ALL
+     SELECT right_entity_row_id
+     FROM entity_candidate INDEXED BY entity_candidate_by_mark
+     WHERE scope_id = :scope AND compared_mark < :mark
+     UNION ALL
+     SELECT right_entity_row_id
+     FROM entity_candidate INDEXED BY entity_candidate_by_mark
+     WHERE scope_id = :scope AND compared_mark > :mark"
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EntityResponse {
-    judgments: Vec<Object<EntityJudgment>>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProfileMatch {
+    profile: i64,
+    name_version: i64,
+    pairs: Vec<Pair>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EntityJudgment {
-    entity_ids: [String; 2],
-    decision: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pair {
+    row: i64,
+    member: i64,
 }
 
-pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
-    let prompt = prompt::for_stage(Stage::Entity).fingerprint();
-    let db = ReadView::Reader(reader);
-    let at = known_at(reader, None)?;
-    let mut pending = Vec::new();
-    let mut select = reader.prepare_cached(&format!(
-        "{PUBLISHED_CANDIDATES}
-         AND NOT EXISTS ({JUDGMENT_EXISTS} AND j.known_to IS NULL AND j.prompt_fingerprint = ?3)
-         ORDER BY c.left_entity_row_id, c.right_entity_row_id"
-    ))?;
-    for &scope in scopes {
-        reader.check()?;
-        let failed = judge::failures(&db, scope, Stage::Entity)?;
-        let mut rows = select.query(params![scope, at, prompt])?;
-        while let Some(row) = rows.next()? {
-            reader.check()?;
-            let pair = Pair {
-                first: row.get(0)?,
-                second: row.get(1)?,
-            };
-            let key = pair.key();
-            if !failed.contains(&key) {
-                pending.push(judge::work(scope, key));
-                if pending.len() == limit as usize {
-                    return Ok(pending);
-                }
-            }
-        }
-    }
-    Ok(pending)
+/// Exact pair rows fix the request IDs, or the complete pending snapshot without a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ComparisonTicket {
+    mark: [u8; 32],
+    source: Membership,
+    matches: Vec<ProfileMatch>,
+    /// The source Claims quoted in the request. `None` means no request was made.
+    source_claims: Option<Vec<i64>>,
 }
 
-fn current(db: &ReadView<'_>, pair: Pair) -> Result<Option<(i64, [u8; 32])>> {
+fn source_membership(db: &ReadView<'_>, scope: ScopeId, source: i64) -> Result<Option<Membership>> {
     Ok(db
         .prepare_cached(
-            "SELECT row_id, prompt_fingerprint FROM entity_judgment
-             WHERE left_entity_row_id = ? AND right_entity_row_id = ? AND known_to IS NULL",
+            "SELECT m.row_id, m.profile_row_id FROM entity AS e
+         CROSS JOIN entity_profile_member AS m ON m.entity_row_id = e.row_id AND m.known_to IS NULL
+         WHERE e.row_id = ? AND e.scope_id = ? AND e.known_from IS NOT NULL",
         )?
-        .query_row(params![pair.first, pair.second], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+        .query_row(params![source, scope], |row| {
+            Ok(Membership {
+                row: row.get(0)?,
+                profile: row.get(1)?,
+            })
         })
         .optional()?)
 }
 
-pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Prepared>>> {
-    let Some(pair) = Pair::from_key(ticket.target_key) else {
-        return Ok(None);
-    };
-    let prior = current(db, pair)?;
-    if prior.is_some_and(|(_, prompt)| prompt == prompt::for_stage(Stage::Entity).fingerprint()) {
-        return Ok(None);
-    }
-    let at = known_at(db, None)?;
-    let pair_exists = db
-        .prepare_cached(&format!(
-            "{PUBLISHED_CANDIDATES} AND c.left_entity_row_id = ?3 AND c.right_entity_row_id = ?4"
-        ))?
-        .exists(params![ticket.scope_id, at, pair.first, pair.second])?;
-    if !pair_exists {
-        return Ok(None);
-    }
-
-    let mut records = FieldHasher::new("entity-judgment-records");
-    let input = EntityInput {
-        source: comparison(db, ticket.scope_id, at, pair.first, "e1", &mut records)?,
-        candidates: [comparison(
-            db,
-            ticket.scope_id,
-            at,
-            pair.second,
-            "e2",
-            &mut records,
-        )?],
-    };
-    judge::rebuilt(
-        ticket,
-        input,
-        &mut records,
-        prior.map(|(row, _)| row),
-        |input| Prepared { input, pair },
+fn readiness_sql() -> String {
+    // The nested scan asks whether each matched Entity is itself a source of
+    // pending pairs. Both scans follow the index starting with the source.
+    format!(
+        "SELECT c.row_id, e.row_id, m.profile_row_id, n.row_id,
+            EXISTS (SELECT 1 FROM entity_candidate AS c2
+                    CROSS JOIN entity AS e2 ON e2.row_id = c2.left_entity_row_id
+                    CROSS JOIN entity_profile_member AS m2 ON m2.entity_row_id = e2.row_id AND m2.known_to IS NULL
+                    WHERE c2.right_entity_row_id = e.row_id AND e2.scope_id = e.scope_id
+                      AND e2.known_from IS NOT NULL AND {dependency_pending})
+         FROM entity AS s
+         CROSS JOIN entity_profile_member AS p ON p.entity_row_id = s.row_id AND p.known_to IS NULL
+         CROSS JOIN entity_candidate AS c ON c.right_entity_row_id = s.row_id
+         CROSS JOIN entity AS e ON e.row_id = c.left_entity_row_id AND e.scope_id = s.scope_id
+         CROSS JOIN entity_profile_member AS m ON m.entity_row_id = e.row_id AND m.known_to IS NULL
+         CROSS JOIN entity_profile_name AS n ON n.profile_row_id = m.profile_row_id AND n.known_to IS NULL
+         WHERE s.row_id = :source AND s.scope_id = :scope
+           AND s.known_from IS NOT NULL AND e.known_from IS NOT NULL AND {pending}
+         ORDER BY c.left_entity_row_id",
+        dependency_pending = pending_condition("c2", "m", "m2"),
+        pending = pending_condition("c", "p", "m"),
     )
 }
 
-fn comparison(
+fn ready_matches(
     db: &ReadView<'_>,
     scope: ScopeId,
-    at: i64,
-    row: i64,
-    id: &'static str,
-    records: &mut FieldHasher,
-) -> Result<EntityComparison> {
-    let (entity_id, name, description): (EntityId, _, _) = db
-        .prepare_cached(
-            "SELECT entity_id, name, description FROM entity
-             WHERE row_id = ? AND scope_id = ? AND known_from <= ?",
-        )?
-        .query_row(params![row, scope, at], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-    let mut statement = db.prepare_cached(
-        "SELECT c.claim_id, c.text FROM entity_claim AS ec
-         JOIN claim AS c ON c.row_id = ec.claim_row_id
-         WHERE ec.entity_row_id = ? AND c.scope_id = ? AND c.known_from <= ?
-         ORDER BY c.row_id",
-    )?;
-    let mut rows = statement.query(params![row, scope, at])?;
-    let mut context_texts = Vec::new();
-    records.text(id).bytes(entity_id.as_bytes());
+    source: i64,
+    mark: [u8; 32],
+    failed: &BTreeSet<TargetKey>,
+) -> Result<Vec<ProfileMatch>> {
+    let mut query = db.prepare_cached(&readiness_sql())?;
+    let mut rows = query.query(rusqlite::named_params! {
+        ":source": source, ":scope": scope, ":mark": mark
+    })?;
+    let mut matches: Vec<ProfileMatch> = Vec::new();
+    let mut by_profile = HashMap::new();
     while let Some(row) = rows.next()? {
         db.check()?;
-        records.bytes(row.get::<_, ClaimId>(0)?.as_bytes());
-        context_texts.push(row.get(1)?);
+        let pair = Pair {
+            row: row.get(0)?,
+            member: row.get(1)?,
+        };
+        if row.get::<_, bool>(4)? && !failed.contains(&TargetKey::of_entity_source(pair.member)) {
+            return Ok(Vec::new());
+        }
+        let profile = row.get(2)?;
+        let index: usize = *by_profile.entry(profile).or_insert(matches.len());
+        if index == matches.len() {
+            matches.push(ProfileMatch {
+                profile,
+                name_version: row.get(3)?,
+                pairs: Vec::new(),
+            });
+        }
+        matches[index].pairs.push(pair);
     }
-    Ok(EntityComparison {
-        id,
-        name,
-        description,
-        context_texts,
-    })
+    Ok(matches)
 }
 
-fn decision(response: &str, input: &EntityInput) -> Option<EntityDecision> {
+pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
+    let db = ReadView::Reader(reader);
+    let mut work = Vec::new();
+    let mut select = reader.prepare_cached(pending_entities_sql())?;
+    for &scope in scopes {
+        reader.check()?;
+        let mark = judge::judgment_mark(reader, scope, Stage::Entity)?;
+        let failed = judge::failures(&db, scope, Stage::Entity)?;
+        let mut seen = HashSet::new();
+        let mut rows = select.query(rusqlite::named_params! { ":scope": scope, ":mark": mark })?;
+        while let Some(row) = rows.next()? {
+            reader.check()?;
+            let source = row.get(0)?;
+            if !seen.insert(source) || failed.contains(&TargetKey::of_entity_source(source)) {
+                continue;
+            }
+            if !ready_matches(&db, scope, source, mark, &failed)?.is_empty() {
+                work.push(judge::work(scope, TargetKey::of_entity_source(source)));
+                if work.len() == limit as usize {
+                    return Ok(work);
+                }
+            }
+        }
+    }
+    Ok(work)
+}
+
+pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<PreparedLlmInput>> {
+    let Some(entity) = ticket.target_key.entity_source() else {
+        return Ok(None);
+    };
+    let scope = ticket.scope_id;
+    let mark = judge::judgment_mark(db, scope, Stage::Entity)?;
+    let failed = judge::failures(db, scope, Stage::Entity)?;
+    let matches = ready_matches(db, scope, entity, mark, &failed)?;
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    let source = source_membership(db, scope, entity)?
+        .ok_or(crate::Error::Corrupt("published Entity membership"))?;
+    let evidence = input::render(db, scope, entity, matches.clone(), ticket.markdown_limit())?;
+    let (markdown, matches, source_claims) = match evidence {
+        Some(data) => (Some(data.markdown), data.shown, Some(data.source_claims)),
+        None => (None, matches, None),
+    };
+    ticket.entity_comparison = Some(ComparisonTicket {
+        mark,
+        source,
+        matches,
+        source_claims,
+    });
+    Ok(Some(PreparedLlmInput::new(ticket, markdown)))
+}
+
+pub(super) fn matches_ticket(writer: &Writer<'_>, ticket: &Ticket) -> Result<bool> {
+    let (Some(data), Some(source)) = (&ticket.entity_comparison, ticket.target_key.entity_source())
+    else {
+        return Ok(false);
+    };
+    let db = ReadView::Writer(writer);
+    if data.mark != judge::judgment_mark(writer, ticket.scope_id, Stage::Entity)?
+        || source_membership(&db, ticket.scope_id, source)? != Some(data.source)
+    {
+        return Ok(false);
+    }
+    let mut select = writer.prepare_cached(&format!(
+        "SELECT m.profile_row_id, n.row_id
+         FROM entity_candidate AS c
+         CROSS JOIN entity AS e ON e.row_id = c.left_entity_row_id
+         CROSS JOIN entity_profile_member AS m ON m.entity_row_id = e.row_id AND m.known_to IS NULL
+         CROSS JOIN entity_profile_member AS p ON p.row_id = :membership
+         CROSS JOIN entity_profile_name AS n ON n.profile_row_id = m.profile_row_id AND n.known_to IS NULL
+         WHERE c.row_id = :pair AND c.right_entity_row_id = :source AND e.row_id = :member
+           AND e.scope_id = :scope AND e.known_from IS NOT NULL AND {}",
+        pending_condition("c", "p", "m"),
+    ))?;
+    for profile in &data.matches {
+        for pair in &profile.pairs {
+            writer.check()?;
+            let found = select
+                .query_row(
+                    rusqlite::named_params! {
+                        ":membership": data.source.row, ":pair": pair.row, ":source": source,
+                        ":member": pair.member, ":scope": ticket.scope_id, ":mark": data.mark,
+                    },
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if found != Some((profile.profile, profile.name_version)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EntityResponse {
+    #[serde(deserialize_with = "nullable")]
+    profile_id: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    name: Option<String>,
+}
+
+enum Choice {
+    Existing(usize),
+    New(String),
+}
+
+fn choice(response: &str, candidates: usize) -> Option<Choice> {
     let Object(response) = serde_json::from_str::<Object<EntityResponse>>(response).ok()?;
-    let [candidate] = &input.candidates;
-    match response.judgments.as_slice() {
-        [] => Some(EntityDecision::Indeterminate),
-        [Object(judgment)] if judgment.entity_ids == [input.source.id, candidate.id] => {
-            EntityDecision::from_stored(&judgment.decision)
+    match (response.profile_id, response.name) {
+        (Some(id), None) => {
+            let index = id
+                .strip_prefix('p')?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?;
+            (index < candidates && super::short_id(&id, 'p')).then_some(Choice::Existing(index))
+        }
+        (None, Some(name))
+            if !name.trim().is_empty() && !name.contains('\0') && name.chars().count() <= 512 =>
+        {
+            Some(Choice::New(name))
         }
         _ => None,
     }
 }
 
-pub(super) fn save(
+fn validated_choice(
+    writer: &Writer<'_>,
+    data: &ComparisonTicket,
+    source: i64,
+    response: &str,
+) -> Result<Option<Choice>> {
+    let Some(source_claims) = data.source_claims.as_deref() else {
+        return Ok(None);
+    };
+    let Some(choice) = choice(response, data.matches.len()) else {
+        return Ok(None);
+    };
+    if let Choice::New(name) = &choice
+        && !input::source_contains(writer, source, source_claims, name)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(choice))
+}
+
+#[cfg(test)]
+pub(in crate::llm) fn accepts_prepared_response(
     writer: &Writer<'_>,
     ticket: &Ticket,
-    prepared: Prepared,
     response: &str,
-) -> Result<SaveLlmOutcome> {
-    let Prepared {
-        input,
-        pair: Pair { first, second },
-    } = prepared;
-    let Some(decision) = decision(response, &input) else {
+) -> Result<bool> {
+    let data = ticket.entity_comparison.as_ref().expect("Entity ticket");
+    let source = ticket.target_key.entity_source().expect("Entity source");
+    Ok(validated_choice(writer, data, source, response)?.is_some())
+}
+
+#[cfg(test)]
+pub(in crate::llm) fn accepts_response(input: &input::EntityInput, response: &str) -> bool {
+    match choice(response, input.candidates.len()) {
+        Some(Choice::Existing(_)) => true,
+        Some(Choice::New(name)) => {
+            let source = &input.source;
+            let contains = |text: &str| text.contains(&name);
+            contains(&source.name)
+                || source.description.as_deref().is_some_and(contains)
+                || source.context_texts.iter().any(|text| contains(text))
+        }
+        None => false,
+    }
+}
+
+pub(super) fn save(writer: &Writer<'_>, ticket: &Ticket, response: &str) -> Result<SaveLlmOutcome> {
+    if !matches_ticket(writer, ticket)? {
+        return Ok(SaveLlmOutcome::Stale);
+    }
+    let (Some(data), Some(source)) = (&ticket.entity_comparison, ticket.target_key.entity_source())
+    else {
+        return Err(crate::Error::Corrupt("Entity comparison ticket"));
+    };
+    let Some(choice) = validated_choice(writer, data, source, response)? else {
         return Ok(SaveLlmOutcome::Invalid);
     };
-    let now = writer.now();
-    writer.execute(
-        "UPDATE entity_judgment SET known_to = ?1
-         WHERE left_entity_row_id = ?2 AND right_entity_row_id = ?3 AND known_to IS NULL",
-        params![now, first, second],
-    )?;
-    writer.execute(
-        "INSERT INTO entity_judgment(left_entity_row_id, right_entity_row_id, decision,
-            prompt_fingerprint, known_from) VALUES (?, ?, ?, ?, ?)",
-        params![
-            first,
-            second,
-            decision.as_str(),
-            prompt::for_stage(Stage::Entity).fingerprint(),
-            now
-        ],
-    )?;
-    super::profile::close_invalid(writer, ticket.scope_id, known_at(writer, None)?, now)?;
+
+    let mut mark =
+        writer.prepare_cached("UPDATE entity_candidate SET compared_mark = ? WHERE row_id = ?")?;
+    for profile in &data.matches {
+        for pair in &profile.pairs {
+            writer.check()?;
+            mark.execute(params![data.mark, pair.row])?;
+        }
+    }
+    let current = data.source.profile;
+    let scope = ticket.scope_id;
+    match choice {
+        Choice::Existing(index) => {
+            let selected = data.matches[index].profile;
+            if selected != current {
+                entity_profiles::move_to(writer, data.source, source, selected)?;
+            }
+        }
+        Choice::New(name) => {
+            if data
+                .matches
+                .iter()
+                .any(|profile| profile.profile == current)
+            {
+                entity_profiles::leave(writer, data.source, source)?;
+                let profile = entity_profiles::create(writer, scope, source, &name)?;
+                candidates::write_renamed_candidates(writer, scope, source, profile, &name)?;
+            } else if entity_profiles::rename_singleton(writer, current, source, &name)? {
+                candidates::write_renamed_candidates(writer, scope, source, current, &name)?;
+            }
+        }
+    }
     Ok(SaveLlmOutcome::Published)
 }

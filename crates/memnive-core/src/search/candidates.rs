@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
 use rusqlite::types::ToSql;
-use rusqlite::{OptionalExtension, Params, Row, named_params};
+use rusqlite::{Params, Row, named_params};
 
 use super::conditions::Filters;
 use super::rank::{self, SemanticMatch};
 use super::{DEFAULT_SIMILARITY, QueryVector, SearchInput, SearchOutput};
 use crate::db::Reader;
-use crate::error::{Error, Invalid, InvalidReason, Result};
+use crate::error::{Error, Result};
 use crate::ids::ScopeId;
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::text::index::KnowledgeText;
@@ -74,17 +74,18 @@ impl Snapshot<'_> {
             .unwrap_or(DEFAULT_SIMILARITY);
         let query = query
             .map(|query| {
-                self.target_registered(query)
+                crate::vector::target_registered(self.reader, &query.target)
                     .map(|registered| registered.then_some(query))
             })
             .transpose()?
             .flatten();
         let candidates = self.collect_candidates(terms, expression, query, minimum)?;
         let count = candidates.len() as u64;
+        let mut profiles = HashMap::new();
         let mut hits = Vec::with_capacity(limit.min(candidates.len()));
         for candidate in candidates.into_iter().take(limit) {
             self.reader.check()?;
-            hits.push(self.hit(candidate)?);
+            hits.push(self.hit(candidate, &mut profiles)?);
         }
         Ok(SearchOutput {
             hits,
@@ -106,7 +107,9 @@ impl Snapshot<'_> {
             // All direct candidates pass here before lexical or Vector scoring.
             match evidence {
                 DirectEvidence::Text(text) => {
-                    if let Some(hit) = best_lexical_match(text, terms) {
+                    if let Some(hit) =
+                        best_lexical_match(text, terms).map_err(Error::Segmentation)?
+                    {
                         let current = &mut matches.entry(key).or_default().lexical;
                         if current.as_ref().is_none_or(|old| old.score < hit.score) {
                             *current = Some(hit);
@@ -257,22 +260,6 @@ impl Snapshot<'_> {
         }))
     }
 
-    fn target_registered(&self, query: &QueryVector) -> Result<bool> {
-        let target = query.target;
-        let stored: Option<(u32, u32)> = self
-            .reader
-            .prepare_cached("SELECT dimensions, max_chars FROM vector_target WHERE target_id = ?")?
-            .query_row([target.id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        if stored.is_some_and(|stored| stored != (target.dimensions, target.max_chars)) {
-            return Err(Error::VectorTargetMismatch);
-        }
-        if target.max_chars == 0 {
-            return Err(Invalid::new("max_chars", InvalidReason::OutOfRange).into());
-        }
-        Ok(stored.is_some())
-    }
-
     fn conditions_sql(&self, kind: RecordKind) -> String {
         let visible = visible("r", kind);
         let mut conditions = format!("{visible} AND {}", readable("r"));
@@ -320,11 +307,10 @@ impl Snapshot<'_> {
                 &format!("'{}'", KnowledgeText::TopicTitle.as_str()),
             ),
             Entity => {
-                let [name, desc, profile_name, profile_desc] = [
+                let [name, desc, profile_name] = [
                     KnowledgeText::EntityName,
                     KnowledgeText::EntityDescription,
                     KnowledgeText::ProfileName,
-                    KnowledgeText::ProfileDescription,
                 ]
                 .map(KnowledgeText::as_str);
                 let entities = by_index(
@@ -334,14 +320,15 @@ impl Snapshot<'_> {
                 format!(
                     "{entities}
                      UNION ALL
-                     SELECT r.row_id, CASE k.kind WHEN '{profile_name}' THEN p.name ELSE p.description END
+                     SELECT r.row_id, n.name
                      FROM {index}
-                     JOIN entity_profile AS p ON p.row_id = k.record_row_id
-                     JOIN entity_profile_member AS m ON m.profile_row_id = p.row_id
-                     JOIN entity AS r ON r.row_id = m.entity_row_id AND r.scope_id = p.scope_id
-                     WHERE knowledge_fts MATCH :expression AND k.kind IN ('{profile_name}', '{profile_desc}')
-                       AND {} AND {conditions}",
-                    open_at("p")
+                     CROSS JOIN entity_profile_name AS n ON n.row_id = k.record_row_id
+                     CROSS JOIN entity_profile AS p ON p.row_id = n.profile_row_id
+                     CROSS JOIN entity_profile_member AS m ON m.profile_row_id = p.row_id
+                     CROSS JOIN entity AS r ON r.row_id = m.entity_row_id AND r.scope_id = p.scope_id
+                     WHERE knowledge_fts MATCH :expression AND k.kind = '{profile_name}'
+                       AND {} AND {} AND {conditions}",
+                    open_at("n"), open_at("m"),
                 )
             }
         };
@@ -384,12 +371,12 @@ impl Snapshot<'_> {
         let mut rows = statement.query(bindings.as_slice())?;
         while let Some(row) = rows.next()? {
             self.reader.check()?;
-            let embedding: Vec<u8> = row.get(2)?;
+            let embedding = row.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?;
             accept(
                 Key::new(kind, row.get(0)?),
                 DirectEvidence::Vector {
                     query: &query.vector,
-                    embedding: &embedding,
+                    embedding,
                     start: row.get::<_, u32>(1)? as usize,
                 },
             )?;

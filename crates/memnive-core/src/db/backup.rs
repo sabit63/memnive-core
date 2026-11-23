@@ -2,9 +2,9 @@
 
 use super::open::{
     LockFile, beside, is_new, private_options, refuse_symbolic_link, require_application_id,
-    require_sqlite_features, temporary_beside,
+    require_schema, require_sqlite_features, temporary_beside,
 };
-use super::{Core, CoreState, core_state, truncate_wal};
+use super::{Core, core_state, truncate_wal};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
 use rusqlite::backup::{Backup, StepResult};
@@ -144,7 +144,7 @@ impl Core {
         )?;
         copy.pragma_update(None, "synchronous", "FULL")?;
         {
-            let source = self.db.lease();
+            let source = self.db.lease(cancel)?;
             let backup = Backup::new(&source.db, &mut copy)?;
             loop {
                 cancel.check()?;
@@ -166,11 +166,11 @@ impl Core {
     ///
     /// The backup is prepared and checked in a temporary file beside the
     /// database and swapped in last, so a failure before the swap leaves the
-    /// old database. The restore count becomes one more than the larger of
-    /// the two, which expires every `find` cursor issued before. The time of
-    /// the last write becomes the larger of the two, so later writes stay
-    /// later than every record time fixed before. Everything forgotten after
-    /// the backup comes back.
+    /// old database. A new random restore ID expires every `find` cursor
+    /// issued before, even when the old database has been moved aside.
+    /// The restored database keeps the backup's last write time unless the
+    /// old database has a later one.
+    /// Everything forgotten after the backup comes back.
     ///
     /// # Errors
     /// - [`Error::InUse`] if a process has the database open.
@@ -178,6 +178,10 @@ impl Core {
     /// - [`Error::NotCoreDatabase`] if the backup or the file it would
     ///   replace is not a core database.
     /// - [`Error::Corrupt`] if the backup fails SQLite's integrity check.
+    /// - [`Error::SchemaMismatch`] if the backup has a different schema.
+    /// - If the old database is damaged and cannot be read, restore fails.
+    ///   Move it and any `-wal`, `-shm`, or `-journal` files aside before
+    ///   restoring.
     pub fn restore(db_path: impl AsRef<Path>, backup_path: impl AsRef<Path>) -> Result<()> {
         let path = db_path.as_ref();
         refuse_symbolic_link(path)?;
@@ -212,6 +216,20 @@ fn require_integrity(db: &Connection) -> Result<()> {
     }
 }
 
+fn old_database_error(error: Error) -> Error {
+    match error {
+        Error::Sqlite(error)
+            if matches!(
+                error.code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            Error::InUse
+        }
+        error => error,
+    }
+}
+
 fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
     let mut source = File::open(backup)?;
     let mut copy = create_private(temporary)?;
@@ -222,8 +240,9 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
     let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     require_application_id(&copy)?;
     require_integrity(&copy)?;
+    require_schema(&copy)?;
     leave_wal(&copy)?;
-    let new = core_state(&copy)?;
+    let backup_last_write_at = core_state(&copy)?.last_write_at;
 
     let old_db = if is_new(path)? {
         None
@@ -231,24 +250,25 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // Closing the old connection after a failed rewrite must not checkpoint it.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        require_application_id(&db)?;
+        require_application_id(&db).map_err(old_database_error)?;
         Some(db)
     };
-    let old = match &old_db {
-        Some(db) => core_state(db)?,
-        None => CoreState {
-            last_write_at: 0,
-            restore_count: 0,
-        },
+    let last_write_at = match &old_db {
+        Some(db) => core_state(db)
+            .map_err(old_database_error)?
+            .last_write_at
+            .max(backup_last_write_at),
+        None => backup_last_write_at,
     };
 
     copy.pragma_update(None, "synchronous", "FULL")?;
+    #[cfg(test)]
+    if let Some(sql) = super::tests::BEFORE_RESTORE_UPDATE.take() {
+        copy.execute_batch(sql)?;
+    }
     copy.execute(
-        "UPDATE core_state SET last_write_at = ?, restore_count = ? WHERE id = 1",
-        [
-            old.last_write_at.max(new.last_write_at),
-            old.restore_count.max(new.restore_count).saturating_add(1),
-        ],
+        "UPDATE core_state SET last_write_at = ?, restore_id = randomblob(16) WHERE id = 1",
+        [last_write_at],
     )?;
     drop(copy);
 

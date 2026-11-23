@@ -177,8 +177,11 @@ impl Core {
         self.read(cancel, |reader| {
             let state = db::core_state(reader)?;
             let (known_at, memory_max) = if let Some(cursor) = &cursor {
-                if cursor.restore_count != state.restore_count {
+                if cursor.restore_id != state.restore_id {
                     return Err(Error::CursorExpired);
+                }
+                if cursor.known_at > state.last_write_at {
+                    return Err(Error::InvalidCursor);
                 }
                 (cursor.known_at, cursor.memory_max)
             } else {
@@ -221,7 +224,7 @@ impl Core {
                         known_at,
                         memory_max,
                         last,
-                        restore_count: state.restore_count,
+                        restore_id: state.restore_id,
                         fingerprint,
                     }
                     .encode()?,

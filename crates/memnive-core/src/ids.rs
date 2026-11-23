@@ -175,6 +175,11 @@ digest_id!(
     TargetId
 );
 digest_id!(
+    /// Identifies the model and settings that produced a response.
+    /// The core never interprets it.
+    GeneratorId
+);
+digest_id!(
     /// The key of one unit of LLM work inside a Scope and stage.
     TargetKey
 );

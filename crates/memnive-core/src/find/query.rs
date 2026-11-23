@@ -286,7 +286,7 @@ fn first_match(
     for (start, end) in lexical::passages(text) {
         reader.check()?;
         let passage: String = chars[start..end].iter().collect();
-        if let Some(hit) = best_lexical_match(&passage, terms) {
+        if let Some(hit) = best_lexical_match(&passage, terms).map_err(Error::Segmentation)? {
             return Ok(Some((start + hit.start, start + hit.end)));
         }
     }

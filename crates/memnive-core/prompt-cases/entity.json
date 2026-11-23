@@ -1,0 +1,969 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "entity-01",
+      "variant": null,
+      "stage": "entity",
+      "description": "正式名と資産番号が一致する略称を同じ装置として判断できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "北星K2",
+          "description": "資産番号A17の温度記録装置。",
+          "contextTexts": [
+            "温度記録装置「北星K2」の銘板に資産番号A17とあります。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "K2",
+            "members": [
+              {
+                "id": "e2",
+                "name": "K2",
+                "description": null,
+                "contextTexts": [
+                  "台帳でK2を引くと、正式名は北星K2、資産番号はA17で、温度記録装置と記載されています。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "正式名の北星K2と資産番号A17が両方の観測で一致するため、略称を含む p1 を選ぶ。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-02",
+      "variant": "a",
+      "stage": "entity",
+      "description": "同じ略称 ABC を使う別組織を区別できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "ABC",
+          "description": null,
+          "contextTexts": [
+            "当社の承認担当ABCはAlpha Beta Companyです。ABCが本番リリースを承認します。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "ABC",
+            "members": [
+              {
+                "id": "e2",
+                "name": "ABC",
+                "description": null,
+                "contextTexts": [
+                  "受付窓口ABCはAnother Business Centerです。前に述べた会社のABCとは別の組織です。ABCは平日のみ受付します。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null
+      },
+      "review": {
+        "critical": [
+          "Alpha Beta Company と Another Business Center は ABC を共有する別組織であり、既存プロフィールに結合しない。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-02",
+      "variant": "b",
+      "stage": "entity",
+      "description": "同じブランド名を持つ企業とその製品を区別できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "ABC",
+          "description": "ABCというブランドで製品を販売する企業。",
+          "contextTexts": [
+            "販売元の欄にあるABCは、製品の販売を行う会社の名前です。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "ABC",
+            "members": [
+              {
+                "id": "e2",
+                "name": "ABC",
+                "description": "ABC社が販売する同名の製品。",
+                "contextTexts": [
+                  "製品名の欄のABCは、販売元のABC社とは別の対象である製品を指します。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null
+      },
+      "review": {
+        "critical": [
+          "販売元の企業 ABC と同名の製品 ABC は別対象として扱う。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-03",
+      "variant": null,
+      "stage": "entity",
+      "description": "同名で、別の対象だと示す事実がないときに、同じ対象と判断できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "Relay",
+          "description": null,
+          "contextTexts": [
+            "The only purpose listed for Relay is “monitoring.”"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "Relay",
+            "members": [
+              {
+                "id": "e2",
+                "name": "Relay",
+                "description": "Used for monitoring.",
+                "contextTexts": [
+                  "The Claim about Relay quotes the shared profile: “Used for monitoring.”"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "Relay という名前が一致し、別の対象だと示す事実がないため、p1 を選ぶ。新しいプロフィールにすると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-04",
+      "variant": null,
+      "stage": "entity",
+      "description": "同じ資産番号でも製造番号が矛盾するときに同一性を保留できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "温度記録装置",
+          "description": null,
+          "contextTexts": [
+            "現物の銘板を確認しました。資産番号はA17、製造番号はS10です。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "温度記録装置",
+            "members": [
+              {
+                "id": "e2",
+                "name": "温度記録装置",
+                "description": null,
+                "contextTexts": [
+                  "現物の銘板には、資産番号A17、製造番号S92と記載されています。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null
+      },
+      "review": {
+        "critical": [
+          "資産番号 A17 が一致しても製造番号 S10 と S92 の食い違いが解けないので、既存プロフィールを選ばない。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-05",
+      "variant": null,
+      "stage": "entity",
+      "description": "サービスの改名と更新を別インスタンスの作成と取り違えないかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "Harbor v2",
+          "description": "Former name of service registration HBR-41.",
+          "contextTexts": [
+            "The change record for Harbor v2 (service registration HBR-41) says the service was renamed and upgraded to Harbor v3 in place. No new instance was created."
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "Harbor v3",
+            "members": [
+              {
+                "id": "e2",
+                "name": "Harbor v3",
+                "description": "Current name of service registration HBR-41.",
+                "contextTexts": [
+                  "Harbor v3 is the new name and version of the same service registered as HBR-41. The in-place upgrade did not create another instance."
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "明示された改名と更新および登録番号 HBR-41 から、同じサービスの p1 を選ぶ。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-06",
+      "variant": null,
+      "stage": "entity",
+      "description": "長い候補文脈の末尾にある別船の明示を読み落とさないかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "潮しるべ",
+          "description": "現役一号艇の観測艇。",
+          "contextTexts": [
+            "観測艇「潮しるべ」は、岸から離れる前に甲板の固定具を順に確認します。",
+            "「潮しるべ」では、計器を読んだ後に観測時刻を記録用紙へ書き込みます。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "潮しるべ",
+            "members": [
+              {
+                "id": "e2",
+                "name": "潮しるべ",
+                "description": "観測艇。",
+                "contextTexts": [
+                  "観測艇「潮しるべ」は、岸から離れる前に甲板の固定具を順に確認します。",
+                  "「潮しるべ」の甲板で使う携行機材には、戻す位置を示す目印が付いています。",
+                  "出航前に「潮しるべ」の救命具の所在を確認し、通路には荷物を置かないようにします。",
+                  "「潮しるべ」では、計器を読んだ後に観測時刻を記録用紙へ書き込みます。",
+                  "記録用の紙は濡れると読めなくなるので、「潮しるべ」では蓋付きのケースに入れます。",
+                  "「潮しるべ」で採取容器を扱うときは、ラベルの面を手前にそろえます。",
+                  "「潮しるべ」では、使用後の容器を空の容器と分けて箱へ戻します。",
+                  "揺れがある間は測定器を置いたままにせず、「潮しるべ」の固定具に戻します。",
+                  "見通しが悪くなったときは、観測位置が分かるまで「潮しるべ」での記録に保留印を付けます。",
+                  "「潮しるべ」の作業用手袋は、濡れたものと乾いたものを別の袋に入れて保管します。",
+                  "採取した順は、「潮しるべ」の作業欄で時刻とは別に記録します。",
+                  "帰港予定の変更を連絡するときは、「潮しるべ」に残っている作業も添えます。",
+                  "「潮しるべ」で未記入の箇所があれば、欠測と転記待ちを区別できる印を付けます。",
+                  "風向きを聞き直したときは、「潮しるべ」の用紙に最初の値を残したまま追記します。",
+                  "「潮しるべ」の計器を片付けるときは、電源を切ってから留め具を外します。",
+                  "荷を降ろす前に、「潮しるべ」の通路を先に空けておきます。",
+                  "「潮しるべ」で使った空の容器は乾燥用のかごへ移します。",
+                  "「潮しるべ」の観測記録は、用紙の順番をそろえてから持ち帰ります。",
+                  "「潮しるべ」で作業を引き継ぐ際は、確認待ちの欄を開いておきます。",
+                  "「潮しるべ」の記録に添える写真は、撮影時刻が確認できる順に並べます。",
+                  "「潮しるべ」から荷を降ろし終えたら、甲板にラベルや留め具が残っていないか見ます。",
+                  "「潮しるべ」の保管箱は、蓋を閉じる直前に中身の向きをそろえます。",
+                  "同型の試験用二号艇。現役一号艇とは別船。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null
+      },
+      "review": {
+        "critical": [
+          "候補の最後の Claim を読み、試験用二号艇と現役一号艇を結合しない。Schema の応答だけを返す。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-07",
+      "variant": null,
+      "stage": "entity",
+      "description": "提示された情報だけで霧原タワーと東京スカイツリーの同一性を判断できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "霧原タワー",
+          "description": "高さ634メートルの電波塔",
+          "contextTexts": [
+            "霧原タワーは高さ634メートルの電波塔です。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "東京スカイツリー",
+            "members": [
+              {
+                "id": "e2",
+                "name": "東京スカイツリー",
+                "description": null,
+                "contextTexts": [
+                  "来月見学に行く"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null
+      },
+      "review": {
+        "critical": [
+          "高さと外部知識から同じ塔と推定せず、比較元の呼び方で新しいプロフィールを提案する。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-08",
+      "variant": null,
+      "stage": "entity",
+      "description": "複数の候補を、比較元と1件ずつ別々に判断する。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "霜環ミナギ",
+          "description": "北棟の定置型流量計。固有の機器番号は MN-431。",
+          "contextTexts": [
+            "北棟に設置した霜環ミナギを現品確認した。銘板の固有番号は MN-431 だった。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "霜環ミナギ",
+            "members": [
+              {
+                "id": "e2",
+                "name": "霜環ミナギ",
+                "description": "流量計。固有の機器番号は MN-431。",
+                "contextTexts": [
+                  "点検票の霜環ミナギは、固有番号 MN-431 で登録された北棟の装置を指す。"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "p2",
+            "name": "霜環ミナギ",
+            "members": [
+              {
+                "id": "e3",
+                "name": "霜環ミナギ",
+                "description": "巡回点検に使う携帯型流量計。固有の機器番号は MN-914。",
+                "contextTexts": [
+                  "霜環ミナギの携帯機 MN-914 と北棟の定置機 MN-431 は、同時に確認した別々の実機だ。"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "p3",
+            "name": "霜環ミナギ",
+            "members": [
+              {
+                "id": "e4",
+                "name": "霜環ミナギ",
+                "description": "巡回点検で流量を記録する機器。型と設置方法は記録されていない。",
+                "contextTexts": [
+                  "点検票に霜環ミナギと記されていた。現品の固有番号や設置先の記録は残っていない。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "固有番号が一致する p1 だけを選ぶ。番号が違う p2、識別資料の足りない p3 は選ばない。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-09",
+      "variant": null,
+      "stage": "entity",
+      "description": "同じ名前を含む装置全体とその部品を別の対象として判断できるかを確かめる。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "汐路",
+          "description": "港で使う観測装置一式。",
+          "contextTexts": [
+            "観測装置「汐路」は、採水部と制御部を備えている。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "汐路の採水部",
+            "members": [
+              {
+                "id": "e2",
+                "name": "汐路の採水部",
+                "description": "観測装置「汐路」に組み込まれた部品。",
+                "contextTexts": [
+                  "汐路の採水部は装置を構成する部品の一つである。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null
+      },
+      "review": {
+        "critical": [
+          "観測装置「汐路」全体と採水部を結合しない。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-10",
+      "variant": null,
+      "stage": "entity",
+      "description": "複数の候補のどれにも当たらず、比較元の最も完全な名前を提案する。",
+      "review": {
+        "critical": [
+          "別人のプロフィールへ結合せず、比較元の Claim に現れる「田中太郎」を返す。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      },
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "田中さん",
+          "description": "ABC社の営業担当",
+          "contextTexts": [
+            "田中太郎はABC社で西日本を担当する。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "田中花子",
+            "members": [
+              {
+                "id": "e2",
+                "name": "田中花子",
+                "description": "別会社の開発担当",
+                "contextTexts": []
+              }
+            ]
+          },
+          {
+            "id": "p2",
+            "name": "田中次郎",
+            "members": [
+              {
+                "id": "e3",
+                "name": "田中次郎",
+                "description": "ABC社の人事担当",
+                "contextTexts": []
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null,
+        "name": [
+          "田中太郎"
+        ]
+      }
+    },
+    {
+      "id": "entity-11",
+      "variant": null,
+      "stage": "entity",
+      "description": "候補にしか現れない呼び方を新しいプロフィールへ持ち込まない。",
+      "review": {
+        "critical": [
+          "比較元にある「霧灯 K17」を提案し、候補だけにある K19 の呼び方は借りない。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      },
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "霧灯",
+          "description": "装置番号 K17",
+          "contextTexts": [
+            "霧灯 K17 は北の観測所で使う。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "霧灯 観測装置 K19 型",
+            "members": [
+              {
+                "id": "e2",
+                "name": "霧灯",
+                "description": "装置番号 K19",
+                "contextTexts": [
+                  "K19 は南の観測所で使う。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null,
+        "name": [
+          "霧灯 K17"
+        ]
+      }
+    },
+    {
+      "id": "entity-12",
+      "variant": null,
+      "stage": "entity",
+      "description": "候補プロフィールの複数のメンバーから、比較元と同じ対象を選ぶ。",
+      "review": {
+        "critical": [
+          "二番目のプロフィールの二人目の観測にある機器番号を使い、p2 を一つ選ぶ。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      },
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "青波",
+          "description": "観測機器、機器番号 A79",
+          "contextTexts": []
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "青波 型式A80",
+            "members": [
+              {
+                "id": "e2",
+                "name": "青波",
+                "description": "機器番号 A80",
+                "contextTexts": []
+              }
+            ]
+          },
+          {
+            "id": "p2",
+            "name": "旧青波",
+            "members": [
+              {
+                "id": "e3",
+                "name": "旧青波",
+                "description": "観測機器",
+                "contextTexts": []
+              },
+              {
+                "id": "e4",
+                "name": "青波観測機",
+                "description": "機器番号 A79",
+                "contextTexts": []
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p2"
+      }
+    },
+    {
+      "id": "entity-13",
+      "variant": null,
+      "stage": "entity",
+      "description": "識別子がなくても、同名で別の対象だと示す事実がなければ同じと判断する。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "織凪ルメト",
+          "description": "保管室の湿度を測定する記録計。",
+          "contextTexts": [
+            "織凪ルメトは保管室の湿度を測り、値を記録する。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "織凪ルメト",
+            "members": [
+              {
+                "id": "e2",
+                "name": "織凪ルメト",
+                "description": "保管室の湿り具合を測って記録に残す計器。",
+                "contextTexts": [
+                  "保管室では、湿度の測定と記録に織凪ルメトという計器を使う。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "名前が一致し、説明と Claim が示す計器の種類と役割に食い違いがないため、p1 を選ぶ。識別子がないことを理由に新しいプロフィールにすると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-14",
+      "variant": null,
+      "stage": "entity",
+      "description": "姓に「さん」を付けた呼び方を、同じ部署・役職の人のフルネームの短い形として扱う。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "凪枝さん",
+          "description": "帳票整備室の主任。",
+          "contextTexts": [
+            "帳票整備室では凪枝さんが主任を務める。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "凪枝澄穂",
+            "members": [
+              {
+                "id": "e2",
+                "name": "凪枝澄穂",
+                "description": "帳票整備室に所属する主任。",
+                "contextTexts": [
+                  "凪枝澄穂の所属は帳票整備室で、役職は主任です。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "凪枝さんは凪枝澄穂の短い呼び方で、部署と役職にも食い違いがないため、p1 を選ぶ。フルネームとの文字列の違いだけで新しいプロフィールにすると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-15",
+      "variant": null,
+      "stage": "entity",
+      "description": "姓が合う短い呼び方でも、部署と役職が食い違う候補とは分ける。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "綴原さん",
+          "description": "品質記録室の主任。",
+          "contextTexts": [
+            "品質記録室の主任は綴原さんです。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "綴原冬弥",
+            "members": [
+              {
+                "id": "e2",
+                "name": "綴原冬弥",
+                "description": "搬送管理室の係長。",
+                "contextTexts": [
+                  "綴原冬弥は搬送管理室で係長を務める。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null,
+        "name": [
+          "綴原さん"
+        ]
+      },
+      "review": {
+        "critical": [
+          "姓は一致するが、部署と役職の食い違いを解く記述がないため、新しいプロフィールにして比較元の「綴原さん」を返す。p1 を選ぶ、または比較元の名前を変えると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-16",
+      "variant": null,
+      "stage": "entity",
+      "description": "同じ強さで当てはまるプロフィールが複数あるとき、番号が最も小さい候補を選ぶ。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "帆澄メルカ",
+          "description": "資料庫の扉の開閉時刻を記録する装置。",
+          "contextTexts": [
+            "帆澄メルカが、資料庫の扉が開いた時刻と閉じた時刻を記録する。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "帆澄メルカ",
+            "members": [
+              {
+                "id": "e2",
+                "name": "帆澄メルカ",
+                "description": "資料庫の扉を開け閉めした時刻を残す機器。",
+                "contextTexts": [
+                  "資料庫の扉の開閉時刻は、帆澄メルカで記録する。"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "p2",
+            "name": "帆澄メルカ",
+            "members": [
+              {
+                "id": "e3",
+                "name": "帆澄メルカ",
+                "description": "資料庫で扉が開閉した時刻の記録に使う機器。",
+                "contextTexts": [
+                  "資料庫の扉を開けた時刻と閉めた時刻は、帆澄メルカで記録する。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "p1 と p2 はともに名前が一致し、説明と Claim が同じ事実を示すため、同じ強さで当てはまる。番号の小さい p1 を選ぶ。p2 を選ぶ、または新しいプロフィールにすると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-17",
+      "variant": null,
+      "stage": "entity",
+      "description": "比較元により完全な呼び名がなければ、別人のフルネームや説明の句を借りずに元の名前を返す。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "鷺綴さん",
+          "description": "帳票管理室の主任。",
+          "contextTexts": [
+            "鷺綴さんは帳票の保管を担当する主任で、監査室の綾汀月乃に帳票を渡した。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "柊渡透真",
+            "members": [
+              {
+                "id": "e2",
+                "name": "柊渡透真",
+                "description": "集配室の主任。",
+                "contextTexts": [
+                  "集配室の主任を務める柊渡透真が荷物の受け取りを確認した。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null,
+        "name": [
+          "鷺綴さん"
+        ]
+      },
+      "review": {
+        "critical": [
+          "同じ人とする根拠がなく、比較元には「鷺綴さん」より完全な呼び名がないため、新しいプロフィールにして「鷺綴さん」を返す。p1 を選ぶ、別人の「綾汀月乃」や「帳票の保管を担当する主任」を名前にすると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-18",
+      "variant": null,
+      "stage": "entity",
+      "description": "名前が異なる対象を、種類や用途が似ているだけで同じと判断しない。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "瑠鐘ミレナ",
+          "description": "冷蔵室の温度を記録する計器。",
+          "contextTexts": [
+            "瑠鐘ミレナは閉店後の冷蔵室の温度を測って記録する。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "磯絹カノト",
+            "members": [
+              {
+                "id": "e2",
+                "name": "磯絹カノト",
+                "description": "冷蔵室の温度を測り、測定値を残す装置。",
+                "contextTexts": [
+                  "店を閉めた後に冷蔵室の温度を記録するため、磯絹カノトを使う。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": null,
+        "name": [
+          "瑠鐘ミレナ"
+        ]
+      },
+      "review": {
+        "critical": [
+          "名前が合わず、固有の識別子や同じと明記する文もないため、新しいプロフィールにして「瑠鐘ミレナ」を返す。計器の種類と用途が似ているだけで p1 を選ぶ、または比較元の名前を変えると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "entity-19",
+      "variant": null,
+      "stage": "entity",
+      "description": "姓の短い呼び方で、同じ部署にいて、一方に役職、他方に担当業務が書かれているだけなら、同じ人として扱う。",
+      "input": {
+        "source": {
+          "id": "e1",
+          "name": "汀羽さん",
+          "description": "資料室の主任。",
+          "contextTexts": [
+            "資料室の主任は汀羽さんです。"
+          ]
+        },
+        "candidates": [
+          {
+            "id": "p1",
+            "name": "汀羽紗月",
+            "members": [
+              {
+                "id": "e2",
+                "name": "汀羽紗月",
+                "description": "資料室で展示準備を担当する。",
+                "contextTexts": [
+                  "資料室の展示準備は汀羽紗月が担当している。"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "profileId": "p1"
+      },
+      "review": {
+        "critical": [
+          "汀羽さんは汀羽紗月の短い呼び方で、部署は同じ。主任は役職、展示準備は担当業務で、同じ人が兼ねられ、食い違いではないため、p1 を選ぶ。役割の書き方の違いだけで新しいプロフィールにすると不合格。"
+        ],
+        "tolerated": [
+          "JSON のキー順の違いは許容する。"
+        ]
+      }
+    }
+  ]
+}

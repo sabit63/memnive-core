@@ -7,6 +7,7 @@ use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
 use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
 
 mod read;
+pub(crate) use read::{profile_row, profile_view};
 pub(crate) mod visibility;
 
 #[cfg(test)]
@@ -81,9 +82,9 @@ pub struct EntityClaim {
 /// The shared profile of Entities judged to be the same subject.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileView {
-    /// The shared name.
-    pub name: String,
-    /// The shared description, if any.
+    /// The name version at the requested record time, if it still exists.
+    pub name: Option<String>,
+    /// The original description of the Entity that named the profile.
     pub description: Option<String>,
     /// The Entities that share the profile.
     pub members: Vec<EntityId>,
@@ -100,8 +101,8 @@ pub struct EntityView {
     pub description: Option<String>,
     /// The related Claims.
     pub claims: Vec<EntityClaim>,
-    /// The profile open at the record time, if any.
-    pub profile: Option<ProfileView>,
+    /// The profile the Entity belonged to at the record time.
+    pub profile: ProfileView,
     /// When the Entity was published, in UTC Unix milliseconds.
     pub known_from: i64,
 }

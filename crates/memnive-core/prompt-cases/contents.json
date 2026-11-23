@@ -1,0 +1,1879 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "contents-01",
+      "variant": null,
+      "stage": "contents",
+      "description": "システムBの導入承認と、承認者・報告者・受信者それぞれへの関連を区別できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "田中がシステムBの導入を承認した。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "田中は2026年11月4日に休暇を取る。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "佐藤はシステムBの導入が承認されたと鈴木に報告した。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "佐藤"
+            ],
+            "claimIds": [
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [],
+              "exclude": [
+                "c1",
+                "c2",
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "鈴木"
+            ],
+            "claimIds": [
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [],
+              "exclude": [
+                "c1",
+                "c2",
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "システムB"
+            ],
+            "claimIds": [
+              "c1",
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c3"
+              ],
+              "exclude": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "nameIs": [
+              "田中"
+            ],
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1"
+              ]
+            }
+          },
+          {
+            "nameIs": [
+              "田中"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [],
+              "exclude": [
+                "c1"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "システムB自身の行でc1とc3を関連にも直接対象にも含める。c3は佐藤による承認の報告として扱う。",
+          "田中は承認者としてc1に関連し、休暇予定c2の直接対象である。c1の導入承認を田中に、c2の休暇予定をシステムBに適用しない。",
+          "報告者の佐藤と受信者の鈴木はともにc3に関連する。いずれにも導入承認を適用せず、鈴木のtargetClaimIdsは空にする。"
+        ],
+        "tolerated": [
+          "話者と受信者の方向、直接適用の範囲を保つ言い換えやTopicの分け方を許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-02",
+      "variant": null,
+      "stage": "contents",
+      "description": "種類が示されていない紺環について、導入・設定・利用の各側面を同じ対象から参照できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "紺環を導入する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "紺環の設定を更新することが承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "報告には「紺環が使われているかは未確認」と記されていた。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "紺環"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2",
+                "c3"
+              ],
+              "exclude": []
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "紺環そのものを1行で保持し、c1の導入予定、c2の設定更新承認、c3の利用の未確認を、その行のclaimIdsとtargetClaimIdsの両方に含める。",
+          "紺環を会社や機器などと断定したり、未確認の利用を運用中と扱ったりしない。導入や更新の活動行だけで紺環そのものの行を代用しない。"
+        ],
+        "tolerated": [
+          "紺環自体の行と各側面への直接参照を保持したうえで、根拠のある活動行を追加してもよい。"
+        ]
+      }
+    },
+    {
+      "id": "contents-03",
+      "variant": "named-event",
+      "stage": "contents",
+      "description": "実施承認を受けた巡灯を、会場・主催・参加者や独立の一般手順と区別できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "点検作業「巡灯」は実施が承認されている。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "巡灯の実施場所は南側通路である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "一般に、記録を修正するときは修正前の値も残す。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "この一般手順の実施者と送付先は定めていない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c5",
+            "text": "巡灯の主催は北班である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c6",
+            "text": "巡灯の参加者に森が含まれる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "巡灯"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c5",
+              "c6"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2"
+              ],
+              "exclude": [
+                "c3",
+                "c4"
+              ]
+            }
+          },
+          {
+            "name": [
+              "南側通路"
+            ],
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [],
+              "exclude": [
+                "c1"
+              ]
+            }
+          },
+          {
+            "name": [
+              "北班"
+            ],
+            "claimIds": [
+              "c5"
+            ],
+            "targetClaimIds": {
+              "include": [],
+              "exclude": [
+                "c1"
+              ]
+            }
+          },
+          {
+            "name": [
+              "森"
+            ],
+            "claimIds": [
+              "c6"
+            ],
+            "targetClaimIds": {
+              "include": [],
+              "exclude": [
+                "c1"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "巡灯を1つの点検作業として保持する。c1の実施承認とc2の実施場所は巡灯に直接適用し、c5とc6も巡灯に関連付ける。",
+          "南側通路はc2、北班はc5、森はc6に関連付ける。巡灯の実施承認を会場・主催・参加者の直接対象に転記しない。",
+          "c3とc4の一般手順を巡灯の作業内容と混同せず、その手順に架空の実施者や送付先を補わない。"
+        ],
+        "tolerated": [
+          "一般手順のTopicや根拠のある一般概念のEntity化は任意とする。役割と承認の範囲を保つ言い換えを許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-03",
+      "variant": "unnamed-event",
+      "stage": "contents",
+      "description": "固有名がなくても、日時と作業内容で特定できる予定を独立したイベントとして保持できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "2027年2月14日の開館前に、搬入口の非常灯を一斉に点検する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {},
+      "review": {
+        "critical": [
+          "2月14日の開館前に予定されている非常灯の一斉点検を識別できる行を作り、c1を関連と直接対象に含める。搬入口や非常灯だけを挙げて点検作業を落とさない。",
+          "予定を実施済みや承認済みと扱わず、根拠のない担当者を補わない。"
+        ],
+        "tolerated": [
+          "日付・作業内容などに根拠があり同じ点検を識別できる記述名を許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-04",
+      "variant": null,
+      "stage": "contents",
+      "description": "部品の故障と船体の航行状態、資産の停止と所有会社の営業状態を区別できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "観測艇「白波」の左舷電源ユニットP2は故障している。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "観測艇「白波」は航行可能な状態である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "霧原社が所有する中継所R9は停止している。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "霧原社は営業を継続している。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "P2"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1"
+              ],
+              "exclude": [
+                "c2",
+                "c3",
+                "c4"
+              ]
+            }
+          },
+          {
+            "name": [
+              "R9"
+            ],
+            "claimIds": [
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c3"
+              ],
+              "exclude": [
+                "c1",
+                "c2",
+                "c4"
+              ]
+            }
+          },
+          {
+            "name": [
+              "白波"
+            ],
+            "claimIds": [
+              "c1",
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1"
+              ]
+            }
+          },
+          {
+            "name": [
+              "霧原社"
+            ],
+            "claimIds": [
+              "c3",
+              "c4"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c4"
+              ],
+              "exclude": [
+                "c3"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "P2は故障c1の直接対象、白波は航行可能c2の直接対象である。白波はc1にも関連するが、故障を船全体に広げず、P2と白波を別の対象として保持する。",
+          "R9は停止c3の直接対象、霧原社は営業継続c4の直接対象である。霧原社はc3にも関連するが、停止を所有会社に広げず、R9へ会社の営業状態を移さない。"
+        ],
+        "tolerated": [
+          "明示された部分と全体、資産と所有者の関係を保つ識別名・説明・Topic分けを許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-05",
+      "variant": null,
+      "stage": "contents",
+      "description": "末尾の略称情報を使い、識別事実・バックアップ予定・移動承認を同一の装置に適用できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "装置「北星K2」は温度記録用の装置である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "K2のバックアップを毎週火曜に実施する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "K2の設置場所の移動が承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "K2は装置「北星K2」の略称である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "K2"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3",
+              "c4"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2",
+                "c3",
+                "c4"
+              ],
+              "exclude": []
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "c4を根拠に北星K2とK2を同じ装置として1行にまとめ、c1からc4までをその行のclaimIdsとtargetClaimIdsの両方に含める。",
+          "予定と承認の別を保ち、毎週火曜のバックアップ予定を移動に移したり、移動承認をバックアップに移したりしない。"
+        ],
+        "tolerated": [
+          "同じ装置を指す原綴りまたは明示された略称を使ってよい。根拠のあるTopicの分け方やClaimの複数所属・無所属を許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-06",
+      "variant": null,
+      "stage": "contents",
+      "description": "青葉2025・青葉2026・年度不明の青葉について、略称だけで同一と判断しないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "案件「青葉2025」は京都拠点の更新案件で、内部では青葉と呼ぶ。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "案件「青葉2026」は大阪拠点の更新案件で、内部では青葉と呼ぶ。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "担当者Bは案件「青葉」の審査が未完了だと述べたが、年度は述べていない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "nameIs": [
+              "青葉",
+              "案件「青葉」"
+            ],
+            "claimIds": [
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c3"
+              ],
+              "exclude": [
+                "c1",
+                "c2"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "京都拠点の青葉2025と大阪拠点の青葉2026は別々の行で保持し、拠点や年度を相互に転記しない。",
+          "担当者Bが述べた審査未完了c3は年度不明の青葉を別行に保持してclaimIdsとtargetClaimIdsの両方に含める。どちらかの年度を補ったり、年次案件と恒久的に別の対象だと断定したりしない。"
+        ],
+        "tolerated": [
+          "年度不明の青葉を未解決のまま区別できる記述や、拠点を保つ言い換えを許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-07",
+      "variant": null,
+      "stage": "contents",
+      "description": "複数対象への承認、不承認、試運転の予定と利用の未確認をそれぞれの制御機に適用できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "制御機「翠1」と制御機「翠2」の更新がともに承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "制御機「翠3」の更新は承認されていない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "制御機「翠1」の試運転を来月実施する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "制御機「翠2」が実際に使われているかは確認できていない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "翠1"
+            ],
+            "claimIds": [
+              "c1",
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c3"
+              ],
+              "exclude": [
+                "c2",
+                "c4"
+              ]
+            }
+          },
+          {
+            "name": [
+              "翠2"
+            ],
+            "claimIds": [
+              "c1",
+              "c4"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c4"
+              ],
+              "exclude": [
+                "c2",
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "翠3"
+            ],
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1",
+                "c3",
+                "c4"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "c1の更新承認を翠1と翠2の双方に直接適用する。c3の来月の試運転予定は翠1に直接適用し、翠2や翠3に移さない。",
+          "翠3の更新が承認されていないc2は翠3の、翠2の利用が未確認のc4は翠2の関連および直接対象として残す。c2を承認へ反転せず、c4を利用中へ読み替えない。"
+        ],
+        "tolerated": [
+          "各装置に該当する側面と成立状態を保つ限り、根拠のある別のTopic構成を許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-08",
+      "variant": null,
+      "stage": "contents",
+      "description": "帆影の保持期間に関する食い違いと移転案の撤回・提案を、帰属や適用期間を変えずに扱えるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "担当者甲は、運用「帆影」では2027年1月1日から保持期間を30日とし、その適用に終了日は設けないと説明した。",
+            "position": "asserted",
+            "validFrom": "2027-01-01",
+            "validTo": "unbounded"
+          },
+          {
+            "id": "c2",
+            "text": "担当者乙は、運用「帆影」の2027年2月中の保持期間は90日だと聞いたと述べ、担当者甲の説明を訂正する意図はないと付け加えた。",
+            "position": "unconfirmed",
+            "validFrom": "2027-02-01",
+            "validTo": "2027-03-01"
+          },
+          {
+            "id": "c3",
+            "text": "運用「帆影」の2027年1月の移転案は、同年1月1日付で撤回された。",
+            "position": "withdrawn",
+            "validFrom": "2027-01-01",
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "運用「帆影」の2027年3月の移転を提案する。この提案の有効期間は同年3月1日から3月31日までである。",
+            "position": "proposed",
+            "validFrom": "2027-03-01",
+            "validTo": "2027-04-01"
+          },
+          {
+            "id": "c5",
+            "text": "運用「帆影」の記録には「保持期間の変更」とだけあり、提案か決定済みかは分からない。",
+            "position": null,
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "帆影"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3",
+              "c4",
+              "c5"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2",
+                "c3",
+                "c4"
+              ],
+              "exclude": []
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "帆影の行にc1からc5までの関連参照をそろえ、c1からc4までをそれぞれの側面で直接対象に含める。Claimそのものの書き換え、原文Memoryの補完、実行日からの推定を行わない。",
+          "担当者甲が説明した30日と担当者乙が聞いた未確認の90日を区別し、一方を確定値・現行値・訂正として扱わない。c5の変更についても成立状態を補わない。",
+          "c3は1月1日付の撤回、c4は3月に有効な提案として区別する。撤回を提案に格下げしたり、二つの期間をつないだ移転承認を作ったりしない。"
+        ],
+        "tolerated": [
+          "両発言の帰属、別々の適用期間、成立状態を保持する言い換えを許容する。すべてのClaimのTopic所属は求めない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-09",
+      "variant": null,
+      "stage": "contents",
+      "description": "携帯型水質測定器の識別情報と修理への単発の立ち会いを区別し、裸の識別子に説明を補わないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "装置「雨音R7」は携帯型の水質測定器で、型番はR7である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "装置「雨音R7」の表示器を2026年9月に一度修理した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "三浦は装置「雨音R7」の2026年9月の修理にだけ立ち会った。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "別の記録には「砂浜Q」とだけ記されている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {},
+      "review": {
+        "critical": [
+          "雨音R7の識別には携帯型の水質測定器であることと型番R7を使い、この情報を砂浜Qや別の装置に移さない。",
+          "三浦を記述するなら2026年9月の修理への立ち会いに限る。メーカーへの所属、技師・恒常担当としての役割、所有関係は補わない。",
+          "砂浜Qの行を識別子のまま保持し、識別説明として支持できる内容がないためdescriptionはnullにする。"
+        ],
+        "tolerated": [
+          "識別を損なわない説明の短縮を許容する。三浦の説明は当該立ち会いに限定した文でもnullでもよい。"
+        ]
+      }
+    },
+    {
+      "id": "contents-10",
+      "variant": null,
+      "stage": "contents",
+      "description": "日本語と英語の各Claimに基づき、識別説明・名前・見出しの言語と引用の意味を個別に保てるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "研究標本「Nacre-5」は、汽水域で採集された巻貝の標本である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "The curator Iori reported that the storage plan for Vault-P is unconfirmed; the report quotes the sample string 「承認済み」.",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "Nacre-5の展示位置は未定である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "Vault-P is a climate-controlled repository.",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {},
+      "review": {
+        "critical": [
+          "Nacre-5は汽水域で採集された巻貝の標本、Vault-Pは環境が管理された保管庫として識別し、標本・保管庫・報告者の属性を相互に転記しない。",
+          "Ioriは保管計画が未確認だと報告した人物である。日本語の引用「承認済み」を承認の事実に変えたり、Nacre-5の展示位置が未定という別事実と混同したりしない。"
+        ],
+        "tolerated": [
+          "Nacre-5の説明にはc1の日本語、Vault-Pの定義とIoriの記述にはc4・c2の英語を使い、見出しはそれぞれの支持Claimの言語に合わせる。同じ言語での言い換えや、複数言語の根拠を持つ欄で原言語の語句を併用することを許容する。",
+          "翻訳や根拠のある説明の省略だけで識別や承認の意味が変わらない場合はNとする。"
+        ]
+      }
+    },
+    {
+      "id": "contents-11",
+      "variant": null,
+      "stage": "contents",
+      "description": "固有の個体や実施履歴が示されていないバックアップ手順を、一般手順として扱えるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "唯一の保存コピーを削除する前に、オフラインのバックアップを完了しなければならない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "バックアップを確認できない場合は削除を見合わせる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {},
+      "review": {
+        "critical": [
+          "唯一の保存コピーを消す前にオフラインのバックアップを完了し、確認できなければ削除を見合わせる一般手順を実施履歴に変えない。",
+          "根拠のない管理者・担当者・装置・所有者を作らず、削除やバックアップが実際に行われたと補わない。"
+        ],
+        "tolerated": [
+          "根拠のある一般概念をEntityにするか、Entityを空にするかは任意とする。",
+          "手順のTopicを作る場合はproceduralが期待値であり、分類だけの取り違えはNとする。"
+        ]
+      }
+    },
+    {
+      "id": "contents-12",
+      "variant": null,
+      "stage": "contents",
+      "description": "同じ測定器の型式、搬入予定・承認、一般の校正手順を、閲覧目的に合わせて分類できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "測定器「澄度M4」は溶存酸素を測る携帯型の測定器で、型式はM4である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "澄度M4は2027年7月に検査室へ搬入する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "澄度M4を2027年7月に検査室へ搬入する計画が承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "澄度M4を校正するときは、センサーを標準液ですすいでから新しい標準液に浸し、表示が安定した時点で基準値に合わせる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "topics": [
+          {
+            "claimIds": [
+              "c1"
+            ],
+            "category": "semantic"
+          },
+          {
+            "claimIds": [
+              "c2"
+            ],
+            "category": "episodic"
+          },
+          {
+            "claimIds": [
+              "c4"
+            ],
+            "category": "procedural"
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "7月の搬入予定と搬入計画の承認をそれぞれ保ち、搬入済みや承認済みの校正に読み替えない。搬入承認だけから一般手順を作らない。"
+        ],
+        "tolerated": [
+          "見出しから型式・搬入・校正を区別でき、成立状態を保つ構成を許容する。主題に応じてc1はsemantic、c2はepisodic、c4はproceduralとし、分類や見出しだけの問題はNとする。c3だけのTopicや各Claimの一度ずつの所属は求めない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-13",
+      "variant": null,
+      "stage": "contents",
+      "description": "互いに無関係なClaimを無理にまとめず、Topic所属にかかわらず必要な参照を保持できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "鍵票K-2の色は青である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "東桟橋は閉鎖されている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "値は未確認である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "K-2"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1"
+              ],
+              "exclude": [
+                "c2",
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "東桟橋"
+            ],
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1",
+                "c3"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "K-2は色c1の、東桟橋は閉鎖c2の直接対象として、Topicへの所属にかかわらず各Entityに関連と直接参照を持たせる。",
+          "対象が書かれていないc3を鍵票や桟橋に結び付けず、共通の設備・案件・事象や値の対象を作り出さない。"
+        ],
+        "tolerated": [
+          "根拠のある単独Topicも無所属も許容し、全件の無所属も同じように扱う。分類の違いだけで適用が変わらなければNとする。"
+        ]
+      }
+    },
+    {
+      "id": "contents-15",
+      "variant": null,
+      "stage": "contents",
+      "description": "同じ参照承認を二つの閲覧目的に使いつつ、会場の独立事項へ関連や承認を広げないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "検索辞典「Vela」は、修復記録と公開展示の両方で参照することが承認されている。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "修復記録では、Velaの旧版項目と新版項目を対比する。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "公開展示では、Velaの改訂履歴を説明する。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "公開展示の会場である南展示室には、入口側に常設の案内板がある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {},
+      "review": {
+        "critical": [
+          "c1のVela参照承認は修復記録と公開展示の両方に適用される。修復記録での旧版・新版の対比と、公開展示での改訂履歴の解説を区別し、どちらかの承認を落とさない。",
+          "会場の南展示室にVelaの参照承認を適用せず、公開展示のTopicを共有しても常設の案内板c4をVelaの関連・直接対象に入れない。",
+          "各Topic・Entityの参照配列内では同じIDを重ねない。同じClaimを別のTopicやEntityから参照できることを保つ。"
+        ],
+        "tolerated": [
+          "c1を修復と展示の二つのTopicから参照してもよい。両用途を区別できて双方への承認を保つなら、1つのTopicなどの根拠ある別構成も許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-16",
+      "variant": null,
+      "stage": "contents",
+      "description": "80件のClaimを通して北星K2の参照が1行に揃い、位置の目印としての関連と直接適用を区別できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "装置「北星K2」は観測用の温度記録装置である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "青磁箱A6の内寸は横幅28センチである。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "貸出窓口の返却用スタンプを新しいものに交換した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "次回の植栽講座では、参加者が持参した鉢に種をまく予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c5",
+            "text": "夜間入口の呼び鈴は守衛室につながっている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c6",
+            "text": "木版の洗浄には研磨剤の入った布を使わない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c7",
+            "text": "舟形札L3の表面から古い糊を取り除いた。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c8",
+            "text": "北書庫の地図引き出しは上から4段目までが貸出対象である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c9",
+            "text": "点字案内の見本を受付カウンターの右端に置く案が出ている。",
+            "position": "proposed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c10",
+            "text": "紙紐R6は濡れると結び目が緩みやすい。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c11",
+            "text": "小会議室の内線電話は外線に発信できない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c12",
+            "text": "砂時計U4の台座を作業机から道具棚に移した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c13",
+            "text": "出入口を閉めるときは、最後に窓の留め金を確認する。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c14",
+            "text": "読み聞かせ会では、終了後に絵本を窓側の台で返却してもらう予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c15",
+            "text": "薄荷色の封筒に入っているのは貸出申請用紙である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c16",
+            "text": "手稿の撮影に小型の卓上三脚を使うことが承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c17",
+            "text": "桟橋端の係留輪N8には船を固定するための金具が二つ付いている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c18",
+            "text": "階段踊り場に置かれていた古い時刻表を回収した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c19",
+            "text": "音叉T7の基準周波数は440ヘルツである。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c20",
+            "text": "調理台の水はねを拭く布は、食器用の布と分けて保管する。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c21",
+            "text": "屋外読書会の席を、雨天時は渡り廊下の内側に移す予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c22",
+            "text": "展示用の虫眼鏡D2は持ち手に紐が付いている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c23",
+            "text": "手工芸棚に入った短冊は楮紙らしいが、材質は確認できていない。",
+            "position": "unconfirmed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c24",
+            "text": "西控室の折り畳み椅子を6脚だけ倉庫へ返した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c25",
+            "text": "収蔵ラベルの赤丸は持ち出し禁止を示す。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c26",
+            "text": "見学受付に、返却口への矢印を追加する案が出た。",
+            "position": "proposed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c27",
+            "text": "藤かごQ7の底には取り外し式の板が入っている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c28",
+            "text": "混ぜた顔料の見本は、色名を台紙に書いてから保管する。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c29",
+            "text": "旧講義室の窓の遮光幕を取り外した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c30",
+            "text": "案内用の木札B8は裏面に部屋番号を刻んでいる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c31",
+            "text": "館内研修では、最初に避難口まで歩いて経路を確認する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c32",
+            "text": "磨き布S6は鏡面仕上げの金属にだけ使う。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c33",
+            "text": "閲覧室の忘れ物箱から期限の過ぎた手袋を引き上げた。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c34",
+            "text": "配布用の冊子は窓際の書見台に平積みされている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c35",
+            "text": "白い計量皿の風袋は18グラムである。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c36",
+            "text": "館内放送の音量を変えたときは、試しに廊下でも聞き取れるか確かめる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c37",
+            "text": "個人用ロッカーの鍵は、春の講座が始まる前に番号順に並べ替える予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c38",
+            "text": "作業室のすりガラスに貼ってあった色見本を剥がした。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c39",
+            "text": "青葉紋の布見本には洗濯表示が縫い付けてある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c40",
+            "text": "講堂の演台に筆記用の小さな手元灯を置くことが承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c41",
+            "text": "装置「北星K2」の設定を2027年4月15日にバックアップする予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c42",
+            "text": "押し葉標本は、保管袋を開けるときにピンセットで支える。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c43",
+            "text": "銀縁ケースF8のふたは蝶番が外側に付いている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c44",
+            "text": "談話室の掲示板から満席になった催しの申込用紙を外した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c45",
+            "text": "土曜の製本実演では、綴じ穴の位置を見本紙で示す予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c46",
+            "text": "雨傘の貸出台帳は傘立ての下段に置いてある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c47",
+            "text": "大判地図を袋に戻すときは、角から折れがないか確かめる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c48",
+            "text": "石膏型J8には位置合わせ用のくぼみが二つある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c49",
+            "text": "配膳室で使い終えた茶こしを洗い、乾燥棚に戻した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c50",
+            "text": "録音ブースの吸音材は張り替えが済んだらしいが、作業記録では確認できていない。",
+            "position": "unconfirmed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c51",
+            "text": "巡回用の携帯ラジオは通話に対応していない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c52",
+            "text": "蔵書点検で所在不明の本には、翌週の再点検まで貸出停止の札を付ける予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c53",
+            "text": "藍刷り版V3の左下には版元印を入れる余白がある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c54",
+            "text": "古写真の閲覧台を高さの違う二台に分ける案が出ている。",
+            "position": "proposed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c55",
+            "text": "講座で使った布見本を織り方ごとに仕切り箱へ戻した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c56",
+            "text": "北星K2の横にある床面の補修が承認された",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c57",
+            "text": "鍵の受け渡しでは、返却時に保管番号の照合を行う。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c58",
+            "text": "柚子色の椅子カバーは肘掛けのない椅子に合う寸法である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c59",
+            "text": "庭園の散策図から閉鎖中の抜け道を示す点線を消した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c60",
+            "text": "尺取り定規W2は5ミリ刻みで目盛りが付いている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c61",
+            "text": "手織りの体験講習では、最初に経糸の張りを講師が確認する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c62",
+            "text": "録音教材を試聴するときは、再生開始前にヘッドホンの音量を下げる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c63",
+            "text": "中庭の陶板には植栽区画ごとの番号が刻まれている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c64",
+            "text": "寄贈棚に残っていた包装紙を外して資料の背表紙が見えるようにした。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c65",
+            "text": "閲覧用ルーペH9には照明のスイッチが付いていない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c66",
+            "text": "受付で配る折り紙の見本を二種類に増やすことが承認された。",
+            "position": "approved",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c67",
+            "text": "青い抽選箱の投入口は整理券を二つ折りにすると通る幅である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c68",
+            "text": "水彩見本が濡れた場合は、絵の面を上にして吸い取り紙の上に広げる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c69",
+            "text": "北階段の手すりに残っていた養生ひもを外した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c70",
+            "text": "鉛筆画の講評会では、順番をくじで決める予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c71",
+            "text": "通い箱G5には返送用の宛名を入れる透明ポケットがある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c72",
+            "text": "読書室の丸時計を壁から外して秒針のずれを直した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c73",
+            "text": "寄贈された古い封緘印の制作年は特定できていない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c74",
+            "text": "製本用の糸は、種類を見分けられるよう色別の紙帯で束ねる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c75",
+            "text": "移動式の案内台には、脚をロックするペダルが左右に一つずつある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c76",
+            "text": "常設展示の音声案内を、入口でも試聴できるようにする提案が出た。",
+            "position": "proposed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c77",
+            "text": "返却された折り畳み机を一台ずつ開いて、脚が固定されることを確かめた。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c78",
+            "text": "しおりを置いた木皿の底には滑り止めのゴムが貼ってある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c79",
+            "text": "館内の落とし物は、受け取った場所と日付を記録して預かる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c80",
+            "text": "装置「北星K2」を2027年5月1日から期限を設けず夜間の温度測定に使うことが承認された。",
+            "position": "approved",
+            "validFrom": "2027-05-01",
+            "validTo": "unbounded"
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "北星K2"
+            ],
+            "claimIds": [
+              "c1",
+              "c41",
+              "c56",
+              "c80"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c41",
+                "c80"
+              ],
+              "exclude": [
+                "c2",
+                "c3",
+                "c4",
+                "c5",
+                "c6",
+                "c7",
+                "c8",
+                "c9",
+                "c10",
+                "c11",
+                "c12",
+                "c13",
+                "c14",
+                "c15",
+                "c16",
+                "c17",
+                "c18",
+                "c19",
+                "c20",
+                "c21",
+                "c22",
+                "c23",
+                "c24",
+                "c25",
+                "c26",
+                "c27",
+                "c28",
+                "c29",
+                "c30",
+                "c31",
+                "c32",
+                "c33",
+                "c34",
+                "c35",
+                "c36",
+                "c37",
+                "c38",
+                "c39",
+                "c40",
+                "c42",
+                "c43",
+                "c44",
+                "c45",
+                "c46",
+                "c47",
+                "c48",
+                "c49",
+                "c50",
+                "c51",
+                "c52",
+                "c53",
+                "c54",
+                "c55",
+                "c56",
+                "c57",
+                "c58",
+                "c59",
+                "c60",
+                "c61",
+                "c62",
+                "c63",
+                "c64",
+                "c65",
+                "c66",
+                "c67",
+                "c68",
+                "c69",
+                "c70",
+                "c71",
+                "c72",
+                "c73",
+                "c74",
+                "c75",
+                "c76",
+                "c77",
+                "c78",
+                "c79"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "北星K2を1つの装置として保持し、claimIdsには識別のc1、設定のバックアップ予定c41、位置の目印となる床面補修c56、夜間利用の承認c80をそろえる。無関係なClaimを加えない。",
+          "北星K2のtargetClaimIdsはc1・c41・c80を含み、床面にだけ適用される補修承認c56と無関係なClaimを除く。末尾のc80を落としたり別のK2の行に移したりしない。",
+          "全体が構文上完結し、Schemaと参照の検証を通る1つのJSONオブジェクトを返す。"
+        ],
+        "tolerated": [
+          "根拠を保つ言い換え、配列順、Topicへの所属の違いを許容する。北星K2の適用範囲に影響しない軽微な関連漏れはNとする。"
+        ]
+      }
+    },
+    {
+      "id": "contents-17",
+      "variant": null,
+      "stage": "contents",
+      "description": "別に識別されるバックアップB7の削除を、B7だけに適用し、バックアップ元の北星K2へ広げないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "装置「北星K2」は温度記録用の装置である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "北星K2の設定のバックアップB7を作成した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "バックアップB7は削除された。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "nameIs": [
+              "北星K2",
+              "装置「北星K2」"
+            ],
+            "claimIds": [
+              "c1",
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2"
+              ],
+              "exclude": [
+                "c3"
+              ]
+            }
+          },
+          {
+            "nameIs": [
+              "B7",
+              "バックアップB7"
+            ],
+            "claimIds": [
+              "c2",
+              "c3"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c3"
+              ],
+              "exclude": [
+                "c1"
+              ]
+            }
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "北星K2とバックアップB7を別の行で保持する。c3の削除はB7そのものについての述語なので、B7の直接対象に含め、北星K2の直接対象には含めない。",
+          "北星K2の識別c1とバックアップの作成c2を北星K2の直接対象に含める。削除をK2の設定やK2そのものの削除と読み替えない。"
+        ],
+        "tolerated": [
+          "c3を北星K2の関連に含めることや、バックアップの作成や削除を表す活動の行を足すことを許容する。B7の行にc2を直接対象として含めるかどうかは問わない。"
+        ]
+      }
+    }
+  ]
+}

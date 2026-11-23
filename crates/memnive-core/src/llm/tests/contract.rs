@@ -1,7 +1,11 @@
 use super::{Invalid, Published, Saved, claim, list, model_value, prepare, save};
 use crate::llm::entity::judge::fixtures::target;
+use crate::llm::prompt;
 use crate::testing::TestDb;
-use crate::{Cancel, ClaimId, LlmInputRequest, SaveLlmOutcome, ScopeId, Stage, VectorSubjectId};
+use crate::{
+    Cancel, ClaimDecision, ClaimId, LlmInputRequest, Position, SaveLlmOutcome, ScopeId, Stage,
+    TopicCategory, VectorSubjectId,
+};
 use serde_json::{Value, json};
 
 fn assert_schema_objects(schema: &Value, instructions: &str) {
@@ -26,6 +30,53 @@ fn assert_schema_objects(schema: &Value, instructions: &str) {
         for choice in choices.as_array().unwrap() {
             assert_schema_objects(choice, instructions);
         }
+    }
+}
+
+fn visit_enums(schema: &Value, path: &str, visit: &mut impl FnMut(&str, &Value)) {
+    match schema {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key == "enum" {
+                    visit(path, value);
+                } else {
+                    visit_enums(value, &format!("{path}/{key}"), visit);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, value) in items.iter().enumerate() {
+                visit_enums(value, &format!("{path}/{index}"), visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn bundled_schema_enum_values_are_accepted_by_rust() {
+    for stage in Stage::ALL {
+        let schema: Value = serde_json::from_str(prompt::for_stage(stage).response_schema).unwrap();
+        visit_enums(&schema, "", &mut |path, values| {
+            let accepts: fn(&str) -> bool = match (stage, path) {
+                (Stage::Plan, "/properties/claims/items/properties/position/anyOf/0") => {
+                    |value| Position::from_stored(value).is_some()
+                }
+                (Stage::Contents, "/properties/topics/items/properties/category") => {
+                    |value| TopicCategory::from_stored(value).is_some()
+                }
+                (Stage::Claim, "/properties/judgments/items/properties/decision") => {
+                    |value| ClaimDecision::from_stored(value).is_some()
+                }
+                _ => panic!("{stage:?} enum at {path} has no Rust parser check"),
+            };
+            for value in values.as_array().expect("enum must be an array") {
+                assert!(
+                    value.as_str().is_some_and(accepts),
+                    "{stage:?} enum at {path} has an unsupported value: {value}"
+                );
+            }
+        });
     }
 }
 
@@ -177,11 +228,11 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         scope,
         Stage::Plan,
         &[
-            ("`memories`", "## ` memories `"),
-            ("speaker", "**` speaker `**: null"),
-            ("observedAt", "**` observedAt `**: null"),
-            ("`text`", "#### ` text `"),
-            ("m1", "**` id `**: ` m1 `"),
+            ("`memories`", "## memories"),
+            ("speaker", "- speaker: null"),
+            ("observedAt", "- observedAt: null"),
+            ("fenced passage", "```text"),
+            ("m1", "### m1"),
         ],
         &json!({"claims":[first,second]}),
         Saved,
@@ -190,7 +241,13 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         &db,
         scope,
         Stage::Contents,
-        &[("`claims`", "## ` claims `"), ("c1", "**` id `**: ` c1 `")],
+        &[
+            ("`claims`", "## claims"),
+            ("c1", "### c1"),
+            ("`position`", "- position:"),
+            ("`validFrom`", "- validFrom:"),
+            ("`validTo`", "- validTo:"),
+        ],
         &json!({
             "topics":[{"id":"d1","title":"Beacon","category":"semantic","claimIds":["c1","c2"]}],
             "entities":[
@@ -205,27 +262,15 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         scope,
         Stage::Entity,
         &[
-            ("`source`", "## ` source `"),
-            ("`candidates`", "## ` candidates `"),
-            ("`contextTexts`", "` contextTexts `"),
-            ("e1", "**` id `**: ` e1 `"),
-            ("e2", "**` id `**: ` e2 `"),
+            ("`source`", "## source"),
+            ("`candidates`", "## candidates"),
+            ("contextTexts", "#### contextTexts"),
+            ("e1", "### e1"),
+            ("p1", "### p1"),
         ],
-        &json!({"judgments":[{"entityIds":["e1","e2"],"decision":"same"}]}),
+        &json!({"profileId":"p1","name":null}),
         Published,
     );
-    assert_stage_contract(
-        &db,
-        scope,
-        Stage::Profile,
-        &[
-            ("`entities`", "## ` entities `"),
-            ("e1", "**` id `**: ` e1 `"),
-        ],
-        &json!({"name":"Beacon","description":"Monitoring service"}),
-        Published,
-    );
-
     let claims = db
         .read(&Cancel::new(), |reader| {
             let mut query = reader.prepare("SELECT claim_id FROM claim ORDER BY row_id")?;
@@ -241,16 +286,38 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         scope,
         Stage::Claim,
         &[
-            ("`source`", "## ` source `"),
-            ("`candidates`", "## ` candidates `"),
-            ("`claim`", "#### ` claim `"),
-            ("p1", "**` pair `**: ` p1 `"),
-            ("c1", "**` id `**: ` c1 `"),
-            ("c2", "**` id `**: ` c2 `"),
+            ("`source`", "## source"),
+            ("`candidates`", "## candidates"),
+            ("p1", "### p1"),
+            ("`validFrom`", "- validFrom:"),
+            ("`validTo`", "- validTo:"),
         ],
-        &json!({"judgments":[{"pair":"p1","decision":"outside","notes":"","supportClaims":["c1","c2"]}]}),
+        &json!({"judgments":[{"pair":"p1","decision":"outside"}]}),
         Published,
     );
+}
+
+#[test]
+fn plan_schema_requires_local_dates_and_times_for_each_absolute_boundary() {
+    const LOCAL_TIME_PATTERN: &str = r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?)?$";
+    let schema: Value =
+        serde_json::from_str(super::super::prompt::for_stage(Stage::Plan).response_schema).unwrap();
+    let claim = &schema["properties"]["claims"]["items"]["properties"];
+    let occurrence = &claim["occurredTime"]["anyOf"][0]["properties"];
+    for axis in ["from", "to"] {
+        assert_eq!(occurrence[axis]["pattern"], LOCAL_TIME_PATTERN);
+        let alternatives = claim["validTime"]["properties"][axis]["anyOf"]
+            .as_array()
+            .unwrap();
+        let absolute = alternatives
+            .iter()
+            .find(|boundary| boundary["properties"]["kind"]["const"] == "absolute")
+            .expect("absolute variant");
+        assert_eq!(
+            absolute["properties"]["value"]["pattern"],
+            LOCAL_TIME_PATTERN
+        );
+    }
 }
 
 #[test]
@@ -264,10 +331,12 @@ fn plan_fragment_contract_matches_the_prepared_input() {
     let expected = json!({
         "memories":[{
             "id":"m1", "speaker":null, "observedAt":null, "text":prefix,
-            "fragment":{"continuesBefore":false,"continuesAfter":true}
+            "continuesBefore":false,"continuesAfter":true
         }]
     });
-    let markdown = crate::llm::markdown::format(&expected);
+    let markdown = format!(
+        "# Input data\n\n## memories\n\n### m1\n\n- speaker: null\n- observedAt: null\n- continuesBefore: false\n- continuesAfter: true\n\n```text\n{prefix}\n```\n"
+    );
     let prepared = prepare(
         &db,
         Stage::Plan,
@@ -279,9 +348,8 @@ fn plan_fragment_contract_matches_the_prepared_input() {
     assert_eq!(model_value(&db, &prepared), expected);
     assert_eq!(request.input, markdown);
     for (field, section) in [
-        ("`fragment`", "#### ` fragment `"),
-        ("`continuesBefore`", "**` continuesBefore `**: false"),
-        ("`continuesAfter`", "**` continuesAfter `**: true"),
+        ("`continuesBefore`", "- continuesBefore: false"),
+        ("`continuesAfter`", "- continuesAfter: true"),
     ] {
         assert!(request.instructions.contains(field), "{field}");
         assert!(request.input.contains(section), "{section}");

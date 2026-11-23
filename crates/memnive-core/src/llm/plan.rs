@@ -1,57 +1,63 @@
 //! Prepares the next raw-text chunk and stores the Claims it supports.
 
-use super::extraction::{Draft, body_hash, publish_group};
+use super::extraction::{Draft, body_hash, group_memory_rows, publish_group};
 use super::{
     LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket,
-    input_hasher, markdown, nullable, object, short_id,
+    input_hasher, markdown, nullable, object, origin, prompt, short_id,
 };
 use crate::db::Writer;
 use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
-use crate::ids::{ClaimId, GroupId, InputId, ScopeId};
+use crate::ids::{ClaimId, GeneratorId, GroupId, InputId, ScopeId};
 use crate::model::{Position, TimeAxis, TimeBound};
 use crate::text::{
     scalar_len, scalar_range,
     split::{SplitError, split},
     validate_text,
 };
-use crate::time::bounds::{resolve_absolute, resolve_relative};
-use crate::time::checked_naive_local;
-use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
+use crate::time::bounds::{local_time, resolve_absolute, resolve_relative};
+use chrono::NaiveDate;
 use rusqlite::{Row, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::Serialize;
 use std::collections::HashSet;
+use std::fmt::Write;
 
 const CLAIM_TEXT_BYTES: usize = 16 * 1024;
+const MEMORIES_HEADING: &str = "\n## memories\n";
 
 /// The next chunk of input for Claim extraction.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(rename_all = "camelCase"))]
 pub(in crate::llm) struct PlanInput {
     /// The Memory ranges in reading order.
     pub(in crate::llm) memories: Vec<PlanMemory>,
 }
 
 /// One Memory range presented under a short ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(rename_all = "camelCase"))]
 pub(in crate::llm) struct PlanMemory {
     /// The range's short ID within this input.
     pub(in crate::llm) id: String,
     /// The speaker, if recorded.
     pub(in crate::llm) speaker: Option<String>,
-    /// The recorded utterance time as RFC 3339, if available.
+    /// The recorded utterance time in the saved time zone, without an offset.
     pub(in crate::llm) observed_at: Option<String>,
     /// The original text of this range.
     pub(in crate::llm) text: String,
     /// The location of a range that covers part of a Memory.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, serde(flatten, skip_serializing_if = "Option::is_none"))]
     pub(in crate::llm) fragment: Option<PlanFragment>,
 }
 
 /// Continuation information for a partial Memory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(rename_all = "camelCase"))]
 pub(in crate::llm) struct PlanFragment {
     /// Whether the Memory has text before this range.
     pub(in crate::llm) continues_before: bool,
@@ -149,29 +155,68 @@ impl Memory {
     }
 
     fn observed_at(&self) -> Option<String> {
-        let instant = DateTime::<Utc>::from_timestamp_millis(self.occurred_at?)?;
-        let local = if let Ok(zone) = self.zone.parse::<chrono_tz::Tz>() {
-            instant.with_timezone(&zone).fixed_offset()
-        } else if let Ok(zone) = self.zone.parse::<FixedOffset>() {
-            instant.with_timezone(&zone)
-        } else {
-            instant.fixed_offset()
-        };
-        checked_naive_local(&local)?;
-        Some(local.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+        let local = local_time(self.occurred_at?, &self.zone).ok()?;
+        Some(local.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
     }
 }
 
-// Use the same fields for measuring a slice and serializing a PlanMemory.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+// Use the same writer for sizing a slice and for the final input.
 struct MemoryView<'a> {
     id: &'a str,
     speaker: Option<&'a str>,
     observed_at: Option<&'a str>,
     text: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     fragment: Option<PlanFragment>,
+}
+
+impl MemoryView<'_> {
+    fn write_markdown(&self, out: &mut String) {
+        writeln!(out, "\n### {}\n", self.id).expect("writing to a String cannot fail");
+        markdown::fields(
+            out,
+            &[("speaker", self.speaker), ("observedAt", self.observed_at)],
+        );
+        if let Some(fragment) = self.fragment {
+            writeln!(
+                out,
+                "- continuesBefore: {}\n- continuesAfter: {}",
+                fragment.continues_before, fragment.continues_after
+            )
+            .expect("writing to a String cannot fail");
+        }
+        out.push('\n');
+        markdown::text(out, self.text);
+    }
+
+    fn markdown_bytes(&self) -> usize {
+        let mut item = String::new();
+        self.write_markdown(&mut item);
+        item.len()
+    }
+}
+
+impl PlanInput {
+    pub(super) fn markdown(&self) -> String {
+        let mut out = String::from(markdown::TITLE);
+        out.push_str(MEMORIES_HEADING);
+        for memory in &self.memories {
+            memory.write_markdown(&mut out);
+        }
+        out
+    }
+}
+
+impl PlanMemory {
+    pub(super) fn write_markdown(&self, out: &mut String) {
+        MemoryView {
+            id: &self.id,
+            speaker: self.speaker.as_deref(),
+            observed_at: self.observed_at.as_deref(),
+            text: &self.text,
+            fragment: self.fragment,
+        }
+        .write_markdown(out);
+    }
 }
 
 struct Entry<'a> {
@@ -206,17 +251,14 @@ struct Chunk {
 }
 
 impl Chunk {
-    fn new() -> Result<Self> {
-        let input = PlanInput {
-            memories: Vec::new(),
-        };
-        let markdown_bytes =
-            markdown::format(&markdown::value(&input)?).len() - markdown::EMPTY_ARRAY.len();
-        Ok(Self {
-            input,
+    fn new() -> Self {
+        Self {
+            input: PlanInput {
+                memories: Vec::new(),
+            },
             spans: Vec::new(),
-            markdown_bytes,
-        })
+            markdown_bytes: markdown::TITLE.len() + MEMORIES_HEADING.len(),
+        }
     }
 
     fn entry<'a>(&self, memory: &'a Memory, start_byte: usize, start_char: usize) -> Entry<'a> {
@@ -228,14 +270,6 @@ impl Chunk {
             start_char,
             observed_at: memory.observed_at(),
         }
-    }
-
-    fn entry_bytes(&self, entry: &Entry<'_>, text: &str) -> Result<usize> {
-        Ok(markdown::array_item_len(
-            &markdown::value(&entry.view(text))?,
-            self.input.memories.len(),
-            3,
-        ))
     }
 
     fn push(&mut self, entry: Entry<'_>, text: &str, bytes: usize) {
@@ -274,7 +308,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     {
         return Ok(None);
     }
-    let mut hasher = input_hasher(ticket);
+    let mut hasher = input_hasher(ticket, &prompt::for_stage(ticket.stage).fingerprint());
     let max_row = if let Some(draft) = &draft {
         draft.hash(&mut hasher);
         draft.max_row
@@ -294,7 +328,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         max_row
     };
     let (read_row, read_char) = draft.as_ref().map_or((0, 0), |d| (d.read_row, d.read_char));
-    let mut chunk = Chunk::new()?;
+    let mut chunk = Chunk::new();
     let limit = ticket.markdown_limit();
     let read_complete = read_chunk(
         db,
@@ -308,7 +342,8 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let markdown = if chunk.spans.is_empty() {
         None
     } else {
-        let markdown = markdown::format(&markdown::value(&chunk.input)?);
+        let markdown = chunk.input.markdown();
+        debug_assert_eq!(markdown.len(), chunk.markdown_bytes);
         (markdown.len() <= limit).then_some(markdown)
     };
     hasher
@@ -338,6 +373,44 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     }))
 }
 
+pub(super) const HASH_INITIAL_RANGE_SQL: &str = concat!(
+    "SELECT m.input_id, m.content_hash, CASE WHEN m.content_hash IS NULL THEN m.body END
+     FROM memory_input m
+     WHERE m.row_id IN (",
+    group_memory_rows!(),
+    ") AND m.row_id <= ?3
+       AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
+     ORDER BY m.row_id"
+);
+
+// One branch for each way of naming a group, as in `group_memory_rows`.
+// Each branch reads in time order from its index and the compound ORDER BY
+// merges them, so no body is sorted and the read stops at the chunk limit.
+macro_rules! chunk_rows {
+    ($group:literal) => {
+        concat!(
+            "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.speaker, m.body,
+                    m.occurred_at, m.saved_time_zone, coalesce(m.occurred_at, m.saved_at) AS at
+             FROM memory_input m
+             WHERE ",
+            $group,
+            " AND m.row_id <= ?3
+               AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
+               AND (?4 = 0 OR (coalesce(m.occurred_at, m.saved_at), m.row_id) >
+                              (SELECT coalesce(occurred_at, saved_at), row_id
+                               FROM memory_input WHERE row_id = ?4)
+                    OR (m.row_id = ?4 AND length(m.body) > ?5))"
+        )
+    };
+}
+
+pub(super) const READ_CHUNK_SQL: &str = concat!(
+    chunk_rows!("m.scope_id = ?1 AND m.conversation_id = ?2"),
+    " UNION ALL ",
+    chunk_rows!("m.scope_id = ?1 AND m.conversation_id IS NULL AND m.input_id = ?2"),
+    " ORDER BY at, row_id"
+);
+
 // Before a draft exists, forgetting even a later Memory in the fixed range must stale the ticket.
 fn hash_initial_range(
     db: &ReadView<'_>,
@@ -346,14 +419,7 @@ fn hash_initial_range(
     max_row: i64,
     hash: &mut FieldHasher,
 ) -> Result<bool> {
-    let mut statement = db.prepare_cached(
-        "SELECT m.input_id, m.content_hash, CASE WHEN m.content_hash IS NULL THEN m.body END
-         FROM memory_input m
-         WHERE m.scope_id = ?1 AND m.row_id <= ?3
-           AND (m.conversation_id = ?2 OR (m.conversation_id IS NULL AND m.input_id = ?2))
-           AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
-         ORDER BY m.row_id",
-    )?;
+    let mut statement = db.prepare_cached(HASH_INITIAL_RANGE_SQL)?;
     let mut rows = statement.query(params![scope, group, max_row])?;
     let mut found = false;
     while let Some(row) = rows.next()? {
@@ -378,18 +444,7 @@ fn read_chunk(
     chunk: &mut Chunk,
     limit: usize,
 ) -> Result<bool> {
-    let mut statement = db.prepare_cached(
-        "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.speaker, m.body,
-                m.occurred_at, m.saved_time_zone
-         FROM memory_input m LEFT JOIN memory_input last ON last.row_id = ?4
-         WHERE m.scope_id = ?1 AND m.row_id <= ?3
-           AND (m.conversation_id = ?2 OR (m.conversation_id IS NULL AND m.input_id = ?2))
-           AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
-           AND (?4 = 0 OR (coalesce(m.occurred_at, m.saved_at), m.row_id) >
-                          (coalesce(last.occurred_at, last.saved_at), last.row_id)
-                OR (m.row_id = ?4 AND length(m.body) > ?5))
-         ORDER BY coalesce(m.occurred_at, m.saved_at), m.row_id",
-    )?;
+    let mut statement = db.prepare_cached(READ_CHUNK_SQL)?;
     let rows = statement.query_map(
         params![scope, group, max_row, read_row, read_char as i64],
         Memory::read,
@@ -404,7 +459,7 @@ fn read_chunk(
         let remaining = &memory.body[from..];
         let available = limit.saturating_sub(chunk.markdown_bytes);
         if remaining.len() <= available {
-            let bytes = chunk.entry_bytes(&entry, remaining)?;
+            let bytes = entry.view(remaining).markdown_bytes();
             if bytes <= available {
                 chunk.push(entry, remaining, bytes);
                 continue;
@@ -419,9 +474,7 @@ fn read_chunk(
             !std::ptr::eq(text.as_ptr(), remaining.as_ptr())
                 || (db.check().is_ok()
                     && text.len() <= available
-                    && chunk
-                        .entry_bytes(&entry, text)
-                        .is_ok_and(|bytes| bytes <= available))
+                    && entry.view(text).markdown_bytes() <= available)
         });
         db.check()?;
         let piece = match pieces {
@@ -432,7 +485,7 @@ fn read_chunk(
             Err(SplitError::DoesNotFit) => return Ok(false),
             Err(SplitError::Segmentation(code)) => return Err(Error::Segmentation(code)),
         };
-        let bytes = chunk.entry_bytes(&entry, piece)?;
+        let bytes = entry.view(piece).markdown_bytes();
         chunk.push(entry, piece, bytes);
         return Ok(false);
     }
@@ -444,12 +497,10 @@ pub(super) fn save(
     ticket: &Ticket,
     prepared: &Prepared,
     response: &str,
+    generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
-    let Ok(Object(response)) = serde_json::from_str::<Object<PlanResponse>>(response) else {
-        return Ok(SaveLlmOutcome::Invalid);
-    };
     let scope = ticket.scope_id;
-    let Some(claims) = validate_claims(writer, prepared, scope, response)? else {
+    let Some(claims) = validate_claims(writer, &prepared.spans, scope, response)? else {
         return Ok(SaveLlmOutcome::Invalid);
     };
     let group = prepared.group;
@@ -484,6 +535,7 @@ pub(super) fn save(
         writer.check()?;
         claim.store(writer, scope, group)?;
     }
+    origin::record_extraction(writer, scope, group, ticket.stage, generator)?;
     if read_complete
         && !writer
             .prepare_cached(
@@ -496,12 +548,50 @@ pub(super) fn save(
     Ok(SaveLlmOutcome::Saved)
 }
 
+#[cfg(test)]
+pub(in crate::llm) fn accepts_response(
+    writer: &Writer<'_>,
+    input: &PlanInput,
+    response: &str,
+) -> Result<bool> {
+    let scope = ScopeId::from_bytes([0; 16]);
+    let zone = "Asia/Tokyo";
+    let spans = input
+        .memories
+        .iter()
+        .map(|memory| {
+            let scalar_count = scalar_len(&memory.text);
+            let occurred_at = memory
+                .observed_at
+                .as_deref()
+                .map(|at| resolve_absolute(at, zone))
+                .transpose()
+                .map_err(|_| Error::Corrupt("prompt case observedAt"))?;
+            Ok(Span {
+                row: 0,
+                scope,
+                input_id: InputId::from_bytes([0; 16]),
+                content_hash: [0; 32],
+                start: 0,
+                end: scalar_count,
+                scalar_count,
+                occurred_at,
+                zone: zone.into(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(validate_claims(writer, &spans, scope, response)?.is_some())
+}
+
 fn validate_claims<'a>(
     writer: &Writer<'_>,
-    prepared: &'a Prepared,
+    spans: &'a [Span],
     scope: ScopeId,
-    response: PlanResponse,
+    response: &str,
 ) -> Result<Option<Vec<AcceptedClaim<'a>>>> {
+    let Ok(Object(response)) = serde_json::from_str::<Object<PlanResponse>>(response) else {
+        return Ok(None);
+    };
     let mut ids = HashSet::new();
     let mut claims = Vec::new();
     for Object(claim) in response.claims {
@@ -509,7 +599,7 @@ fn validate_claims<'a>(
         if !short_id(&claim.id, 'c') || !ids.insert(claim.id.clone()) {
             return Ok(None);
         }
-        let Some(claim) = AcceptedClaim::validate(writer, prepared, scope, claim)? else {
+        let Some(claim) = AcceptedClaim::validate(writer, spans, scope, claim)? else {
             return Ok(None);
         };
         claims.push(claim);
@@ -517,14 +607,12 @@ fn validate_claims<'a>(
     Ok(Some(claims))
 }
 
-impl Prepared {
-    fn span(&self, id: &str) -> Option<&Span> {
-        if !short_id(id, 'm') {
-            return None;
-        }
-        let index = id[1..].parse::<usize>().ok()?.checked_sub(1)?;
-        self.spans.get(index)
+fn span<'a>(spans: &'a [Span], id: &str) -> Option<&'a Span> {
+    if !short_id(id, 'm') {
+        return None;
     }
+    let index = id[1..].parse::<usize>().ok()?.checked_sub(1)?;
+    spans.get(index)
 }
 
 struct AcceptedClaim<'a> {
@@ -537,7 +625,7 @@ struct AcceptedClaim<'a> {
 impl<'a> AcceptedClaim<'a> {
     fn validate(
         writer: &Writer<'_>,
-        prepared: &'a Prepared,
+        spans: &'a [Span],
         scope: ScopeId,
         claim: PlanClaim,
     ) -> Result<Option<Self>> {
@@ -560,7 +648,7 @@ impl<'a> AcceptedClaim<'a> {
         let mut evidence = Vec::new();
         for id in &claim.memory_ids {
             writer.check()?;
-            let Some(span) = prepared.span(id) else {
+            let Some(span) = span(spans, id) else {
                 return Ok(None);
             };
             if !seen.insert(id)
@@ -612,7 +700,9 @@ impl<'a> AcceptedClaim<'a> {
         for (axis, time) in self.times {
             writer.check()?;
             let (value, basis, offset) = match &time {
-                TimeBound::Absolute { value, basis, .. } => (Some(value.as_str()), *basis, None),
+                TimeBound::Absolute { value, basis, .. } => {
+                    (Some(value.as_str()), Some(*basis), None)
+                }
                 TimeBound::Relative {
                     basis, offset_days, ..
                 } => (None, Some(*basis), Some(*offset_days)),
@@ -641,7 +731,7 @@ fn resolve_times(
     let resolve = |bound: LlmTimeBoundary| match bound {
         LlmTimeBoundary::Unknown {} => Some(TimeBound::Unknown),
         LlmTimeBoundary::Unbounded {} => Some(TimeBound::Unbounded),
-        LlmTimeBoundary::Absolute { value } => absolute(value, 0, evidence[0], false),
+        LlmTimeBoundary::Absolute { value } => absolute(value, 0, evidence[0]),
         LlmTimeBoundary::Relative {
             basis_memory_id,
             offset_days,
@@ -670,8 +760,8 @@ fn resolve_times(
     ];
     if let Some(occurrence) = occurrence {
         let (basis, span) = basis(&occurrence.basis_memory_id)?;
-        let from = absolute(occurrence.from, basis, span, true)?;
-        let to = absolute(occurrence.to, basis, span, true)?;
+        let from = absolute(occurrence.from, basis, span)?;
+        let to = absolute(occurrence.to, basis, span)?;
         if from.resolved_at()? >= to.resolved_at()? {
             return None;
         }
@@ -680,54 +770,11 @@ fn resolve_times(
     Some(times)
 }
 
-fn absolute(value: String, basis: u32, span: &Span, occurrence: bool) -> Option<TimeBound> {
-    if !absolute_shape(&value) {
-        return None;
-    }
-    let resolved_at = resolve_absolute(&value, Some(&span.zone)).ok()?;
-    let basis = (occurrence || value.len() == 10).then_some(basis);
+fn absolute(value: String, basis: u32, span: &Span) -> Option<TimeBound> {
+    let resolved_at = resolve_absolute(&value, &span.zone).ok()?;
     Some(TimeBound::Absolute {
         value,
         basis,
-        resolved_at,
+        resolved_at: Some(resolved_at),
     })
-}
-
-fn absolute_shape(value: &str) -> bool {
-    fn digits(value: &[u8]) -> bool {
-        value.iter().all(u8::is_ascii_digit)
-    }
-
-    let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, suffix @ ..] = value.as_bytes() else {
-        return false;
-    };
-    if !digits(&[*y1, *y2, *y3, *y4, *m1, *m2, *d1, *d2]) {
-        return false;
-    }
-    if suffix.is_empty() {
-        return true;
-    }
-    let [b'T', h1, h2, b':', m1, m2, b':', s1, s2, zone @ ..] = suffix else {
-        return false;
-    };
-    if !digits(&[*h1, *h2, *m1, *m2, *s1, *s2]) {
-        return false;
-    }
-    let zone = if let Some(fraction) = zone.strip_prefix(b".") {
-        let count = fraction
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if count == 0 {
-            return false;
-        }
-        &fraction[count..]
-    } else {
-        zone
-    };
-    match zone {
-        [b'Z'] => true,
-        [b'+' | b'-', h1, h2, b':', m1, m2] => digits(&[*h1, *h2, *m1, *m2]),
-        _ => false,
-    }
 }

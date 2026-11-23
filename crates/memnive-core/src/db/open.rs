@@ -1,4 +1,4 @@
-//! Opening a database: the lock file, a new database, and the application ID.
+//! Opening a database: the lock file, schema creation, and validation.
 
 use super::{Conn, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
@@ -119,6 +119,58 @@ pub(super) fn require_application_id(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a database whose schema differs from this build's, or whose
+/// full-text indexes keep deleted words.
+pub(super) fn require_schema(db: &Connection) -> Result<()> {
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(SCHEMA)?;
+    let rows = schema_rows(db).map_err(|error| not_a_database(error.into()))?;
+    if rows != schema_rows(&expected)? {
+        return Err(Error::SchemaMismatch);
+    }
+    // FTS5 reads a setting key as UTF-8 C text, up to its first NUL, and
+    // matches it without regard to case; the last matching row wins.
+    // `printf('%s', k)` reads the key the same way. Every row it would
+    // read as `secure-delete` must turn the setting on. The sweeper turns it
+    // off only inside its own transaction.
+    for table in ["memory_fts_config", "knowledge_fts_config"] {
+        let (found, on): (i64, i64) = db
+            .query_row(
+                &format!(
+                    "SELECT count(*), coalesce(sum(typeof(v) = 'integer' AND v = 1), 0)
+                     FROM {table}
+                     WHERE printf('%s', k) = 'secure-delete' COLLATE NOCASE"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| not_a_database(error.into()))?;
+        if found == 0 || on != found {
+            return Err(Error::Corrupt("FTS5 secure-delete is off"));
+        }
+    }
+    Ok(())
+}
+
+type SchemaRow = (String, String, String, String);
+
+/// Reads the definitions word for word, leaving out SQLite's internal
+/// objects. FTS5 shadow tables are compared too, as this SQLite writes them:
+/// a SQLite that words them differently makes earlier files unopenable
+/// until the schema gets a version and migrations.
+pub(super) fn schema_rows(db: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
+    let mut statement = db.prepare(
+        r"SELECT type, name, tbl_name, sql FROM sqlite_schema
+          WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
+          ORDER BY type, name",
+    )?;
+    statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect()
+}
+
 /// Writes the schema and the application ID in one transaction, before WAL is on.
 /// If this stops midway the file stays empty and the next open starts over.
 fn create_schema(db: &Connection) -> Result<()> {
@@ -138,6 +190,7 @@ impl Core {
     /// - [`Error::StaleWal`] if a `-wal` or `-shm` file sits beside a missing
     ///   or empty database.
     /// - [`Error::NotCoreDatabase`] if the file is not a core database.
+    /// - [`Error::SchemaMismatch`] if the existing database has a different schema.
     /// - [`Error::SqliteUnsupported`] if SQLite lacks FTS5 `secure-delete`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref();
@@ -176,6 +229,7 @@ impl Core {
             create_schema(&writer.db)?;
         } else {
             require_application_id(&writer.db)?;
+            require_schema(&writer.db)?;
         }
         let mode: String =
             writer

@@ -23,6 +23,9 @@ pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>
     let mut result = Vec::new();
     while !remaining.is_empty() {
         let limit = fitting_prefix(remaining, &fits);
+        if limit == 0 {
+            return Err(SplitError::DoesNotFit);
+        }
         if limit == remaining.len() {
             result.push(remaining);
             break;

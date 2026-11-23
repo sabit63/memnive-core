@@ -11,7 +11,7 @@ testing = []
 
 [dependencies]
 memnive-icu = { path = "../memnive-icu" }
-rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup", "cache", "hooks"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "backup", "cache", "hooks"] }
 sha2 = "0.11.1"
 uuid = { version = "1.29.2", features = ["v4"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
@@ -19,10 +19,18 @@ chrono-tz = "0.10.4"
 iana-time-zone = "0.1.65"
 serde.workspace = true
 serde_json.workspace = true
+# The HTTP implementations of `Generator` and `Embedder`.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "macros"] }
+url = "2.5.8"
 
 [lints]
 workspace = true
 
 [[example]]
 name = "perf"
+required-features = ["testing"]
+
+[[example]]
+name = "hot_entity"
 required-features = ["testing"]

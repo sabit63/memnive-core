@@ -11,32 +11,38 @@ mod contents;
 mod entity;
 mod extraction;
 mod markdown;
+mod origin;
+mod outdated;
 mod plan;
-mod profile;
 mod prompt;
 mod target;
 mod ticket;
+mod validity;
 
 #[cfg(test)]
 mod tests;
 
+pub use outdated::AcceptedGenerators;
 pub use ticket::Ticket;
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use entity::write_name_candidates;
+pub(crate) use entity::{insert_pair as insert_entity_candidate, name_key};
+pub(crate) use extraction::group_memory_rows;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use origin::origin_row;
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
-use crate::error::{Error, Invalid, InvalidReason, Result};
+use crate::error::{Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
-use crate::ids::{ScopeId, TargetKey};
+use crate::ids::{GeneratorId, ScopeId, TargetKey};
 use crate::types::{LIMIT_RANGE, Stage};
 
 use rusqlite::{Connection, params};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
-use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::ops::Deref;
 
@@ -86,7 +92,8 @@ enum LlmTimeBoundary {
     Unknown {},
     /// The period is open on this side.
     Unbounded {},
-    /// An ISO date or RFC 3339 timestamp.
+    /// A date, or a date and time without an offset, in the basis Memory's
+    /// saved time zone.
     Absolute {
         /// The date or timestamp as written.
         value: String,
@@ -111,9 +118,29 @@ pub struct PreparedLlmInput {
     pub request: Option<LlmRequest>,
 }
 
+impl PreparedLlmInput {
+    fn new(ticket: Ticket, markdown: Option<String>) -> Self {
+        let request = markdown.map(|input| {
+            let prompt = prompt::for_stage(ticket.stage);
+            LlmRequest {
+                stage: ticket.stage,
+                input_limit_bytes: ticket.input_limit_bytes,
+                instructions: prompt.instructions,
+                input,
+                response_schema: prompt.response_schema,
+            }
+        });
+        Self { ticket, request }
+    }
+}
+
 /// The model-facing parts of one request, ready for the caller's provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmRequest {
+    /// The stage of this request. Generators use it for stage-specific settings such as effort.
+    pub stage: Stage,
+    /// The byte limit used to prepare the input, from [`LlmInputRequest::input_limit_bytes`].
+    pub input_limit_bytes: u32,
     /// Instructions for this stage.
     pub instructions: &'static str,
     /// The input data formatted as Markdown.
@@ -164,7 +191,6 @@ impl Core {
             match stage {
                 Stage::Plan | Stage::Contents => extraction::list(reader, stage, &scopes, limit),
                 Stage::Entity => entity::list(reader, &scopes, limit),
-                Stage::Profile => profile::list(reader, &scopes, limit),
                 Stage::Claim => claim::list(reader, &scopes, limit),
             }
         })
@@ -189,26 +215,29 @@ impl Core {
                 input_limit_bytes: request.input_limit_bytes,
                 input_fingerprint: [0; 32],
                 max_input_row_id: None,
+                entity_comparison: None,
             };
-            let Some(rebuilt) = rebuild(&ReadView::Reader(reader), &ticket)? else {
+            let db = ReadView::Reader(reader);
+            if ticket.stage == Stage::Entity {
+                return entity::prepare(&db, ticket);
+            }
+            let Some(rebuilt) = rebuild(&db, &ticket)? else {
                 return Ok(None);
             };
             ticket.input_fingerprint = rebuilt.fingerprint;
             ticket.max_input_row_id = rebuilt.max_input_row_id;
-            let request = rebuilt.input.map(|built| {
-                let prompt = prompt::for_stage(ticket.stage);
-                LlmRequest {
-                    instructions: prompt.instructions,
-                    input: built.markdown,
-                    response_schema: prompt.response_schema,
-                }
-            });
-            Ok(Some(PreparedLlmInput { ticket, request }))
+            Ok(Some(PreparedLlmInput::new(
+                ticket,
+                rebuilt.input.map(|built| built.markdown),
+            )))
         })
     }
 
     /// Validates a response against the input its ticket describes and
     /// stores it.
+    ///
+    /// Pass the identifier from [`crate::Reply::generator_id`]. The `entity`
+    /// stage accepts the identifier without recording it.
     ///
     /// # Errors
     /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
@@ -217,26 +246,30 @@ impl Core {
         &self,
         ticket: &Ticket,
         response: &str,
+        generator: GeneratorId,
         cancel: &Cancel,
     ) -> Result<SaveLlmOutcome> {
         self.write(cancel, |writer| {
-            let Some(rebuilt) = revalidate(writer, ticket)? else {
-                return Ok(SaveLlmOutcome::Stale);
+            let outcome = if ticket.stage == Stage::Entity {
+                if !scope_exists(writer, ticket.scope_id)? {
+                    return Ok(SaveLlmOutcome::Stale);
+                }
+                entity::save(writer, ticket, response)?
+            } else {
+                let Some(rebuilt) = revalidate(writer, ticket)? else {
+                    return Ok(SaveLlmOutcome::Stale);
+                };
+                match rebuilt.input.map(|built| built.input) {
+                    Some(Built::Plan(input)) => {
+                        plan::save(writer, ticket, &input, response, generator)?
+                    }
+                    Some(Built::Contents(input)) => {
+                        contents::save(writer, ticket, input, response, generator)?
+                    }
+                    Some(Built::Claim(input)) => claim::save(writer, input, response, generator)?,
+                    None => SaveLlmOutcome::Invalid,
+                }
             };
-            let outcome = match rebuilt.input.map(|built| built.input) {
-                Some(Built::Plan(input)) => plan::save(writer, ticket, &input, response)?,
-                Some(Built::Contents(input)) => contents::save(writer, ticket, input, response)?,
-                Some(Built::Entity(input)) => entity::save(writer, ticket, input, response)?,
-                Some(Built::Profile(input)) => profile::save(writer, ticket, input, response)?,
-                Some(Built::Claim(input)) => claim::save(writer, input, response)?,
-                None => SaveLlmOutcome::Invalid,
-            };
-            // Group publication and section rebuild use this write's known_from.
-            if outcome == SaveLlmOutcome::Published
-                && matches!(ticket.stage, Stage::Plan | Stage::Contents)
-            {
-                entity::write_name_candidates(writer, ticket.scope_id)?;
-            }
             if matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published) {
                 // The work went through, so a mark another caller left on it
                 // must not hide what the same unit needs later.
@@ -258,7 +291,12 @@ impl Core {
     /// error if rebuilding the input or storing the failure mark fails.
     pub fn mark_llm_failed(&self, ticket: &Ticket, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |writer| {
-            if revalidate(writer, ticket)?.is_none() {
+            let current = if ticket.stage == Stage::Entity {
+                scope_exists(writer, ticket.scope_id)? && entity::matches_ticket(writer, ticket)?
+            } else {
+                revalidate(writer, ticket)?.is_some()
+            };
+            if !current {
                 return Ok(false);
             }
             writer.execute(
@@ -290,13 +328,38 @@ impl Core {
             Ok(count as u64)
         })
     }
+
+    /// Makes the judgments of a stage in a Scope pending again.
+    /// Current judgments stay in effect until the pairs are judged again.
+    /// Failure marks stay in effect until cleared.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::Invalid`] for [`Stage::Plan`] or [`Stage::Contents`].
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    pub fn reopen_llm_judgments(
+        &self,
+        stage: Stage,
+        scope_id: ScopeId,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        if matches!(stage, Stage::Plan | Stage::Contents) {
+            return Err(Invalid::new("stage", InvalidReason::Reserved).into());
+        }
+        self.write(cancel, |writer| {
+            require_scope(writer, scope_id)?;
+            writer.execute(
+                "INSERT INTO llm_judgment_round(scope_id, stage, round) VALUES (?, ?, 1)
+                 ON CONFLICT(scope_id, stage) DO UPDATE SET round = round + 1",
+                params![scope_id, stage.as_str()],
+            )?;
+            Ok(())
+        })
+    }
 }
 
 enum Built {
     Plan(plan::Prepared),
     Contents(contents::Prepared),
-    Entity(entity::Prepared),
-    Profile(profile::Prepared),
     Claim(claim::Prepared),
 }
 
@@ -356,8 +419,7 @@ fn rebuild(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Built>>>
     Ok(match ticket.stage {
         Stage::Plan => plan::prepare(db, ticket)?.map(|p| p.map(Built::Plan)),
         Stage::Contents => contents::prepare(db, ticket)?.map(|p| p.map(Built::Contents)),
-        Stage::Entity => entity::prepare(db, ticket)?.map(|p| p.map(Built::Entity)),
-        Stage::Profile => profile::prepare(db, ticket)?.map(|p| p.map(Built::Profile)),
+        Stage::Entity => return Err(crate::Error::Corrupt("LLM ticket stage")),
         Stage::Claim => claim::prepare(db, ticket)?.map(|p| p.map(Built::Claim)),
     })
 }
@@ -374,35 +436,15 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
     )
 }
 
-fn input_hasher(ticket: &Ticket) -> FieldHasher {
+fn input_hasher(ticket: &Ticket, fingerprint: &[u8; 32]) -> FieldHasher {
     let mut hasher = FieldHasher::new("llm-input");
     hasher
         .text(ticket.stage.as_str())
         .bytes(ticket.scope_id.as_bytes())
         .bytes(ticket.target_key.as_bytes())
-        .bytes(&prompt::for_stage(ticket.stage).fingerprint())
+        .bytes(fingerprint)
         .int(i64::from(ticket.input_limit_bytes));
     hasher
-}
-
-fn json_len(value: &impl Serialize) -> Result<usize> {
-    #[derive(Default)]
-    struct Count(usize);
-
-    impl Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut count = Count::default();
-    serde_json::to_writer(&mut count, value).map_err(|_| Error::Corrupt("LLM input encoding"))?;
-    Ok(count.0)
 }
 
 // Serde structs also accept positional sequences. The model schema requires JSON objects.

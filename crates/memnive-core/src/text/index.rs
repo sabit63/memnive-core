@@ -2,7 +2,8 @@
 //!
 //! Both indexes store the extracted words of a text, joined by spaces, in an
 //! ordinary FTS5 table with `secure-delete`, so deleting a row removes its
-//! words from the index at once.
+//! words from the index at once. The Scope sweeper disables `secure-delete`
+//! for its own writes and removes the deleted words by merging segments.
 //!
 //! A word goes into the index as a token of ASCII lowercase letters and
 //! digits. FTS5's `unicode61` tokenizer would otherwise cut a word at its
@@ -27,10 +28,8 @@ pub(crate) enum KnowledgeText {
     EntityName,
     /// The description of an Entity (`entity.row_id`).
     EntityDescription,
-    /// The name of a shared profile (`entity_profile.row_id`).
+    /// The name of a shared profile (`entity_profile_name.row_id`).
     ProfileName,
-    /// The description of a shared profile (`entity_profile.row_id`).
-    ProfileDescription,
 }
 
 impl KnowledgeText {
@@ -42,7 +41,6 @@ impl KnowledgeText {
             Self::EntityName => "entity_name",
             Self::EntityDescription => "entity_description",
             Self::ProfileName => "profile_name",
-            Self::ProfileDescription => "profile_description",
         }
     }
 }

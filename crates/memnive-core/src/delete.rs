@@ -6,6 +6,7 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
 use crate::error::Result;
 use crate::ids::{GroupId, InputId, ScopeId, TargetKey, TopicId};
+use crate::llm::group_memory_rows;
 use crate::types::Stage;
 use rusqlite::{OptionalExtension, Params, params};
 
@@ -36,7 +37,7 @@ impl Core {
     }
 
     /// Rebuilds the conversation a Topic belongs to. Returns the number of
-    /// Topics deleted, or `None` when the Topic does not exist in the Scope.
+    /// Topics deleted, or `None` when there is no matching published Topic.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
@@ -49,13 +50,13 @@ impl Core {
         self.write(cancel, |w| {
             require_scope(w, scope_id)?;
             let group_id = w
-                .query_row(
+                .prepare_cached(
                     "SELECT section.group_id FROM topic \
                      JOIN section ON section.row_id = topic.section_row_id \
-                     WHERE topic.scope_id = ? AND topic.topic_id = ?",
-                    params![scope_id, topic_id],
-                    |row| row.get(0),
-                )
+                     WHERE topic.scope_id = ? AND topic.topic_id = ?
+                     AND topic.known_from IS NOT NULL",
+                )?
+                .query_row(params![scope_id, topic_id], |row| row.get(0))
                 .optional()?;
             group_id
                 .map(|group_id| rebuild_group(w, scope_id, group_id))
@@ -82,7 +83,7 @@ impl Core {
     }
 }
 
-fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<u64> {
+pub(crate) fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<u64> {
     // Only Topics that were visible count; drafts of an extraction under way do not.
     let topics: u64 = w
         .prepare_cached(
@@ -114,16 +115,28 @@ fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result
     delete_rows(
         w,
         params![scope_id, group_id],
-        &["DELETE FROM extraction_done WHERE input_row_id IN (
-              SELECT row_id FROM memory_input WHERE scope_id = ?1 AND conversation_id = ?2
-              UNION ALL
-              SELECT row_id FROM memory_input
-              WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2
-          )"],
+        &[
+            UNMARK_GROUP_SQL,
+            "DELETE FROM extraction_origin WHERE scope_id = ? AND group_id = ?",
+        ],
     )?;
     start_over(w, scope_id, group_id)?;
     Ok(topics)
 }
+
+const UNMARK_GROUP_SQL: &str = concat!(
+    "DELETE FROM extraction_done WHERE input_row_id IN (",
+    group_memory_rows!(),
+    ")"
+);
+
+// From the rows themselves rather than `row_id IN`: the IN list would hold
+// every row ID of the group before the first one is checked.
+const GROUP_HAS_WORK_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM (",
+    group_memory_rows!(),
+    ") AS g WHERE NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = g.row_id))"
+);
 
 /// Leaves an empty draft with a new random ID for a group whose extraction
 /// starts over: after a rebuild, or after a forget discarded its draft.
@@ -140,11 +153,7 @@ fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result
 /// its own range holds no unextracted Memory any more.
 fn start_over(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
     let has_work: bool = w
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM memory_input m WHERE m.scope_id = ?1
-               AND (m.conversation_id = ?2 OR (m.conversation_id IS NULL AND m.input_id = ?2))
-               AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id))",
-        )?
+        .prepare_cached(GROUP_HAS_WORK_SQL)?
         .query_row(params![scope_id, group_id], |row| row.get(0))?;
     if !has_work {
         return Ok(());

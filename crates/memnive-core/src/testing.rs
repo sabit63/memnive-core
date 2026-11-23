@@ -8,12 +8,14 @@
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
-use crate::ids::{ClaimId, ConversationId, EntityId, GroupId, InputId, ScopeId, TopicId};
-use crate::llm::write_name_candidates;
-use crate::model::{ClaimDecision, EntityDecision, Position, TimeAxis, TimeBound, TopicCategory};
+use crate::ids::{
+    ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, ScopeId, TopicId,
+};
+use crate::llm::{origin_row, write_name_candidates};
+use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
-use crate::types::VectorTarget;
+use crate::types::{Stage, VectorTarget};
 use crate::vector::{ChunkVector, SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
@@ -402,7 +404,9 @@ impl TestDb {
             let claim_row = row_id(w, "claim", "claim_id", claim_id.as_bytes());
             let (value, basis, offset_days) = match bound {
                 TimeBound::Unknown | TimeBound::Unbounded => (None, None, None),
-                TimeBound::Absolute { value, basis, .. } => (Some(value.as_str()), *basis, None),
+                TimeBound::Absolute { value, basis, .. } => {
+                    (Some(value.as_str()), Some(*basis), None)
+                }
                 TimeBound::Relative {
                     basis, offset_days, ..
                 } => (None, Some(*basis), Some(*offset_days)),
@@ -446,13 +450,12 @@ impl TestDb {
                 ],
             )?;
             let topic_row = w.last_insert_rowid();
-            for (position, claim_id) in claims.iter().enumerate() {
+            for claim_id in claims {
                 w.execute(
-                    "INSERT INTO topic_member(topic_row_id, position, claim_row_id) \
-                     VALUES (?, ?, ?)",
+                    "INSERT INTO topic_member(topic_row_id, claim_row_id) \
+                     VALUES (?, ?)",
                     params![
                         topic_row,
-                        position as i64,
                         row_id(w, "claim", "claim_id", claim_id.as_bytes()),
                     ],
                 )?;
@@ -482,10 +485,19 @@ impl TestDb {
         self.write(&Cancel::new(), |w| {
             let ids = claims.iter().map(|(id, _)| *id).collect::<Vec<_>>();
             let section = self.section_of(w, &ids);
+            let name_key = crate::llm::name_key(name);
             w.execute(
-                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, description, \
-                 known_from) VALUES (?, ?, ?, ?, ?, ?)",
-                params![entity_id, scope_id, section, name, description, w.now()],
+                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, name_key, \
+                 description, known_from) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    entity_id,
+                    scope_id,
+                    section,
+                    name,
+                    name_key,
+                    description,
+                    w.now()
+                ],
             )?;
             let entity_row = w.last_insert_rowid();
             for (claim_id, is_target) in claims {
@@ -505,7 +517,8 @@ impl TestDb {
                 index_knowledge(w, KnowledgeText::EntityDescription, entity_row, description)
                     .expect("index the Entity description");
             }
-            write_name_candidates(w, scope_id)
+            crate::entity_profiles::create(w, scope_id, entity_row, name)?;
+            write_name_candidates(w, scope_id, &[(entity_row, name_key)])
         })
         .expect("write the Entity fixture");
         entity_id
@@ -522,74 +535,80 @@ impl TestDb {
         .expect("the Claim is published")
     }
 
-    /// Records the current identity judgment of two Entities.
-    pub fn entity_judgment(&self, a: EntityId, b: EntityId, decision: EntityDecision) {
-        self.put(|w| {
+    /// Moves an Entity to the profile of another published Entity.
+    pub fn join_profile(&self, entity: EntityId, existing: EntityId) {
+        self.write(&Cancel::new(), |w| {
+            let source = row_id(w, "entity", "entity_id", entity.as_bytes());
+            let other = row_id(w, "entity", "entity_id", existing.as_bytes());
+            let mut select = w.prepare_cached(
+                "SELECT row_id, profile_row_id FROM entity_profile_member
+                 WHERE entity_row_id = ? AND known_to IS NULL",
+            )?;
+            let mut membership = |id| {
+                select.query_row([id], |row| {
+                    Ok(crate::entity_profiles::Membership {
+                        row: row.get(0)?,
+                        profile: row.get(1)?,
+                    })
+                })
+            };
+            let current = membership(source)?;
+            let destination = membership(other)?.profile;
+            if current.profile != destination {
+                crate::entity_profiles::move_to(w, current, source, destination)?;
+            }
+            Ok(())
+        })
+        .expect("write the Entity profile fixture");
+    }
+
+    /// Adds a candidate pair without a name or Vector match.
+    pub fn entity_pair(&self, scope: ScopeId, a: EntityId, b: EntityId) {
+        self.write(&Cancel::new(), |w| {
             let a = row_id(w, "entity", "entity_id", a.as_bytes());
             let b = row_id(w, "entity", "entity_id", b.as_bytes());
-            w.execute(
-                "INSERT INTO entity_judgment(left_entity_row_id, right_entity_row_id, \
-                 decision, prompt_fingerprint, known_from) VALUES (?, ?, ?, zeroblob(32), ?)",
-                params![a.min(b), a.max(b), decision.as_str(), w.now()],
-            )
-        });
+            crate::llm::insert_entity_candidate(w, scope, a, b)
+        })
+        .expect("write the Entity profile fixture");
     }
 
     /// Records the current judgment of a source Claim about a candidate.
     pub fn claim_judgment(&self, source: ClaimId, candidate: ClaimId, decision: ClaimDecision) {
-        self.put(|w| {
+        self.write(&Cancel::new(), |w| {
+            let source = row_id(w, "claim", "claim_id", source.as_bytes());
+            let candidate = row_id(w, "claim", "claim_id", candidate.as_bytes());
+            let origin = origin_row(w, Stage::Claim, [0; 32], GeneratorId::from_bytes([0; 32]))?;
             w.execute(
                 "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, \
-                 decision, prompt_fingerprint, known_from) VALUES (?, ?, ?, zeroblob(32), ?)",
-                params![
-                    row_id(w, "claim", "claim_id", source.as_bytes()),
-                    row_id(w, "claim", "claim_id", candidate.as_bytes()),
-                    decision.as_str(),
-                    w.now(),
-                ],
-            )
-        });
+                 decision, origin_row_id, known_from) VALUES (?, ?, ?, ?, ?)",
+                params![source, candidate, decision.as_str(), origin, w.now()],
+            )?;
+            w.execute(
+                "UPDATE claim_candidate SET judged_mark = zeroblob(32)
+                 WHERE source_claim_row_id = ? AND candidate_claim_row_id = ?",
+                params![source, candidate],
+            )?;
+            Ok(())
+        })
+        .expect("write the Claim judgment fixture");
     }
 
-    /// Saves an open shared profile over Entities and indexes its name and
-    /// description.
-    pub fn profile(
-        &self,
-        scope_id: ScopeId,
-        name: &str,
-        description: Option<&str>,
-        members: &[EntityId],
-    ) {
-        self.put(|w| {
-            w.execute(
-                "INSERT INTO entity_profile(scope_id, name, description, input_fingerprint, \
-                 known_from) VALUES (?, ?, ?, zeroblob(32), ?)",
-                params![scope_id, name, description, w.now()],
+    /// Gives the profile of a singleton creator a new name.
+    pub fn rename_profile(&self, entity: EntityId, name: &str) {
+        self.write(&Cancel::new(), |w| {
+            let entity = row_id(w, "entity", "entity_id", entity.as_bytes());
+            let profile = w.query_row(
+                "SELECT profile_row_id FROM entity_profile_member
+                 WHERE entity_row_id = ? AND known_to IS NULL",
+                [entity],
+                |row| row.get(0),
             )?;
-            let profile_row = w.last_insert_rowid();
-            for member in members {
-                w.execute(
-                    "INSERT INTO entity_profile_member(profile_row_id, entity_row_id) \
-                     VALUES (?, ?)",
-                    params![
-                        profile_row,
-                        row_id(w, "entity", "entity_id", member.as_bytes()),
-                    ],
-                )?;
-            }
-            index_knowledge(w, KnowledgeText::ProfileName, profile_row, name)
-                .expect("index the profile name");
-            if let Some(description) = description {
-                index_knowledge(
-                    w,
-                    KnowledgeText::ProfileDescription,
-                    profile_row,
-                    description,
-                )
-                .expect("index the profile description");
-            }
+            assert!(crate::entity_profiles::rename_singleton(
+                w, profile, entity, name
+            )?);
             Ok(())
-        });
+        })
+        .expect("write the Entity profile fixture");
     }
 
     /// Stores one Vector for a subject whose text fits in a single chunk.
@@ -680,9 +699,9 @@ mod tests {
             &[(moved, true)],
         );
         let other = db.entity(scope, "The light", None, &[(approved, false)]);
-        db.entity_judgment(other, lighthouse, EntityDecision::Same);
+        db.rename_profile(lighthouse, "Harbor lighthouse");
+        db.join_profile(other, lighthouse);
         db.claim_judgment(approved, moved, ClaimDecision::Outside);
-        db.profile(scope, "Harbor lighthouse", None, &[lighthouse, other]);
         db.mark_extracted(&[first, second]);
         let target = VectorTarget {
             id: TargetId::from_bytes([7; 32]),
@@ -711,12 +730,12 @@ mod tests {
             ("claim_time", 6),
             ("topic_member", 2),
             ("entity_claim", 2),
-            ("entity_judgment", 1),
             ("claim_judgment", 1),
-            ("entity_profile_member", 2),
+            ("entity_profile_member", 3),
+            ("entity_profile_name", 3),
             ("extraction_done", 2),
-            ("knowledge_text", 7),
-            ("knowledge_fts", 7),
+            ("knowledge_text", 9),
+            ("knowledge_fts", 9),
             ("vector_target", 1),
             ("entity_vector", 2),
         ] {
@@ -731,7 +750,7 @@ mod tests {
             db.query_i64(
                 "SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH 'lighthouse'"
             ),
-            4
+            5
         );
     }
 }

@@ -77,6 +77,8 @@ pub enum Error {
     StaleWal,
     /// The file is not a core database (`application_id` differs).
     NotCoreDatabase,
+    /// The database was made with a different schema than this build.
+    SchemaMismatch,
     /// The linked SQLite lacks a required capability.
     SqliteUnsupported(&'static str),
     /// The cancel flag was raised; nothing was written.
@@ -118,6 +120,9 @@ impl fmt::Display for Error {
             Self::SymbolicLink => f.write_str("the database path is a symbolic link"),
             Self::StaleWal => f.write_str("a stale WAL sits beside a missing or empty database"),
             Self::NotCoreDatabase => f.write_str("the file is not a core database"),
+            Self::SchemaMismatch => {
+                f.write_str("the database has a different schema than this build")
+            }
             Self::SqliteUnsupported(what) => write!(f, "SQLite lacks {what}"),
             Self::Cancelled => f.write_str("the operation was cancelled"),
             Self::UnknownScope => f.write_str("unknown Scope"),

@@ -6,7 +6,7 @@ use super::candidates::{Candidate, Key, Snapshot, readable, table, visible};
 use super::{ClaimChange, SearchRef};
 use crate::error::{Error, Result};
 use crate::knowledge::visibility::{open_at, published_at};
-use crate::model::{ClaimDecision, EntityDecision};
+use crate::model::ClaimDecision;
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
 
 impl Snapshot<'_> {
@@ -43,12 +43,15 @@ impl Snapshot<'_> {
                 neighbors.insert(Key::new(kind, row));
             }
         }
-        let judgments = match root.kind {
+        let peers = match root.kind {
             Claim => self.claim_peers(root.row)?,
-            Entity => self.entity_peers(root.row, false)?,
+            Entity => self.profile_members(root.row)?,
             Memory | Topic => Vec::new(),
         };
-        for row in judgments {
+        for row in peers {
+            if root.kind == Entity && row == root.row {
+                continue;
+            }
             self.reader.check()?;
             neighbors.insert(Key::new(root.kind, row));
         }
@@ -56,59 +59,7 @@ impl Snapshot<'_> {
     }
 
     pub(super) fn links(&self, root: Key, peer: RecordKind) -> Result<Vec<i64>> {
-        // Topic–Entity edges are derived from a published Claim shared by both.
-        let (path, peer_join) = match (root.kind, peer) {
-            (Memory, Claim) => (
-                "JOIN claim_evidence AS l ON l.input_row_id = r.row_id",
-                "l.claim_row_id",
-            ),
-            (Claim, Memory) => (
-                "JOIN claim_evidence AS l ON l.claim_row_id = r.row_id",
-                "l.input_row_id",
-            ),
-            (Claim, Topic) => (
-                "JOIN topic_member AS l ON l.claim_row_id = r.row_id",
-                "l.topic_row_id",
-            ),
-            (Claim, Entity) => (
-                "JOIN entity_claim AS l ON l.claim_row_id = r.row_id",
-                "l.entity_row_id",
-            ),
-            (Topic, Claim) => (
-                "JOIN topic_member AS l ON l.topic_row_id = r.row_id",
-                "l.claim_row_id",
-            ),
-            (Entity, Claim) => (
-                "JOIN entity_claim AS l ON l.entity_row_id = r.row_id",
-                "l.claim_row_id",
-            ),
-            (Topic, Entity) => (
-                "JOIN topic_member AS m ON m.topic_row_id = r.row_id
-                 JOIN claim AS c ON c.row_id = m.claim_row_id AND c.scope_id = r.scope_id
-                 JOIN entity_claim AS l ON l.claim_row_id = c.row_id",
-                "l.entity_row_id",
-            ),
-            (Entity, Topic) => (
-                "JOIN entity_claim AS m ON m.entity_row_id = r.row_id
-                 JOIN claim AS c ON c.row_id = m.claim_row_id AND c.scope_id = r.scope_id
-                 JOIN topic_member AS l ON l.claim_row_id = c.row_id",
-                "l.topic_row_id",
-            ),
-            _ => return Err(Error::Corrupt("unsupported search relation")),
-        };
-        let shared_claim = if matches!((root.kind, peer), (Topic, Entity) | (Entity, Topic)) {
-            format!("AND {}", published_at("c"))
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT DISTINCT p.row_id FROM {} AS r {path}
-             JOIN {} AS p ON p.row_id = {peer_join} AND p.scope_id = r.scope_id
-             WHERE r.row_id = :row AND {} {shared_claim} ORDER BY p.row_id",
-            table(root.kind),
-            table(peer),
-            visible("p", peer)
-        );
+        let sql = links_sql(root.kind, peer)?;
         self.collect(
             &sql,
             named_params! { ":row": root.row, ":known_at": self.known_at },
@@ -127,8 +78,13 @@ impl Snapshot<'_> {
             let rank = index + 1;
             let members = if entry.key.kind == Entity {
                 // The earliest matching entry gives every Claim in its
-                // component the best rank this component can contribute.
-                self.same_component(entry.key.row, &mut visited)?
+                // profile the best rank this profile can contribute.
+                if visited.contains(&entry.key.row) {
+                    continue;
+                }
+                let members = self.profile_members(entry.key.row)?;
+                visited.extend(members.iter().copied());
+                members
             } else {
                 vec![entry.key.row]
             };
@@ -143,40 +99,24 @@ impl Snapshot<'_> {
         Ok(ranks)
     }
 
-    pub(super) fn same_component(&self, root: i64, visited: &mut HashSet<i64>) -> Result<Vec<i64>> {
-        if !visited.insert(root) {
-            return Ok(Vec::new());
-        }
-        let mut component = vec![root];
-        let mut next = 0;
-        while next < component.len() {
-            self.reader.check()?;
-            for peer in self.entity_peers(component[next], true)? {
-                self.reader.check()?;
-                if visited.insert(peer) {
-                    component.push(peer);
-                }
-            }
-            next += 1;
-        }
-        Ok(component)
-    }
-
-    fn entity_peers(&self, root: i64, same_only: bool) -> Result<Vec<i64>> {
+    pub(super) fn profile_members(&self, root: i64) -> Result<Vec<i64>> {
         let sql = format!(
-            "SELECT p.row_id FROM entity_judgment AS j
-             JOIN entity AS r ON r.row_id = :row
-             JOIN entity AS p ON p.scope_id = r.scope_id AND p.row_id =
-                CASE j.left_entity_row_id WHEN :row THEN j.right_entity_row_id ELSE j.left_entity_row_id END
-             WHERE (j.left_entity_row_id = :row OR j.right_entity_row_id = :row)
-               AND (j.decision = :same OR (NOT :same_only AND j.decision = :different))
-               AND {} AND {}",
-            open_at("j"), published_at("p")
+            "SELECT peer.entity_row_id FROM entity_profile_member AS root
+             CROSS JOIN entity_profile_member AS peer ON peer.profile_row_id = root.profile_row_id
+             WHERE root.entity_row_id = :row AND {} AND {}
+             ORDER BY peer.entity_row_id",
+            open_at("root"),
+            open_at("peer"),
         );
-        self.collect(&sql, named_params! {
-            ":row": root, ":known_at": self.known_at, ":same_only": same_only,
-            ":same": EntityDecision::Same.as_str(), ":different": EntityDecision::Different.as_str(),
-        }, |row| row.get(0))
+        let members = self.collect(
+            &sql,
+            named_params! { ":row": root, ":known_at": self.known_at },
+            |row| row.get(0),
+        )?;
+        if members.is_empty() {
+            return Err(Error::Corrupt("published Entity membership"));
+        }
+        Ok(members)
     }
 
     fn claim_peers(&self, root: i64) -> Result<Vec<i64>> {
@@ -235,4 +175,62 @@ impl Snapshot<'_> {
             |row| row.get(0),
         )
     }
+}
+
+pub(super) fn links_sql(root: RecordKind, peer: RecordKind) -> Result<String> {
+    // Without a fixed join order, SQLite can start from a peer Scope index
+    // and scan every Topic or Entity in that Scope.
+    // Topic–Entity edges are derived from a published Claim shared by both.
+    let (path, peer_join) = match (root, peer) {
+        (Memory, Claim) => (
+            "CROSS JOIN claim_evidence AS l ON l.input_row_id = r.row_id",
+            "l.claim_row_id",
+        ),
+        (Claim, Memory) => (
+            "CROSS JOIN claim_evidence AS l ON l.claim_row_id = r.row_id",
+            "l.input_row_id",
+        ),
+        (Claim, Topic) => (
+            "CROSS JOIN topic_member AS l ON l.claim_row_id = r.row_id",
+            "l.topic_row_id",
+        ),
+        (Claim, Entity) => (
+            "CROSS JOIN entity_claim AS l ON l.claim_row_id = r.row_id",
+            "l.entity_row_id",
+        ),
+        (Topic, Claim) => (
+            "CROSS JOIN topic_member AS l ON l.topic_row_id = r.row_id",
+            "l.claim_row_id",
+        ),
+        (Entity, Claim) => (
+            "CROSS JOIN entity_claim AS l ON l.entity_row_id = r.row_id",
+            "l.claim_row_id",
+        ),
+        (Topic, Entity) => (
+            "CROSS JOIN topic_member AS m ON m.topic_row_id = r.row_id
+             CROSS JOIN claim AS c ON c.row_id = m.claim_row_id AND c.scope_id = r.scope_id
+             CROSS JOIN entity_claim AS l ON l.claim_row_id = c.row_id",
+            "l.entity_row_id",
+        ),
+        (Entity, Topic) => (
+            "CROSS JOIN entity_claim AS m ON m.entity_row_id = r.row_id
+             CROSS JOIN claim AS c ON c.row_id = m.claim_row_id AND c.scope_id = r.scope_id
+             CROSS JOIN topic_member AS l ON l.claim_row_id = c.row_id",
+            "l.topic_row_id",
+        ),
+        _ => return Err(Error::Corrupt("unsupported search relation")),
+    };
+    let shared_claim = if matches!((root, peer), (Topic, Entity) | (Entity, Topic)) {
+        format!("AND {}", published_at("c"))
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "SELECT DISTINCT p.row_id FROM {} AS r {path}
+         CROSS JOIN {} AS p ON p.row_id = {peer_join} AND p.scope_id = r.scope_id
+         WHERE r.row_id = :row AND {} {shared_claim} ORDER BY p.row_id",
+        table(root),
+        table(peer),
+        visible("p", peer)
+    ))
 }

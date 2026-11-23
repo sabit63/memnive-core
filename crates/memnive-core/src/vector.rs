@@ -10,6 +10,8 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::storage::target_registered;
+
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
@@ -25,7 +27,7 @@ use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
 
 use self::storage::{
     SubjectStorage, VectorCandidates, clear_failures, delete_embeddings, register_target,
-    target_registered, write_candidate_pairs,
+    write_candidate_pairs,
 };
 
 /// The record a Vector is made from.
@@ -226,6 +228,7 @@ impl Core {
         subjects: &[SubjectVectors],
         cancel: &Cancel,
     ) -> Result<Vec<SaveVectorsOutcome>> {
+        cancel.check()?;
         let _save = self.lock_vector_save();
         loop {
             let prepared = self.read(cancel, |reader| prepare_save(reader, target, subjects))?;
@@ -274,6 +277,7 @@ impl Core {
     }
 
     /// Removes every failure mark of a target. Returns how many it removed.
+    /// The count excludes rows in Scopes being deleted.
     ///
     /// # Errors
     /// Returns an error if the write fails.
@@ -283,6 +287,7 @@ impl Core {
 
     /// Deletes every Vector and failure mark of a target, in every Scope,
     /// and the target's registration. Returns how many Vectors it deleted.
+    /// The count excludes rows in Scopes being deleted.
     ///
     /// # Errors
     /// Returns an error if the write fails.

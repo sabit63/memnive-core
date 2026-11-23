@@ -157,7 +157,7 @@ pub(super) fn topic(
         &format!(
             "SELECT c.claim_id, c.text FROM topic_member AS m
              JOIN claim AS c ON c.row_id = m.claim_row_id
-             WHERE m.topic_row_id = :row AND c.scope_id = :scope AND {} ORDER BY m.position",
+             WHERE m.topic_row_id = :row AND c.scope_id = :scope AND {} ORDER BY m.claim_row_id",
             published_at("c")
         ),
         named_params! { ":row": row_id, ":scope": scope, ":known_at": known_at },
@@ -203,7 +203,7 @@ pub(super) fn entity(
         &format!(
             "SELECT c.claim_id, ec.is_target FROM entity_claim AS ec
              JOIN claim AS c ON c.row_id = ec.claim_row_id
-             WHERE ec.entity_row_id = :row AND c.scope_id = :scope AND {} ORDER BY c.row_id",
+             WHERE ec.entity_row_id = :row AND c.scope_id = :scope AND {} ORDER BY ec.claim_row_id",
             published_at("c")
         ),
         named_params! { ":row": row_id, ":scope": scope, ":known_at": known_at },
@@ -214,7 +214,12 @@ pub(super) fn entity(
             })
         },
     )?;
-    let profile = profile(reader, scope, row_id, known_at)?;
+    let profile = profile_view(
+        reader,
+        scope,
+        profile_row(reader, scope, row_id, known_at)?,
+        known_at,
+    )?;
     Ok(Some(EntityView {
         id,
         name,
@@ -225,44 +230,68 @@ pub(super) fn entity(
     }))
 }
 
-fn profile(
+pub(crate) fn profile_row(
     reader: &Reader<'_>,
     scope: ScopeId,
     entity_row: i64,
     known_at: i64,
-) -> Result<Option<ProfileView>> {
+) -> Result<i64> {
     let sql = format!(
-        "SELECT p.row_id, p.name, p.description FROM entity_profile_member AS m
-         JOIN entity_profile AS p ON p.row_id = m.profile_row_id
-         WHERE m.entity_row_id = :entity AND p.scope_id = :scope AND {}
-         ORDER BY p.known_from DESC, p.row_id DESC LIMIT 1",
-        open_at("p")
+        "SELECT p.row_id FROM entity_profile_member AS m
+         CROSS JOIN entity_profile AS p ON p.row_id = m.profile_row_id
+         WHERE m.entity_row_id = :entity AND p.scope_id = :scope AND {}",
+        open_at("m"),
     );
-    let row = reader
+    reader
         .prepare_cached(&sql)?
         .query_row(
             named_params! { ":entity": entity_row, ":scope": scope, ":known_at": known_at },
-            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
-        .optional()?;
-    let Some((row_id, name, description)) = row else {
-        return Ok(None);
-    };
+        .optional()?
+        .ok_or(Error::Corrupt("published Entity membership"))
+}
+
+pub(crate) fn profile_view(
+    reader: &Reader<'_>,
+    scope: ScopeId,
+    profile: i64,
+    known_at: i64,
+) -> Result<ProfileView> {
+    let sql = format!(
+        "SELECT n.name, creator.description FROM entity_profile_name AS n
+         CROSS JOIN entity AS creator ON creator.row_id = n.creator_entity_row_id
+         WHERE n.profile_row_id = :row AND creator.scope_id = :scope AND {}",
+        open_at("n"),
+    );
+    let (name, description) = reader
+        .prepare_cached(&sql)?
+        .query_row(
+            named_params! { ":row": profile, ":scope": scope, ":known_at": known_at },
+            |row| Ok((Some(row.get(0)?), row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
     let members = collect(
         reader,
-        &format!(
-            "SELECT e.entity_id FROM entity_profile_member AS m JOIN entity AS e ON e.row_id = m.entity_row_id
-             WHERE m.profile_row_id = :row AND e.scope_id = :scope AND {} ORDER BY e.row_id",
-            published_at("e")
-        ),
-        named_params! { ":row": row_id, ":scope": scope, ":known_at": known_at },
+        &profile_members_sql(),
+        named_params! { ":row": profile, ":scope": scope, ":known_at": known_at },
         |row| row.get(0),
     )?;
-    Ok(Some(ProfileView {
+    Ok(ProfileView {
         name,
         description,
         members,
-    }))
+    })
+}
+
+pub(super) fn profile_members_sql() -> String {
+    format!(
+        "SELECT e.entity_id FROM entity_profile_member AS m
+         CROSS JOIN entity AS e ON e.row_id = m.entity_row_id
+         WHERE m.profile_row_id = :row AND e.scope_id = :scope AND {} ORDER BY m.entity_row_id",
+        open_at("m")
+    )
 }
 
 fn collect<T>(

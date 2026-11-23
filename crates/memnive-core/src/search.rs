@@ -210,7 +210,7 @@ pub enum SearchRecord {
     },
     /// A Topic heading and its visible membership.
     Topic(SearchTopic),
-    /// An Entity with its description and any shared profile.
+    /// An Entity with its description and shared profile.
     Entity {
         /// The Entity's own name and identity.
         entity: SearchEntity,
@@ -219,7 +219,7 @@ pub enum SearchRecord {
         /// The publication time.
         known_from: i64,
         /// The shared profile open at the result's record time.
-        profile: Option<ProfileView>,
+        profile: ProfileView,
     },
 }
 

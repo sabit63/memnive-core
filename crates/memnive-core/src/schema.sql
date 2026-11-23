@@ -75,15 +75,15 @@ CREATE INDEX scope_alias_by_scope ON scope_alias(scope_id);
 CREATE TABLE core_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_write_at INTEGER NOT NULL CHECK (last_write_at >= 0),
-    restore_count INTEGER NOT NULL CHECK (restore_count >= 0)
+    restore_id BLOB NOT NULL CHECK (length(restore_id) = 16)
 ) STRICT;
-INSERT INTO core_state VALUES (1, 0, 0);
+INSERT INTO core_state VALUES (1, 0, randomblob(16));
 
 CREATE TABLE llm_usage (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     call_id BLOB NOT NULL UNIQUE CHECK (length(call_id) = 16),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'profile', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     provider_id TEXT NOT NULL CHECK (length(provider_id) BETWEEN 1 AND 256),
     model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 256),
@@ -149,9 +149,8 @@ CREATE TABLE claim_time (
         REFERENCES claim_evidence(claim_row_id, position),
     CHECK ((kind = 'absolute') = (value IS NOT NULL)),
     CHECK ((kind = 'relative') = (offset_days IS NOT NULL)),
-    CHECK (kind <> 'relative' OR basis_position IS NOT NULL),
-    CHECK (kind IN ('absolute', 'relative')
-        OR (basis_position IS NULL AND resolved_at IS NULL))
+    CHECK ((kind IN ('absolute', 'relative')) = (basis_position IS NOT NULL)),
+    CHECK (kind IN ('absolute', 'relative') OR resolved_at IS NULL)
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX claim_time_by_basis ON claim_time(claim_row_id, basis_position);
@@ -171,10 +170,8 @@ CREATE INDEX topic_by_scope ON topic(scope_id);
 
 CREATE TABLE topic_member (
     topic_row_id INTEGER NOT NULL REFERENCES topic(row_id),
-    position INTEGER NOT NULL CHECK (position >= 0),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    PRIMARY KEY (topic_row_id, position),
-    UNIQUE (topic_row_id, claim_row_id)
+    PRIMARY KEY (topic_row_id, claim_row_id)
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX topic_member_by_claim ON topic_member(claim_row_id);
@@ -185,6 +182,7 @@ CREATE TABLE entity (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     section_row_id INTEGER NOT NULL REFERENCES section(row_id),
     name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512),
+    name_key TEXT NOT NULL,
     description TEXT CHECK (description IS NULL
         OR length(CAST(description AS BLOB)) BETWEEN 1 AND 16384),
     known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0)
@@ -198,33 +196,41 @@ CREATE TABLE entity_claim (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX entity_claim_by_claim ON entity_claim(claim_row_id, entity_row_id);
+CREATE INDEX entity_claim_by_target ON entity_claim(entity_row_id, is_target DESC, claim_row_id);
 CREATE INDEX entity_by_section ON entity(section_row_id);
 CREATE INDEX entity_by_scope ON entity(scope_id);
+CREATE INDEX entity_by_name ON entity(name_key, scope_id, known_from);
 
-CREATE TABLE entity_judgment (
+CREATE TABLE entity_candidate (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     left_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     right_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
-    decision TEXT NOT NULL CHECK (decision IN ('same', 'different', 'indeterminate')),
-    prompt_fingerprint BLOB NOT NULL CHECK (length(prompt_fingerprint) = 32),
-    known_from INTEGER NOT NULL CHECK (known_from >= 0),
-    known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from),
+    compared_mark BLOB CHECK (compared_mark IS NULL OR length(compared_mark) = 32),
+    UNIQUE (left_entity_row_id, right_entity_row_id),
     CHECK (left_entity_row_id < right_entity_row_id)
 ) STRICT;
 
-CREATE UNIQUE INDEX entity_judgment_current
-    ON entity_judgment(left_entity_row_id, right_entity_row_id) WHERE known_to IS NULL;
-CREATE INDEX entity_judgment_by_left ON entity_judgment(left_entity_row_id);
-CREATE INDEX entity_judgment_by_right ON entity_judgment(right_entity_row_id);
+CREATE INDEX entity_candidate_by_right ON entity_candidate(right_entity_row_id, left_entity_row_id);
+CREATE INDEX entity_candidate_by_mark
+    ON entity_candidate(scope_id, compared_mark, right_entity_row_id);
 
-CREATE TABLE entity_candidate (
-    left_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
-    right_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
-    PRIMARY KEY (left_entity_row_id, right_entity_row_id),
-    CHECK (left_entity_row_id < right_entity_row_id)
+CREATE TABLE llm_origin (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
+    prompt_fingerprint BLOB NOT NULL CHECK (length(prompt_fingerprint) = 32),
+    generator_id BLOB NOT NULL CHECK (length(generator_id) = 32),
+    UNIQUE (stage, prompt_fingerprint, generator_id)
+) STRICT;
+
+CREATE TABLE extraction_origin (
+    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
+    group_id BLOB NOT NULL CHECK (length(group_id) = 16),
+    origin_row_id INTEGER NOT NULL REFERENCES llm_origin(row_id),
+    PRIMARY KEY (scope_id, group_id, origin_row_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX entity_candidate_by_right ON entity_candidate(right_entity_row_id);
+CREATE INDEX extraction_origin_by_origin ON extraction_origin(origin_row_id, scope_id, group_id);
 
 CREATE TABLE claim_judgment (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -232,7 +238,7 @@ CREATE TABLE claim_judgment (
     candidate_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
     decision TEXT NOT NULL CHECK (decision IN
         ('corrects', 'withdraws', 'outside', 'indeterminate')),
-    prompt_fingerprint BLOB NOT NULL CHECK (length(prompt_fingerprint) = 32),
+    origin_row_id INTEGER NOT NULL REFERENCES llm_origin(row_id),
     known_from INTEGER NOT NULL CHECK (known_from >= 0),
     known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from),
     CHECK (source_claim_row_id <> candidate_claim_row_id)
@@ -242,35 +248,56 @@ CREATE UNIQUE INDEX claim_judgment_current
     ON claim_judgment(source_claim_row_id, candidate_claim_row_id) WHERE known_to IS NULL;
 CREATE INDEX claim_judgment_by_source ON claim_judgment(source_claim_row_id);
 CREATE INDEX claim_judgment_by_candidate ON claim_judgment(candidate_claim_row_id);
+-- llm_origin rows are never deleted, so the origin_row_id foreign key needs no child index.
 
 CREATE TABLE claim_candidate (
+    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     source_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
     candidate_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
+    judged_mark BLOB CHECK (judged_mark IS NULL OR length(judged_mark) = 32),
     PRIMARY KEY (source_claim_row_id, candidate_claim_row_id),
-    CHECK (source_claim_row_id > candidate_claim_row_id)
+    CHECK (source_claim_row_id <> candidate_claim_row_id)
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX claim_candidate_by_candidate ON claim_candidate(candidate_claim_row_id);
+CREATE INDEX claim_candidate_by_mark
+    ON claim_candidate(scope_id, judged_mark, source_claim_row_id);
 
 CREATE TABLE entity_profile (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
-    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512),
-    description TEXT CHECK (description IS NULL
-        OR length(CAST(description AS BLOB)) BETWEEN 1 AND 16384),
-    input_fingerprint BLOB NOT NULL CHECK (length(input_fingerprint) = 32),
+    scope_id BLOB NOT NULL REFERENCES scope(scope_id)
+) STRICT;
+
+CREATE INDEX entity_profile_by_scope ON entity_profile(scope_id);
+
+CREATE TABLE entity_profile_member (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_row_id INTEGER NOT NULL REFERENCES entity_profile(row_id),
+    entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     known_from INTEGER NOT NULL CHECK (known_from >= 0),
     known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from)
 ) STRICT;
 
-CREATE TABLE entity_profile_member (
-    profile_row_id INTEGER NOT NULL REFERENCES entity_profile(row_id),
-    entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
-    PRIMARY KEY (profile_row_id, entity_row_id)
-) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX entity_profile_member_current
+    ON entity_profile_member(entity_row_id) WHERE known_to IS NULL;
+CREATE INDEX entity_profile_member_by_entity ON entity_profile_member(entity_row_id, known_from);
+CREATE INDEX entity_profile_member_by_profile ON entity_profile_member(profile_row_id, entity_row_id);
 
-CREATE INDEX entity_profile_member_by_entity ON entity_profile_member(entity_row_id);
-CREATE INDEX entity_profile_by_scope ON entity_profile(scope_id);
+CREATE TABLE entity_profile_name (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_row_id INTEGER NOT NULL REFERENCES entity_profile(row_id),
+    creator_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512),
+    name_key TEXT NOT NULL,
+    known_from INTEGER NOT NULL CHECK (known_from >= 0),
+    known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from)
+) STRICT;
+
+CREATE UNIQUE INDEX entity_profile_name_current
+    ON entity_profile_name(profile_row_id) WHERE known_to IS NULL;
+CREATE INDEX entity_profile_name_by_profile ON entity_profile_name(profile_row_id, known_from);
+CREATE INDEX entity_profile_name_by_creator ON entity_profile_name(creator_entity_row_id);
+CREATE INDEX entity_profile_name_by_key ON entity_profile_name(name_key) WHERE known_to IS NULL;
 
 CREATE TABLE extraction_done (
     input_row_id INTEGER PRIMARY KEY REFERENCES memory_input(row_id)
@@ -294,10 +321,17 @@ CREATE TABLE section_rebuild (
 ) STRICT;
 
 CREATE TABLE llm_failure (
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'profile', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     PRIMARY KEY (stage, scope_id, target_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE llm_judgment_round (
+    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
+    stage TEXT NOT NULL CHECK (stage IN ('entity', 'claim')),
+    round INTEGER NOT NULL CHECK (round >= 1),
+    PRIMARY KEY (scope_id, stage)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE claim_vector (
@@ -343,7 +377,7 @@ CREATE INDEX entity_vector_failure_by_entity ON entity_vector_failure(entity_row
 CREATE TABLE knowledge_text (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL CHECK (kind IN ('claim', 'topic_title', 'entity_name',
-        'entity_description', 'profile_name', 'profile_description')),
+        'entity_description', 'profile_name')),
     record_row_id INTEGER NOT NULL,
     UNIQUE (kind, record_row_id)
 ) STRICT;

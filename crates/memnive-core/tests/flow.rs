@@ -1,13 +1,15 @@
 //! Flows across operations, through the public API only.
 
 use memnive_core::{
-    AliasKind, CallId, Cancel, ChunkVector, Core, Error, FindInput, InputId, LlmCallResult,
-    LlmUsageRecord, Period, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeAlias, ScopeId,
-    ScopeKind, Stage, SubjectVectors, TargetId, TargetKey, VectorSubject, VectorSubjectId,
-    VectorTarget,
+    AliasKind, CallId, Cancel, ChunkVector, Core, Error, FindInput, GeneratorId, InputId,
+    LlmCallResult, LlmUsageRecord, Period, SaveInput, SaveManyOutcome, SaveVectorsOutcome,
+    ScopeAlias, ScopeId, ScopeKind, Stage, SubjectVectors, TargetId, TargetKey, VectorSubject,
+    VectorSubjectId, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const GENERATOR: GeneratorId = GeneratorId::from_bytes([0; 32]);
 
 /// A database in its own directory under the target directory.
 struct Fixture {
@@ -406,7 +408,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     // The first round: no Claims, so the conversation is published at once.
     let first = prepare();
     assert_eq!(
-        core.save_llm_response(&first.ticket, no_claims, &cancel)
+        core.save_llm_response(&first.ticket, no_claims, GENERATOR, &cancel)
             .unwrap(),
         SaveLlmOutcome::Published
     );
@@ -421,7 +423,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     core.rebuild_conversation(scope, GroupId::from(conversation), &cancel)
         .unwrap();
     assert_eq!(
-        core.save_llm_response(&first.ticket, no_claims, &cancel)
+        core.save_llm_response(&first.ticket, no_claims, GENERATOR, &cancel)
             .unwrap(),
         SaveLlmOutcome::Stale
     );
@@ -430,12 +432,12 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     let second = prepare();
     assert_ne!(second.ticket, first.ticket);
     assert_eq!(
-        core.save_llm_response(&second.ticket, no_claims, &cancel)
+        core.save_llm_response(&second.ticket, no_claims, GENERATOR, &cancel)
             .unwrap(),
         SaveLlmOutcome::Published
     );
     assert_eq!(
-        core.save_llm_response(&second.ticket, no_claims, &cancel)
+        core.save_llm_response(&second.ticket, no_claims, GENERATOR, &cancel)
             .unwrap(),
         SaveLlmOutcome::Stale
     );
@@ -487,7 +489,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         .unwrap();
     assert_eq!(core.forget(scope, &[later], &cancel).unwrap(), [later]);
     assert_eq!(
-        core.save_llm_response(&early.ticket, no_claims, &cancel)
+        core.save_llm_response(&early.ticket, no_claims, GENERATOR, &cancel)
             .unwrap(),
         SaveLlmOutcome::Stale
     );
@@ -502,7 +504,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         .unwrap();
     assert!(core.mark_llm_failed(&fresh.ticket, &cancel).unwrap());
     assert_eq!(
-        core.save_llm_response(&fresh.ticket, no_claims, &cancel)
+        core.save_llm_response(&fresh.ticket, no_claims, GENERATOR, &cancel)
             .unwrap(),
         SaveLlmOutcome::Published
     );

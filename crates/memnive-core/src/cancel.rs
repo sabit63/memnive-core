@@ -3,6 +3,10 @@
 use crate::error::{Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How often a waiting operation checks the cancel flag.
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// A flag another thread raises to stop an operation.
 ///

@@ -1,13 +1,36 @@
-use super::open::beside;
+use super::open::{beside, require_schema, schema_rows};
+use super::sweeper::sweep_batch;
 use super::*;
+use crate::delete::scopes::Batch;
 use crate::schema::APPLICATION_ID;
 use crate::testing::TestDb;
+use crate::{FindInput, SaveInput, SearchInput};
 use std::fs;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Sender};
 
 thread_local! {
     static READER_WAITING: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+    pub(super) static SWEEP_RETRY: Cell<Option<SweepRetryTest>> = const { Cell::new(None) };
+    pub(super) static BEFORE_RESTORE_UPDATE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(super) struct SweepRetryTest {
+    pub(super) interval: Duration,
+    attempts: Sender<bool>,
+    fail_first: bool,
+}
+
+impl SweepRetryTest {
+    pub(super) fn run(&mut self, sweep: impl FnOnce() -> Result<()>) -> Result<()> {
+        let result = if std::mem::take(&mut self.fail_first) {
+            Err(Error::Corrupt("injected scope deletion failure"))
+        } else {
+            sweep()
+        };
+        let _ = self.attempts.send(result.is_ok());
+        result
+    }
 }
 
 pub(super) fn notify_reader_waiting() {
@@ -26,6 +49,32 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+fn database_bytes(db: &TestDb) -> Vec<u8> {
+    let path = db.db_path();
+    [bytes_of(&path), bytes_of(&beside(&path, "-wal"))].concat()
+}
+
+fn assert_fts_secure_delete_enabled(db: &TestDb) {
+    for table in ["memory_fts_config", "knowledge_fts_config"] {
+        assert_eq!(
+            db.query_i64(&format!("SELECT v FROM {table} WHERE k = 'secure-delete'")),
+            1,
+            "{table}"
+        );
+    }
+}
+
+fn fts_index_has_word(db: &TestDb, table: &str, word: &str) -> bool {
+    db.read(&Cancel::new(), |r| {
+        Ok(r.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE instr(block, ?) > 0)"),
+            [word.as_bytes()],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
 /// Temporary files a restore left in the directory of the database.
 fn restore_leftovers(db: &TestDb) -> usize {
     fs::read_dir(db.directory())
@@ -33,6 +82,11 @@ fn restore_leftovers(db: &TestDb) -> usize {
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.starts_with(".restore-"))
         .count()
+}
+
+fn restore_id(db: &TestDb) -> [u8; 16] {
+    db.read(&Cancel::new(), |reader| Ok(core_state(reader)?.restore_id))
+        .unwrap()
 }
 
 #[cfg(unix)]
@@ -60,6 +114,57 @@ fn a_new_database_has_the_schema_application_id_and_wal() {
 }
 
 #[test]
+fn the_schema_check_compares_fts_shadow_tables_and_skips_internal_tables() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    db.read(&cancel, |reader| require_schema(reader)).unwrap();
+
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "coppermemory");
+    assert!(fts_index_has_word(&db, "memory_fts_data", "coppermemory"));
+    assert_eq!(
+        db.query_i64("SELECT seq FROM sqlite_sequence WHERE name = 'memory_input'"),
+        1
+    );
+
+    db.read(&cancel, |reader| {
+        require_schema(reader)?;
+        let rows = schema_rows(reader)?;
+        for table in ["memory_fts", "knowledge_fts"] {
+            assert!(
+                rows.iter().any(|(kind, name, _, sql)| {
+                    kind == "table" && name == table && sql.starts_with("CREATE VIRTUAL TABLE")
+                }),
+                "missing virtual table {table}"
+            );
+        }
+
+        let mut statement = reader.prepare(
+            "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'",
+        )?;
+        let shadows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(!shadows.is_empty(), "the fixture has FTS shadow tables");
+        for (_, name, _, _) in &rows {
+            assert!(
+                !name.starts_with("sqlite_"),
+                "included internal object {name}"
+            );
+        }
+        for shadow in &shadows {
+            assert!(
+                rows.iter()
+                    .any(|(_, name, _, sql)| name == shadow && sql.starts_with("CREATE TABLE")),
+                "shadow table {shadow} is not compared by its definition"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn only_one_open_at_a_time() {
     let mut db = TestDb::new();
     assert!(matches!(Core::open(db.db_path()), Err(Error::InUse)));
@@ -67,6 +172,203 @@ fn only_one_open_at_a_time() {
     drop(Core::open(db.db_path()).unwrap());
     db.reopen();
     assert_eq!(db.count("scope"), 0);
+}
+
+#[test]
+fn scope_sweeper_retries_after_a_failure_without_another_wake() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let scope = db.scope("delete");
+    let _ = db.memory(scope, "pending deletion");
+    let cancel = Cancel::new();
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 1);
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    db.close();
+
+    let (attempts, results) = mpsc::channel();
+    SWEEP_RETRY.set(Some(SweepRetryTest {
+        interval: Duration::from_millis(10),
+        attempts,
+        fail_first: true,
+    }));
+    db.reopen();
+    let timeout = Duration::from_secs(2);
+    assert_eq!(results.recv_timeout(timeout), Ok(false));
+    assert_eq!(results.recv_timeout(timeout), Ok(true));
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 0);
+}
+
+#[test]
+fn scope_sweeper_erases_memory_and_knowledge_words_from_the_files() {
+    let db = TestDb::new();
+    let deleted = db.scope("delete");
+    let kept = db.scope("keep");
+    let memory = db.memory(deleted, "coppermemory");
+    let _ = db.claim(deleted, "amethystclaim", &[memory]);
+    let kept_memory = db.memory(kept, "retained text");
+    let _ = db.claim(kept, "retained claim", &[kept_memory]);
+    let terms = [b"amethystclaim".as_slice(), b"coppermemory"];
+    let before = database_bytes(&db);
+    for term in terms {
+        assert!(contains(&before, term));
+    }
+
+    let cancel = Cancel::new();
+    assert_eq!(db.delete_scope(deleted, &cancel).unwrap(), 1);
+    db.wait_for_scope_deletions();
+    assert_fts_secure_delete_enabled(&db);
+    assert!(!db.truncate_is_pending());
+    let after = database_bytes(&db);
+    for term in terms {
+        assert!(!contains(&after, term), "{}", String::from_utf8_lossy(term));
+    }
+}
+
+#[test]
+fn foreground_forget_erases_index_words_after_a_failed_sweep_batch() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let hidden = db.scope("delete");
+    let hidden_memory = db.memory(hidden, "pendingmemory");
+    let _ = db.claim(hidden, "pendingclaim", &[hidden_memory]);
+    let foreground = db.scope("foreground");
+    let forgotten = db.memory(foreground, "amethystmemory");
+    let _ = db.claim(foreground, "carbonclaim", &[forgotten]);
+    assert_eq!(db.delete_scope(hidden, &cancel).unwrap(), 1);
+    db.write(&cancel, |w| {
+        // Fail after the hidden Claim and both FTS rows have been deleted.
+        w.execute_batch(
+            "CREATE TEMP TRIGGER fail_hidden_memory_delete BEFORE DELETE ON memory_input
+             WHEN OLD.scope_id IN (SELECT scope_id FROM scope WHERE name IS NULL) BEGIN
+                 SELECT CASE WHEN
+                     (SELECT v FROM memory_fts_config WHERE k = 'secure-delete') = 0
+                     AND (SELECT v FROM knowledge_fts_config WHERE k = 'secure-delete') = 0
+                 THEN RAISE(ABORT, 'injected sweep failure with secure-delete disabled')
+                 ELSE RAISE(ABORT, 'sweep did not disable secure-delete') END;
+             END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let Err(Error::Sqlite(error)) = db.sweep_hidden_scopes(&cancel) else {
+        panic!("the hidden Memory deletion must fail");
+    };
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    assert_eq!(db.count("memory_input"), 2);
+    assert_eq!(db.count("claim"), 2);
+    assert_fts_secure_delete_enabled(&db);
+    // Inspect the index segments themselves. MATCH also hides ordinary deletes.
+    let memory_word = || fts_index_has_word(&db, "memory_fts_data", "amethystmemory");
+    let claim_word = || fts_index_has_word(&db, "knowledge_fts_data", "carbonclaim");
+    assert!(memory_word());
+    assert!(claim_word());
+    assert_eq!(
+        db.forget(foreground, &[forgotten], &cancel).unwrap(),
+        [forgotten]
+    );
+    assert!(!memory_word(), "forget must erase the Memory posting");
+    assert!(!claim_word(), "forget must erase the Claim posting");
+    assert_eq!(
+        error.to_string(),
+        "injected sweep failure with secure-delete disabled"
+    );
+}
+
+#[test]
+fn reopening_resumes_a_scope_with_a_partially_merged_index() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let hidden = db.scope("delete");
+    let keep = db.scope("keep");
+    db.write(&cancel, |w| {
+        // Make the retained index span more than one merge budget with a small fixture.
+        w.execute_batch(
+            "INSERT INTO memory_fts(memory_fts, rank) VALUES ('pgsz', 64);
+             INSERT INTO memory_fts(memory_fts, rank) VALUES ('automerge', 0);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let deleted = db.memory(hidden, "xerasuremarker");
+    let kept = db.memory(keep, "amethystmarker");
+    let inputs: Vec<_> = (0..250)
+        .map(|entry| SaveInput {
+            scope_id: keep,
+            body: (0..80)
+                .map(|word| format!("entry{entry:03}word{word:02}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            speaker: None,
+            occurred_at: None,
+            source_tag: None,
+            conversation_id: None,
+            dedupe_key: None,
+        })
+        .collect();
+    assert_eq!(db.save_many(&inputs, &cancel).unwrap().len(), inputs.len());
+    let search = SearchInput {
+        scope_ids: vec![keep],
+        query: "amethystmarker".into(),
+        ..SearchInput::default()
+    };
+    let find = FindInput {
+        scope_ids: vec![keep],
+        words: Some("amethystmarker".into()),
+        ..FindInput::default()
+    };
+    let search_before = db.search(&search, &cancel).unwrap();
+    let find_before = db.find(&find, &cancel).unwrap();
+    let get_before = db.get(keep, kept, &cancel).unwrap();
+    assert_eq!(search_before.hits.len(), 1);
+    assert_eq!(find_before.hits.len(), 1);
+    assert!(get_before.is_some());
+
+    assert_eq!(db.delete_scope(hidden, &cancel).unwrap(), 1);
+    assert!(matches!(sweep_batch(&db.db, &cancel, None).unwrap(), Batch::More(id) if id == hidden));
+    assert!(db.memory_row(deleted).is_none());
+    assert!(fts_index_has_word(&db, "memory_fts_data", "xerasuremarker"));
+    let segments = || db.query_i64("SELECT count(DISTINCT segid) FROM memory_fts_idx");
+    let before_merge = segments();
+    assert!(
+        matches!(sweep_batch(&db.db, &cancel, Some(hidden)).unwrap(), Batch::More(id) if id == hidden)
+    );
+    assert!(
+        segments() > before_merge,
+        "a partial merge adds an output segment"
+    );
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    assert!(contains(&database_bytes(&db), b"xerasuremarker"));
+    assert_eq!(db.search(&search, &cancel).unwrap(), search_before);
+    assert_eq!(db.find(&find, &cancel).unwrap(), find_before);
+    assert_eq!(db.get(keep, kept, &cancel).unwrap(), get_before);
+    db.close();
+
+    let on_disk =
+        Connection::open_with_flags(db.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(
+        on_disk
+            .query_row(
+                "SELECT name IS NULL FROM scope WHERE scope_id = ?",
+                [hidden],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+    drop(on_disk);
+    db.reopen();
+    db.wait_for_scope_deletions();
+    assert_eq!(db.count("scope"), 1);
+    assert_eq!(
+        db.query_i64("SELECT count(DISTINCT segid) FROM memory_fts_idx"),
+        1
+    );
+    assert!(!db.truncate_is_pending());
+    assert!(!contains(&database_bytes(&db), b"xerasuremarker"));
+    assert_eq!(db.search(&search, &cancel).unwrap(), search_before);
+    assert_eq!(db.get(keep, kept, &cancel).unwrap(), get_before);
 }
 
 #[test]
@@ -100,6 +402,21 @@ fn files_that_are_not_this_core_database_are_refused() {
     let garbage = db.directory().join("garbage.db");
     fs::write(&garbage, vec![b'x'; 4096]).unwrap();
     assert!(matches!(Core::open(&garbage), Err(Error::NotCoreDatabase)));
+}
+
+#[test]
+fn opening_refuses_a_database_with_another_schema() {
+    let mut db = TestDb::new();
+    db.close();
+    Connection::open(db.db_path())
+        .unwrap()
+        .execute_batch("CREATE TABLE extra (x)")
+        .unwrap();
+
+    assert!(matches!(
+        Core::open(db.db_path()),
+        Err(Error::SchemaMismatch)
+    ));
 }
 
 #[cfg(unix)]
@@ -215,6 +532,32 @@ fn a_read_cancelled_while_waiting_for_a_connection_returns_cancelled() {
 }
 
 #[test]
+fn a_waiting_read_returns_cancelled_before_any_connection_is_free() {
+    let db = &TestDb::new();
+    let cancel = &Cancel::new();
+    let timeout = Duration::from_secs(2);
+    let result = std::thread::scope(|threads| {
+        db.read(&Cancel::new(), |_| {
+            db.read(&Cancel::new(), |_| {
+                let (notify, waiting) = mpsc::channel();
+                let (done, result) = mpsc::channel();
+                threads.spawn(move || {
+                    READER_WAITING.set(Some(notify));
+                    let outcome = db.read(cancel, |_| Ok(()));
+                    let _ = done.send(outcome);
+                });
+                waiting.recv_timeout(timeout).expect("read must wait");
+                cancel.cancel();
+                Ok(result.recv_timeout(timeout))
+            })
+        })
+        .unwrap()
+    })
+    .expect("cancelled read must return while both connections are in use");
+    assert!(matches!(result, Err(Error::Cancelled)), "got {result:?}");
+}
+
+#[test]
 fn the_cancel_flag_interrupts_a_running_statement() {
     let db = TestDb::new();
     let cancel = Cancel::new();
@@ -310,17 +653,13 @@ fn deleted_content_leaves_the_files() {
     let mut db = TestDb::new();
     let scope = db.scope("p");
     let _ = db.memory(scope, "the passphrase is zanzibarquartz for now");
-    let files = |db: &TestDb| {
-        let path = db.db_path();
-        [bytes_of(&path), bytes_of(&beside(&path, "-wal"))].concat()
-    };
-    assert!(contains(&files(&db), b"zanzibarquartz"));
+    assert!(contains(&database_bytes(&db), b"zanzibarquartz"));
 
     forget_all(&db);
     assert!(!db.truncate_is_pending());
-    assert!(!contains(&files(&db), b"zanzibarquartz"));
+    assert!(!contains(&database_bytes(&db), b"zanzibarquartz"));
     db.close();
-    assert!(!contains(&files(&db), b"zanzibarquartz"));
+    assert!(!contains(&database_bytes(&db), b"zanzibarquartz"));
 }
 
 #[test]
@@ -350,6 +689,7 @@ fn a_backup_restores_the_state_and_expires_what_came_before() {
     let mut db = TestDb::new();
     let scope = db.scope("p");
     let kept = db.memory(scope, "saved before the backup");
+    let original_id = restore_id(&db);
     let copy = db.directory().join("copy.db");
     db.backup(&copy, &Cancel::new()).unwrap();
     #[cfg(unix)]
@@ -361,6 +701,7 @@ fn a_backup_restores_the_state_and_expires_what_came_before() {
 
     let _ = db.memory(scope, "saved after the backup");
     forget_all(&db);
+    assert_eq!(restore_id(&db), original_id);
     let last = db.query_i64("SELECT last_write_at FROM core_state");
     assert!(matches!(
         Core::restore(db.db_path(), &copy),
@@ -373,7 +714,8 @@ fn a_backup_restores_the_state_and_expires_what_came_before() {
     db.reopen();
     assert_eq!(db.count("memory_input"), 1);
     assert!(db.memory_row(kept).is_some());
-    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 1);
+    let restored_id = restore_id(&db);
+    assert_ne!(restored_id, original_id);
     assert_eq!(db.query_i64("SELECT last_write_at FROM core_state"), last);
     assert_eq!(
         db.query_i64("SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'backup'"),
@@ -386,11 +728,37 @@ fn a_backup_restores_the_state_and_expires_what_came_before() {
         .unwrap();
     assert_eq!(integrity, "ok");
 
-    // A second restore of the same copy counts on from the database it replaces.
+    // Restoring the same copy again generates another ID.
     db.close();
     Core::restore(db.db_path(), &copy).unwrap();
     db.reopen();
-    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 2);
+    let restored_again_id = restore_id(&db);
+    assert_ne!(restored_again_id, restored_id);
+    assert_ne!(restored_again_id, original_id);
+    assert_eq!(restore_leftovers(&db), 0);
+}
+
+#[test]
+fn restore_reports_in_use_when_an_external_connection_holds_an_exclusive_lock() {
+    let mut db = TestDb::new();
+    let scope = db.scope("p");
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    let kept = db.memory(scope, "written after the backup");
+    let original_id = restore_id(&db);
+    db.close();
+
+    let stranger = Connection::open(db.db_path()).unwrap();
+    stranger
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let result = Core::restore(db.db_path(), &copy);
+    assert!(matches!(result, Err(Error::InUse)), "got {result:?}");
+    drop(stranger);
+
+    db.reopen();
+    assert!(db.memory_row(kept).is_some());
+    assert_eq!(restore_id(&db), original_id);
     assert_eq!(restore_leftovers(&db), 0);
 }
 
@@ -399,6 +767,7 @@ fn a_restore_refuses_a_copy_that_is_not_a_core_database_and_keeps_the_old_one() 
     let mut db = TestDb::new();
     let scope = db.scope("p");
     let _ = db.memory(scope, "still here");
+    let original_id = restore_id(&db);
     db.close();
     let bogus = db.directory().join("bogus.db");
     rusqlite::Connection::open(&bogus)
@@ -421,8 +790,125 @@ fn a_restore_refuses_a_copy_that_is_not_a_core_database_and_keeps_the_old_one() 
     ));
     db.reopen();
     assert_eq!(db.count("memory_input"), 1);
-    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+    assert_eq!(restore_id(&db), original_id);
     assert_eq!(restore_leftovers(&db), 0);
+}
+
+#[test]
+fn a_restore_refuses_a_copy_with_another_schema_and_keeps_the_old_one() {
+    let mut db = TestDb::new();
+    let scope = db.scope("p");
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    let kept = db.memory(scope, "written after the backup");
+    let original_id = restore_id(&db);
+    db.close();
+
+    Connection::open(&copy)
+        .unwrap()
+        .execute_batch("DROP INDEX claim_candidate_by_mark")
+        .unwrap();
+    let result = Core::restore(db.db_path(), &copy);
+    assert!(
+        matches!(result, Err(Error::SchemaMismatch)),
+        "got {result:?}"
+    );
+
+    db.reopen();
+    assert_eq!(db.count("memory_input"), 1);
+    assert!(db.memory_row(kept).is_some());
+    assert_eq!(restore_id(&db), original_id);
+    assert_eq!(restore_leftovers(&db), 0);
+}
+
+#[test]
+fn a_restore_refuses_a_copy_with_a_missing_or_reshaped_fts_shadow_table() {
+    for change in [
+        "DROP TABLE memory_fts_idx",
+        "DROP TABLE memory_fts_idx; CREATE TABLE memory_fts_idx (segid, term, pgno)",
+        "DROP TABLE memory_fts_idx;
+         CREATE TABLE memory_fts_idx (segid, term, pgno CHECK (pgno < 0), PRIMARY KEY (segid, term))
+             WITHOUT ROWID",
+    ] {
+        let mut db = TestDb::new();
+        let scope = db.scope("p");
+        let copy = db.directory().join("copy.db");
+        db.backup(&copy, &Cancel::new()).unwrap();
+        let kept = db.memory(scope, "written after the backup");
+        let original_id = restore_id(&db);
+        db.close();
+
+        Connection::open(&copy)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let result = Core::restore(db.db_path(), &copy);
+        assert!(
+            matches!(result, Err(Error::SchemaMismatch)),
+            "{change}: got {result:?}"
+        );
+
+        db.reopen();
+        assert!(db.memory_row(kept).is_some());
+        assert_eq!(restore_id(&db), original_id);
+        assert_eq!(restore_leftovers(&db), 0);
+    }
+}
+
+#[test]
+fn the_secure_delete_check_reads_keys_of_a_utf16_database() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(&format!(
+        "PRAGMA encoding = 'UTF-16le'; {}",
+        crate::schema::SCHEMA
+    ))
+    .unwrap();
+    require_schema(&db).unwrap();
+    db.execute_batch("INSERT INTO memory_fts_config(k, v) VALUES ('Secure-Delete', 0)")
+        .unwrap();
+    assert!(matches!(require_schema(&db), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn opening_and_restoring_refuse_fts_indexes_that_keep_deleted_words() {
+    for table in ["memory_fts", "knowledge_fts"] {
+        for change in [
+            format!("INSERT INTO {table}({table}, rank) VALUES ('secure-delete', 0)"),
+            // FTS5 matches setting keys without regard to case.
+            format!("INSERT INTO {table}_config(k, v) VALUES ('SECURE-DELETE', 0)"),
+            // It reads a key only up to its first NUL.
+            format!(
+                "INSERT INTO {table}_config(k, v)
+                 VALUES (CAST('secure-delete' AS BLOB) || x'0078', 0)"
+            ),
+        ] {
+            let mut db = TestDb::new();
+            let copy = db.directory().join("copy.db");
+            db.backup(&copy, &Cancel::new()).unwrap();
+            db.close();
+            Connection::open(&copy)
+                .unwrap()
+                .execute_batch(&change)
+                .unwrap();
+            let restored = Core::restore(db.db_path(), &copy);
+            assert!(
+                matches!(restored, Err(Error::Corrupt(_))),
+                "{change}: got {restored:?}"
+            );
+            assert_eq!(restore_leftovers(&db), 0);
+
+            Connection::open(db.db_path())
+                .unwrap()
+                .execute_batch(&change)
+                .unwrap();
+            let opened = Core::open(db.db_path());
+            assert!(
+                matches!(opened, Err(Error::Corrupt(_))),
+                "{change}: got {:?}",
+                opened.err()
+            );
+        }
+    }
 }
 
 #[test]
@@ -476,6 +962,7 @@ fn a_restore_refuses_a_damaged_copy_and_keeps_the_old_database() {
     for index in 0..200 {
         let _ = db.memory(scope, &format!("filler {index} {}", "x".repeat(2_000)));
     }
+    let original_id = restore_id(&db);
     let copy = db.directory().join("copy.db");
     db.backup(&copy, &Cancel::new()).unwrap();
     let mut bytes = fs::read(&copy).unwrap();
@@ -491,7 +978,7 @@ fn a_restore_refuses_a_damaged_copy_and_keeps_the_old_database() {
     assert_eq!(restore_leftovers(&db), 0);
     db.reopen();
     assert_eq!(db.count("memory_input"), 200);
-    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+    assert_eq!(restore_id(&db), original_id);
 }
 
 #[test]
@@ -500,22 +987,10 @@ fn a_restore_that_cannot_update_the_copy_leaves_the_old_wal_untouched() {
     let scope = db.scope("p");
     let _ = db.memory(scope, "before the copy");
     let cancel = Cancel::new();
-    db.write(&cancel, |writer| {
-        writer.execute_batch(
-            "CREATE TRIGGER abort_state_update BEFORE UPDATE ON core_state
-             BEGIN SELECT RAISE(ABORT, 'cannot update the copy'); END;",
-        )?;
-        Ok(())
-    })
-    .unwrap();
     let copy = db.directory().join("copy.db");
     db.backup(&copy, &cancel).unwrap();
-    db.write(&cancel, |writer| {
-        writer.execute_batch("DROP TRIGGER abort_state_update")?;
-        Ok(())
-    })
-    .unwrap();
     let kept = db.memory(scope, "after the copy");
+    let original_id = restore_id(&db);
     db.close();
 
     // Leave a checkpointable WAL with no other connections to hold it open.
@@ -533,6 +1008,11 @@ fn a_restore_that_cannot_update_the_copy_leaves_the_old_wal_untouched() {
     let wal = beside(&db.db_path(), "-wal");
     let before = fs::read(&wal).unwrap();
     assert!(!before.is_empty());
+    // A persistent trigger on the backup would fail schema validation.
+    BEFORE_RESTORE_UPDATE.set(Some(
+        "CREATE TEMP TRIGGER abort_state_update BEFORE UPDATE ON main.core_state
+         BEGIN SELECT RAISE(ABORT, 'cannot update the copy'); END;",
+    ));
     assert!(matches!(
         Core::restore(db.db_path(), &copy),
         Err(Error::Sqlite(error)) if error.to_string() == "cannot update the copy"
@@ -541,7 +1021,7 @@ fn a_restore_that_cannot_update_the_copy_leaves_the_old_wal_untouched() {
     assert_eq!(restore_leftovers(&db), 0);
     db.reopen();
     assert!(db.memory_row(kept).is_some());
-    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+    assert_eq!(restore_id(&db), original_id);
 }
 
 #[test]
@@ -551,6 +1031,7 @@ fn a_restore_stops_when_a_stranger_keeps_the_old_wal_alive() {
     let _ = db.memory(scope, "before the copy");
     let copy = db.directory().join("copy.db");
     db.backup(&copy, &Cancel::new()).unwrap();
+    let original_id = restore_id(&db);
     db.close();
 
     // A connection the lock file does not know about: it wrote to the WAL
@@ -586,5 +1067,5 @@ fn a_restore_stops_when_a_stranger_keeps_the_old_wal_alive() {
     drop(reader);
     drop(stranger);
     db.reopen();
-    assert_eq!(db.query_i64("SELECT restore_count FROM core_state"), 0);
+    assert_eq!(restore_id(&db), original_id);
 }

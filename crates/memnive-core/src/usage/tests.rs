@@ -259,10 +259,6 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
             ..record(scope, 10)
         },
         LlmUsageRecord {
-            stage: Stage::Profile,
-            ..record(scope, 10)
-        },
-        LlmUsageRecord {
             stage: Stage::Claim,
             ..record(scope, 10)
         },
@@ -328,17 +324,13 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
                 ..single.clone()
             },
             LlmUsageSummary {
-                stage: Stage::Profile,
-                ..single.clone()
-            },
-            LlmUsageSummary {
                 stage: Stage::Claim,
                 ..single
             },
         ]
     );
     for (period, calls) in [
-        (Period::default(), 10),
+        (Period::default(), 9),
         (
             Period {
                 from: None,
@@ -407,7 +399,7 @@ fn usage_rejects_periods_with_start_at_or_after_end() {
 }
 
 #[test]
-fn usage_totals_preserve_unsigned_precision_and_detect_overflow() {
+fn usage_totals_preserve_unsigned_precision_and_saturate() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let cancel = Cancel::new();
@@ -439,12 +431,17 @@ fn usage_totals_preserve_unsigned_precision_and_detect_overflow() {
             .calls,
         1
     );
-    db.record_llm_usage(&record(scope, 2), &cancel).unwrap();
-    assert!(matches!(
-        db.llm_usage(scope, Period::default(), &cancel),
-        Err(Error::Invalid(Invalid {
-            field: "duration_ms",
-            reason: InvalidReason::OutOfRange
-        }))
-    ));
+    db.record_llm_usage(
+        &LlmUsageRecord {
+            duration_ms: 2,
+            output_tokens: Some(max),
+            ..record(scope, 2)
+        },
+        &cancel,
+    )
+    .unwrap();
+    let summary = db.llm_usage(scope, Period::default(), &cancel).unwrap();
+    assert_eq!(summary[0].calls, 3);
+    assert_eq!(summary[0].duration_ms, u64::MAX);
+    assert_eq!(summary[0].output_tokens, u64::MAX);
 }

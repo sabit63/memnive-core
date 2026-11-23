@@ -1,8 +1,12 @@
-use super::{ExportPage, ExportPosition, ExportedMemory, SaveInput, SaveManyOutcome, content_hash};
+use super::{
+    EXPORT_MEMORIES_SQL, ExportPage, ExportPosition, ExportedMemory, SaveInput, SaveManyOutcome,
+    content_hash,
+};
 use crate::db::known_at;
 use crate::testing::{TestDb, TestMemory};
 use crate::time::zone::system_time_zone;
 use crate::{Cancel, ConversationId, Error, InputId, Invalid, InvalidReason, ScopeId};
+use rusqlite::params;
 
 fn input(scope_id: ScopeId, body: impl Into<String>) -> SaveInput {
     SaveInput {
@@ -14,6 +18,32 @@ fn input(scope_id: ScopeId, body: impl Into<String>) -> SaveInput {
         conversation_id: None,
         dedupe_key: None,
     }
+}
+
+#[test]
+fn export_query_walks_row_ids_without_sorting() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let details = db
+        .read(&Cancel::new(), |reader| {
+            let mut statement =
+                reader.prepare_cached(&format!("EXPLAIN QUERY PLAN {EXPORT_MEMORIES_SQL}"))?;
+            let details = statement
+                .query_map(params![scope, 0_i64, 1_i64], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(details)
+        })
+        .unwrap();
+
+    assert_eq!(
+        details,
+        ["SEARCH memory_input USING INTEGER PRIMARY KEY (rowid>?)"],
+        "expected a row ID range walk"
+    );
+    assert!(
+        details.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+        "unexpected temporary sort in {details:#?}"
+    );
 }
 
 #[test]

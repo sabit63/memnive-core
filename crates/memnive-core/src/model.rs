@@ -81,18 +81,6 @@ stored_enum!(
 );
 
 stored_enum!(
-    /// The result of comparing two Entities.
-    EntityDecision {
-        /// The same subject.
-        Same => "same",
-        /// Different subjects.
-        Different => "different",
-        /// Could not be decided.
-        Indeterminate => "indeterminate",
-    }
-);
-
-stored_enum!(
     /// What a source Claim does to a candidate Claim.
     ClaimDecision {
         /// Corrects it.
@@ -113,13 +101,12 @@ pub enum TimeBound {
     Unknown,
     /// Open-ended.
     Unbounded,
-    /// A date (`YYYY-MM-DD`) or an RFC 3339 date-time.
+    /// A local date or date-time without a UTC offset.
     Absolute {
         /// The date or date-time as written.
         value: String,
-        /// The position, among the Claim's evidence, of the Memory whose
-        /// time zone resolves a date; `None` for a date-time.
-        basis: Option<u32>,
+        /// The position of the basis Memory among the Claim's evidence.
+        basis: u32,
         /// The resolved instant in UTC Unix milliseconds, if resolved.
         resolved_at: Option<i64>,
     },

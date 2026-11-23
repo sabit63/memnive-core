@@ -1,58 +1,28 @@
 //! Work keys, ticket fingerprints and data shared by the judgment stages.
 
-use super::super::{LlmWork, ReadView, Rebuilt, Rendered, Ticket, input_hasher, markdown};
-use crate::error::Result;
+use super::super::{LlmWork, ReadView, Rebuilt, Rendered, Ticket, input_hasher, prompt};
+use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{ScopeId, TargetKey};
 use crate::types::Stage;
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-const ENTITY_PAIR: u8 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::llm) struct Pair {
-    pub(in crate::llm) first: i64,
-    pub(in crate::llm) second: i64,
-}
-
-impl Pair {
-    pub(in crate::llm) fn ordered(a: i64, b: i64) -> Self {
-        Self {
-            first: a.min(b),
-            second: a.max(b),
-        }
-    }
-
-    pub(in crate::llm) fn key(self) -> TargetKey {
-        let mut bytes = [0; 32];
-        bytes[0] = ENTITY_PAIR;
-        bytes[1..9].copy_from_slice(&self.first.to_le_bytes());
-        bytes[9..17].copy_from_slice(&self.second.to_le_bytes());
-        TargetKey::from_bytes(bytes)
-    }
-
-    pub(in crate::llm) fn from_key(key: TargetKey) -> Option<Self> {
-        let [tag, rest @ ..] = *key.as_bytes();
-        let (first, rest) = rest.split_first_chunk::<8>()?;
-        let (second, padding) = rest.split_first_chunk::<8>()?;
-        let first = i64::from_le_bytes(*first);
-        let second = i64::from_le_bytes(*second);
-        (tag == ENTITY_PAIR && padding.iter().all(|&byte| byte == 0) && first > 0 && first < second)
-            .then_some(Self { first, second })
-    }
-}
-
-pub(in crate::llm) fn profile_key(db: &ReadView<'_>, members: &[i64]) -> Result<TargetKey> {
-    let mut hasher = FieldHasher::new("llm-profile-key");
-    for &member in members {
-        db.check()?;
-        hasher.int(member);
-    }
-    let mut bytes = hasher.finish();
-    bytes[0] = 5;
-    Ok(TargetKey::from_bytes(bytes))
+pub(in crate::llm) fn judgment_mark(
+    db: &Connection,
+    scope: ScopeId,
+    stage: Stage,
+) -> Result<[u8; 32]> {
+    let round = db
+        .prepare_cached("SELECT round FROM llm_judgment_round WHERE scope_id = ? AND stage = ?")?
+        .query_row(params![scope, stage.as_str()], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    Ok(FieldHasher::new("llm-judgment-mark")
+        .bytes(&prompt::for_stage(stage).fingerprint())
+        .int(round)
+        .finish())
 }
 
 pub(in crate::llm) fn work(scope_id: ScopeId, target_key: TargetKey) -> LlmWork {
@@ -80,20 +50,19 @@ pub(in crate::llm) fn failures(
 
 pub(in crate::llm) fn rebuilt<I: Serialize, T>(
     ticket: &Ticket,
+    mark: &[u8; 32],
     input: I,
+    markdown: Option<String>,
     records: &mut FieldHasher,
-    previous: Option<i64>,
     prepare: impl FnOnce(I) -> T,
 ) -> Result<Option<Rebuilt<T>>> {
-    let value = markdown::value(&input)?;
-    let markdown = markdown::format(&value);
-    let fingerprint = input_hasher(ticket)
+    let encoded = serde_json::to_vec(&input).map_err(|_| Error::Corrupt("LLM input encoding"))?;
+    let fingerprint = input_hasher(ticket, mark)
         .bytes(&records.finish())
-        .optional_int(previous)
-        .text(&value.to_string())
+        .bytes(&encoded)
         .finish();
     Ok(Some(Rebuilt {
-        input: (markdown.len() <= ticket.markdown_limit()).then(|| Rendered {
+        input: markdown.map(|markdown| Rendered {
             input: prepare(input),
             markdown,
         }),
@@ -107,13 +76,15 @@ pub(in crate::llm) mod fixtures {
     use super::{LlmWork, ScopeId, Stage};
     use crate::VectorTarget;
     use crate::llm::{
-        Built, LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket, prompt, rebuild,
+        Built, LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket, origin_row, prompt,
+        rebuild,
     };
     use crate::testing::TestDb;
-    use crate::{Cancel, ClaimId, EntityId, InputId, TargetId};
+    use crate::{Cancel, ClaimId, EntityId, GeneratorId, InputId, TargetId};
 
     pub(in crate::llm) const PREVIOUS_PROMPT: [u8; 32] = [1; 32];
     pub(in crate::llm) const LIMIT: u32 = 65_536;
+    pub(in crate::llm) const GENERATOR: GeneratorId = GeneratorId::from_bytes([0; 32]);
 
     pub(in crate::llm) fn target(seed: u8) -> VectorTarget {
         VectorTarget {
@@ -183,20 +154,25 @@ pub(in crate::llm) mod fixtures {
         built.input
     }
 
-    pub(in crate::llm) fn age_judgments(db: &TestDb, table: &str) {
+    pub(in crate::llm) fn age_judgments(db: &TestDb) {
         db.write(&Cancel::new(), |writer| {
+            let origin = origin_row(writer, Stage::Claim, PREVIOUS_PROMPT, GENERATOR)?;
             let changed = writer.execute(
-                &format!("UPDATE {table} SET prompt_fingerprint = ? WHERE known_to IS NULL"),
-                [PREVIOUS_PROMPT],
+                "UPDATE claim_judgment SET origin_row_id = ? WHERE known_to IS NULL",
+                [origin],
             )?;
             assert!(changed > 0);
+            writer.execute(
+                "UPDATE claim_candidate SET judged_mark = ? WHERE judged_mark IS NOT NULL",
+                [PREVIOUS_PROMPT],
+            )?;
             Ok(())
         })
         .unwrap();
     }
 
     pub(in crate::llm) fn save(db: &TestDb, ticket: &Ticket, response: &str) -> SaveLlmOutcome {
-        db.save_llm_response(ticket, response, &Cancel::new())
+        db.save_llm_response(ticket, response, GENERATOR, &Cancel::new())
             .unwrap()
     }
 }

@@ -9,6 +9,59 @@ use crate::text::index::{KnowledgeText, index_knowledge};
 use crate::types::Stage;
 use rusqlite::{OptionalExtension, params};
 
+/// Selects the row IDs of an extraction group's Memories. `?1` is the Scope
+/// and `?2` the group: a conversation ID, or the input ID of a Memory saved
+/// without one.
+///
+/// Each branch has an index: `memory_input_by_conversation` and the input
+/// ID. With one `OR` instead, SQLite walks every Memory of the Scope. The
+/// list holds row IDs only; a read in time order uses its own two branches
+/// so that no body is sorted.
+macro_rules! group_memory_rows {
+    () => {
+        "SELECT row_id FROM memory_input WHERE scope_id = ?1 AND conversation_id = ?2
+         UNION ALL
+         SELECT row_id FROM memory_input
+         WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2"
+    };
+}
+pub(crate) use group_memory_rows;
+
+pub(super) const MARK_GROUP_DONE_SQL: &str = concat!(
+    "INSERT INTO extraction_done(input_row_id)
+     SELECT m.row_id FROM memory_input m
+     WHERE m.row_id IN (",
+    group_memory_rows!(),
+    ") AND m.row_id <= ?3
+       AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)"
+);
+
+// `INDEXED BY` keeps the lookup by Section. With the `scope_id` term, SQLite
+// would walk every Topic or Entity of the Scope instead.
+pub(super) const PUBLISH_TOPICS_SQL: &str = "UPDATE topic INDEXED BY topic_by_section
+     SET known_from = ?1
+     WHERE scope_id = ?2 AND known_from IS NULL AND section_row_id IN (
+         SELECT row_id FROM section WHERE scope_id = ?2 AND group_id = ?3
+         UNION ALL
+         SELECT row_id FROM section WHERE scope_id = ?2 AND row_id = ?4
+     )
+     RETURNING row_id, title";
+
+pub(super) const PUBLISH_ENTITIES_SQL: &str = "UPDATE entity INDEXED BY entity_by_section
+     SET known_from = ?1
+     WHERE scope_id = ?2 AND known_from IS NULL AND section_row_id IN (
+         SELECT row_id FROM section WHERE scope_id = ?2 AND group_id = ?3
+         UNION ALL
+         SELECT row_id FROM section WHERE scope_id = ?2 AND row_id = ?4
+     )
+     RETURNING row_id, name, description, name_key";
+
+// Start from the rebuild queue, so an empty queue never scans Sections.
+// The queue's row order also avoids a temporary sort.
+pub(super) const SECTION_REBUILDS_SQL: &str = "SELECT r.section_row_id FROM section_rebuild r
+     CROSS JOIN section s ON s.row_id = r.section_row_id
+     WHERE s.scope_id = ? ORDER BY r.section_row_id";
+
 pub(super) fn list(
     reader: &Reader<'_>,
     stage: Stage,
@@ -61,10 +114,7 @@ pub(super) fn list(
             }
         }
         if stage == Stage::Contents {
-            let mut statement = reader.prepare_cached(
-                "SELECT s.row_id FROM section s JOIN section_rebuild r ON r.section_row_id = s.row_id
-                 WHERE s.scope_id = ? ORDER BY s.row_id",
-            )?;
+            let mut statement = reader.prepare_cached(SECTION_REBUILDS_SQL)?;
             let mut rows = statement.query([scope_id])?;
             while let Some(row) = rows.next()? {
                 reader.check()?;
@@ -163,14 +213,7 @@ pub(super) fn publish_group(
         index_knowledge(writer, KnowledgeText::Claim, row.get(0)?, &text)?;
     }
     publish_topics_and_entities(writer, scope, Publication::Group(group))?;
-    writer.execute(
-        "INSERT INTO extraction_done(input_row_id)
-         SELECT m.row_id FROM memory_input m
-         WHERE m.scope_id = ?1 AND m.row_id <= ?3
-           AND (m.conversation_id = ?2 OR (m.conversation_id IS NULL AND m.input_id = ?2))
-           AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)",
-        params![scope, group, max_row],
-    )?;
+    writer.execute(MARK_GROUP_DONE_SQL, params![scope, group, max_row])?;
     writer.execute(
         "DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?",
         params![scope, group],
@@ -190,18 +233,8 @@ pub(super) fn publish_topics_and_entities(
     publication: Publication,
 ) -> Result<()> {
     let now = writer.now();
-    let mut topics = writer.prepare_cached(
-        "UPDATE topic SET known_from = ?1 WHERE scope_id = ?2 AND known_from IS NULL
-         AND section_row_id IN (SELECT row_id FROM section
-                                WHERE scope_id = ?2 AND (group_id = ?3 OR row_id = ?4))
-         RETURNING row_id, title",
-    )?;
-    let mut entities = writer.prepare_cached(
-        "UPDATE entity SET known_from = ?1 WHERE scope_id = ?2 AND known_from IS NULL
-         AND section_row_id IN (SELECT row_id FROM section
-                                WHERE scope_id = ?2 AND (group_id = ?3 OR row_id = ?4))
-         RETURNING row_id, name, description",
-    )?;
+    let mut topics = writer.prepare_cached(PUBLISH_TOPICS_SQL)?;
+    let mut entities = writer.prepare_cached(PUBLISH_ENTITIES_SQL)?;
     let (group, section) = match publication {
         Publication::Group(group) => (Some(group), None),
         Publication::Section(section) => (None, Some(section)),
@@ -212,6 +245,7 @@ pub(super) fn publish_topics_and_entities(
         let title: String = row.get(1)?;
         index_knowledge(writer, KnowledgeText::TopicTitle, row.get(0)?, &title)?;
     }
+    let mut published = Vec::new();
     let mut rows = entities.query(params![now, scope, group, section])?;
     while let Some(row) = rows.next()? {
         writer.check()?;
@@ -226,6 +260,10 @@ pub(super) fn publish_topics_and_entities(
                 &description,
             )?;
         }
+        crate::entity_profiles::create(writer, scope, row_id, &name)?;
+        published.push((row_id, row.get(3)?));
     }
-    Ok(())
+    // RETURNING does not guarantee row order.
+    published.sort_unstable_by_key(|&(row_id, _)| row_id);
+    super::entity::write_name_candidates(writer, scope, &published)
 }

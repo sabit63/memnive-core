@@ -11,6 +11,15 @@ use crate::time::zone::system_time_zone;
 use crate::types::LIMIT_RANGE;
 use rusqlite::{OptionalExtension, Row, params};
 
+/// Walks the row IDs from the position and stops at the page's last row, so
+/// a whole export reads the table once. Through a `scope_id` index, every
+/// page would sort all the Scope's remaining rows. An index on `scope_id`
+/// alone would serve this order, but other reads of `memory_input` would
+/// then pick it over the time-ordered indexes.
+const EXPORT_MEMORIES_SQL: &str = "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, \
+     source_tag, body, conversation_id, row_id FROM memory_input NOT INDEXED \
+     WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?";
+
 /// One input to save. Only `scope_id` and `body` are required.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveInput {
@@ -182,11 +191,7 @@ impl Core {
         }
         self.read(cancel, |reader| {
             require_scope(reader, scope_id)?;
-            let mut statement = reader.prepare_cached(
-                "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, \
-                 source_tag, body, conversation_id, row_id FROM memory_input \
-                 WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?",
-            )?;
+            let mut statement = reader.prepare_cached(EXPORT_MEMORIES_SQL)?;
             let mut last = after.map_or(0, ExportPosition::to_i64);
             let mut rows = statement.query(params![scope_id, last, i64::from(limit) + 1])?;
             let mut memories = Vec::new();

@@ -8,7 +8,7 @@ mod backup;
 mod open;
 mod sweeper;
 
-use crate::cancel::Cancel;
+use crate::cancel::{CANCEL_POLL, Cancel};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::ScopeId;
 use crate::time::system_now_ms;
@@ -209,13 +209,13 @@ impl Writer<'_> {
     }
 }
 
-/// The time of the last write and the number of restores.
+/// The time of the last write and the current restore ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CoreState {
     /// The time of the last write that stored a time.
     pub(crate) last_write_at: i64,
-    /// How many times the database was restored from a backup.
-    pub(crate) restore_count: i64,
+    /// A random ID assigned when the database is created or restored.
+    pub(crate) restore_id: [u8; 16],
 }
 
 /// Reads the single `core_state` row.
@@ -224,11 +224,11 @@ pub(crate) struct CoreState {
 /// Returns an error if SQLite fails.
 pub(crate) fn core_state(db: &Connection) -> Result<CoreState> {
     Ok(db
-        .prepare_cached("SELECT last_write_at, restore_count FROM core_state WHERE id = 1")?
+        .prepare_cached("SELECT last_write_at, restore_id FROM core_state WHERE id = 1")?
         .query_row([], |row| {
             Ok(CoreState {
                 last_write_at: row.get(0)?,
-                restore_count: row.get(1)?,
+                restore_id: row.get(1)?,
             })
         })?)
 }
@@ -362,20 +362,21 @@ enum WriteSource {
 }
 
 impl Database {
-    fn lease(&self) -> Lease<'_> {
+    fn lease(&self, cancel: &Cancel) -> Result<Lease<'_>> {
         let mut readers = lock(&self.readers);
         loop {
             if let Some(conn) = readers.pop() {
-                return Lease {
+                return Ok(Lease {
                     pool: self,
                     conn: Some(conn),
-                };
+                });
             }
+            cancel.check()?;
             #[cfg(test)]
             tests::notify_reader_waiting();
-            readers = self
+            (readers, _) = self
                 .reader_returned
-                .wait(readers)
+                .wait_timeout(readers, CANCEL_POLL)
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -408,7 +409,7 @@ impl Database {
     ) -> Result<T> {
         cancel.check()?;
         let result = {
-            let conn = self.lease();
+            let conn = self.lease(cancel)?;
             cancel.check()?;
             conn.arm(cancel);
             loop {

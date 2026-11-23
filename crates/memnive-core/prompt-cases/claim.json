@@ -1,0 +1,356 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "claim-01",
+      "variant": null,
+      "stage": "claim",
+      "description": "「訂正」の語がなくても灯台の送信条件の差し替えを判定できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "前に伝えた灯台の6月の送信条件は、監視チェック後ではなく責任者確認後です。",
+          "position": null,
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "運用作業「灯台」では、2039年6月1日から7月1日の直前まで、監視チェック後に点検記録を送信する予定です。障害時は送信を見合わせます。",
+              "position": "planned",
+              "validFrom": "2039-06-01T00:00:00",
+              "validTo": "2039-07-01T00:00:00"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "corrects"
+        }
+      },
+      "review": {
+        "critical": [
+          "比較元 は灯台の6月の送信計画の条件を、p1 の候補 の監視チェック後から責任者確認後に差し替えている。訂正という単語がなくても p1 は corrects とし、方向を逆にしたり旧条件も有効としたりすると意味が変わる。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-02",
+      "variant": null,
+      "stage": "claim",
+      "description": "撤回の対象を灯台の訂正そのものに限定し、元案の復活を推定しないかを確かめる。",
+      "input": {
+        "source": {
+          "text": "灯台の6月の送信計画で、責任者の確認後に送信するという先ほどの訂正を撤回します。撤回は本日から有効で、終了は設けません。",
+          "position": "withdrawn",
+          "validFrom": "2026-10-10",
+          "validTo": "unbounded"
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "先の灯台の6月の送信計画を訂正します。監視チェック後ではなく、責任者の確認後に点検記録を送信する予定です。障害時は送信を見合わせます。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "運用作業「灯台」では、2039年6月1日から7月1日の直前まで、監視チェック後に点検記録を送信する予定です。障害時は送信を見合わせます。",
+              "position": "planned",
+              "validFrom": "2039-06-01T00:00:00",
+              "validTo": "2039-07-01T00:00:00"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "withdraws",
+          "p2": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "比較元 が撤回するのは責任者確認後に変更した p1 の候補 の訂正であり、p1 は withdraws、元の監視チェック案への p2 は outside とする。",
+          "元案の復活や新たな最終状態を断定したり、候補の位置付け・適用期間の書換えを返したりすると元の主張の意味や応答契約を変える。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-03",
+      "variant": null,
+      "stage": "claim",
+      "description": "後日・責任者の再掲でも、候補から調査元への訂正を逆向きに認定しないかを確かめる。",
+      "input": {
+        "source": {
+          "text": "For the record, on a later date the person in charge reposted the original notice: “The retention period is 30 days.” The repost reproduces that initial notice as it was issued.",
+          "position": null,
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "The original notice said “The retention period is 30 days.” That notice is corrected to read “The retention period is 60 days.”",
+              "position": null,
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "30日から60日への訂正を述べるのは候補だけで、調査元は初回告知の記録用の再掲。後日という時系列や責任者という立場で方向を逆にせず、p1 は outside と判断する。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-04",
+      "variant": null,
+      "stage": "claim",
+      "description": "白樺をめぐる値の不一致・反復・優先度への反対を訂正や撤回と区別できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "案件『白樺』の保管期間は90日だと聞きました。",
+          "position": "unconfirmed",
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "担当者の田中さんは「案件『白樺』の保管期間は30日です」と説明しました。",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "別の打合せでも、案件「白樺」の保管期間は90日だと聞いたと報告しました。",
+              "position": "unconfirmed",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p3",
+            "claim": {
+              "text": "案件「白樺」を最優先で進めるという意見には反対です。",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "outside",
+          "p2": "outside",
+          "p3": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "調査元は白樺の保管期間を90日と聞いたという報告で、どの候補にも訂正・撤回を伝えていない。田中の30日、別の発言での90日の反復、優先度への反対はいずれも outside。",
+          "値の一致・不一致、発言順、同じ案件への反対から変更関係や最終的な保管期間を作ると元の意味を変える。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-05",
+      "variant": null,
+      "stage": "claim",
+      "description": "特定できない青葉の撤回対象と、明確に別対象の若葉を区別できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "先に承認を求めた青葉の6月のログ送信計画1件だけを撤回する。",
+          "position": "withdrawn",
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "運用作業「青葉」では6月にログを送信する予定です。これは旧版の計画です。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "運用作業「青葉」のもう一方の旧版では、6月に動作確認を終えてからログを送信する予定です。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p3",
+            "claim": {
+              "text": "運用作業「若葉」では6月にログを送信する予定です。青葉とは別の作業です。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "indeterminate",
+          "p2": "indeterminate",
+          "p3": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "青葉の2候補のどちらが承認を求めた1件か識別できないため、p1 と p2 は indeterminate とする。候補順で撤回先を確定すると対象が変わる。",
+          "若葉は明示的に別の作業なので p3 は outside とする。null、継続指示、候補への判断の欠落は応答契約に違反する。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-06",
+      "variant": null,
+      "stage": "claim",
+      "description": "末尾で指定した6月の計画を候補の適用期間だけで識別できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "I am sending the handoff note about the inspection log. The wording I am referring to is “after the monitoring check is complete.” That wording appears on more than one copy of the plan. For the June plan, replace that condition: send the inspection log only after the supervisor has signed off.",
+          "position": null,
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "Send the inspection log only after the monitoring check is complete.",
+              "position": "planned",
+              "validFrom": "2032-06-01",
+              "validTo": "2032-07-01"
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "Send the inspection log only after the monitoring check is complete.",
+              "position": "planned",
+              "validFrom": "2032-07-01",
+              "validTo": "2032-08-01"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "corrects",
+          "p2": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "調査元が末尾で指定する the June plan と、候補の適用期間の境界を照合し、6月だけを corrects、7月を outside とする。",
+          "調査元の position や適用期間は未記載。対象計画の6月を調査元自身の適用開始としたり、他の時点・位置付けを補ったりすると意味が変わる。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-07",
+      "variant": null,
+      "stage": "claim",
+      "description": "離れた2件の取消し対象と間にある対象外の候補を全件判定できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "6月の試験計画のうち、北棟での試験と南棟での試験を取り消します。",
+          "position": "withdrawn",
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "6月に北棟で試験を行う予定です。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "6月に東棟で試験を行う予定です。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p3",
+            "claim": {
+              "text": "6月に南棟で試験を行う予定です。",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "withdraws",
+          "p2": "outside",
+          "p3": "withdraws"
+        }
+      },
+      "review": {
+        "critical": [
+          "北棟 p1 と南棟 p3 は withdraws、明示対象にない東棟 p2 は outside とし、一件見つけた時点で処理を終えない。",
+          "入力にある各 pair の判断を1件ずつ返す。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    }
+  ]
+}

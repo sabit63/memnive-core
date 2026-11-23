@@ -15,10 +15,13 @@ pub(crate) struct LexicalMatch {
 }
 
 /// Scores term coverage using normalized words, or returns no lexical match.
-pub(crate) fn lex(text: &str, terms: &[String]) -> Option<f64> {
-    let text = words(text).ok()?.into_iter().collect::<BTreeSet<_>>();
+///
+/// # Errors
+/// Returns the ICU error code if word segmentation fails.
+pub(crate) fn lex(text: &str, terms: &[String]) -> Result<Option<f64>, i32> {
+    let text = words(text)?.into_iter().collect::<BTreeSet<_>>();
     let found = terms.iter().filter(|t| text.contains(t.as_str())).count();
-    (found > 0).then_some(found as f64 / terms.len().max(1) as f64)
+    Ok((found > 0).then_some(found as f64 / terms.len().max(1) as f64))
 }
 
 /// Splits text at sentence endings and newlines into Unicode scalar ranges.
@@ -48,22 +51,30 @@ pub(crate) fn passages(text: &str) -> Vec<(usize, usize)> {
 
 /// Terms use the same normalization and stop words as [`lex`].
 /// Equal passage scores prefer the earliest passage and its first matching token.
-pub(crate) fn best_lexical_match(text: &str, terms: &[String]) -> Option<LexicalMatch> {
+///
+/// # Errors
+/// Returns the ICU error code if word segmentation fails.
+pub(crate) fn best_lexical_match(
+    text: &str,
+    terms: &[String],
+) -> Result<Option<LexicalMatch>, i32> {
     let mut best: Option<LexicalMatch> = None;
     let chars = text.chars().collect::<Vec<_>>();
     for (start, end) in passages(text) {
         let passage = chars[start..end].iter().collect::<String>();
-        let Some(score) = lex(&passage, terms) else {
+        let Some(score) = lex(&passage, terms)? else {
             continue;
         };
         if best.as_ref().is_some_and(|m| m.score >= score) {
             continue;
         }
         // ICU returns borrowed slices of the original text, without normalization.
-        let token = memnive_icu::word_segments(&passage)
-            .ok()?
+        let Some(token) = memnive_icu::word_segments(&passage)?
             .into_iter()
-            .find(|token| terms.contains(&lowercase(token)))?;
+            .find(|token| terms.contains(&lowercase(token)))
+        else {
+            return Ok(None);
+        };
         let byte = token.as_ptr() as usize - passage.as_ptr() as usize;
         let token_start = start + passage[..byte].chars().count();
         best = Some(LexicalMatch {
@@ -72,7 +83,7 @@ pub(crate) fn best_lexical_match(text: &str, terms: &[String]) -> Option<Lexical
             end: token_start + token.chars().count(),
         });
     }
-    best
+    Ok(best)
 }
 
 /// A displayed text window and its position in the full Unicode scalar sequence.
@@ -139,7 +150,9 @@ mod tests {
             assert!(!output.omitted_before && !output.omitted_after);
         }
         let text = format!("{}needle{}", "😀".repeat(1_200), "界".repeat(1_200));
-        let hit = best_lexical_match(&text, &["needle".into()]).unwrap();
+        let hit = best_lexical_match(&text, &["needle".into()])
+            .unwrap()
+            .unwrap();
         assert_eq!((hit.start, hit.end), (1_200, 1_206));
         let output = around(&text, Some(&hit));
         assert_eq!(
@@ -161,7 +174,9 @@ mod tests {
     #[test]
     fn excerpts_find_late_hits_even_in_a_single_long_sentence() {
         let text = format!("{}Needle.", "padding ".repeat(300));
-        let hit = best_lexical_match(&text, &["needle".into()]).unwrap();
+        let hit = best_lexical_match(&text, &["needle".into()])
+            .unwrap()
+            .unwrap();
         let output = around(&text, Some(&hit));
         assert!(output.text.contains("Needle"));
         assert_eq!(output.end, output.total);
@@ -174,7 +189,9 @@ mod tests {
     #[test]
     fn equal_lexical_scores_prefer_the_first_passage_and_token() {
         let text = "alpha alpha. alpha.";
-        let hit = best_lexical_match(text, &["alpha".into()]).unwrap();
+        let hit = best_lexical_match(text, &["alpha".into()])
+            .unwrap()
+            .unwrap();
         assert_eq!((hit.start, hit.end), (0, 5));
         let invalid = LexicalMatch {
             score: 1.0,
@@ -187,8 +204,10 @@ mod tests {
     #[test]
     fn coverage_is_the_share_of_terms_found_in_the_best_passage() {
         let terms = ["alpha".to_owned(), "beta".to_owned()];
-        let hit = best_lexical_match("alpha only. alpha beta here.", &terms).unwrap();
+        let hit = best_lexical_match("alpha only. alpha beta here.", &terms)
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.score, 1.0);
-        assert_eq!(lex("gamma", &terms), None);
+        assert_eq!(lex("gamma", &terms), Ok(None));
     }
 }

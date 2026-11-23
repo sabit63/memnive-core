@@ -149,12 +149,11 @@ impl Core {
     }
 
     /// Adds up the LLM calls of a Scope that started inside a period, by
-    /// stage, model and result.
+    /// stage, model and result. Totals saturate at `u64::MAX`.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or
-    /// [`crate::Error::Invalid`] if the period starts at or after its end or
-    /// a total exceeds the range of `u64`.
+    /// [`crate::Error::Invalid`] if the period starts at or after its end.
     pub fn llm_usage(
         &self,
         scope_id: ScopeId,
@@ -205,15 +204,12 @@ impl Core {
                         reasoning_output_tokens: 0,
                     });
                 summary.calls += 1;
-                for (offset, (field, total)) in [
-                    ("duration_ms", &mut summary.duration_ms),
-                    ("input_tokens", &mut summary.input_tokens),
-                    ("output_tokens", &mut summary.output_tokens),
-                    ("cached_input_tokens", &mut summary.cached_input_tokens),
-                    (
-                        "reasoning_output_tokens",
-                        &mut summary.reasoning_output_tokens,
-                    ),
+                for (offset, total) in [
+                    &mut summary.duration_ms,
+                    &mut summary.input_tokens,
+                    &mut summary.output_tokens,
+                    &mut summary.cached_input_tokens,
+                    &mut summary.reasoning_output_tokens,
                 ]
                 .into_iter()
                 .enumerate()
@@ -222,9 +218,8 @@ impl Core {
                     let value = row.get::<_, Option<i64>>(column)?.unwrap_or(0);
                     let value = u64::try_from(value)
                         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))?;
-                    *total = total
-                        .checked_add(value)
-                        .ok_or(Invalid::new(field, InvalidReason::OutOfRange))?;
+                    // Saturates, so extreme reported counts never break the report.
+                    *total = total.saturating_add(value);
                 }
             }
             Ok(summaries.into_values().collect())

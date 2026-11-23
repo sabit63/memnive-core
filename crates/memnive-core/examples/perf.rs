@@ -10,10 +10,11 @@
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
-    CallId, Cancel, ChunkVector, ClaimId, ConversationId, EntityId, FindInput, FindTargets,
-    GroupId, InputId, KnowledgeRef, LlmCallResult, LlmInputRequest, LlmUsageRecord, Period,
-    QueryVector, SaveInput, SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors,
-    TargetId, TargetKey, VectorSubject, VectorTarget,
+    AcceptedGenerators, CallId, Cancel, ChunkVector, ClaimId, ConversationId, EntityId, FindInput,
+    FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef, LlmCallResult, LlmInputRequest,
+    LlmUsageRecord, Period, QueryVector, SaveInput, SaveLlmOutcome, SaveManyOutcome,
+    SaveVectorsOutcome, ScopeId, SearchInput, Stage, SubjectVectors, TargetId, TargetKey,
+    VectorSubject, VectorTarget,
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ const SYLLABLES: [&str; 20] = [
     "ka", "mi", "to", "re", "su", "no", "ha", "li", "ve", "do", "pa", "ru", "ne", "go", "shi",
     "ta", "mo", "ke", "bu", "wa",
 ];
+const GENERATOR: GeneratorId = GeneratorId::from_bytes([0; 32]);
 const COMMON: &str = "harbor";
 const CLAIM_BATCHES_WITH_CONCURRENT_SAVES: usize = 10;
 
@@ -490,10 +492,6 @@ fn llm(db: &TestDb, data: &Data) {
                 include_str!("../src/llm/prompts/entity.txt").len()
                     + include_str!("../src/llm/prompts/entity.schema.json").len()
             }
-            Stage::Profile => {
-                include_str!("../src/llm/prompts/profile.txt").len()
-                    + include_str!("../src/llm/prompts/profile.schema.json").len()
-            }
             Stage::Claim => {
                 include_str!("../src/llm/prompts/claim.txt").len()
                     + include_str!("../src/llm/prompts/claim.schema.json").len()
@@ -517,6 +515,14 @@ fn llm(db: &TestDb, data: &Data) {
         println!("    listed: {}", work.len());
     }
 
+    fn entity_name(input: &str) -> &str {
+        // Synthetic names have neither line breaks nor Markdown delimiters.
+        input
+            .lines()
+            .find_map(|line| line.strip_prefix("- name: `"))
+            .and_then(|name| name.strip_suffix('`'))
+            .expect("the source has a name")
+    }
     let work = measure("list_llm_work: Entity, 10", 3, || list(Stage::Entity, 10));
     println!("    listed: {}", work.len());
     if let Some(first) = work.first() {
@@ -525,14 +531,12 @@ fn llm(db: &TestDb, data: &Data) {
                 .expect("prepare")
         });
         if let Some(prepared) = prepared {
-            let (outcome, time) = timed(|| {
-                db.save_llm_response(
-                    &prepared.ticket,
-                    r#"{"judgments":[{"entityIds":["e1","e2"],"decision":"different"}]}"#,
-                    &cancel,
-                )
-            });
-            report("save_llm_response: Entity, different", time);
+            let request = prepared.request.expect("the Entity comparisons fit");
+            let response = serde_json::json!({"profileId":null,"name":entity_name(&request.input)})
+                .to_string();
+            let (outcome, time) =
+                timed(|| db.save_llm_response(&prepared.ticket, &response, GENERATOR, &cancel));
+            report("save_llm_response: Entity, new profile", time);
             println!("    outcome: {outcome:?}");
         }
     }
@@ -541,24 +545,11 @@ fn llm(db: &TestDb, data: &Data) {
             .prepare_llm_input(&request(Stage::Entity, second), &cancel)
             .expect("prepare")
     {
-        let (outcome, time) = timed(|| {
-            db.save_llm_response(
-                &prepared.ticket,
-                r#"{"judgments":[{"entityIds":["e1","e2"],"decision":"same"}]}"#,
-                &cancel,
-            )
-        });
-        report("save_llm_response: Entity, same", time);
+        let response = serde_json::json!({"profileId":"p1","name":null}).to_string();
+        let (outcome, time) =
+            timed(|| db.save_llm_response(&prepared.ticket, &response, GENERATOR, &cancel));
+        report("save_llm_response: Entity, existing profile", time);
         println!("    outcome: {outcome:?}");
-    }
-
-    let work = measure("list_llm_work: Profile, 10", 3, || list(Stage::Profile, 10));
-    println!("    listed: {}", work.len());
-    if let Some(first) = work.first() {
-        measure("prepare_llm_input: Profile", 3, || {
-            db.prepare_llm_input(&request(Stage::Profile, first), &cancel)
-                .expect("prepare")
-        });
     }
 
     let work = measure("list_llm_work: Claim, 10", 3, || list(Stage::Claim, 10));
@@ -570,37 +561,82 @@ fn llm(db: &TestDb, data: &Data) {
                 .expect("Claim work is pending")
         });
         let request = prepared.request.expect("the Claim comparisons fit");
-        // The synthetic benchmark text contains no Markdown fields. Use the
-        // presented pair IDs and their corresponding call-local Claim IDs.
+        // The synthetic benchmark text contains no Markdown headings.
         let judgments: Vec<_> = request
             .input
             .lines()
-            .filter_map(|line| line.strip_prefix("- **` pair `**: ` "))
-            .map(|field| {
-                let pair = field.strip_suffix(" `").expect("Markdown pair value");
-                let index: usize = pair
-                    .strip_prefix('p')
-                    .expect("pair prefix")
-                    .parse()
-                    .expect("pair index");
-                serde_json::json!({
-                    "pair": pair,
-                    "decision": "outside",
-                    "notes": "",
-                    "supportClaims": ["c1", format!("c{}", index + 1)],
-                })
-            })
+            .filter_map(|line| line.strip_prefix("### "))
+            .filter(|id| id.starts_with('p'))
+            .map(|pair| serde_json::json!({"pair": pair, "decision": "outside"}))
             .collect();
         println!("    pairs: {}", judgments.len());
         let response = serde_json::json!({"judgments": judgments}).to_string();
         let (outcome, time) = timed(|| {
-            db.save_llm_response(&prepared.ticket, &response, &cancel)
+            db.save_llm_response(&prepared.ticket, &response, GENERATOR, &cancel)
                 .expect("save the Claim judgments")
         });
         report("save_llm_response: Claim", time);
         println!("    outcome: {outcome:?}");
         assert_eq!(outcome, memnive_core::SaveLlmOutcome::Published);
     }
+}
+
+fn outdated_conversations(db: &TestDb) {
+    const CONVERSATIONS: usize = 20_000;
+    const LIMIT: u32 = 100;
+    let cancel = Cancel::new();
+    let scope = db.scope("outdated conversations");
+    for start in (0..CONVERSATIONS).step_by(LIMIT as usize) {
+        let inputs = (start..start + LIMIT as usize)
+            .map(|index| SaveInput {
+                scope_id: scope,
+                speaker: None,
+                body: "A Memory with no Claim".into(),
+                occurred_at: None,
+                source_tag: None,
+                conversation_id: Some(conversation(index)),
+                dedupe_key: None,
+            })
+            .collect::<Vec<_>>();
+        let outcomes = db.save_many(&inputs, &cancel).expect("save the batch");
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, SaveManyOutcome::Saved(_)))
+        );
+        let work = db
+            .list_llm_work(Stage::Plan, &[scope], LIMIT, &cancel)
+            .expect("list plan work");
+        assert_eq!(work.len(), inputs.len());
+        for work in work {
+            let prepared = db
+                .prepare_llm_input(
+                    &LlmInputRequest {
+                        stage: Stage::Plan,
+                        scope_id: scope,
+                        target_key: work.target_key,
+                        input_limit_bytes: 128 * 1024,
+                    },
+                    &cancel,
+                )
+                .expect("prepare the plan input")
+                .expect("the Plan work is pending");
+            let saved = db
+                .save_llm_response(&prepared.ticket, r#"{"claims":[]}"#, GENERATOR, &cancel)
+                .expect("save the plan response");
+            assert_eq!(saved, SaveLlmOutcome::Published);
+        }
+    }
+    let accepted = AcceptedGenerators {
+        plan: Some(&[GeneratorId::from_bytes([1; 32])]),
+        contents: None,
+    };
+    let (groups, time) = timed(|| db.list_outdated_conversations(scope, &accepted, LIMIT, &cancel));
+    assert_eq!(
+        groups.expect("list outdated conversations").len(),
+        LIMIT as usize
+    );
+    report("list_outdated_conversations: 100 of 20,000", time);
 }
 
 fn writes(db: &TestDb, random: &mut Random, data: &Data) {
@@ -623,6 +659,24 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
         .expect("save")
     });
     report("save (one Memory)", time);
+
+    // The fixture publishes the Entity in its own write with its name
+    // candidates, which read every earlier Entity of the Scope. It measures
+    // that read, not the rest of `save_llm_response`. The middle Claim's
+    // conversation is one the forget and rebuild timings below leave alone.
+    let claim = data.claims[data.claims.len() / 2];
+    measure(
+        &format!("publish one Entity ({} earlier)", data.entities.len()),
+        5,
+        || {
+            db.entity(
+                scope,
+                &format!("entity {}", random.next()),
+                None,
+                &[(claim, true)],
+            )
+        },
+    );
 
     // One unbroken run of letters: the splitter has no word boundary to cut at.
     for length in [20_000, 80_000, 1_000_000] {
@@ -744,4 +798,5 @@ fn main() {
     reads(&db, &mut random, &data, dimensions);
     llm(&db, &data);
     writes(&db, &mut random, &data);
+    outdated_conversations(&db);
 }

@@ -1,10 +1,12 @@
-use rusqlite::{OptionalExtension, named_params};
+use std::collections::HashMap;
+
+use rusqlite::named_params;
 
 use super::candidates::{Candidate, Key, Snapshot};
 use super::{SearchEntity, SearchHit, SearchRecord, SearchTopic};
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
-use crate::knowledge::visibility::{open_at, published_at};
+use crate::knowledge::visibility::published_at;
 use crate::knowledge::{ClaimView, ProfileView};
 use crate::model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
 use crate::text::lexical::excerpt;
@@ -17,7 +19,11 @@ pub(super) struct ClaimTimes {
 }
 
 impl Snapshot<'_> {
-    pub(super) fn hit(&self, candidate: Candidate) -> Result<SearchHit> {
+    pub(super) fn hit(
+        &self,
+        candidate: Candidate,
+        profiles: &mut HashMap<i64, ProfileView>,
+    ) -> Result<SearchHit> {
         let row_id = candidate.key.row;
         let record = match candidate.key.kind {
             Memory => {
@@ -60,7 +66,7 @@ impl Snapshot<'_> {
                     entity,
                     description,
                     known_from,
-                    profile: self.profile(&candidate)?,
+                    profile: self.profile(&candidate, profiles)?,
                 }
             }
         };
@@ -169,7 +175,7 @@ impl Snapshot<'_> {
             &format!(
                 "SELECT c.claim_id FROM topic_member AS m JOIN claim AS c ON c.row_id = m.claim_row_id
                  WHERE m.topic_row_id = :row AND c.scope_id = :scope AND {}
-                 ORDER BY m.position",
+                 ORDER BY m.claim_row_id",
                 published_at("c")
             ),
             named_params! {":row": row, ":scope": scope, ":known_at": self.known_at},
@@ -184,37 +190,24 @@ impl Snapshot<'_> {
         })
     }
 
-    fn profile(&self, candidate: &Candidate) -> Result<Option<ProfileView>> {
-        let sql = format!(
-            "SELECT p.row_id, p.name, p.description FROM entity_profile_member AS m
-             JOIN entity_profile AS p ON p.row_id = m.profile_row_id
-             WHERE m.entity_row_id = :row AND p.scope_id = :scope AND {}
-             ORDER BY p.known_from DESC, p.row_id DESC LIMIT 1",
-            open_at("p"),
-        );
-        let profile = self.reader.prepare_cached(&sql)?.query_row(
-            named_params! {":row": candidate.key.row, ":scope": candidate.scope, ":known_at": self.known_at},
-            |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?;
-        let Some((row_id, name, description)) = profile else {
-            return Ok(None);
-        };
-        let members = self.collect(
-            &format!(
-                "SELECT e.entity_id FROM entity_profile_member AS m
-                 JOIN entity AS e ON e.row_id = m.entity_row_id
-                 WHERE m.profile_row_id = :row AND e.scope_id = :scope AND {}
-                 ORDER BY e.row_id",
-                published_at("e"),
-            ),
-            named_params! {":row": row_id, ":scope": candidate.scope, ":known_at": self.known_at},
-            |row| row.get(0),
+    fn profile(
+        &self,
+        candidate: &Candidate,
+        profiles: &mut HashMap<i64, ProfileView>,
+    ) -> Result<ProfileView> {
+        let row = crate::knowledge::profile_row(
+            self.reader,
+            candidate.scope,
+            candidate.key.row,
+            self.known_at,
         )?;
-        Ok(Some(ProfileView {
-            name,
-            description,
-            members,
-        }))
+        let profile = match profiles.entry(row) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                crate::knowledge::profile_view(self.reader, candidate.scope, row, self.known_at)?,
+            ),
+        };
+        Ok(profile.clone())
     }
 }
 

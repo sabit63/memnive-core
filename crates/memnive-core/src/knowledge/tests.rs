@@ -1,10 +1,52 @@
-use rusqlite::params;
+use rusqlite::{named_params, params};
 
 use super::visibility::open_at;
 use super::*;
 use crate::error::Error;
-use crate::model::{ClaimDecision, EntityDecision, TimeAxis};
+use crate::model::{ClaimDecision, TimeAxis};
 use crate::testing::{TestClaim, TestDb};
+
+#[test]
+fn profile_members_are_loaded_by_profile_row_then_entity_rowid() {
+    let db = TestDb::new();
+    let scope = db.scope("profile plan");
+    let details = db
+        .read(&Cancel::new(), |reader| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", read::profile_members_sql());
+            let mut statement = reader.prepare(&sql)?;
+            let rows = statement.query_map(
+                named_params! { ":row": 1_i64, ":scope": scope, ":known_at": i64::MAX },
+                |row| row.get::<_, String>(3),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+
+    assert!(
+        details
+            .iter()
+            .all(|detail| !detail.contains("entity_by_scope")),
+        "unexpected Scope index: {details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .all(|detail| !detail.contains("USE TEMP B-TREE")),
+        "unexpected temporary sort: {details:?}"
+    );
+    let member = details
+        .iter()
+        .position(|detail| detail.contains("SEARCH m") && detail.contains("profile_row_id=?"))
+        .expect("members should be selected by profile row");
+    let entity = details
+        .iter()
+        .position(|detail| detail.contains("SEARCH e") && detail.contains("rowid=?"))
+        .expect("Entities should be selected by rowid");
+    assert!(
+        member < entity,
+        "members must precede Entity lookup: {details:?}"
+    );
+}
 
 #[test]
 fn claim_returns_stored_boundaries_and_evidence_in_citation_order() {
@@ -19,7 +61,7 @@ fn claim_returns_stored_boundaries_and_evidence_in_citation_order() {
     let known_from = db.query_i64("SELECT last_write_at FROM core_state");
     let absolute = TimeBound::Absolute {
         value: "2026-02-01".into(),
-        basis: Some(1),
+        basis: 1,
         resolved_at: Some(1_769_904_000_000),
     };
     let relative = TimeBound::Relative {
@@ -69,7 +111,7 @@ fn claim_returns_stored_boundaries_and_evidence_in_citation_order() {
 }
 
 #[test]
-fn topic_returns_members_in_their_declared_order() {
+fn topic_returns_members_in_claim_row_order() {
     let db = TestDb::new();
     let scope = db.scope("topic");
     let memory = db.memory(scope, "evidence");
@@ -86,12 +128,12 @@ fn topic_returns_members_in_their_declared_order() {
             category: TopicCategory::Semantic,
             claims: vec![
                 TopicClaim {
-                    claim_id: second,
-                    text: "second".into()
-                },
-                TopicClaim {
                     claim_id: first,
                     text: "first".into()
+                },
+                TopicClaim {
+                    claim_id: second,
+                    text: "second".into()
                 },
             ],
             known_from,
@@ -200,22 +242,13 @@ fn entity_reads_the_profile_open_at_the_requested_time() {
     );
     let known_from = db.query_i64("SELECT last_write_at FROM core_state");
     let b = db.entity(scope, "alias", None, &[(first, true)]);
-    db.entity_judgment(a, b, EntityDecision::Same);
-    db.profile(scope, "old profile", Some("old description"), &[b, a]);
-    let opened = db.query_i64("SELECT last_write_at FROM core_state");
+    db.rename_profile(a, "old profile");
+    let old_name = db.query_i64("SELECT last_write_at FROM core_state");
+    db.rename_profile(a, "new profile");
+    let new_name = db.query_i64("SELECT last_write_at FROM core_state");
+    db.join_profile(b, a);
+    let joined = db.query_i64("SELECT last_write_at FROM core_state");
     let cancel = Cancel::new();
-    let closed = db
-        .write(&cancel, |w| {
-            let now = w.now();
-            w.execute(
-                "UPDATE entity_profile SET known_to = ? WHERE known_to IS NULL",
-                [now],
-            )?;
-            Ok(now)
-        })
-        .unwrap();
-    db.profile(scope, "new profile", None, &[a, b]);
-    let new_opened = db.query_i64("SELECT last_write_at FROM core_state");
     let read = |at| {
         let Some(Knowledge::Entity(view)) = db
             .get_knowledge(scope, KnowledgeRef::Entity(a), at, &cancel)
@@ -225,7 +258,14 @@ fn entity_reads_the_profile_open_at_the_requested_time() {
         };
         view
     };
-    assert_eq!(read(opened - 1).profile, None);
+    assert_eq!(
+        read(known_from).profile,
+        ProfileView {
+            name: Some("name".into()),
+            description: Some("description".into()),
+            members: vec![a],
+        }
+    );
     let expected = EntityView {
         id: a,
         name: "name".into(),
@@ -240,25 +280,26 @@ fn entity_reads_the_profile_open_at_the_requested_time() {
                 is_target: false,
             },
         ],
-        profile: Some(ProfileView {
-            name: "old profile".into(),
-            description: Some("old description".into()),
-            members: vec![a, b],
-        }),
+        profile: ProfileView {
+            name: Some("old profile".into()),
+            description: Some("description".into()),
+            members: vec![a],
+        },
         known_from,
     };
-    assert_eq!(read(opened), expected);
-    assert_eq!(read(closed - 1), expected);
-    assert_eq!(read(closed).profile, None);
+    assert_eq!(read(old_name), expected);
+    assert_eq!(read(new_name - 1), expected);
+    assert_eq!(read(new_name).profile.name.as_deref(), Some("new profile"));
+    assert_eq!(read(joined - 1).profile.members, [a]);
     assert_eq!(
-        read(new_opened).profile,
-        Some(ProfileView {
-            name: "new profile".into(),
-            description: None,
-            members: vec![a, b]
-        })
+        read(joined).profile,
+        ProfileView {
+            name: Some("new profile".into()),
+            description: Some("description".into()),
+            members: vec![a, b],
+        }
     );
-    assert_eq!(read(i64::MAX), read(new_opened));
+    assert_eq!(read(i64::MAX), read(joined));
 }
 
 #[test]
@@ -268,12 +309,10 @@ fn judgment_visibility_includes_opening_but_excludes_closing() {
     let memory = db.memory(scope, "evidence");
     let first = db.claim(scope, "first", &[memory]);
     let second = db.claim(scope, "second", &[memory]);
-    let a = db.entity(scope, "first", None, &[(first, true)]);
-    let b = db.entity(scope, "second", None, &[(second, true)]);
-    db.entity_judgment(a, b, EntityDecision::Same);
     db.claim_judgment(second, first, ClaimDecision::Corrects);
     let cancel = Cancel::new();
-    for table in ["entity_judgment", "claim_judgment"] {
+    let table = "claim_judgment";
+    {
         let opened = db.query_i64(&format!("SELECT known_from FROM {table}"));
         let present = |at| {
             db.read(&cancel, |r| {

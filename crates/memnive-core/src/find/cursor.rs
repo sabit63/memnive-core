@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
 
 use super::FindInput;
 use crate::cancel::Cancel;
@@ -36,7 +37,11 @@ pub(super) struct Cursor {
     pub(super) known_at: i64,
     pub(super) memory_max: i64,
     pub(super) last: PageKey,
-    pub(super) restore_count: i64,
+    #[serde(
+        serialize_with = "serialize_restore_id",
+        deserialize_with = "deserialize_restore_id"
+    )]
+    pub(super) restore_id: [u8; 16],
     pub(super) fingerprint: [u8; 32],
 }
 
@@ -45,8 +50,8 @@ impl Cursor {
         let json = encoded.strip_prefix(PREFIX).ok_or(Error::InvalidCursor)?;
         let cursor: Self = serde_json::from_str(json).map_err(|_| Error::InvalidCursor)?;
         let kind = cursor.last.kind()?;
-        if cursor.memory_max < 0
-            || cursor.restore_count < 0
+        if cursor.known_at < 0
+            || cursor.memory_max < 0
             || cursor.last.row_id <= 0
             || cursor.last.at < 0
             || (kind == RecordKind::Memory && cursor.last.row_id > cursor.memory_max)
@@ -64,6 +69,29 @@ impl Cursor {
             .map_err(|_| Error::Corrupt("failed to encode find cursor"))?;
         Ok(format!("{PREFIX}{json}"))
     }
+}
+
+fn serialize_restore_id<S: Serializer>(
+    id: &[u8; 16],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(&Uuid::from_bytes(*id).simple())
+}
+
+fn deserialize_restore_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<[u8; 16], D::Error> {
+    let text = String::deserialize(deserializer)?;
+    if text.len() != 32
+        || !text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(serde::de::Error::custom("expected 32 lowercase hex digits"));
+    }
+    Uuid::parse_str(&text)
+        .map(Uuid::into_bytes)
+        .map_err(serde::de::Error::custom)
 }
 
 pub(super) fn fingerprint(input: &FindInput, cancel: &Cancel) -> Result<[u8; 32]> {

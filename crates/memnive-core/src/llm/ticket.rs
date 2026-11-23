@@ -3,8 +3,8 @@
 //! Pass the ticket returned by [`Core::prepare_llm_input`](crate::Core::prepare_llm_input)
 //! directly to [`Core::save_llm_response`](crate::Core::save_llm_response) or
 //! [`Core::mark_llm_failed`](crate::Core::mark_llm_failed). The core rebuilds the
-//! input using the ticket and its current data. A fingerprint mismatch makes
-//! the ticket stale.
+//! input for extraction and Claim work. For an Entity it checks the
+//! membership and candidate matches recorded on the ticket.
 
 use super::prompt;
 use crate::ids::{ScopeId, TargetKey};
@@ -18,11 +18,15 @@ pub struct Ticket {
     pub(crate) target_key: TargetKey,
     pub(crate) input_limit_bytes: u32,
     /// The fingerprint of the input: the IDs and content hashes of what was
-    /// read, the read position, the draft's ID and revision, and the prompt.
+    /// read, the read position, the draft's ID and revision, and the prompt
+    /// fingerprint (for Claim work, the judgment mark of the Scope).
+    /// Entity tickets leave this field at its initial value and do not use it.
     pub(crate) input_fingerprint: [u8; 32],
     /// For the first `plan` ticket of a group: the largest `row_id` at the
     /// preparation, which fixes what this round of extraction reads.
     pub(crate) max_input_row_id: Option<i64>,
+    /// Set for Entity work even when no candidate could be sent.
+    pub(super) entity_comparison: Option<super::entity::ComparisonTicket>,
 }
 
 impl Ticket {

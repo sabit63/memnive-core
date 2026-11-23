@@ -1,13 +1,21 @@
 //! Forgetting starts at the evidence and keeps independent published Claims.
 
 use super::{
-    clear_group_failures, clear_section_failure, delete_draft, delete_section, records, row_ids,
+    clear_group_failures, clear_section_failure, delete_draft, delete_rows, delete_section,
+    group_memory_rows, records, row_ids,
 };
 use crate::db::Writer;
 use crate::error::Result;
 use crate::ids::{GroupId, InputId, ScopeId};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeSet, HashSet};
+
+const DELETE_EMPTY_GROUP_ORIGINS_SQL: &str = concat!(
+    "DELETE FROM extraction_origin WHERE scope_id = ?1 AND group_id = ?2
+     AND NOT EXISTS (",
+    group_memory_rows!(),
+    ")"
+);
 
 pub(super) fn forget(
     w: &Writer<'_>,
@@ -54,7 +62,7 @@ pub(super) fn forget(
 
     // A draft can point at a Claim that is about to be removed.
     let mut restarted = Vec::new();
-    for group in groups {
+    for &group in &groups {
         if discard_extraction(w, scope_id, group)? {
             restarted.push(group);
         }
@@ -73,6 +81,13 @@ pub(super) fn forget(
     for (input_id, memory) in memories {
         records::delete_memory(w, memory)?;
         deleted.push(input_id);
+    }
+    for group in groups {
+        delete_rows(
+            w,
+            params![scope_id, group],
+            &[DELETE_EMPTY_GROUP_ORIGINS_SQL],
+        )?;
     }
     // A discarded draft took its ID with it. Without a new one, a ticket
     // prepared before the draft existed would match the group again.

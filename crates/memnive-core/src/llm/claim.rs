@@ -1,6 +1,6 @@
 //! Correction and withdrawal judgments grouped by source Claim.
 
-mod input;
+pub(super) mod input;
 
 #[cfg(test)]
 mod tests;
@@ -8,39 +8,49 @@ mod tests;
 use input::{ClaimCandidate, ClaimInput};
 
 use super::entity::judge;
-use super::{
-    LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, json_len, markdown, prompt,
-};
+use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, origin};
 use crate::db::{Reader, Writer, known_at};
 use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::ids::{ScopeId, TargetKey};
+use crate::ids::{GeneratorId, ScopeId, TargetKey};
 use crate::model::ClaimDecision;
-use crate::text::validate_text;
 use crate::types::Stage;
-use rusqlite::params;
+use rusqlite::{named_params, params};
 use serde::Deserialize;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 
-const NOTES_LIMIT: usize = 8_192;
-
-// Keep listing and preparation on the same definition of pending work. The
-// candidate table's key orders the rows by source and then by candidate.
+// Keep this predicate equivalent to the three ranges in pending_claims_sql.
+// The join supplies the previous judgment row ID for the ticket fingerprint.
 const PENDING_CANDIDATES: &str = "
     FROM claim_candidate AS c
-    CROSS JOIN claim AS source ON source.row_id = c.source_claim_row_id
-    JOIN claim AS candidate ON candidate.row_id = c.candidate_claim_row_id
     LEFT JOIN claim_judgment AS j
       ON j.source_claim_row_id = c.source_claim_row_id
      AND j.candidate_claim_row_id = c.candidate_claim_row_id AND j.known_to IS NULL
-    WHERE source.scope_id = candidate.scope_id
-      AND source.known_from <= ?1 AND candidate.known_from <= ?1
-      AND (j.row_id IS NULL OR j.prompt_fingerprint <> ?2)";
+    WHERE c.scope_id = :scope
+      AND (c.judged_mark IS NULL OR c.judged_mark <> :mark)";
+
+fn pending_claims_sql() -> &'static str {
+    "SELECT source_claim_row_id FROM (
+         SELECT source_claim_row_id
+         FROM claim_candidate INDEXED BY claim_candidate_by_mark
+         WHERE scope_id = :scope AND judged_mark IS NULL
+         ORDER BY source_claim_row_id
+     )
+     UNION ALL
+     SELECT source_claim_row_id
+     FROM claim_candidate INDEXED BY claim_candidate_by_mark
+     WHERE scope_id = :scope AND judged_mark < :mark
+     UNION ALL
+     SELECT source_claim_row_id
+     FROM claim_candidate INDEXED BY claim_candidate_by_mark
+     WHERE scope_id = :scope AND judged_mark > :mark"
+}
 
 pub(super) struct Prepared {
     pub(super) input: ClaimInput,
     source: i64,
     candidate_rows: Vec<i64>,
+    mark: [u8; 32],
 }
 
 #[derive(Deserialize)]
@@ -54,43 +64,28 @@ struct ClaimResponse {
 struct ClaimJudgment {
     pair: String,
     decision: String,
-    notes: String,
-    support_claims: [String; 2],
 }
 
 pub(super) fn list(reader: &Reader<'_>, scopes: &[ScopeId], limit: u32) -> Result<Vec<LlmWork>> {
-    let prompt = prompt::for_stage(Stage::Claim).fingerprint();
-    if scopes.is_empty() {
-        return Ok(Vec::new());
-    }
     let db = ReadView::Reader(reader);
-    let at = known_at(reader, None)?;
-    let mut scope_ids = Vec::with_capacity(scopes.len());
-    for scope in scopes {
-        reader.check()?;
-        scope_ids.push(scope.to_string());
-    }
-    let scope_json = serde_json::Value::from(scope_ids).to_string();
     let mut work = Vec::new();
-    let mut pending = reader.prepare_cached(&format!(
-        "SELECT DISTINCT c.source_claim_row_id, source.scope_id {PENDING_CANDIDATES}
-         AND source.scope_id IN (SELECT unhex(value, '-') FROM json_each(?3))
-         ORDER BY c.source_claim_row_id"
-    ))?;
-    let mut rows = pending.query(params![at, prompt, scope_json])?;
-    let mut failures = HashMap::new();
-    while let Some(row) = rows.next()? {
+    let mut select = reader.prepare_cached(pending_claims_sql())?;
+    for &scope in scopes {
         reader.check()?;
-        let key = TargetKey::of_claim_source(row.get(0)?);
-        let scope = row.get(1)?;
-        let failed = match failures.entry(scope) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(judge::failures(&db, scope, Stage::Claim)?),
-        };
-        if !failed.contains(&key) {
+        let mark = judge::judgment_mark(reader, scope, Stage::Claim)?;
+        let failed = judge::failures(&db, scope, Stage::Claim)?;
+        let mut seen = HashSet::new();
+        let mut rows = select.query(named_params! { ":scope": scope, ":mark": mark })?;
+        while let Some(row) = rows.next()? {
+            reader.check()?;
+            let source = row.get(0)?;
+            let key = TargetKey::of_claim_source(source);
+            if !seen.insert(source) || failed.contains(&key) {
+                continue;
+            }
             work.push(judge::work(scope, key));
             if work.len() == limit as usize {
-                break;
+                return Ok(work);
             }
         }
     }
@@ -105,60 +100,66 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let at = known_at(db, None)?;
     let mut pending = db.prepare_cached(&format!(
         "SELECT c.candidate_claim_row_id, j.row_id {PENDING_CANDIDATES}
-         AND source.scope_id = ?3 AND c.source_claim_row_id = ?4
+         AND c.source_claim_row_id = :source
          ORDER BY c.candidate_claim_row_id"
     ))?;
-    let mut rows = pending.query(params![
-        at,
-        prompt::for_stage(Stage::Claim).fingerprint(),
-        scope,
-        source
-    ])?;
+    let mark = judge::judgment_mark(db, scope, Stage::Claim)?;
+    let mut rows = pending.query(named_params! {
+        ":scope": scope, ":mark": mark, ":source": source
+    })?;
     let Some(mut row) = rows.next()? else {
         return Ok(None);
     };
-    let (source_id, compared_source) = input::comparison(db, scope, at, source, "c1".into())?;
+    let mut records = FieldHasher::new("claim-judgment-records");
+    let (source_id, compared_source) = input::comparison(db, scope, at, source, &mut records)?;
     let mut input = ClaimInput {
         source: compared_source,
         candidates: Vec::new(),
     };
-    let mut records = FieldHasher::new("claim-judgment-records");
     records.bytes(source_id.as_bytes());
     let mut candidate_rows = Vec::new();
-    let mut bytes = markdown::format(&markdown::value(&input)?).len() - markdown::EMPTY_ARRAY.len();
+    let mut markdown = input.markdown_prefix();
     let limit = ticket.markdown_limit();
-    loop {
+    let markdown = loop {
         db.check()?;
         let candidate_row = row.get(0)?;
         let previous = row.get(1)?;
         let index = input.candidates.len();
-        let (id, claim) =
-            input::comparison(db, scope, at, candidate_row, format!("c{}", index + 2))?;
+        let mut record = FieldHasher::new("claim-comparison-record");
+        let (id, claim) = input::comparison(db, scope, at, candidate_row, &mut record)?;
         let candidate = ClaimCandidate {
             pair: format!("p{}", index + 1),
             claim,
         };
-        bytes += markdown::array_item_len(&markdown::value(&candidate)?, index, 3);
-        let fits = bytes <= limit;
+        let mut item = String::new();
+        candidate.write_markdown(&mut item);
+        let fits = markdown.len() + item.len() <= limit;
         if !fits && index > 0 {
-            break;
+            break Some(markdown);
         }
         // A ticket for an oversized first comparison still describes that comparison.
-        records.bytes(id.as_bytes()).optional_int(previous);
+        records
+            .bytes(id.as_bytes())
+            .bytes(&record.finish())
+            .optional_int(previous);
         input.candidates.push(candidate);
         candidate_rows.push(candidate_row);
         if !fits {
-            break;
+            break None;
         }
+        markdown.push_str(&item);
         let Some(next) = rows.next()? else {
-            break;
+            break Some(markdown);
         };
         row = next;
-    }
-    judge::rebuilt(ticket, input, &mut records, None, |input| Prepared {
-        input,
-        source,
-        candidate_rows,
+    };
+    judge::rebuilt(ticket, &mark, input, markdown, &mut records, |input| {
+        Prepared {
+            input,
+            source,
+            candidate_rows,
+            mark,
+        }
     })
 }
 
@@ -176,42 +177,41 @@ fn decisions(
     let mut candidates = HashMap::with_capacity(input.candidates.len());
     for (index, candidate) in input.candidates.iter().enumerate() {
         writer.check()?;
-        candidates.insert(
-            candidate.pair.as_str(),
-            (index, candidate.claim.id.as_str()),
-        );
+        candidates.insert(candidate.pair.as_str(), index);
     }
     let mut decisions = vec![ClaimDecision::Indeterminate; input.candidates.len()];
     for Object(judgment) in judgments {
         writer.check()?;
-        let Some((index, candidate)) = candidates.remove(judgment.pair.as_str()) else {
+        let Some(index) = candidates.remove(judgment.pair.as_str()) else {
             return Ok(None);
         };
         let Some(decision) = ClaimDecision::from_stored(&judgment.decision) else {
             return Ok(None);
         };
-        let source = input.source.id.as_str();
-        let support = judgment.support_claims.each_ref().map(String::as_str);
-        if (support != [source, candidate] && support != [candidate, source])
-            || (!judgment.notes.is_empty()
-                && validate_text("notes", &judgment.notes, NOTES_LIMIT).is_err())
-            || json_len(&judgment.notes)? > NOTES_LIMIT
-        {
-            return Ok(None);
-        }
         decisions[index] = decision;
     }
     Ok(Some(decisions))
+}
+
+#[cfg(test)]
+pub(in crate::llm) fn accepts_response(
+    writer: &Writer<'_>,
+    input: &ClaimInput,
+    response: &str,
+) -> Result<bool> {
+    Ok(decisions(writer, response, input)?.is_some())
 }
 
 pub(super) fn save(
     writer: &Writer<'_>,
     prepared: Prepared,
     response: &str,
+    generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
     let Some(decisions) = decisions(writer, response, &prepared.input)? else {
         return Ok(SaveLlmOutcome::Invalid);
     };
+    let origin = origin::current(writer, Stage::Claim, generator)?;
     let now = writer.now();
     let mut close = writer.prepare_cached(
         "UPDATE claim_judgment SET known_to = ?1
@@ -219,9 +219,12 @@ pub(super) fn save(
     )?;
     let mut insert = writer.prepare_cached(
         "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, decision,
-            prompt_fingerprint, known_from) VALUES (?, ?, ?, ?, ?)",
+            origin_row_id, known_from) VALUES (?, ?, ?, ?, ?)",
     )?;
-    let prompt = prompt::for_stage(Stage::Claim).fingerprint();
+    let mut update = writer.prepare_cached(
+        "UPDATE claim_candidate SET judged_mark = ?
+         WHERE source_claim_row_id = ? AND candidate_claim_row_id = ?",
+    )?;
     for (candidate, decision) in prepared.candidate_rows.into_iter().zip(decisions) {
         writer.check()?;
         close.execute(params![now, prepared.source, candidate])?;
@@ -229,9 +232,10 @@ pub(super) fn save(
             prepared.source,
             candidate,
             decision.as_str(),
-            prompt,
+            origin,
             now
         ])?;
+        update.execute(params![prepared.mark, prepared.source, candidate])?;
     }
     Ok(SaveLlmOutcome::Published)
 }

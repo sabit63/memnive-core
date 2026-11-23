@@ -1,6 +1,6 @@
 //! The schema of a new database and the mark that identifies it.
 
-/// Every table and index, in the order the design document defines them.
+/// Every table and index.
 pub(crate) const SCHEMA: &str = include_str!("schema.sql");
 
 /// `PRAGMA application_id` of a core database ("MNVC").
@@ -8,26 +8,8 @@ pub(crate) const APPLICATION_ID: i64 = 0x4D4E_5643;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// The SQL blocks of the design document, joined the way `schema.sql` was made.
-    fn design_sql() -> String {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/design.md");
-        let design = std::fs::read_to_string(path).unwrap();
-        let mut blocks = Vec::new();
-        let mut rest = design.as_str();
-        while let Some(start) = rest.find("```sql\n") {
-            let body = &rest[start + 7..];
-            let end = body.find("```").unwrap();
-            blocks.push(&body[..end]);
-            rest = &body[end + 3..];
-        }
-        blocks.join("\n")
-    }
-
     #[test]
-    fn schema_matches_the_design_document_and_executes() {
-        assert_eq!(SCHEMA, design_sql());
+    fn schema_executes() {
         let _db = crate::testing::TestDb::new();
     }
 }

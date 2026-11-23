@@ -1,6 +1,6 @@
 use super::*;
 use crate::ids::InputId;
-use crate::model::{EntityDecision, MemoryAttributes};
+use crate::model::MemoryAttributes;
 use crate::testing::{TestClaim, TestDb, TestMemory};
 
 const ALL: FindTargets = FindTargets {
@@ -281,8 +281,8 @@ fn mixed_pages_keep_kind_ties_and_entity_matches_across_its_fields_once() {
     let entity = db.entity(scope, "alpha", Some("beta beta"), &[(claim, true)]);
     let entity_at = last_write(&db);
     let profile_only = db.entity(scope, "alpha", None, &[(claim, false)]);
-    db.entity_judgment(incomplete, profile_only, EntityDecision::Same);
-    db.profile(scope, "beta", None, &[incomplete, profile_only]);
+    db.rename_profile(profile_only, "beta");
+    db.join_profile(incomplete, profile_only);
     let topic_tie = memory_at(&db, scope, "alpha beta", topic_at);
     let entity_tie = memory_at(&db, scope, "alpha beta", entity_at);
     let mut input = FindInput {
@@ -478,6 +478,84 @@ fn continuation_survives_forget_of_the_anchor_and_delete_of_a_scope() {
 }
 
 #[test]
+fn cursor_rejects_known_at_outside_the_database_range() {
+    let db = TestDb::new();
+    let scope = db.scope("cursor bounds");
+    let older = memory_at(&db, scope, "alpha", 1);
+    let newer = memory_at(&db, scope, "alpha", 2);
+    let cancel = Cancel::new();
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha".into()),
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    let first = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&first), [newer]);
+    let original = first.next_cursor.unwrap();
+    let mut cursor = super::cursor::Cursor::decode(&original).unwrap();
+    for known_at in [-1, i64::MAX] {
+        cursor.known_at = known_at;
+        input.cursor = Some(cursor.encode().unwrap());
+        assert!(
+            matches!(db.find(&input, &cancel), Err(Error::InvalidCursor)),
+            "known_at: {known_at}"
+        );
+    }
+
+    input.cursor = Some(original);
+    let rest = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&rest), [older]);
+    assert_eq!(rest.known_at, first.known_at);
+    assert!(rest.next_cursor.is_none());
+}
+
+#[test]
+fn cursor_restore_id_requires_32_lowercase_hex_digits() {
+    use super::cursor::{Cursor, PageKey};
+
+    let cursor = Cursor {
+        requested_at: None,
+        known_at: 2,
+        memory_max: 1,
+        last: PageKey {
+            at: 1,
+            kind: 0,
+            row_id: 1,
+        },
+        restore_id: [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ],
+        fingerprint: [0; 32],
+    };
+    let encoded = cursor.encode().unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(encoded.strip_prefix("find:").unwrap()).unwrap();
+    assert_eq!(json["restore_id"], "0123456789abcdeffedcba9876543210");
+    assert_eq!(
+        Cursor::decode(&encoded).unwrap().restore_id,
+        cursor.restore_id
+    );
+
+    for invalid in [
+        "123456789abcdeffedcba9876543210",
+        "00123456789abcdeffedcba9876543210",
+        "0123456789Abcdeffedcba9876543210",
+        "0123456789gbcdeffedcba9876543210",
+    ] {
+        json["restore_id"] = invalid.into();
+        assert!(
+            matches!(
+                Cursor::decode(&format!("find:{json}")),
+                Err(Error::InvalidCursor)
+            ),
+            "restore_id: {invalid}"
+        );
+    }
+}
+
+#[test]
 fn cursor_reports_invalid_conditions_known_at_mismatch_and_restore_separately() {
     let mut db = TestDb::new();
     let scope = db.scope("cursor");
@@ -555,4 +633,41 @@ fn cursor_reports_invalid_conditions_known_at_mismatch_and_restore_separately() 
         db.find(&input, &cancel),
         Err(Error::CursorExpired)
     ));
+}
+
+#[test]
+fn cursor_expires_when_an_earlier_backup_is_restored_after_removing_the_database() {
+    let mut db = TestDb::new();
+    let scope = db.scope("cursor after restore");
+    let older = memory_at(&db, scope, "alpha", 1);
+    let newer = memory_at(&db, scope, "alpha", 2);
+    let cancel = Cancel::new();
+    let backup = db.directory().join("backup.db");
+    let backup_last_write = last_write(&db);
+    db.backup(&backup, &cancel).unwrap();
+
+    db.close();
+    Core::restore(db.db_path(), &backup).unwrap();
+    db.reopen();
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("alpha".into()),
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    let first = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&first), [newer]);
+    input.cursor = Some(first.next_cursor.unwrap());
+    assert_eq!(memory_ids(&db.find(&input, &cancel).unwrap()), [older]);
+
+    db.close();
+    std::fs::remove_file(db.db_path()).unwrap();
+    Core::restore(db.db_path(), &backup).unwrap();
+    db.reopen();
+    assert_eq!(last_write(&db), backup_last_write);
+    let result = db.find(&input, &cancel);
+    assert!(
+        matches!(result, Err(Error::CursorExpired)),
+        "got {result:?}"
+    );
 }

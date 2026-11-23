@@ -1,14 +1,14 @@
 use super::*;
 use crate::error::Error;
-use crate::ids::{CallId, ClaimId, ConversationId, EntityId, TargetId};
+use crate::ids::{CallId, ClaimId, ConversationId, EntityId, GeneratorId, TargetId};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::text::index::KnowledgeText;
 use crate::vector::VectorSubjectId;
 use crate::{
-    AliasKind, ChunkVector, ClaimDecision, EntityDecision, FindInput, KnowledgeRef, LlmCallResult,
-    LlmInputRequest, LlmUsageRecord, Period, SaveInput, SaveLlmOutcome, SaveVectorsOutcome,
-    ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis, TimeBound,
-    TopicCategory, VectorRejection, VectorSubject, VectorTarget,
+    AliasKind, ChunkVector, ClaimDecision, FindInput, KnowledgeRef, LlmCallResult, LlmInputRequest,
+    LlmUsageRecord, Period, SaveInput, SaveLlmOutcome, SaveVectorsOutcome, ScopeAlias, ScopeKind,
+    ScopeUpdate, SearchInput, SubjectVectors, TimeAxis, TimeBound, TopicCategory, VectorRejection,
+    VectorSubject, VectorTarget,
 };
 use rusqlite::types::Value;
 use std::cell::Cell;
@@ -18,7 +18,6 @@ struct Graph {
     claim: ClaimId,
     topic: TopicId,
     entity: EntityId,
-    peer: EntityId,
     section: i64,
 }
 
@@ -35,13 +34,8 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
         &[(claim, true)],
     );
     let peer = db.entity(scope, &format!("{label} ENTITY"), None, &[(claim, false)]);
-    db.entity_judgment(entity, peer, EntityDecision::Same);
-    db.profile(
-        scope,
-        &format!("{label} profile"),
-        Some(label),
-        &[entity, peer],
-    );
+    db.rename_profile(entity, &format!("{label} profile"));
+    db.join_profile(peer, entity);
     let section = scalar(
         db,
         "SELECT section_row_id FROM claim WHERE claim_id = ?",
@@ -91,7 +85,6 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
         claim,
         topic,
         entity,
-        peer,
         section,
     }
 }
@@ -163,10 +156,11 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, read: InputId) {
              VALUES (?, ?, ?, 'private topic', ?)",
             params![TopicId::random(), scope, section, TopicCategory::Semantic.as_str()],
         )?;
-        w.execute("INSERT INTO topic_member VALUES (?, 0, ?)", params![w.last_insert_rowid(), claim])?;
+        w.execute("INSERT INTO topic_member VALUES (?, ?)", params![w.last_insert_rowid(), claim])?;
+        let name = "private entity";
         w.execute(
-            "INSERT INTO entity(entity_id, scope_id, section_row_id, name) VALUES (?, ?, ?, 'private entity')",
-            params![EntityId::random(), scope, section],
+            "INSERT INTO entity(entity_id, scope_id, section_row_id, name, name_key) VALUES (?, ?, ?, ?, ?)",
+            params![EntityId::random(), scope, section, name, crate::llm::name_key(name)],
         )?;
         w.execute("INSERT INTO entity_claim VALUES (?, ?, 1)", params![w.last_insert_rowid(), claim])?;
         w.execute(
@@ -228,25 +222,16 @@ impl Fixture {
         db.claim_judgment(doomed, surviving_claim, ClaimDecision::Withdraws);
         db.write(&Cancel::new(), |w| {
             w.execute("UPDATE claim_judgment SET known_to = ?", [w.now()])?;
-            w.execute("UPDATE entity_judgment SET known_to = ?", [w.now()])?;
-            w.execute("UPDATE entity_profile SET known_to = ?", [w.now()])?;
             Ok(())
         })
         .unwrap();
         db.claim_judgment(main.claim, surviving_claim, ClaimDecision::Withdraws);
         db.claim_judgment(main.claim, doomed, ClaimDecision::Withdraws);
-        db.entity_judgment(main.entity, main.peer, EntityDecision::Same);
 
         let emptied = graph(db, scope, erased, "emptied");
         let outside = graph(db, scope, outside_memory, "outside");
         let foreign_graph = graph(db, foreign, foreign_input, "foreign");
-        db.entity_judgment(main.entity, outside.entity, EntityDecision::Same);
-        db.profile(
-            scope,
-            "shared",
-            Some("shared explanation"),
-            &[main.entity, outside.entity],
-        );
+        db.join_profile(outside.entity, main.entity);
 
         for (scope, group) in [(scope, group), (scope, other.into()), (foreign, group)] {
             group_failures(db, scope, group);
@@ -291,6 +276,7 @@ const SCOPED: &[(&str, &str)] = &[
     ("section", "scope_id = ?1"),
     ("section_rebuild", "section_row_id IN sections"),
     ("llm_failure", "scope_id = ?1"),
+    ("llm_judgment_round", "scope_id = ?1"),
     ("claim", "scope_id = ?1"),
     ("claim_evidence", "claim_row_id IN claims"),
     ("claim_time", "claim_row_id IN claims"),
@@ -305,9 +291,9 @@ const SCOPED: &[(&str, &str)] = &[
     ("entity_vector", "entity_row_id IN entities"),
     ("entity_vector_failure", "entity_row_id IN entities"),
     ("entity_candidate", "left_entity_row_id IN entities"),
-    ("entity_judgment", "left_entity_row_id IN entities"),
     ("entity_profile", "scope_id = ?1"),
     ("entity_profile_member", "profile_row_id IN profiles"),
+    ("entity_profile_name", "profile_row_id IN profiles"),
     ("knowledge_text", "row_id IN knowledge"),
     ("knowledge_fts", "rowid IN knowledge"),
 ];
@@ -318,14 +304,15 @@ const SCOPE_ROWS: &str = "WITH
     claims AS (SELECT row_id FROM claim WHERE scope_id = ?1),
     topics AS (SELECT row_id FROM topic WHERE scope_id = ?1),
     entities AS (SELECT row_id FROM entity WHERE scope_id = ?1),
-    profiles AS (SELECT row_id FROM entity_profile WHERE scope_id = ?1)";
+    profiles AS (SELECT row_id FROM entity_profile WHERE scope_id = ?1),
+    profile_names AS (SELECT row_id FROM entity_profile_name WHERE profile_row_id IN profiles)";
 
 const KNOWLEDGE_ROWS: &str = ",
     knowledge AS (SELECT row_id FROM knowledge_text WHERE
         (kind = ?2 AND record_row_id IN claims) OR
         (kind = ?3 AND record_row_id IN topics) OR
         (kind IN (?4, ?5) AND record_row_id IN entities) OR
-        (kind IN (?6, ?7) AND record_row_id IN profiles))";
+        (kind = ?6 AND record_row_id IN profile_names))";
 
 fn snapshot(db: &TestDb, scope: Option<ScopeId>) -> Snapshot {
     db.read(&Cancel::new(), |r| {
@@ -354,7 +341,6 @@ fn snapshot(db: &TestDb, scope: Option<ScopeId>) -> Snapshot {
                     KnowledgeText::EntityName.as_str(),
                     KnowledgeText::EntityDescription.as_str(),
                     KnowledgeText::ProfileName.as_str(),
-                    KnowledgeText::ProfileDescription.as_str(),
                 ];
                 let (knowledge, args) = if table.starts_with("knowledge_") {
                     (KNOWLEDGE_ROWS, args)
@@ -431,13 +417,26 @@ fn assert_integrity(db: &TestDb) {
           WHEN kind = ?1 THEN record_row_id IN (SELECT row_id FROM claim WHERE known_from IS NOT NULL)
           WHEN kind = ?2 THEN record_row_id IN (SELECT row_id FROM topic WHERE known_from IS NOT NULL)
           WHEN kind IN (?3, ?4) THEN record_row_id IN (SELECT row_id FROM entity WHERE known_from IS NOT NULL)
-          WHEN kind IN (?5, ?6) THEN record_row_id IN (SELECT row_id FROM entity_profile)
+          WHEN kind = ?5 THEN record_row_id IN (SELECT row_id FROM entity_profile_name)
           ELSE 0 END",
         params![KnowledgeText::Claim.as_str(), KnowledgeText::TopicTitle.as_str(),
             KnowledgeText::EntityName.as_str(), KnowledgeText::EntityDescription.as_str(),
-            KnowledgeText::ProfileName.as_str(), KnowledgeText::ProfileDescription.as_str()],
+            KnowledgeText::ProfileName.as_str()],
     );
     assert_eq!(found, db.count("knowledge_text"));
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM claim_candidate AS c
+             JOIN claim AS source ON source.row_id = c.source_claim_row_id
+             JOIN claim AS candidate ON candidate.row_id = c.candidate_claim_row_id
+             LEFT JOIN claim_judgment AS j
+               ON j.source_claim_row_id = c.source_claim_row_id
+              AND j.candidate_claim_row_id = c.candidate_claim_row_id AND j.known_to IS NULL
+             WHERE c.scope_id <> source.scope_id OR c.scope_id <> candidate.scope_id
+                OR (c.judged_mark IS NULL) <> (j.row_id IS NULL)",
+        ),
+        0
+    );
 }
 
 #[test]
@@ -524,9 +523,9 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("entity", 2),
         ("entity_claim", 2),
         ("entity_candidate", 1),
-        ("entity_judgment", 1),
-        ("entity_profile", 1),
-        ("entity_profile_member", 2),
+        ("entity_profile", 3),
+        ("entity_profile_member", 4),
+        ("entity_profile_name", 5),
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
         // The draft under way is gone; an empty one with a new ID replaces it.
@@ -611,9 +610,15 @@ fn check_scope_erasure(clear: bool) {
     };
     let f = Fixture::new(&db, scope);
     let cancel = Cancel::new();
+    for stage in [Stage::Entity, Stage::Claim] {
+        db.reopen_llm_judgments(stage, scope, &cancel).unwrap();
+    }
+    db.reopen_llm_judgments(Stage::Claim, f.foreign, &cancel)
+        .unwrap();
     let foreign_before = snapshot(&db, Some(f.foreign));
     let own_before = snapshot(&db, Some(scope));
     assert_eq!(scope_count(&own_before, "claim_candidate"), 3);
+    assert_eq!(scope_count(&own_before, "llm_judgment_round"), 2);
     if clear {
         let before = snapshot(&db, None);
         assert!(matches!(
@@ -629,7 +634,7 @@ fn check_scope_erasure(clear: bool) {
     db.wait_for_scope_deletions();
     let own_after = snapshot(&db, Some(scope));
     for ((table, before), (_, after)) in own_before.iter().zip(&own_after) {
-        if clear && ["scope", "scope_alias", "llm_usage"].contains(table) {
+        if clear && ["scope", "scope_alias", "llm_usage", "llm_judgment_round"].contains(table) {
             assert_eq!(after, before, "{table}");
         } else {
             assert!(after.is_empty(), "{table}");
@@ -650,6 +655,22 @@ fn check_scope_erasure(clear: bool) {
 #[test]
 fn clear_scope_erases_a_global_scopes_contents_and_keeps_its_metadata() {
     check_scope_erasure(true);
+}
+
+#[test]
+fn clear_scope_preserves_last_write_at_for_populated_and_empty_scopes() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let scope = db.scope("clear");
+    let _ = db.memory(scope, "original");
+    let cancel = Cancel::new();
+    let last_write_at = || db.query_i64("SELECT last_write_at FROM core_state");
+    let before = last_write_at();
+
+    assert_eq!(db.clear_scope(scope, &cancel).unwrap(), 1);
+    assert_eq!(last_write_at(), before);
+    assert_eq!(db.clear_scope(scope, &cancel).unwrap(), 0);
+    assert_eq!(last_write_at(), before);
 }
 
 #[test]
@@ -806,9 +827,11 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     unknown(db.record_llm_usage(&usage, &cancel));
     unknown(db.llm_usage(scope, Period::default(), &cancel));
     unknown(db.clear_llm_failures(Stage::Plan, scope, &cancel));
+    unknown(db.reopen_llm_judgments(Stage::Claim, scope, &cancel));
 
     assert_eq!(
-        db.save_llm_response(&ticket, "{}", &cancel).unwrap(),
+        db.save_llm_response(&ticket, "{}", GeneratorId::from_bytes([0; 32]), &cancel)
+            .unwrap(),
         SaveLlmOutcome::Stale
     );
     assert!(!db.mark_llm_failed(&ticket, &cancel).unwrap());
@@ -850,14 +873,10 @@ fn hidden_scope_usage_is_purged_in_bounded_writes_before_removing_the_scope() {
         db.record_llm_usage(&usage, &cancel).unwrap();
     }
     assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 0);
-    for (previous, remaining) in [
-        (None, 2 * batch_size + 1),
-        (Some(scope), batch_size + 1),
-        (Some(scope), 1),
-    ] {
+    for remaining in [2 * batch_size + 1, batch_size + 1, 1, 0] {
         db.write(&cancel, |w| {
             assert!(
-                matches!(scopes::purge_batch(w, previous)?, scopes::Batch::More(id) if id == scope)
+                matches!(scopes::purge_batch(w, scope)?, scopes::Batch::More(id) if id == scope)
             );
             Ok(())
         })
@@ -867,14 +886,77 @@ fn hidden_scope_usage_is_purged_in_bounded_writes_before_removing_the_scope() {
     }
     db.write(&cancel, |w| {
         assert!(matches!(
-            scopes::purge_batch(w, Some(scope))?,
+            scopes::purge_batch(w, scope)?,
             scopes::Batch::Finished
         ));
         Ok(())
     })
     .unwrap();
-    assert_eq!(db.count("llm_usage"), 0);
     assert_eq!(db.count("scope"), 0);
+    assert_integrity(&db);
+}
+
+fn seed_extraction_origins(db: &TestDb, scope: ScopeId, groups: impl IntoIterator<Item = GroupId>) {
+    db.write(&Cancel::new(), |w| {
+        let origin =
+            crate::llm::origin_row(w, Stage::Plan, [0; 32], GeneratorId::from_bytes([0; 32]))?;
+        let mut insert = w.prepare_cached(
+            "INSERT INTO extraction_origin(scope_id, group_id, origin_row_id) VALUES (?, ?, ?)",
+        )?;
+        for group in groups {
+            insert.execute(params![scope, group, origin])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn hidden_scope_origins_are_purged_in_bounded_writes_before_removing_the_scope() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let scope = db.scope("project to purge");
+    let other_scope = db.scope("other project");
+    let batch_size = scopes::BATCH_SIZE;
+    // Seed origins without Memories to isolate the extraction-origin batch size.
+    seed_extraction_origins(
+        &db,
+        scope,
+        (0..2 * batch_size + 1).map(|_| GroupId::random()),
+    );
+    seed_extraction_origins(&db, other_scope, [GroupId::random()]);
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 0);
+    let count = |scope| {
+        scalar(
+            &db,
+            "SELECT count(*) FROM extraction_origin WHERE scope_id = ?",
+            [scope],
+        )
+    };
+    for remaining in [batch_size + 1, 1, 0] {
+        db.write(&cancel, |w| {
+            assert!(
+                matches!(scopes::purge_batch(w, scope)?, scopes::Batch::More(id) if id == scope)
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count(scope), remaining);
+        assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+    }
+    db.write(&cancel, |w| {
+        assert!(matches!(
+            scopes::purge_batch(w, scope)?,
+            scopes::Batch::Finished
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 0);
+    assert_eq!(db.count("scope"), 1);
+    assert_eq!(count(other_scope), 1);
+    assert_eq!(db.count("llm_origin"), 1);
     assert_integrity(&db);
 }
 
@@ -889,7 +971,7 @@ fn reopening_resumes_a_partially_purged_scope() {
     }
     assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 321);
     db.write(&cancel, |w| {
-        assert!(matches!(scopes::purge_batch(w, None)?, scopes::Batch::More(id) if id == scope));
+        assert!(matches!(scopes::purge_batch(w, scope)?, scopes::Batch::More(id) if id == scope));
         Ok(())
     })
     .unwrap();
@@ -908,6 +990,9 @@ fn check_rebuild(by_topic: bool) {
     let db = TestDb::new();
     let f = Fixture::new(&db, db.scope("rebuild"));
     let cancel = Cancel::new();
+    let outside_group = db.group_of(f.outside_memory);
+    seed_extraction_origins(&db, f.scope, [f.group, outside_group]);
+    seed_extraction_origins(&db, f.foreign, [f.group]);
     let own_before = snapshot(&db, Some(f.scope));
     assert_eq!(scope_count(&own_before, "claim_candidate"), 3);
     let foreign_before = snapshot(&db, Some(f.foreign));
@@ -925,6 +1010,7 @@ fn check_rebuild(by_topic: bool) {
             None
         );
         assert_eq!(snapshot(&db, None), before);
+        assert_eq!(db.count("extraction_origin"), 3);
         assert_eq!(
             db.rebuild_topic(f.scope, f.main.topic, &cancel).unwrap(),
             Some(2),
@@ -946,6 +1032,16 @@ fn check_rebuild(by_topic: bool) {
         );
     }
 
+    let count_origins = |scope, group| {
+        scalar(
+            &db,
+            "SELECT count(*) FROM extraction_origin WHERE scope_id = ? AND group_id = ?",
+            params![scope, group],
+        )
+    };
+    assert_eq!(count_origins(f.scope, f.group), 0);
+    assert_eq!(count_origins(f.scope, outside_group), 1);
+    assert_eq!(count_origins(f.foreign, f.group), 1);
     let own_after = snapshot(&db, Some(f.scope));
     for ((table, before), (_, after)) in own_before.iter().zip(&own_after) {
         if [
@@ -975,9 +1071,9 @@ fn check_rebuild(by_topic: bool) {
         ("entity", 2),
         ("entity_claim", 2),
         ("entity_candidate", 1),
-        ("entity_judgment", 1),
-        ("entity_profile", 1),
-        ("entity_profile_member", 2),
+        ("entity_profile", 3),
+        ("entity_profile_member", 4),
+        ("entity_profile_name", 5),
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
         // The rebuild leaves one empty draft with a new ID in place of the old one.
@@ -1011,6 +1107,42 @@ fn check_rebuild(by_topic: bool) {
 }
 
 #[test]
+fn rebuild_finds_group_memories_by_the_conversation_and_input_id_indexes() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let group = GroupId::random();
+    // The work check stops at the first unextracted Memory, so it lists no row IDs.
+    for (sql, lists_rows) in [(UNMARK_GROUP_SQL, true), (GROUP_HAS_WORK_SQL, false)] {
+        let plan = db
+            .read(&Cancel::new(), |reader| {
+                let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let details =
+                    statement.query_map(params![scope, group], |row| row.get::<_, String>(3))?;
+                Ok(details.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let scans = plan
+            .iter()
+            .filter(|detail| detail.contains("memory_input"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scans,
+            [
+                "SEARCH memory_input USING COVERING INDEX memory_input_by_conversation (scope_id=? AND conversation_id=?)",
+                "SEARCH memory_input USING INDEX sqlite_autoindex_memory_input_1 (input_id=?)",
+            ],
+            "expected the group's Memories, not a walk over the Scope: {plan:#?}"
+        );
+        assert_eq!(
+            plan.iter()
+                .any(|detail| detail.starts_with("LIST SUBQUERY")),
+            lists_rows,
+            "{plan:#?}"
+        );
+    }
+}
+
+#[test]
 fn rebuild_conversation_erases_only_derived_rows_of_the_group() {
     check_rebuild(false);
 }
@@ -1018,6 +1150,28 @@ fn rebuild_conversation_erases_only_derived_rows_of_the_group() {
 #[test]
 fn rebuild_topic_resolves_the_group_in_the_requested_scope() {
     check_rebuild(true);
+}
+
+#[test]
+fn rebuild_topic_leaves_an_unpublished_topic_and_its_draft_untouched() {
+    let db = TestDb::new();
+    let scope = db.scope("draft");
+    let memory = db.memory(scope, "original");
+    draft(&db, scope, memory, memory);
+    let cancel = Cancel::new();
+    let topic = db
+        .read(&cancel, |r| {
+            Ok(r.query_row(
+                "SELECT topic_id FROM topic WHERE scope_id = ? AND known_from IS NULL",
+                [scope],
+                |row| row.get::<_, TopicId>(0),
+            )?)
+        })
+        .unwrap();
+    let before = snapshot(&db, Some(scope));
+
+    assert_eq!(db.rebuild_topic(scope, topic, &cancel).unwrap(), None);
+    assert_eq!(snapshot(&db, Some(scope)), before);
 }
 
 #[test]
@@ -1288,5 +1442,124 @@ fn deleting_one_claim_removes_its_candidates_in_both_directions() {
     .unwrap();
     assert_eq!(db.count("claim"), 2);
     assert_eq!(db.count("claim_candidate"), 1);
+    assert_integrity(&db);
+}
+
+#[test]
+fn forgetting_the_profile_creator_erases_every_name_version_and_hands_over() {
+    let db = TestDb::new();
+    let scope = db.scope("profile forgetting");
+    let cancel = Cancel::new();
+    let founder_memory = db.memory(scope, "founder observation");
+    let founder_claim = db.claim(scope, "founder evidence", &[founder_memory]);
+    let founder = db.entity(
+        scope,
+        "original founder",
+        Some("founder description"),
+        &[(founder_claim, true)],
+    );
+    db.rename_profile(founder, "forgotten nickname");
+    let remaining = |name: &str| {
+        let claim = db.claim_with(&TestClaim {
+            new_section: true,
+            ..TestClaim::new(
+                scope,
+                "remaining claim",
+                &[db.memory(scope, "remaining observation")],
+            )
+        });
+        db.entity(scope, name, Some(name), &[(claim, true)])
+    };
+    let oldest = remaining("oldest remaining");
+    let newest = remaining("newest remaining");
+    db.join_profile(oldest, founder);
+    db.join_profile(newest, founder);
+    let before = db.query_i64("SELECT last_write_at FROM core_state");
+    let read = |at| {
+        let Some(crate::Knowledge::Entity(entity)) = db
+            .get_knowledge(scope, KnowledgeRef::Entity(newest), at, &cancel)
+            .unwrap()
+        else {
+            panic!("the remaining Entity must be readable")
+        };
+        entity.profile
+    };
+    assert_eq!(read(before).name.as_deref(), Some("forgotten nickname"));
+    assert_eq!(read(before).members, [founder, oldest, newest]);
+    let search = || {
+        db.search(
+            &SearchInput {
+                query: "nickname".into(),
+                scope_ids: vec![scope],
+                known_at: Some(before),
+                scope: crate::SearchScope {
+                    kinds: vec![crate::RecordKind::Entity],
+                    ..crate::SearchScope::default()
+                },
+                ..SearchInput::default()
+            },
+            &cancel,
+        )
+        .unwrap()
+    };
+    assert_eq!(search().hits.len(), 3);
+    assert_eq!(
+        db.forget(scope, &[founder_memory], &cancel).unwrap(),
+        [founder_memory]
+    );
+    assert_eq!(read(before).name, None);
+    assert_eq!(read(before).description, None);
+    assert_eq!(read(before).members, [oldest, newest]);
+    let current = read(i64::MAX);
+    assert_eq!(current.name.as_deref(), Some("oldest remaining"));
+    assert_eq!(current.description.as_deref(), Some("oldest remaining"));
+    assert_eq!(current.members, [oldest, newest]);
+    assert!(search().hits.is_empty());
+    assert_eq!(db.query_i64("SELECT count(*) FROM entity_profile_name WHERE name IN ('original founder', 'forgotten nickname')"),0);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH 'nickname'"),
+        0
+    );
+    assert_integrity(&db);
+}
+
+#[test]
+fn scope_purge_bounds_profile_name_removal_and_does_not_transfer_ownership() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let scope = db.scope("profile batch");
+    let cancel = Cancel::new();
+    let claim = db.claim(scope, "observation", &[db.memory(scope, "evidence")]);
+    let creator = db.entity(scope, "creator", None, &[(claim, true)]);
+    for index in 0..scopes::BATCH_SIZE {
+        db.rename_profile(creator, &format!("Historical Name {index}"));
+    }
+    let member = db.entity(scope, "member", None, &[(claim, true)]);
+    db.join_profile(member, creator);
+    let memberships = db.count("entity_profile_member");
+    let names = db.count("entity_profile_name");
+    assert_eq!(names, scopes::BATCH_SIZE + 2);
+    assert_eq!(db.delete_scope(scope, &cancel).unwrap(), 1);
+    db.write(&cancel, |w| {
+        assert!(matches!(scopes::purge_batch(w, scope)?, scopes::Batch::More(id) if id == scope));
+        Ok(())
+    })
+    .unwrap();
+    // A batch that only removed names still truncates the WAL.
+    let wal = db.db_path().with_extension("db-wal");
+    assert_eq!(wal.metadata().unwrap().len(), 0);
+    assert_eq!(db.count("entity_profile_name"), 2);
+    assert_eq!(db.count("entity_profile_member"), memberships);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM knowledge_text WHERE kind = 'profile_name'"),
+        2
+    );
+    db.close();
+    db.reopen();
+    db.wait_for_scope_deletions();
+    assert_eq!(db.count("entity_profile"), 0);
+    assert_eq!(db.count("entity_profile_name"), 0);
+    assert_eq!(db.count("entity_profile_member"), 0);
+    assert_eq!(db.count("knowledge_text"), 0);
     assert_integrity(&db);
 }

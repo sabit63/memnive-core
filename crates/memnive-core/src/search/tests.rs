@@ -1,7 +1,7 @@
-use rusqlite::params;
+use rusqlite::{named_params, params};
 
 use super::*;
-use crate::model::{ClaimDecision, EntityDecision, TimeAxis, TimeBound};
+use crate::model::{ClaimDecision, TimeAxis, TimeBound};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::{
     ChunkVector, ConversationId, SaveVectorsOutcome, SubjectVectors, TargetId, VectorSubject,
@@ -54,6 +54,61 @@ fn vector(target: VectorTarget) -> QueryVector {
 }
 
 #[test]
+fn relation_links_keep_the_root_to_peer_query_plan() {
+    let db = TestDb::new();
+    let plans = db
+        .read(&Cancel::new(), |reader| {
+            let paths = [
+                (RecordKind::Memory, RecordKind::Claim),
+                (RecordKind::Claim, RecordKind::Memory),
+                (RecordKind::Claim, RecordKind::Topic),
+                (RecordKind::Claim, RecordKind::Entity),
+                (RecordKind::Topic, RecordKind::Claim),
+                (RecordKind::Entity, RecordKind::Claim),
+                (RecordKind::Topic, RecordKind::Entity),
+                (RecordKind::Entity, RecordKind::Topic),
+            ];
+            paths
+                .into_iter()
+                .map(|(root, peer)| {
+                    let sql = super::relations::links_sql(root, peer)?;
+                    let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = statement.query_map(
+                        named_params! { ":row": 1_i64, ":known_at": i64::MAX },
+                        |row| row.get::<_, String>(3),
+                    )?;
+                    Ok((
+                        format!("{root:?}->{peer:?}"),
+                        rows.collect::<rusqlite::Result<Vec<_>>>()?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .unwrap();
+
+    let forbidden = [
+        "topic_by_scope",
+        "entity_by_scope",
+        "claim_by_group",
+        "section_by_group",
+        "memory_input_by_time",
+        "memory_input_by_conversation",
+    ];
+    for (path, details) in plans {
+        assert!(!details.is_empty(), "no plan for {path}");
+        for detail in details {
+            assert!(
+                !detail.starts_with("SCAN "),
+                "{path} scans a table: {detail}"
+            );
+            for index in forbidden {
+                assert!(!detail.contains(index), "{path} uses {index}: {detail}");
+            }
+        }
+    }
+}
+
+#[test]
 fn validates_query_limit_period_scope_and_cancellation() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -98,6 +153,33 @@ fn validates_query_limit_period_scope_and_cancellation() {
         db.search(&request, &cancel),
         Err(Error::Cancelled)
     ));
+}
+
+#[test]
+fn zero_max_chars_is_invalid_for_registered_and_unregistered_targets() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let memory = db.memory(scope, "evidence");
+    let registered = target();
+    let invalid = |target| {
+        let mut request = input(scope, "query");
+        request.query_vector = Some(vector(target));
+        assert!(matches!(
+            db.search(&request, &Cancel::new()),
+            Err(Error::Invalid(error))
+                if error.field == "max_chars" && error.reason == InvalidReason::OutOfRange
+        ));
+    };
+
+    invalid(VectorTarget {
+        max_chars: 0,
+        ..registered
+    });
+    db.vector(&registered, VectorSubjectId::Memory(memory), &[1.0, 0.0]);
+    invalid(VectorTarget {
+        max_chars: 0,
+        ..registered
+    });
 }
 
 #[test]
@@ -397,7 +479,7 @@ fn representation_uses_visible_claim_evidence_and_record_time() {
 }
 
 #[test]
-fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
+fn follows_topic_and_profile_entries_and_attaches_claim_attributes() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let a = db.claim(scope, "first statement", &[db.memory(scope, "alpha")]);
@@ -409,11 +491,11 @@ fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
     let entity_c = db.entity(scope, "Alternate", Some("Equipment"), &[(c, true)]);
     let topic = db.topic(scope, "Aurora", &[t]);
     let other_topic = db.topic(scope, "Deployment details", &[c]);
-    db.entity_judgment(entity_a, entity_b, EntityDecision::Same);
-    let before_transitive = last_write(&db);
-    db.entity_judgment(entity_b, entity_c, EntityDecision::Same);
+    db.join_profile(entity_b, entity_a);
+    let before_last_member = last_write(&db);
+    db.join_profile(entity_c, entity_b);
     let mut request = input(scope, "aurora");
-    request.known_at = Some(before_transitive);
+    request.known_at = Some(before_last_member);
     assert_eq!(
         records(&run(&db, &request)),
         [
@@ -440,7 +522,7 @@ fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
         ..
     } = &output.hits[1].record
     else {
-        panic!("expected Claim reached by transitive identity");
+        panic!("expected Claim from a member of the same profile");
     };
     assert_eq!(claim.text, "third statement");
     assert_eq!(claim.evidence.len(), 1);
@@ -456,12 +538,17 @@ fn follows_topic_and_transitive_same_entries_and_attaches_claim_attributes() {
     request.scope.kinds = vec![RecordKind::Topic, RecordKind::Entity];
     assert_eq!(
         records(&run(&db, &request)),
-        [SearchRef::Topic(topic), SearchRef::Entity(entity_a)]
+        [
+            SearchRef::Topic(topic),
+            SearchRef::Entity(entity_c),
+            SearchRef::Entity(entity_b),
+            SearchRef::Entity(entity_a)
+        ]
     );
 }
 
 #[test]
-fn topic_hit_lists_visible_claim_ids_in_membership_order() {
+fn topic_hit_lists_visible_claim_ids_in_claim_row_order() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let evidence = db.memory(scope, "evidence");
@@ -476,8 +563,8 @@ fn topic_hit_lists_visible_claim_ids_in_membership_order() {
     let later = db.claim(scope, "later statement", &[evidence]);
     db.write(&Cancel::new(), |writer| {
         let inserted = writer.execute(
-            "INSERT INTO topic_member(topic_row_id, position, claim_row_id)
-             SELECT t.row_id, 3, c.row_id FROM topic AS t JOIN claim AS c
+            "INSERT INTO topic_member(topic_row_id, claim_row_id)
+             SELECT t.row_id, c.row_id FROM topic AS t JOIN claim AS c
              ON c.scope_id = t.scope_id AND c.section_row_id = t.section_row_id
              WHERE t.topic_id = ? AND c.claim_id = ?",
             params![topic_id, later],
@@ -490,8 +577,8 @@ fn topic_hit_lists_visible_claim_ids_in_membership_order() {
     let mut request = input(scope, "aurora");
     request.scope.kinds = vec![RecordKind::Topic];
     for (known_at, expected) in [
-        (Some(before_later_claim), vec![second, first]),
-        (None, vec![second, first, later]),
+        (Some(before_later_claim), vec![first, second]),
+        (None, vec![first, second, later]),
     ] {
         request.known_at = known_at;
         let output = run(&db, &request);
@@ -594,19 +681,19 @@ fn searches_and_displays_shared_profile_only_during_its_open_history() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let claim = db.claim(scope, "statement", &[db.memory(scope, "evidence")]);
-    let a = db.entity(scope, "first name", None, &[(claim, true)]);
+    let a = db.entity(
+        scope,
+        "first name",
+        Some("origin details"),
+        &[(claim, true)],
+    );
     let b = db.entity(scope, "second name", Some("casing"), &[(claim, false)]);
-    db.entity_judgment(a, b, EntityDecision::Same);
+    let other = db.entity(scope, "elsewhere", None, &[(claim, false)]);
     let before = last_write(&db);
-    db.profile(scope, "alias", Some("nebula assembly"), &[a, b]);
+    db.rename_profile(a, "nebula alias");
+    db.join_profile(b, a);
     let opened = last_write(&db);
-    // TestDb does not close profiles or replace identity judgments.
-    db.write(&Cancel::new(), |writer| {
-        writer.execute("UPDATE entity_profile SET known_to = ?", [writer.now()])?;
-        writer.execute("UPDATE entity_judgment SET known_to = ?", [writer.now()])?;
-        Ok(())
-    })
-    .unwrap();
+    db.join_profile(a, other);
     let closed = last_write(&db);
     let mut request = input(scope, "nebula");
     request.scope.kinds = vec![RecordKind::Entity];
@@ -622,7 +709,7 @@ fn searches_and_displays_shared_profile_only_during_its_open_history() {
     );
     let SearchRecord::Entity {
         entity,
-        profile: Some(profile),
+        profile,
         description,
         ..
     } = &output.hits[0].record
@@ -631,8 +718,8 @@ fn searches_and_displays_shared_profile_only_during_its_open_history() {
     };
     assert_eq!(description.as_deref(), Some("casing"));
     assert_eq!(entity.name, "second name");
-    assert_eq!(profile.name, "alias");
-    assert_eq!(profile.description.as_deref(), Some("nebula assembly"));
+    assert_eq!(profile.name.as_deref(), Some("nebula alias"));
+    assert_eq!(profile.description.as_deref(), Some("origin details"));
     assert_eq!(profile.members, [a, b]);
     request.scope = SearchScope::default();
     assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(claim)]);
@@ -648,10 +735,11 @@ fn searches_and_displays_shared_profile_only_during_its_open_history() {
     );
     request.conditions.related_to = None;
     let output = run(&db, &request);
-    assert!(matches!(
-        output.hits[0].record,
-        SearchRecord::Entity { profile: None, .. }
-    ));
+    let SearchRecord::Entity { profile, .. } = &output.hits[0].record else {
+        panic!("expected the remaining Entity");
+    };
+    assert_eq!(profile.name.as_deref(), Some("second name"));
+    assert_eq!(profile.members, [b]);
 }
 
 #[test]
@@ -667,7 +755,7 @@ fn explicit_relation_is_one_hop_and_requires_a_visible_anchor() {
     let entity = db.entity(scope, "needle Subject", None, &[(a, true)]);
     let e2 = db.entity(scope, "needle Alias", None, &[(b, true)]);
     let topic = db.topic(scope, "needle Subject", &[a]);
-    db.entity_judgment(entity, e2, EntityDecision::Same);
+    db.join_profile(e2, entity);
     let mut request = input(scope, "needle");
     request
         .scope
@@ -730,9 +818,9 @@ fn applies_to_checks_transitive_targets_and_distinguishes_related_entities() {
     let alt = db.entity(scope, "alternate", None, &[(c, true)]);
     let _different = db.entity(scope, "different", None, &[(other, true)]);
     let _related = db.entity(scope, "related", None, &[(unknown, false)]);
-    db.entity_judgment(root, alias, EntityDecision::Same);
+    db.join_profile(alias, root);
     let before = last_write(&db);
-    db.entity_judgment(alias, alt, EntityDecision::Same);
+    db.join_profile(alt, alias);
     let mut request = input(scope, "needle");
     request.conditions.applies_to = Some(root);
     request.conditions.include_unknown = false;
@@ -757,10 +845,33 @@ fn applies_to_checks_transitive_targets_and_distinguishes_related_entities() {
     assert!(output.hits[3].unverified);
 }
 
+#[test]
+fn applies_to_changes_when_a_target_joins_the_profile() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let context = db.claim(scope, "background", &[db.memory(scope, "evidence")]);
+    let claim = db.claim(scope, "needle", &[db.memory(scope, "evidence")]);
+    let a = db.entity(scope, "origin", None, &[(context, false)]);
+    let b = db.entity(scope, "alias", None, &[(context, false)]);
+    let c = db.entity(scope, "alternate", None, &[(claim, true)]);
+    db.join_profile(b, a);
+
+    let mut request = input(scope, "needle");
+    request.scope.kinds = vec![RecordKind::Claim];
+    request.conditions.applies_to = Some(a);
+    request.conditions.include_unknown = false;
+    assert!(run(&db, &request).hits.is_empty());
+
+    db.join_profile(c, b);
+    let output = run(&db, &request);
+    assert_eq!(records(&output), [SearchRef::Claim(claim)]);
+    assert!(!output.hits[0].unverified);
+}
+
 fn resolved(at: i64) -> TimeBound {
     TimeBound::Absolute {
-        value: "1970-01-01T00:00:00Z".into(),
-        basis: None,
+        value: "1970-01-01T00:00:00".into(),
+        basis: 0,
         resolved_at: Some(at),
     }
 }

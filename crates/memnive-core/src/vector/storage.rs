@@ -7,8 +7,8 @@ use super::{ChunkVector, math};
 
 use crate::db::Writer;
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::{ScopeId, TargetId};
-use crate::types::{VectorSubject, VectorTarget};
+use crate::ids::{ScopeId, TargetId, TargetKey};
+use crate::types::{Stage, VectorSubject, VectorTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EntityField {
@@ -101,11 +101,17 @@ impl SubjectStorage {
     pub(super) fn missing_sql(&self) -> String {
         // One bound JSON array keeps the Scope list independent of SQLite's
         // parameter count limit. unhex converts the UUIDs back to BLOBs.
+        // Limiting row IDs before loading text keeps the temporary sort small.
+        // The Memory subquery can read candidates from memory_input_by_time.
         format!(
             "SELECT s.{id}, s.{text} FROM {table} AS s \
-             WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
-               AND {eligible} AND NOT {has_vector} AND NOT {has_failure} \
-             ORDER BY s.row_id LIMIT ?3",
+             WHERE s.row_id IN ( \
+                 SELECT s.row_id FROM {table} AS s \
+                 WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
+                   AND {eligible} AND NOT {has_vector} AND NOT {has_failure} \
+                 ORDER BY s.row_id LIMIT ?3 \
+             ) \
+             ORDER BY s.row_id",
             id = self.id,
             text = self.text,
             table = self.table,
@@ -195,7 +201,15 @@ impl SubjectStorage {
     }
 }
 
-pub(super) fn target_registered(db: &Connection, target: &VectorTarget) -> Result<bool> {
+pub(crate) fn target_registered(db: &Connection, target: &VectorTarget) -> Result<bool> {
+    for (field, value) in [
+        ("dimensions", target.dimensions),
+        ("max_chars", target.max_chars),
+    ] {
+        if value == 0 {
+            return Err(Invalid::new(field, InvalidReason::OutOfRange).into());
+        }
+    }
     let stored = db
         .prepare_cached("SELECT dimensions, max_chars FROM vector_target WHERE target_id = ?")?
         .query_row([target.id], |row| {
@@ -204,14 +218,6 @@ pub(super) fn target_registered(db: &Connection, target: &VectorTarget) -> Resul
         .optional()?;
     if stored.is_some_and(|stored| stored != (target.dimensions, target.max_chars)) {
         return Err(Error::VectorTargetMismatch);
-    }
-    for (field, value) in [
-        ("dimensions", target.dimensions),
-        ("max_chars", target.max_chars),
-    ] {
-        if value == 0 {
-            return Err(Invalid::new(field, InvalidReason::OutOfRange).into());
-        }
     }
     Ok(stored.is_some())
 }
@@ -226,33 +232,49 @@ pub(super) fn register_target(writer: &Writer<'_>, target: &VectorTarget) -> Res
 }
 
 pub(super) fn clear_failures(writer: &Writer<'_>, target: TargetId) -> Result<u64> {
-    delete_rows(
-        writer,
-        target,
-        [MEMORY.failures, CLAIM.failures, ENTITY_NAME.failures],
-    )
+    delete_rows(writer, target, |storage| storage.failures)
 }
 
 pub(super) fn delete_embeddings(writer: &Writer<'_>, target: TargetId) -> Result<u64> {
-    delete_rows(
-        writer,
-        target,
-        [MEMORY.vectors, CLAIM.vectors, ENTITY_NAME.vectors],
-    )
+    delete_rows(writer, target, |storage| storage.vectors)
 }
 
-fn delete_rows(writer: &Writer<'_>, target: TargetId, tables: [&str; 3]) -> Result<u64> {
+fn delete_rows(
+    writer: &Writer<'_>,
+    target: TargetId,
+    table_for: impl Fn(&SubjectStorage) -> &'static str,
+) -> Result<u64> {
     let mut count = 0;
-    for table in tables {
+    // Entity name and description share the same tables.
+    for storage in [MEMORY, CLAIM, ENTITY_NAME] {
         writer.check()?;
+        let table = table_for(&storage);
         count += writer
+            .prepare_cached(&format!(
+                "SELECT count(*) FROM {table} AS v
+                 JOIN {} AS s ON s.row_id = v.{}
+                 JOIN scope ON scope.scope_id = s.scope_id
+                 WHERE v.target_id = ? AND scope.name IS NOT NULL",
+                storage.table, storage.foreign_key
+            ))?
+            .query_row([target], |row| row.get::<_, i64>(0))?
+            .unsigned_abs();
+        writer
             .prepare_cached(&format!("DELETE FROM {table} WHERE target_id = ?"))?
-            .execute([target])? as u64;
+            .execute([target])?;
     }
     Ok(count)
 }
 
-type PeerVectors = BTreeMap<i64, Vec<Vec<u8>>>;
+struct Peer {
+    profile: Option<i64>,
+    chunks: Vec<Vec<u8>>,
+}
+
+type PeerVectors = BTreeMap<i64, Peer>;
+
+// similarity maps cosine from [-1, 1] to [0, 1]. A cosine of 0.6 maps to 0.8.
+const ENTITY_MIN_SCORE_FOR_COSINE_0_6: f64 = 0.8;
 
 /// Caches the published peer embeddings read by one save call.
 #[derive(Default)]
@@ -275,14 +297,16 @@ impl VectorCandidates {
             VectorSubject::EntityName | VectorSubject::EntityDescription => 5,
         };
         let storage = SubjectStorage::for_subject(subject);
-        let scope: Option<ScopeId> = db
+        let (profile_column, membership) = profile_join(&storage);
+        let source: Option<(ScopeId, Option<i64>)> = db
             .prepare_cached(&format!(
-                "SELECT scope_id FROM {} WHERE row_id = ? AND known_from IS NOT NULL",
+                "SELECT s.scope_id, {profile_column} FROM {} AS s {membership}
+                 WHERE s.row_id = ? AND s.known_from IS NOT NULL",
                 storage.table
             ))?
-            .query_row([row_id], |row| row.get(0))
+            .query_row([row_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        let Some(scope) = scope else {
+        let Some((scope, profile)) = source else {
             return Ok(Vec::new());
         };
 
@@ -292,28 +316,47 @@ impl VectorCandidates {
                 entry.insert(load_peers(db, &storage, scope, target, row_id, &check)?)
             }
         };
-        let mut nearest: Vec<(f64, i64)> = Vec::with_capacity(limit);
-        for (&peer, chunks) in peers.iter() {
+        let mut nearest: Vec<(f64, i64, Option<i64>)> = Vec::with_capacity(limit);
+        for (&peer, info) in peers.iter() {
             check()?;
+            if peer == row_id || (profile.is_some() && info.profile == profile) {
+                continue;
+            }
             let mut best = None;
             for chunk in query {
-                for embedding in chunks {
+                for embedding in &info.chunks {
                     check()?;
                     if let Some(score) = math::similarity(&chunk.vector, embedding) {
                         best = Some(best.map_or(score, |current: f64| current.max(score)));
                     }
                 }
             }
-            if let Some(score) = best {
-                let index = nearest.partition_point(|&(prior, row)| {
-                    prior.total_cmp(&score).is_gt() || (prior == score && row < peer)
-                });
-                if index < limit {
-                    if nearest.len() == limit {
-                        nearest.pop();
-                    }
-                    nearest.insert(index, (score, peer));
+            let Some(score) = best else {
+                continue;
+            };
+            if info.profile.is_some() {
+                if score < ENTITY_MIN_SCORE_FOR_COSINE_0_6 {
+                    continue;
                 }
+                if let Some(index) = nearest
+                    .iter()
+                    .position(|&(_, _, group)| group == info.profile)
+                {
+                    let (prior, prior_row, _) = nearest[index];
+                    if prior > score || (prior == score && prior_row < peer) {
+                        continue;
+                    }
+                    nearest.remove(index);
+                }
+            }
+            let index = nearest.partition_point(|&(prior, row, _)| {
+                prior.total_cmp(&score).is_gt() || (prior == score && row < peer)
+            });
+            if index < limit {
+                if nearest.len() == limit {
+                    nearest.pop();
+                }
+                nearest.insert(index, (score, peer, info.profile));
             }
         }
 
@@ -322,8 +365,8 @@ impl VectorCandidates {
             check()?;
             chunks.push(math::encode(&chunk.vector));
         }
-        peers.insert(row_id, chunks);
-        Ok(nearest.into_iter().map(|(_, peer)| peer).collect())
+        peers.insert(row_id, Peer { profile, chunks });
+        Ok(nearest.into_iter().map(|(_, peer, _)| peer).collect())
     }
 }
 
@@ -337,35 +380,81 @@ pub(super) fn write_candidate_pairs(
     if peers.is_empty() {
         return Ok(());
     }
-    let (table, columns) = match subject {
-        VectorSubject::Memory => return Ok(()),
-        VectorSubject::Claim => (
-            "claim_candidate",
-            "source_claim_row_id, candidate_claim_row_id",
-        ),
-        VectorSubject::EntityName | VectorSubject::EntityDescription => (
-            "entity_candidate",
-            "left_entity_row_id, right_entity_row_id",
-        ),
-    };
     let storage = SubjectStorage::for_subject(subject);
     // The subject's Scope was rechecked before the insert. A peer in the
     // same Scope is still eligible if its Vector row still exists.
     let has_vector = storage.exists_sql(storage.vectors, "?2");
-    let mut insert = writer.prepare_cached(&format!(
-        "INSERT INTO {table}({columns}) SELECT ?3, ?4 WHERE {has_vector}
-         ON CONFLICT({columns}) DO NOTHING"
-    ))?;
+    let sql = match subject {
+        VectorSubject::Memory => return Ok(()),
+        VectorSubject::Claim => format!(
+            "WITH pair AS (
+                 SELECT c.scope_id, c.row_id AS source_id,
+                        CASE c.row_id WHEN ?2 THEN ?3 ELSE ?2 END AS candidate_id
+                 FROM claim AS c WHERE c.row_id IN (?2, ?3) AND {has_vector}
+                 ORDER BY coalesce((
+                     SELECT max(coalesce(m.occurred_at, m.saved_at))
+                     FROM claim_evidence AS e
+                     JOIN memory_input AS m ON m.row_id = e.input_row_id
+                     WHERE e.claim_row_id = c.row_id
+                 ), 0) DESC, c.row_id DESC
+                 LIMIT 1
+             )
+             INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id,
+                 judged_mark)
+             SELECT scope_id, source_id, candidate_id, NULL FROM pair
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM claim_candidate
+                 WHERE source_claim_row_id = pair.candidate_id
+                   AND candidate_claim_row_id = pair.source_id
+             )
+             ON CONFLICT(source_claim_row_id, candidate_claim_row_id) DO NOTHING
+             RETURNING scope_id, source_claim_row_id"
+        ),
+        VectorSubject::EntityName | VectorSubject::EntityDescription => {
+            let scope = writer
+                .prepare_cached("SELECT scope_id FROM entity WHERE row_id = ?")?
+                .query_row([row_id], |row| row.get(0))?;
+            let mut eligible = writer.prepare_cached(&format!("SELECT {has_vector}"))?;
+            for &peer in peers {
+                writer.check()?;
+                if eligible.query_row(params![target, peer], |row| row.get::<_, bool>(0))? {
+                    crate::llm::insert_entity_candidate(writer, scope, row_id, peer)?;
+                }
+            }
+            return Ok(());
+        }
+    };
+    let mut insert = writer.prepare_cached(&sql)?;
+    let mut clear = writer.prepare_cached(
+        "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
+    )?;
     for &peer in peers {
         writer.check()?;
-        let (older, newer) = (row_id.min(peer), row_id.max(peer));
-        let (first, second) = match subject {
-            VectorSubject::Claim => (newer, older),
-            _ => (older, newer),
-        };
-        insert.execute(params![target, peer, first, second])?;
+        let inserted = insert
+            .query_row(params![target, peer, row_id], |row| {
+                Ok((row.get::<_, ScopeId>(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((scope, source)) = inserted {
+            clear.execute(params![
+                Stage::Claim.as_str(),
+                scope,
+                TargetKey::of_claim_source(source)
+            ])?;
+        }
     }
     Ok(())
+}
+
+fn profile_join(storage: &SubjectStorage) -> (&'static str, &'static str) {
+    if storage.field.is_some() {
+        (
+            "m.profile_row_id",
+            "CROSS JOIN entity_profile_member AS m ON m.entity_row_id = s.row_id AND m.known_to IS NULL",
+        )
+    } else {
+        ("NULL", "")
+    }
 }
 
 fn load_peers(
@@ -379,9 +468,10 @@ fn load_peers(
     let field_filter = storage.field.map_or_else(String::new, |field| {
         format!(" AND v.field = '{}'", field.as_str())
     });
+    let (profile_column, membership) = profile_join(storage);
     let mut select = db.prepare_cached(&format!(
-        "SELECT s.row_id, v.embedding FROM {} AS v
-         JOIN {} AS s ON s.row_id = v.{}
+        "SELECT s.row_id, {profile_column}, v.embedding FROM {} AS v
+         JOIN {} AS s ON s.row_id = v.{} {membership}
          WHERE v.target_id = ? AND s.scope_id = ? AND s.known_from IS NOT NULL
            AND s.row_id <> ?{field_filter}",
         storage.vectors, storage.table, storage.foreign_key
@@ -390,7 +480,11 @@ fn load_peers(
     let mut peers = PeerVectors::new();
     while let Some(row) = rows.next()? {
         check()?;
-        peers.entry(row.get(0)?).or_default().push(row.get(1)?);
+        let peer = peers.entry(row.get(0)?).or_insert(Peer {
+            profile: row.get(1)?,
+            chunks: Vec::new(),
+        });
+        peer.chunks.push(row.get(2)?);
     }
     Ok(peers)
 }

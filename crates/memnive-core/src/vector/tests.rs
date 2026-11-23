@@ -1,8 +1,8 @@
 use rusqlite::params;
 use std::sync::Barrier;
 
-use crate::SaveInput;
-use crate::testing::{TestClaim, TestDb};
+use crate::testing::{TestClaim, TestDb, TestMemory};
+use crate::{ConversationId, SaveInput};
 
 use super::math::encode;
 use super::{
@@ -61,6 +61,44 @@ fn pending(
         .into_iter()
         .map(|row| row.subject)
         .collect()
+}
+
+#[test]
+fn missing_memory_loads_text_after_selecting_ordered_row_ids() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let target = target(1);
+    let scope_json = serde_json::json!([scope.to_string()]).to_string();
+    let sql = super::storage::SubjectStorage::for_subject(VectorSubject::Memory).missing_sql();
+    let accesses = db
+        .read(&Cancel::new(), |reader| {
+            let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let details = statement.query_map(params![target.id, scope_json, 10_i64], |row| {
+                row.get::<_, String>(3)
+            })?;
+            Ok(details
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|detail| {
+                    ["SEARCH ", "SCAN ", "USE TEMP B-TREE"]
+                        .iter()
+                        .any(|prefix| detail.starts_with(prefix))
+                })
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(
+        accesses,
+        [
+            "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+            "SEARCH s USING COVERING INDEX memory_input_by_time (scope_id=?)",
+            "SCAN json_each VIRTUAL TABLE INDEX 1:",
+            "SEARCH memory_vector USING COVERING INDEX sqlite_autoindex_memory_vector_1 (target_id=? AND input_row_id=?)",
+            "SEARCH vector_failure USING PRIMARY KEY (target_id=? AND input_row_id=?)",
+            "USE TEMP B-TREE FOR ORDER BY",
+        ],
+        "expected Memory text lookup by row ID after an index-only ordered selection"
+    );
 }
 
 fn stored_chunks(
@@ -249,11 +287,12 @@ fn draft_knowledge_and_absent_descriptions_are_ineligible_for_all_operations() {
     let cancel = Cancel::new();
     db.write(&cancel, |writer| {
         // The Entity fixture always publishes. Reuse the published Claim's section for a draft.
+        let name = "draft name";
         assert_eq!(
             writer.execute(
-                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, description)
-                 SELECT ?, scope_id, section_row_id, ?, ? FROM claim WHERE claim_id = ?",
-                params![draft_entity, "draft name", "draft description", claim],
+                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, name_key, description)
+                 SELECT ?, scope_id, section_row_id, ?, ?, ? FROM claim WHERE claim_id = ?",
+                params![draft_entity, name, crate::llm::name_key(name), "draft description", claim],
             )?,
             1
         );
@@ -546,6 +585,104 @@ fn delete_counts_vector_rows_in_every_scope_and_allows_registration_again() {
 }
 
 #[test]
+fn vector_deletions_count_only_named_scopes_but_remove_rows_from_all_scopes() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let visible = db.scope("visible");
+    let hidden = db.scope("to delete");
+    let delete_target = target(1);
+    let clear_target = target(2);
+    let cancel = Cancel::new();
+    for scope in [visible, hidden] {
+        for subject in subjects(&db, scope, ["text"; 4]) {
+            db.vector(&delete_target, subject, &[1.0, 0.0]);
+            for target in [&delete_target, &clear_target] {
+                db.mark_vector_failed(target, subject, &cancel).unwrap();
+            }
+        }
+    }
+    assert_eq!(db.delete_scope(hidden, &cancel).unwrap(), 1);
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+
+    let count = |table, target_id: TargetId| {
+        db.read(&cancel, |reader| {
+            Ok(reader.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE target_id = ?"),
+                [target_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    for (vectors, failures, rows) in [
+        ("memory_vector", "vector_failure", 2),
+        ("claim_vector", "claim_vector_failure", 2),
+        ("entity_vector", "entity_vector_failure", 4),
+    ] {
+        assert_eq!(count(vectors, delete_target.id), rows, "{vectors}");
+        for target in [&delete_target, &clear_target] {
+            assert_eq!(count(failures, target.id), rows, "{failures}");
+        }
+    }
+
+    assert_eq!(
+        db.clear_vector_failures(clear_target.id, &cancel).unwrap(),
+        4
+    );
+    assert_eq!(db.delete_vectors(delete_target.id, &cancel).unwrap(), 4);
+    for table in [
+        "vector_failure",
+        "claim_vector_failure",
+        "entity_vector_failure",
+    ] {
+        assert_eq!(count(table, clear_target.id), 0, "{table}");
+        assert_eq!(count(table, delete_target.id), 0, "{table}");
+    }
+    for table in [
+        "memory_vector",
+        "claim_vector",
+        "entity_vector",
+        "vector_target",
+    ] {
+        assert_eq!(count(table, delete_target.id), 0, "{table}");
+    }
+    assert_eq!(count("vector_target", clear_target.id), 1);
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
+}
+
+#[test]
+fn registered_vector_targets_reject_zero_parameters_as_invalid() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let subject = VectorSubjectId::Memory(db.memory(scope, "text"));
+    let target = target(1);
+    let cancel = Cancel::new();
+    db.mark_vector_failed(&target, subject, &cancel).unwrap();
+    assert_eq!(db.count("vector_target"), 1);
+    for (invalid, expected) in [
+        (
+            VectorTarget {
+                dimensions: 0,
+                ..target
+            },
+            "dimensions",
+        ),
+        (
+            VectorTarget {
+                max_chars: 0,
+                ..target
+            },
+            "max_chars",
+        ),
+    ] {
+        assert!(matches!(
+            db.mark_vector_failed(&invalid, subject, &cancel),
+            Err(Error::Invalid(Invalid { field, reason: InvalidReason::OutOfRange })) if field == expected
+        ));
+    }
+}
+
+#[test]
 fn invalid_parameters_and_cancelled_writes_leave_no_target() {
     let db = TestDb::new();
     let scope = db.scope("p");
@@ -754,7 +891,7 @@ fn entity_vector_batches_use_previous_saves_and_the_best_pair_of_chunks() {
             &[
                 input(desc(peer), &[&[-1.0, 0.0], &[0.0, -1.0]]),
                 input(desc(rejected), &[&[0.0, 0.0]]),
-                input(desc(query), &[&[-1.0, 1.0], &[0.0, -1.0]]),
+                input(desc(query), &[&[0.0, 1.0], &[0.0, -1.0]]),
             ],
             &cancel,
         )
@@ -790,6 +927,99 @@ fn claim_candidates(db: &TestDb, source: crate::ClaimId) -> Vec<crate::ClaimId> 
             .collect::<rusqlite::Result<_>>()?)
     })
     .unwrap()
+}
+
+#[test]
+fn claim_pairs_point_from_the_later_utterance_to_the_earlier_one() {
+    let target = target(1);
+    for occurred_at in [Some(3_000), None] {
+        for save_later_first in [true, false] {
+            let db = TestDb::new();
+            let scope = db.scope("local");
+            let conversation = ConversationId::random();
+            let evidence = |body, occurred_at| {
+                db.memory_with(&TestMemory {
+                    conversation_id: Some(conversation),
+                    occurred_at,
+                    ..TestMemory::new(scope, body)
+                })
+            };
+            let first = evidence("first utterance", Some(1_000));
+            let last = evidence("last utterance", occurred_at);
+            let middle = evidence("middle utterance", Some(2_000));
+            let later = db.claim(scope, "late", &[first, last]);
+            let earlier = db.claim(scope, "old", &[middle]);
+
+            let mut save_order = [later, earlier];
+            if !save_later_first {
+                save_order.reverse();
+            }
+            for claim in save_order {
+                db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+            }
+
+            assert_eq!(
+                claim_candidates(&db, later),
+                [earlier],
+                "{occurred_at:?}, save later Claim first: {save_later_first}"
+            );
+            assert!(claim_candidates(&db, earlier).is_empty());
+        }
+    }
+}
+
+#[test]
+fn claim_pairs_with_equal_utterance_times_point_from_the_larger_row() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let evidence = db.memory_with(&TestMemory {
+        occurred_at: Some(1_000),
+        ..TestMemory::new(scope, "evidence")
+    });
+    let smaller = db.claim(scope, "one", &[evidence]);
+    let larger = db.claim(scope, "two", &[evidence]);
+    for claim in [larger, smaller] {
+        db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    }
+
+    assert_eq!(claim_candidates(&db, larger), [smaller]);
+    assert!(claim_candidates(&db, smaller).is_empty());
+}
+
+#[test]
+fn a_claim_pair_is_not_added_against_an_existing_reverse_pair() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let target = target(1);
+    let latest = db.memory_with(&TestMemory {
+        occurred_at: Some(2_000),
+        ..TestMemory::new(scope, "later utterance")
+    });
+    let earliest = db.memory_with(&TestMemory {
+        occurred_at: Some(1_000),
+        ..TestMemory::new(scope, "earlier utterance")
+    });
+    let later = db.claim(scope, "late", &[latest]);
+    let earlier = db.claim(scope, "old", &[earliest]);
+    db.vector(&target, VectorSubjectId::Claim(earlier), &[1.0, 0.0]);
+    // Seed the direction that the current evidence would no longer produce.
+    db.write(&Cancel::new(), |writer| {
+        let inserted = writer.execute(
+            "INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id)
+             SELECT source.scope_id, source.row_id, candidate.row_id
+             FROM claim AS source CROSS JOIN claim AS candidate
+             WHERE source.claim_id = ? AND candidate.claim_id = ?",
+            params![earlier, later],
+        )?;
+        assert_eq!(inserted, 1);
+        Ok(())
+    })
+    .unwrap();
+
+    db.vector(&target, VectorSubjectId::Claim(later), &[1.0, 0.0]);
+    assert_eq!(claim_candidates(&db, earlier), [later]);
+    assert!(claim_candidates(&db, later).is_empty());
 }
 
 #[test]
@@ -1263,16 +1493,22 @@ fn a_late_vector_for_an_old_claim_can_add_an_eleventh_candidate_to_a_newer_sourc
     let db = TestDb::new();
     let scope = db.scope("local");
     let target = target(1);
-    let memory = db.memory(scope, "evidence");
-    let oldest = db.claim(scope, "old", &[memory]);
+    let evidence = |body, occurred_at| {
+        db.memory_with(&TestMemory {
+            occurred_at: Some(occurred_at),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let newest = db.claim(scope, "new", &[evidence("newest evidence", 3_000)]);
+    let oldest = db.claim(scope, "old", &[evidence("oldest evidence", 1_000)]);
+    let peer_evidence = evidence("peer evidence", 2_000);
     let peers: Vec<_> = (0..10)
         .map(|_| {
-            let id = db.claim(scope, "peer", &[memory]);
+            let id = db.claim(scope, "peer", &[peer_evidence]);
             db.vector(&target, VectorSubjectId::Claim(id), &[0.0, 1.0]);
             id
         })
         .collect();
-    let newest = db.claim(scope, "new", &[memory]);
     db.vector(&target, VectorSubjectId::Claim(newest), &[1.0, 0.0]);
     assert_eq!(claim_candidates(&db, newest), peers);
     assert_eq!(
@@ -1289,4 +1525,51 @@ fn a_late_vector_for_an_old_claim_can_add_an_eleventh_candidate_to_a_newer_sourc
         claim_candidates(&db, newest),
         std::iter::once(oldest).chain(peers).collect::<Vec<_>>(),
     );
+}
+
+#[test]
+fn entity_vectors_apply_cosine_floor_and_use_one_best_member_per_other_profile() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let memory = db.memory(scope, "evidence");
+    let claim = db.claim(scope, "claim", &[memory]);
+    let make = |name: &str| db.entity(scope, name, Some("profile observation"), &[(claim, true)]);
+    let same_profile = make("same profile");
+    let weaker_member = make("weaker of two");
+    let best_member = make("best of two");
+    let below = make("below floor");
+    let at = make("at floor");
+    let above = make("above floor");
+    let other_one = make("other one");
+    let other_two = make("other two");
+    let query = make("query");
+    db.join_profile(query, same_profile);
+    db.join_profile(best_member, weaker_member);
+    let expected = [best_member, at, above, other_one, other_two];
+    for (seed, field) in [
+        (
+            11,
+            VectorSubjectId::EntityName as fn(EntityId) -> VectorSubjectId,
+        ),
+        (12, VectorSubjectId::EntityDescription),
+    ] {
+        let target = VectorTarget {
+            max_chars: 64,
+            ..target(seed)
+        };
+        for (member, vector) in [
+            (same_profile, [1.0, 0.0]),
+            (weaker_member, [0.9, 0.1]),
+            (best_member, [0.95, 0.1]),
+            (below, [2.999, 4.0]),
+            (at, [3.0, 4.0]),
+            (above, [3.001, 4.0]),
+            (other_one, [1.0, 0.2]),
+            (other_two, [1.0, 0.3]),
+        ] {
+            db.vector(&target, field(member), &vector);
+        }
+        db.vector(&target, field(query), &[1.0, 0.0]);
+        assert_eq!(entity_peers(&db, query), expected);
+    }
 }

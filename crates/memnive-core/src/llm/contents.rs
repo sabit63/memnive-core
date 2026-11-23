@@ -2,22 +2,25 @@
 
 use super::extraction::{Draft, Publication, publish_group, publish_topics_and_entities};
 use super::{
-    LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket,
-    input_hasher, markdown, nullable, short_id,
+    Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket, input_hasher, markdown, nullable,
+    origin, prompt, short_id,
+    validity::{self, ClaimValidity, serialize_position},
 };
 use crate::db::Writer;
 use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
-use crate::ids::{ClaimId, EntityId, GroupId, InputId, ScopeId, TopicId};
-use crate::model::{Position, TimeAxis, TimeBound, TopicCategory};
+use crate::ids::{ClaimId, EntityId, GeneratorId, GroupId, InputId, ScopeId, TopicId};
+use crate::model::{Position, TopicCategory};
 use crate::text::validate_text;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 
 const DESCRIPTION_BYTES: usize = 16 * 1024;
 const TITLE_CHARS: usize = 512;
 const NAME_CHARS: usize = 512;
+const CLAIMS_HEADING: &str = "\n## claims\n";
 
 /// The Claims submitted together for Topic and Entity creation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -37,15 +40,26 @@ pub(in crate::llm) struct ContentsClaim {
     /// The Claim's position, if there is one.
     #[serde(serialize_with = "serialize_position")]
     pub(in crate::llm) position: Option<Position>,
-    /// The validity boundaries as written by the extraction response.
-    pub(in crate::llm) valid_time: LlmValidTime,
+    #[serde(flatten)]
+    pub(in crate::llm) validity: ClaimValidity,
 }
 
-fn serialize_position<S: Serializer>(
-    position: &Option<Position>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    position.map(Position::as_str).serialize(serializer)
+impl ContentsClaim {
+    pub(super) fn write_markdown(&self, out: &mut String) {
+        writeln!(out, "\n### {}\n", self.id).expect("writing to a String cannot fail");
+        self.validity.write_claim(out, self.position, &self.text);
+    }
+}
+
+impl ContentsInput {
+    pub(super) fn markdown(&self) -> String {
+        let mut out = String::from(markdown::TITLE);
+        out.push_str(CLAIMS_HEADING);
+        for claim in &self.claims {
+            claim.write_markdown(&mut out);
+        }
+        out
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,8 +98,16 @@ pub(super) struct Prepared {
 
 enum Context {
     Draft { group: GroupId, draft: Draft },
-    Section { row: i64 },
+    Section { row: i64, group: GroupId },
 }
+
+// `INDEXED BY` keeps this lookup on the Section. Otherwise SQLite can read
+// every Claim in the extraction group through `claim_by_group`.
+pub(super) const SECTION_CLAIMS_SQL: &str =
+    "SELECT c.row_id, c.claim_id, c.text, c.position FROM claim c INDEXED BY claim_by_section
+                 JOIN section s ON s.row_id = c.section_row_id
+                 WHERE c.scope_id = ?1 AND c.section_row_id = ?3 AND ?2 IS NULL
+                   AND c.group_id = s.group_id AND c.known_from IS NOT NULL ORDER BY c.row_id";
 
 impl Context {
     fn load(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Self>> {
@@ -99,13 +121,13 @@ impl Context {
         };
         Ok(db
             .query_row(
-                "SELECT r.section_row_id FROM section_rebuild r JOIN section s ON s.row_id = r.section_row_id
+                "SELECT s.group_id FROM section_rebuild r JOIN section s ON s.row_id = r.section_row_id
                  WHERE s.row_id = ? AND s.scope_id = ?",
                 params![row, ticket.scope_id],
                 |r| r.get(0),
             )
             .optional()?
-            .map(|row| Self::Section { row }))
+            .map(|group| Self::Section { row, group }))
     }
 }
 
@@ -113,7 +135,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let Some(context) = Context::load(db, ticket)? else {
         return Ok(None);
     };
-    let mut hasher = input_hasher(ticket);
+    let mut hasher = input_hasher(ticket, &prompt::for_stage(ticket.stage).fingerprint());
     let scope = ticket.scope_id;
     let mut number = 0;
     let (sql, group, row) = match &context {
@@ -135,16 +157,9 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
                 draft.organized_row.unwrap_or(0),
             )
         }
-        Context::Section { row } => {
+        Context::Section { row, .. } => {
             // The remaining Claims below carry the rebuild fingerprint.
-            (
-                "SELECT c.row_id, c.claim_id, c.text, c.position FROM claim c
-                 JOIN section s ON s.row_id = c.section_row_id
-                 WHERE c.scope_id = ?1 AND c.section_row_id = ?3 AND ?2 IS NULL
-                   AND c.group_id = s.group_id AND c.known_from IS NOT NULL ORDER BY c.row_id",
-                None,
-                *row,
-            )
+            (SECTION_CLAIMS_SQL, None, *row)
         }
     };
 
@@ -152,9 +167,8 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let mut rows = statement.query(params![scope, group, row])?;
     let mut claim_rows = Vec::new();
     let mut input = ContentsInput { claims: Vec::new() };
-    let mut bytes = markdown::format(&markdown::value(&input)?).len() - markdown::EMPTY_ARRAY.len();
+    let mut markdown = input.markdown();
     let limit = ticket.markdown_limit();
-    let mut memory_ids = HashMap::new();
     let mut has_more = false;
     while let Some(row) = rows.next()? {
         db.check()?;
@@ -171,13 +185,14 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
             id: format!("c{number}"),
             text,
             position,
-            valid_time: load_validity(db, row_id, &mut memory_ids)?,
+            validity: validity::load(db, scope, row_id, &mut hasher)?,
         };
         hash_claim(db, row_id, id, &claim, &mut hasher)?;
+        let mut item = String::new();
         if !has_more {
-            bytes += markdown::array_item_len(&markdown::value(&claim)?, input.claims.len(), 3);
+            claim.write_markdown(&mut item);
         }
-        if bytes > limit {
+        if has_more || markdown.len() + item.len() > limit {
             has_more = true;
             // A rebuild must process the entire section in one call. Its ticket still
             // describes all the Claims even when the input does not fit.
@@ -185,6 +200,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
                 break;
             }
         } else {
+            markdown.push_str(&item);
             input.claims.push(claim);
             claim_rows.push(row_id);
         }
@@ -192,8 +208,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
 
     let rendered =
         if !input.claims.is_empty() && (!has_more || matches!(context, Context::Draft { .. })) {
-            let markdown = markdown::format(&markdown::value(&input)?);
-            (markdown.len() <= limit).then_some(Rendered {
+            Some(Rendered {
                 input: Prepared {
                     input,
                     claims: claim_rows,
@@ -213,54 +228,6 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         fingerprint: hasher.finish(),
         max_input_row_id: None,
     }))
-}
-
-fn load_validity(
-    db: &ReadView<'_>,
-    claim: i64,
-    memory_ids: &mut HashMap<InputId, usize>,
-) -> Result<LlmValidTime> {
-    let mut statement = db.prepare_cached(
-        "SELECT t.axis, t.kind, t.value, t.offset_days, m.input_id
-         FROM claim_time t
-         LEFT JOIN claim_evidence e ON e.claim_row_id = t.claim_row_id AND e.position = t.basis_position
-         LEFT JOIN memory_input m ON m.row_id = e.input_row_id
-         WHERE t.claim_row_id = ? AND t.axis IN (?, ?) ORDER BY t.axis",
-    )?;
-    let mut rows = statement.query(params![
-        claim,
-        TimeAxis::ValidFrom.as_str(),
-        TimeAxis::ValidTo.as_str()
-    ])?;
-    let mut validity = LlmValidTime {
-        from: LlmTimeBoundary::Unknown {},
-        to: LlmTimeBoundary::Unknown {},
-    };
-    while let Some(row) = rows.next()? {
-        db.check()?;
-        let kind: String = row.get(1)?;
-        let boundary = if kind == TimeBound::Unknown.kind() {
-            LlmTimeBoundary::Unknown {}
-        } else if kind == TimeBound::Unbounded.kind() {
-            LlmTimeBoundary::Unbounded {}
-        } else if let Some(value) = row.get::<_, Option<String>>(2)? {
-            LlmTimeBoundary::Absolute { value }
-        } else {
-            let id: InputId = row.get(4)?;
-            let next = memory_ids.len() + 1;
-            let index = memory_ids.entry(id).or_insert(next);
-            LlmTimeBoundary::Relative {
-                basis_memory_id: format!("m{index}"),
-                offset_days: row.get(3)?,
-            }
-        };
-        if row.get::<_, String>(0)? == TimeAxis::ValidFrom.as_str() {
-            validity.from = boundary;
-        } else {
-            validity.to = boundary;
-        }
-    }
-    Ok(validity)
 }
 
 fn hash_claim(
@@ -300,14 +267,17 @@ pub(super) fn save(
     ticket: &Ticket,
     prepared: Prepared,
     response: &str,
+    generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
-    let Ok(Object(response)) = serde_json::from_str::<Object<ContentsResponse>>(response) else {
-        return Ok(SaveLlmOutcome::Invalid);
-    };
-    let Some(response) = Accepted::validate(writer, &prepared, response)? else {
+    let Some(response) = Accepted::validate(writer, &prepared.input, &prepared.claims, response)?
+    else {
         return Ok(SaveLlmOutcome::Invalid);
     };
     let scope = ticket.scope_id;
+    let group = match &prepared.context {
+        Context::Draft { group, .. } | Context::Section { group, .. } => *group,
+    };
+    origin::record_extraction(writer, scope, group, ticket.stage, generator)?;
     match prepared.context {
         Context::Draft { group, draft } => {
             let section = writer.query_row(
@@ -351,6 +321,33 @@ pub(super) fn save(
     }
 }
 
+#[cfg(test)]
+pub(in crate::llm) fn accepts_response(
+    writer: &Writer<'_>,
+    input: &ContentsInput,
+    response: &str,
+) -> Result<bool> {
+    let rows: Vec<_> = (0..input.claims.len() as i64).collect();
+    Ok(Accepted::validate(writer, input, &rows, response)?.is_some())
+}
+
+/// The lowercase letters and digits of `texts`, with full-width ASCII forms
+/// folded to ASCII, used to check that an Entity name is grounded in its Claims.
+fn grounding_chars<'a>(texts: impl IntoIterator<Item = &'a str>) -> HashSet<char> {
+    texts
+        .into_iter()
+        .flat_map(str::chars)
+        .map(|character| match character {
+            '\u{FF01}'..='\u{FF5E}' => {
+                char::from_u32(u32::from(character) - 0xFEE0).unwrap_or(character)
+            }
+            _ => character,
+        })
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 struct Accepted {
     topics: Vec<(String, TopicCategory, Vec<i64>)>,
     entities: Vec<AcceptedEntity>,
@@ -366,15 +363,19 @@ struct AcceptedEntity {
 impl Accepted {
     fn validate(
         writer: &Writer<'_>,
-        prepared: &Prepared,
-        response: ContentsResponse,
+        input: &ContentsInput,
+        rows: &[i64],
+        response: &str,
     ) -> Result<Option<Self>> {
-        let claim_ids: HashMap<&str, i64> = prepared
-            .input
+        let Ok(Object(response)) = serde_json::from_str::<Object<ContentsResponse>>(response)
+        else {
+            return Ok(None);
+        };
+        let claim_ids: HashMap<&str, i64> = input
             .claims
             .iter()
             .map(|claim| claim.id.as_str())
-            .zip(prepared.claims.iter().copied())
+            .zip(rows.iter().copied())
             .collect();
         let references = |ids: &[String]| -> Result<Option<Vec<i64>>> {
             let mut seen = HashSet::new();
@@ -413,6 +414,11 @@ impl Accepted {
         }
 
         seen.clear();
+        let claim_texts: HashMap<_, _> = input
+            .claims
+            .iter()
+            .map(|claim| (claim.id.as_str(), claim.text.as_str()))
+            .collect();
         let mut entities = Vec::new();
         for Object(entity) in response.entities {
             writer.check()?;
@@ -438,6 +444,18 @@ impl Accepted {
             if !targets.is_subset(&claims_set) {
                 return Ok(None);
             }
+            // A name must be grounded in its Claims: a blank name, or a name with
+            // letters or digits that share none with the Claims' text, rejects the
+            // response. Names of symbols alone are kept as written.
+            let name_chars = grounding_chars([entity.name.as_str()]);
+            if entity.name.trim().is_empty()
+                || (!name_chars.is_empty()
+                    && name_chars.is_disjoint(&grounding_chars(
+                        entity.claim_ids.iter().map(|id| claim_texts[id.as_str()]),
+                    )))
+            {
+                return Ok(None);
+            }
             entities.push(AcceptedEntity {
                 name: entity.name,
                 description: entity.description,
@@ -457,24 +475,25 @@ impl Accepted {
                 params![TopicId::random(), scope, section, title, category.as_str()],
                 |row| row.get::<_, i64>(0),
             )?;
-            for (position, claim) in claims.into_iter().enumerate() {
+            for claim in claims {
                 writer.check()?;
                 writer.execute(
-                    "INSERT INTO topic_member(topic_row_id, position, claim_row_id) VALUES (?, ?, ?)",
-                    params![topic, position as i64, claim],
+                    "INSERT INTO topic_member(topic_row_id, claim_row_id) VALUES (?, ?)",
+                    params![topic, claim],
                 )?;
             }
         }
         for entity in self.entities {
             writer.check()?;
             let entity_row = writer.query_row(
-                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, description)
-                 VALUES (?, ?, ?, ?, ?) RETURNING row_id",
+                "INSERT INTO entity(entity_id, scope_id, section_row_id, name, name_key, description)
+                 VALUES (?, ?, ?, ?, ?, ?) RETURNING row_id",
                 params![
                     EntityId::random(),
                     scope,
                     section,
                     entity.name,
+                    super::entity::name_key(&entity.name),
                     entity.description
                 ],
                 |row| row.get::<_, i64>(0),
