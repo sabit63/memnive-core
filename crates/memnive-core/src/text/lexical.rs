@@ -1,4 +1,4 @@
-//! Lexical matching and excerpts, copied from memnive's search rules.
+//! Lexical matching and excerpts for search.
 
 use super::words::{lowercase, words};
 use std::collections::BTreeSet;

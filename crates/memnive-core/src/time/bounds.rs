@@ -1,4 +1,4 @@
-//! Resolution of date boundaries, copied from memnive's temporal rules.
+//! Resolution of date boundaries.
 //!
 //! A boundary written as a date resolves to local midnight in a time zone.
 //! A relative boundary counts calendar days from the local date of its basis.

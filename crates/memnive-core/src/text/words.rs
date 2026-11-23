@@ -1,4 +1,4 @@
-//! The stop words and word extraction of the lexical indexes, copied from memnive.
+//! The stop words and word extraction of the lexical indexes.
 use std::collections::HashSet;
 
 const STOP: &[&str] = &[

@@ -1,6 +1,6 @@
 # Workerの責務
 
-この文書は、memnive の Worker が `core` を使うときに受け持つ処理を説明します。
+この文書は、Worker が `core` を使うときに受け持つ処理を説明します。
 
 - **関連文書**: `core` の操作の中身は [Memoryと知識グラフのアーキテクチャ](memory-and-knowledge-graph.md)・[検索構造](search.md)・[知識グラフ構築時のLLM呼出し](llm-execution.md)・[EmbeddingとLLMのAPIの部品](api-clients.md) を参照してください。
 
@@ -32,7 +32,7 @@
 ## 接続とScope
 
 - API や MCP から要求を受け付け、接続を認可し、使える読取り Scope と書込み先を確定して、操作ごとに Scope ID を `core` に渡します。`core` は渡された Scope をそのまま使い、範囲を広げも狭めもしません。
-- 接続ごとの状態は保存しません。読める・書ける Scope の許可と既定、自動保存の有無は `memnive serve` の起動の設定で決めます。各操作では許可の範囲の中から Scope と会話 ID を指定でき、省略すれば既定の Scope と MCP のプロセスの ID を使います。別のプロジェクトの接続は別の `memnive serve` が別の起動の設定で受け持ち、どれも同じ Worker と同じ DB を使います。
+- 接続ごとの状態は保存しません。読める・書ける Scope の許可と既定、自動保存の有無は MCP サーバーの起動の設定で決めます。各操作では許可の範囲の中から Scope と会話 ID を指定でき、省略すれば既定の Scope と MCP のプロセスの ID を使います。別のプロジェクトの接続は別の MCP サーバーが別の起動の設定で受け持ち、どれも同じ Worker と同じ DB を使います。
 - Scope の作成・変更・削除は `create_scope`・`update_scope`・`delete_scope`・`clear_scope` で行います。git の remote は正規化して URL の認証情報を落としてから別名として渡します。
 
 ## 保存の前処理

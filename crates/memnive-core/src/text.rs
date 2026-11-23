@@ -1,4 +1,4 @@
-//! Text rules copied from memnive: word extraction, lexical matching,
+//! Text rules: word extraction, lexical matching,
 //! excerpts and lossless splitting, plus the FTS5 index helpers built on them.
 
 pub(crate) mod index;
