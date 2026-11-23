@@ -214,22 +214,28 @@ impl Core {
                 target_key: request.target_key,
                 input_limit_bytes: request.input_limit_bytes,
                 input_fingerprint: [0; 32],
+                source_pairs_digest: None,
                 max_input_row_id: None,
                 entity_comparison: None,
             };
             let db = ReadView::Reader(reader);
-            if ticket.stage == Stage::Entity {
-                return entity::prepare(&db, ticket);
-            }
-            let Some(rebuilt) = rebuild(&db, &ticket)? else {
-                return Ok(None);
+            let mut prepared = if ticket.stage == Stage::Entity {
+                entity::prepare(&db, ticket)?
+            } else {
+                let Some(rebuilt) = rebuild(&db, &ticket)? else {
+                    return Ok(None);
+                };
+                ticket.input_fingerprint = rebuilt.fingerprint;
+                ticket.max_input_row_id = rebuilt.max_input_row_id;
+                Some(PreparedLlmInput::new(
+                    ticket,
+                    rebuilt.input.map(|built| built.markdown),
+                ))
             };
-            ticket.input_fingerprint = rebuilt.fingerprint;
-            ticket.max_input_row_id = rebuilt.max_input_row_id;
-            Ok(Some(PreparedLlmInput::new(
-                ticket,
-                rebuilt.input.map(|built| built.markdown),
-            )))
+            if let Some(prepared) = &mut prepared {
+                prepared.ticket.source_pairs_digest = source_pairs_digest(&db, &prepared.ticket)?;
+            }
+            Ok(prepared)
         })
     }
 
@@ -284,11 +290,13 @@ impl Core {
 
     /// Marks the unit of work a ticket describes as failed, so it leaves the
     /// list. Returns `false`, marking nothing, when the ticket no longer
-    /// matches the data.
+    /// matches the data or the source's pairs changed after preparation.
+    /// This includes a new pair or an Entity pair that became pending.
     ///
     /// # Errors
     /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
-    /// error if rebuilding the input or storing the failure mark fails.
+    /// error if rebuilding the input, checking the pairs, or storing the
+    /// failure mark fails.
     pub fn mark_llm_failed(&self, ticket: &Ticket, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |writer| {
             let current = if ticket.stage == Stage::Entity {
@@ -296,7 +304,10 @@ impl Core {
             } else {
                 revalidate(writer, ticket)?.is_some()
             };
-            if !current {
+            if !current
+                || source_pairs_digest(&ReadView::Writer(writer), ticket)?
+                    != ticket.source_pairs_digest
+            {
                 return Ok(false);
             }
             writer.execute(
@@ -434,6 +445,14 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
                 && rebuilt.max_input_row_id == ticket.max_input_row_id
         }),
     )
+}
+
+fn source_pairs_digest(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<[u8; 32]>> {
+    match ticket.stage {
+        Stage::Entity => entity::pair_digest(db, ticket).map(Some),
+        Stage::Claim => claim::pair_digest(db, ticket).map(Some),
+        Stage::Plan | Stage::Contents => Ok(None),
+    }
 }
 
 fn input_hasher(ticket: &Ticket, fingerprint: &[u8; 32]) -> FieldHasher {

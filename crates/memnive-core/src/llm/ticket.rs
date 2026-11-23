@@ -1,10 +1,13 @@
-//! The preparation ticket: everything needed to rebuild one LLM input.
+//! The preparation ticket for saving an LLM response or marking failure.
 //!
 //! Pass the ticket returned by [`Core::prepare_llm_input`](crate::Core::prepare_llm_input)
 //! directly to [`Core::save_llm_response`](crate::Core::save_llm_response) or
 //! [`Core::mark_llm_failed`](crate::Core::mark_llm_failed). The core rebuilds the
 //! input for extraction and Claim work. For an Entity it checks the
 //! membership and candidate matches recorded on the ticket.
+//! Marking a failure also checks whether the source's pairs changed since
+//! preparation. It returns `false` if they changed, for example when a pair
+//! was added or an Entity pair became pending.
 
 use super::prompt;
 use crate::ids::{ScopeId, TargetKey};
@@ -22,6 +25,9 @@ pub struct Ticket {
     /// fingerprint (for Claim work, the judgment mark of the Scope).
     /// Entity tickets leave this field at its initial value and do not use it.
     pub(crate) input_fingerprint: [u8; 32],
+    /// The source's pair digest at preparation, including pairs outside the
+    /// input. Used when marking Entity or Claim work as failed.
+    pub(crate) source_pairs_digest: Option<[u8; 32]>,
     /// For the first `plan` ticket of a group: the largest `row_id` at the
     /// preparation, which fixes what this round of extraction reads.
     pub(crate) max_input_row_id: Option<i64>,

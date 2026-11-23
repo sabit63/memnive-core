@@ -10,7 +10,7 @@ use input::{ClaimCandidate, ClaimInput};
 use super::entity::judge;
 use super::{LlmWork, Object, ReadView, Rebuilt, SaveLlmOutcome, Ticket, origin};
 use crate::db::{Reader, Writer, known_at};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{GeneratorId, ScopeId, TargetKey};
 use crate::model::ClaimDecision;
@@ -28,6 +28,33 @@ const PENDING_CANDIDATES: &str = "
      AND j.candidate_claim_row_id = c.candidate_claim_row_id AND j.known_to IS NULL
     WHERE c.scope_id = :scope
       AND (c.judged_mark IS NULL OR c.judged_mark <> :mark)";
+
+const PENDING_PAIR_IDS: &str = "SELECT candidate_claim_row_id
+     FROM claim_candidate INDEXED BY sqlite_autoindex_claim_candidate_1
+     WHERE scope_id = :scope AND source_claim_row_id = :source
+       AND (judged_mark IS NULL OR judged_mark <> :mark)
+     ORDER BY candidate_claim_row_id";
+
+pub(super) fn pair_digest(db: &ReadView<'_>, ticket: &Ticket) -> Result<[u8; 32]> {
+    let source = ticket
+        .target_key
+        .claim_source()
+        .ok_or(Error::Corrupt("Claim ticket source"))?;
+    let scope = ticket.scope_id;
+    let mark = judge::judgment_mark(db, scope, Stage::Claim)?;
+    let mut select = db.prepare_cached(PENDING_PAIR_IDS)?;
+    let mut rows = select.query(named_params! {
+        ":scope": scope, ":source": source, ":mark": mark,
+    })?;
+    let mut digest = FieldHasher::new("llm-claim-source-pairs");
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        db.check()?;
+        digest.int(row.get(0)?);
+        count += 1;
+    }
+    Ok(digest.int(count).finish())
+}
 
 fn pending_claims_sql() -> &'static str {
     "SELECT source_claim_row_id FROM (

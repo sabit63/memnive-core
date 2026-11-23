@@ -581,6 +581,73 @@ fn llm(db: &TestDb, data: &Data) {
     }
 }
 
+fn claim_failure_with_many_pairs() {
+    const PAIRS: usize = 2_000;
+    // About 20 candidates of the fixture's size fit in this Markdown budget.
+    const MARKDOWN_BYTES: usize = 1_870;
+    let mut db = TestDb::new();
+    let scope = db.scope("Claim failure benchmark");
+    let evidence = db.memory(scope, "Evidence for the benchmark Claims.");
+    for index in 0..PAIRS {
+        let _ = db.claim(scope, &format!("Candidate {index:04}"), &[evidence]);
+    }
+    let source = db.claim(scope, "Source Claim", &[evidence]);
+    // Seed the accumulated pairs directly, outside the timings and with the core closed.
+    db.close();
+    let connection = rusqlite::Connection::open(db.db_path()).expect("open the benchmark fixture");
+    let inserted = connection
+        .execute(
+            "INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id)
+             SELECT s.scope_id, s.row_id, c.row_id
+             FROM claim AS s
+             CROSS JOIN claim AS c ON c.scope_id = s.scope_id AND c.row_id <> s.row_id
+             WHERE s.claim_id = ?",
+            [source],
+        )
+        .expect("seed Claim candidate pairs");
+    assert_eq!(inserted, PAIRS);
+    drop(connection);
+    db.reopen();
+
+    let cancel = Cancel::new();
+    let work = db
+        .list_llm_work(Stage::Claim, &[scope], 2, &cancel)
+        .expect("list the Claim source");
+    let [work] = work.as_slice() else {
+        panic!("expected one Claim source, got {work:?}");
+    };
+    let total_bytes = MARKDOWN_BYTES
+        + include_str!("../src/llm/prompts/claim.txt").len()
+        + include_str!("../src/llm/prompts/claim.schema.json").len();
+    let request = LlmInputRequest {
+        stage: Stage::Claim,
+        scope_id: scope,
+        target_key: work.target_key,
+        input_limit_bytes: u32::try_from(total_bytes).expect("input limit fits"),
+    };
+    let prepared = measure("prepare_llm_input: Claim, 2,000 pending pairs", 3, || {
+        db.prepare_llm_input(&request, &cancel)
+            .expect("prepare the Claim source")
+            .expect("Claim work is pending")
+    });
+    let packed = prepared
+        .request
+        .expect("the Claim prefix fits")
+        .input
+        .lines()
+        .filter(|line| line.starts_with("### p"))
+        .count();
+    println!("    pairs in request: {packed}");
+    assert!((18..=22).contains(&packed), "expected about 20 pairs");
+
+    let (marked, time) = timed(|| {
+        db.mark_llm_failed(&prepared.ticket, &cancel)
+            .expect("mark the Claim source failed")
+    });
+    assert!(marked);
+    report("mark_llm_failed: Claim, 2,000 pending pairs", time);
+}
+
 fn outdated_conversations(db: &TestDb) {
     const CONVERSATIONS: usize = 20_000;
     const LIMIT: u32 = 100;
@@ -797,6 +864,7 @@ fn main() {
     }
     reads(&db, &mut random, &data, dimensions);
     llm(&db, &data);
+    claim_failure_with_many_pairs();
     writes(&db, &mut random, &data);
     outdated_conversations(&db);
 }

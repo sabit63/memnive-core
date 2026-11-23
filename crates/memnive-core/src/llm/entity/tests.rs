@@ -852,6 +852,35 @@ fn entity_listing_streams_sources_and_dependency_checks_by_index() {
 }
 
 #[test]
+fn entity_pair_digest_uses_the_right_entity_index_range() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let plan = db
+        .read(&Cancel::new(), |reader| {
+            let mut select =
+                reader.prepare(&format!("EXPLAIN QUERY PLAN {}", super::pair_digest_sql()))?;
+            Ok(select
+                .query_map(
+                    named_params! { ":scope": scope, ":source": 1, ":mark": [0u8; 32] },
+                    |row| row.get::<_, String>(3),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        plan,
+        [
+            "SEARCH c USING INDEX entity_candidate_by_right (right_entity_row_id=?)",
+            "SEARCH s USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+            "SEARCH p USING INDEX entity_profile_member_current (entity_row_id=?) LEFT-JOIN",
+            "SEARCH e USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+            "SEARCH m USING INDEX entity_profile_member_current (entity_row_id=?) LEFT-JOIN",
+            "SEARCH n USING INDEX entity_profile_name_current (profile_row_id=?) LEFT-JOIN",
+        ]
+    );
+}
+
+#[test]
 fn deleted_pair_makes_ticket_stale_even_if_both_entities_remain() {
     let db = TestDb::new();
     let scope = db.scope("project");
@@ -865,6 +894,155 @@ fn deleted_pair_makes_ticket_stale_even_if_both_entities_remain() {
     .unwrap();
     assert_eq!(save(&db, &ready.ticket, EXISTING), Stale);
     assert_eq!(db.count("entity"), 2);
+}
+
+#[test]
+fn late_entity_pair_prevents_failure_marking_even_if_not_pending() {
+    for (same_profile, fits) in [(false, true), (false, false), (true, true)] {
+        let db = TestDb::new();
+        let cancel = Cancel::new();
+        let scope = db.scope("project");
+        let (_, _, candidate) = entity(&db, scope, "Candidate", None);
+        let (_, _, late) = entity(&db, scope, "Late match", None);
+        let (_, _, source) = entity(&db, scope, "Source", None);
+        db.entity_pair(scope, candidate, source);
+        if same_profile {
+            db.join_profile(late, source);
+        }
+        let mut request = work(&db, scope, source);
+        if !fits {
+            request.input_limit_bytes = total_limit(Stage::Entity, 0);
+        }
+        let prepared = db.prepare_llm_input(&request, &cancel).unwrap().unwrap();
+        assert_eq!(prepared.request.is_some(), fits);
+        assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
+        assert_eq!(
+            db.clear_llm_failures(Stage::Entity, scope, &cancel)
+                .unwrap(),
+            1
+        );
+
+        db.entity_pair(scope, late, source);
+        if same_profile {
+            assert_eq!(prepare(&db, scope, source).request, prepared.request);
+        }
+        assert!(
+            !db.mark_llm_failed(&prepared.ticket, &cancel).unwrap(),
+            "same profile: {same_profile}, request fits: {fits}"
+        );
+        assert_eq!(db.count("llm_failure"), 0);
+        assert_eq!(
+            list(&db, Stage::Entity, scope)[0].target_key,
+            request.target_key
+        );
+    }
+}
+
+#[test]
+fn a_profile_departure_reopens_only_sources_with_unjudged_pairs() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    let (_, _, destination) = entity(&db, scope, "Destination", None);
+    let (_, _, departing) = entity(&db, scope, "Departing match", None);
+    let (_, _, external) = entity(&db, scope, "External match", None);
+    let (_, _, failed) = entity(&db, scope, "Failed source", None);
+    let (_, _, judged) = entity(&db, scope, "Judged source", None);
+
+    db.entity_pair(scope, departing, judged);
+    let prepared = prepare(&db, scope, judged);
+    assert_eq!(
+        save(&db, &prepared.ticket, &new_name("Judged source")),
+        Published
+    );
+    for member in [departing, judged] {
+        db.join_profile(member, failed);
+    }
+    db.entity_pair(scope, departing, failed);
+    db.entity_pair(scope, destination, departing);
+    for source in [failed, judged] {
+        db.entity_pair(scope, external, source);
+        let prepared = prepare(&db, scope, source);
+        assert!(!markdown(&prepared).contains("Departing match"));
+        assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
+    }
+    assert_eq!(db.count("llm_failure"), 2);
+    let before = list(&db, Stage::Entity, scope);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].target_key, key(&db, departing));
+
+    let prepared = prepare(&db, scope, departing);
+    assert_eq!(save(&db, &prepared.ticket, EXISTING), Published);
+    assert_eq!(
+        profile(&db, scope, departing, i64::MAX).members,
+        [destination, departing]
+    );
+    assert_eq!(db.count("llm_failure"), 1);
+    let after = list(&db, Stage::Entity, scope);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].target_key, key(&db, failed));
+    assert!(markdown(&prepare(&db, scope, failed)).contains("Departing match"));
+}
+
+#[test]
+fn departure_from_singleton_profile_keeps_external_source_failure_mark() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    let (_, _, destination) = entity(&db, scope, "Third profile", None);
+    let (_, _, departing) = entity(&db, scope, "Departing singleton", None);
+    let (_, _, source) = entity(&db, scope, "Failed source", None);
+
+    db.entity_pair(scope, departing, source);
+    let prepared = prepare(&db, scope, source);
+    assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
+    assert_eq!(db.count("llm_failure"), 1);
+
+    db.entity_pair(scope, destination, departing);
+    let prepared = prepare(&db, scope, departing);
+    assert_eq!(save(&db, &prepared.ticket, EXISTING), Published);
+    assert_eq!(
+        profile(&db, scope, departing, i64::MAX).members,
+        [destination, departing]
+    );
+    assert_eq!(db.count("llm_failure"), 1);
+    let failure_target = db
+        .read(&cancel, |reader| {
+            Ok(reader.query_row(
+                "SELECT target_key FROM llm_failure WHERE stage = ? AND scope_id = ?",
+                rusqlite::params![Stage::Entity.as_str(), scope],
+                |row| row.get::<_, TargetKey>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(failure_target, key(&db, source));
+}
+
+#[test]
+fn a_profile_departure_prevents_failure_marking_with_an_older_ticket() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    let (_, _, destination) = entity(&db, scope, "Destination", None);
+    let (_, _, departing) = entity(&db, scope, "Departing match", None);
+    let (_, _, external) = entity(&db, scope, "External match", None);
+    let (_, _, source) = entity(&db, scope, "Source", None);
+    db.join_profile(departing, source);
+    db.entity_pair(scope, departing, source);
+    db.entity_pair(scope, external, source);
+    db.entity_pair(scope, destination, departing);
+    let before = prepare(&db, scope, source);
+    assert!(!markdown(&before).contains("Departing match"));
+
+    let departure = prepare(&db, scope, departing);
+    assert_eq!(save(&db, &departure.ticket, EXISTING), Published);
+    assert!(markdown(&prepare(&db, scope, source)).contains("Departing match"));
+    assert!(!db.mark_llm_failed(&before.ticket, &cancel).unwrap());
+    assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(
+        list(&db, Stage::Entity, scope)[0].target_key,
+        key(&db, source)
+    );
 }
 
 #[test]

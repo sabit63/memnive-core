@@ -307,6 +307,87 @@ fn only_a_new_pair_from_vector_save_clears_the_claim_source_failure() {
 }
 
 #[test]
+fn late_claim_pair_prevents_failure_marking_but_allows_saving_the_prefix() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    let first = plain_claim(&db, scope, "First");
+    let second = plain_claim(&db, scope, "Second");
+    let late = plain_claim(&db, scope, "Late");
+    let source = plain_claim(&db, scope, "Source");
+    embed(&db, &[first, second, source]);
+    let work = list(&db, Stage::Claim, scope).pop().unwrap();
+    assert_eq!(work.target_key, source_key(&db, source));
+    let full_request = request(Stage::Claim, &work);
+    let mut prefix = input(&db, &prepare(&db, &full_request));
+    assert_eq!(prefix.candidates.len(), 2);
+    prefix.candidates.truncate(1);
+    assert_eq!(prefix.candidates[0].claim.text, "First");
+    let mut request = full_request.clone();
+    request.input_limit_bytes = total_limit(
+        Stage::Claim,
+        u32::try_from(prefix.markdown().len()).unwrap(),
+    );
+    let packed = prepare(&db, &request);
+    assert_eq!(input(&db, &packed), prefix);
+    request.input_limit_bytes -= 1;
+    let oversized = prepare(&db, &request);
+    assert!(oversized.request.is_none());
+
+    for ticket in [&packed.ticket, &oversized.ticket] {
+        assert!(db.mark_llm_failed(ticket, &cancel).unwrap());
+        assert_eq!(
+            db.clear_llm_failures(Stage::Claim, scope, &cancel).unwrap(),
+            1
+        );
+    }
+
+    embed(&db, &[late]);
+    for ticket in [&packed.ticket, &oversized.ticket] {
+        assert!(!db.mark_llm_failed(ticket, &cancel).unwrap());
+        assert_eq!(db.count("llm_failure"), 0);
+        assert!(list(&db, Stage::Claim, scope).contains(&work));
+    }
+
+    assert_eq!(
+        save(&db, &packed.ticket, &response(outside(&prefix))),
+        Published
+    );
+    assert!(list(&db, Stage::Claim, scope).contains(&work));
+    let remaining = input(&db, &prepare(&db, &full_request));
+    assert_eq!(
+        remaining
+            .candidates
+            .iter()
+            .map(|c| c.claim.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Second", "Late"]
+    );
+}
+
+#[test]
+fn claim_pair_digest_uses_the_source_primary_key_range() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let plan = db
+        .read(&Cancel::new(), |reader| {
+            let mut select =
+                reader.prepare(&format!("EXPLAIN QUERY PLAN {}", super::PENDING_PAIR_IDS))?;
+            Ok(select
+                .query_map(
+                    named_params! { ":scope": scope, ":source": 1, ":mark": [0u8; 32] },
+                    |row| row.get::<_, String>(3),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        plan,
+        ["SEARCH claim_candidate USING PRIMARY KEY (source_claim_row_id=?)"]
+    );
+}
+
+#[test]
 fn clearing_a_scope_moves_its_candidate_pairs_with_the_claims() {
     let mut db = TestDb::new();
     db.stop_scope_sweeper();
