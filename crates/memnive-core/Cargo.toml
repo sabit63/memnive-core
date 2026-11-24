@@ -10,7 +10,10 @@ publish.workspace = true
 testing = []
 
 [dependencies]
-memnive-icu = { path = "../memnive-icu" }
+icu_normalizer = "=2.4.0"
+icu_casemap = "=2.4.0"
+icu_properties = "=2.4.0"
+unicode-segmentation = "=1.13.3"
 memnive-ipadic = { path = "../memnive-ipadic" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "backup", "cache", "hooks"] }
 sha2 = "0.11.1"

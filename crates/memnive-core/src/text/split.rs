@@ -1,12 +1,12 @@
 //! Lossless splitting within a caller-provided budget.
 
+use super::unicode;
+
 const SEGMENTATION_LOOKAHEAD: usize = 256;
 
 /// Why a text could not be split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitError {
-    /// ICU failed to segment the text; carries the ICU error code.
-    Segmentation(i32),
     /// No nonempty boundary fits the budget.
     DoesNotFit,
 }
@@ -16,8 +16,7 @@ pub(crate) enum SplitError {
 /// Once `fits` rejects a prefix, it must also reject every longer prefix of the same text.
 ///
 /// # Errors
-/// Returns [`SplitError::Segmentation`] if ICU segmentation fails, or
-/// [`SplitError::DoesNotFit`] if no nonempty boundary fits the budget.
+/// Returns [`SplitError::DoesNotFit`] if no nonempty boundary fits the budget.
 pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>, SplitError> {
     let mut remaining = text;
     let mut result = Vec::new();
@@ -35,17 +34,17 @@ pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>
             .map(|(i, _)| i + 2)
             .last();
         if end.is_none() {
-            // Give ICU some right context. The window ends past limit, so
-            // last_end excludes any boundary created at the truncated end.
+            // Give the boundary rules some right context. The window ends past
+            // limit, so last_end excludes any boundary created at the truncated end.
             let window_end =
                 remaining.ceil_char_boundary(limit.saturating_add(SEGMENTATION_LOOKAHEAD));
             let window = &remaining[..window_end];
-            end = last_end(memnive_icu::sentence_segments(window), limit)?;
+            end = last_end(unicode::sentence_segments(window), limit);
             if end.is_none() {
-                end = last_end(memnive_icu::word_boundaries(window), limit)?;
+                end = last_end(unicode::word_boundaries(window), limit);
             }
             if end.is_none() {
-                end = last_end(memnive_icu::grapheme_segments(window), limit)?;
+                end = last_end(unicode::grapheme_segments(window), limit);
             }
         }
         let end = end.filter(|end| *end > 0).ok_or(SplitError::DoesNotFit)?;
@@ -77,17 +76,16 @@ fn fitting_prefix(text: &str, fits: impl Fn(&str) -> bool) -> usize {
     text.floor_char_boundary(low)
 }
 
-fn last_end(segments: Result<Vec<&str>, i32>, limit: usize) -> Result<Option<usize>, SplitError> {
+fn last_end(segments: Vec<&str>, limit: usize) -> Option<usize> {
     let mut end = 0;
-    Ok(segments
-        .map_err(SplitError::Segmentation)?
+    segments
         .into_iter()
         .map(|segment| {
             end += segment.len();
             end
         })
         .take_while(|end| *end <= limit)
-        .last())
+        .last()
 }
 
 #[cfg(test)]

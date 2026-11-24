@@ -62,7 +62,7 @@
   ├─ Scope(global)    ──定期増分Upload──▶         │
   └─ Scope(private)   (未連携・ローカルのみ)      ▼
                                               DB 非依存ドメイン層
-[クライアント: vps-linux]                     (ICU 字句採点 / 3値時間論理 / RRF)
+[クライアント: vps-linux]                     (字句採点 / 3値時間論理 / RRF)
   ローカル Core (SQLite)                          │
   ├─ Scope(project-A) ──定期増分Upload──▶         ▼
   └─ Scope(global)    ──定期増分Upload──▶     ReplicaStore (差し替え可能)
@@ -155,7 +155,7 @@ SQLite と PostgreSQL の双方を無理なく支え、将来の拡張余地も�
 ### 6.1 責務の境界
 
 - **DB 非依存で共通化するドメイン層（Rust 共有ロジック）**
-  - ICU トークン抽出・符号化・文単位字句採点・抜粋生成（[text/](../../crates/memnive-core/src/text)）
+  - 語の抽出・符号化・文単位字句採点・抜粋生成（[text/](../../crates/memnive-core/src/text)）
   - 4 時間軸の境界解決と 3 値論理判定（[conditions.rs](../../crates/memnive-core/src/search/conditions.rs)）
   - RRF スコア合成・並べ替え規則
   - 共通プロフィール参照ロジック（[entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs)。※検討当時の `same`/`different` 矛盾検出は廃止済み）
@@ -172,7 +172,7 @@ SQLite と PostgreSQL の双方を無理なく支え、将来の拡張余地も�
 | --- | --- | --- | --- |
 | **主な用途** | 個人マルチデバイス・軽量セルフホスト・最小運用 | 複数環境からの同時アップロード・チーム共有・大容量運用 | クライアント・API 契約は完全共通 |
 | **カタログ層** | サーバー管理テーブル（同一または隣接 SQLite） | レプリカと同じ PostgreSQL 内のスキーマ | `environment` / `logical_scope` / `scope_binding` |
-| **字句検索（ICU 語完全一致）** | 既存の FTS5（`unicode61` に符号化語を格納、[DBの設計](../design/database.md#字句索引)） | 同じ ICU 符号化語列を `TEXT[]` + GIN（または `simple` 設定の `tsvector` + GIN）へ格納 | 言語別 stemmer を使わず、ICU 符号化語の完全一致で 100% 同じ検索意味論を再現 |
+| **字句検索（語の完全一致）** | 既存の FTS5（`unicode61` に符号化語を格納、[DBの設計](../design/database.md#字句索引)） | 同じ符号化語列を `TEXT[]` + GIN（または `simple` 設定の `tsvector` + GIN）へ格納 | 言語別 stemmer を使わず、ICU 符号化語の完全一致で 100% 同じ検索意味論を再現 |
 | **Vector 検索** | `memory_vector` 等の全件 cosine 計算 | `pgvector`（`vector` 型 + HNSW / IVFFlat インデックス、Scope・時刻条件との併用） | API の `total_candidates` は ANN 時の概算／下限も許容する契約にしておく |
 | **グラフ関係取得** | `scope_id` 単位のインデックス参照＋Rust 側関係展開 | 同左、または `WITH RECURSIVE` による走査 | 共通プロフィール所属・`claim_judgment` 判定は共通ドメイン層で統一 |
 | **同時実行・ロック** | 単一ライター＋読取り接続プール（`READERS` 設定化） | MVCC による高並列読み書き、Scope 単位の論理時刻管理 | SQLite のグローバル 1 行 `core_state` 依存をサーバー API へ漏らさない |
@@ -210,7 +210,7 @@ Neo4j は初期実装の対象には含めず、**将来「環境を跨いだ多
 2. **ローカル側 `memnive-core` 拡張**:
    - Scope ごとの `delete_epoch` 追加（`forget`・`rebuild_*`・`clear_scope`・`restore` で更新）。
    - `(scope_id, since_write_at)` からの増分エクスポートと Scope フルスナップショット出力 API を追加。
-3. **共通ドメインロジックの切り出し整理**: サーバー側でも再利用する ICU 字句処理・3 値時間論理・RRF・共通プロフィール参照の境界を明確にする（[db.rs](../../crates/memnive-core/src/db.rs#L31) の `READERS` 設定化、サーバー側での複数 Global レプリカ許容を含む）。
+3. **共通ドメインロジックの切り出し整理**: サーバー側でも再利用する字句処理・3 値時間論理・RRF・共通プロフィール参照の境界を明確にする（[db.rs](../../crates/memnive-core/src/db.rs#L31) の `READERS` 設定化、サーバー側での複数 Global レプリカ許容を含む）。
 
 ### Step 2: サーバー（横断参照ハブ）と SQLite バックエンド実装
 1. **カタログ層・認証・Scope 連携 API**: `environment` / `logical_scope` / `scope_binding` 管理と接続時連携フロー。
@@ -219,7 +219,7 @@ Neo4j は初期実装の対象には含めず、**将来「環境を跨いだ多
 4. **API / MCP 公開**: HTTP/gRPC または Streamable HTTP MCP で環境メタデータ付き結果を返却し、切断を `Cancel` へ伝播。
 
 ### Step 3: PostgreSQL バックエンド（+ `pgvector`）の実装
-1. 同一の `ReplicaStore` trait と同期 API のまま、PostgreSQL スキーマ・ICU 符号化語 GIN 索引・`pgvector` 検索・カタログ統合を実装する。
+1. 同一の `ReplicaStore` trait と同期 API のまま、PostgreSQL スキーマ・符号化語の GIN 索引・`pgvector` 検索・カタログ統合を実装する。
 2. SQLite バックエンドと同一のテストスイート（字句一致・3 値時間論理・忘却後の完全消去・横断検索結果の整合性）で互換性を検証する。
 
 ### Step 4: （必要になった場合のみ）Neo4j 投影などの拡張
