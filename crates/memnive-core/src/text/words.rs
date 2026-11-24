@@ -177,7 +177,8 @@ impl NormalizedRun {
 pub(super) fn is_japanese(word: &str) -> bool {
     word.chars().all(|c| {
         matches!(c,
-            '\u{3005}'..='\u{3007}' // 々 〆 〇
+            '\u{2e80}'..='\u{2fdf}' // CJK and Kangxi radicals
+            | '\u{3005}'..='\u{3007}' // 々 〆 〇
             | '\u{3031}'..='\u{3035}' // Vertical kana repeat marks
             | '\u{3041}'..='\u{309f}' // Hiragana
             | '\u{30a0}'..='\u{30ff}' // Katakana
