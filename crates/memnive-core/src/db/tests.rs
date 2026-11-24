@@ -4,6 +4,7 @@ use super::*;
 use crate::delete::scopes::Batch;
 use crate::schema::APPLICATION_ID;
 use crate::testing::TestDb;
+use crate::text::index::RULES_VERSION;
 use crate::{FindInput, SaveInput, SearchInput};
 use std::fs;
 use std::sync::atomic::AtomicUsize;
@@ -99,6 +100,7 @@ fn mode(path: &Path) -> u32 {
 fn a_new_database_has_the_schema_application_id_and_wal() {
     let db = TestDb::new();
     assert_eq!(db.query_i64("PRAGMA application_id"), APPLICATION_ID);
+    assert_eq!(db.query_i64("PRAGMA user_version"), RULES_VERSION);
     assert_eq!(db.count("core_state"), 1);
     let mode_name = db
         .read(&Cancel::new(), |reader| {
@@ -411,6 +413,21 @@ fn opening_refuses_a_database_with_another_schema() {
     Connection::open(db.db_path())
         .unwrap()
         .execute_batch("CREATE TABLE extra (x)")
+        .unwrap();
+
+    assert!(matches!(
+        Core::open(db.db_path()),
+        Err(Error::SchemaMismatch)
+    ));
+}
+
+#[test]
+fn opening_refuses_a_database_indexed_under_other_rules() {
+    let mut db = TestDb::new();
+    db.close();
+    Connection::open(db.db_path())
+        .unwrap()
+        .execute_batch(&format!("PRAGMA user_version = {}", RULES_VERSION - 1))
         .unwrap();
 
     assert!(matches!(
@@ -822,6 +839,30 @@ fn a_restore_refuses_a_copy_with_another_schema_and_keeps_the_old_one() {
 }
 
 #[test]
+fn a_restore_refuses_a_copy_indexed_under_other_rules_and_keeps_the_old_one() {
+    let mut db = TestDb::new();
+    let scope = db.scope("p");
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    let kept = db.memory(scope, "written after the backup");
+    db.close();
+
+    Connection::open(&copy)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA user_version = {}", RULES_VERSION + 1))
+        .unwrap();
+    let result = Core::restore(db.db_path(), &copy);
+    assert!(
+        matches!(result, Err(Error::SchemaMismatch)),
+        "got {result:?}"
+    );
+
+    db.reopen();
+    assert!(db.memory_row(kept).is_some());
+    assert_eq!(restore_leftovers(&db), 0);
+}
+
+#[test]
 fn a_restore_refuses_a_copy_with_a_missing_or_reshaped_fts_shadow_table() {
     for change in [
         "DROP TABLE memory_fts_idx",
@@ -859,7 +900,7 @@ fn a_restore_refuses_a_copy_with_a_missing_or_reshaped_fts_shadow_table() {
 fn the_secure_delete_check_reads_keys_of_a_utf16_database() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(&format!(
-        "PRAGMA encoding = 'UTF-16le'; {}",
+        "PRAGMA encoding = 'UTF-16le'; {} PRAGMA user_version = {RULES_VERSION};",
         crate::schema::SCHEMA
     ))
     .unwrap();

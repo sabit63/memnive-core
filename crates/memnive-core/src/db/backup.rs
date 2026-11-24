@@ -178,7 +178,8 @@ impl Core {
     /// - [`Error::NotCoreDatabase`] if the backup or the file it would
     ///   replace is not a core database.
     /// - [`Error::Corrupt`] if the backup fails SQLite's integrity check.
-    /// - [`Error::SchemaMismatch`] if the backup has a different schema.
+    /// - [`Error::SchemaMismatch`] if the backup has a different schema or was
+    ///   indexed under other lexical rules.
     /// - If the old database is damaged and cannot be read, restore fails.
     ///   Move it and any `-wal`, `-shm`, or `-journal` files aside before
     ///   restoring.

@@ -3,6 +3,7 @@
 use super::{Conn, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
 use crate::schema::{APPLICATION_ID, SCHEMA};
+use crate::text::index::RULES_VERSION;
 use rusqlite::Connection;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -119,13 +120,21 @@ pub(super) fn require_application_id(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a database whose schema differs from this build's, or whose
-/// full-text indexes keep deleted words.
+/// Refuses a database whose schema differs from this build's, whose
+/// full-text indexes were built under other rules, or whose full-text
+/// indexes keep deleted words.
 pub(super) fn require_schema(db: &Connection) -> Result<()> {
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
     let rows = schema_rows(db).map_err(|error| not_a_database(error.into()))?;
     if rows != schema_rows(&expected)? {
+        return Err(Error::SchemaMismatch);
+    }
+    // The stored terms are only rebuilt by making the database again.
+    let rules: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| not_a_database(error.into()))?;
+    if rules != RULES_VERSION {
         return Err(Error::SchemaMismatch);
     }
     // FTS5 reads a setting key as UTF-8 C text, up to its first NUL, and
@@ -171,11 +180,13 @@ pub(super) fn schema_rows(db: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
         .collect()
 }
 
-/// Writes the schema and the application ID in one transaction, before WAL is on.
-/// If this stops midway the file stays empty and the next open starts over.
+/// Writes the schema, the application ID and the version of the index rules
+/// in one transaction, before WAL is on. If this stops midway the file stays
+/// empty and the next open starts over.
 fn create_schema(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
-        "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA application_id = {APPLICATION_ID};\nCOMMIT;"
+        "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA application_id = {APPLICATION_ID};\n\
+         PRAGMA user_version = {RULES_VERSION};\nCOMMIT;"
     ))?;
     Ok(())
 }
@@ -190,7 +201,8 @@ impl Core {
     /// - [`Error::StaleWal`] if a `-wal` or `-shm` file sits beside a missing
     ///   or empty database.
     /// - [`Error::NotCoreDatabase`] if the file is not a core database.
-    /// - [`Error::SchemaMismatch`] if the existing database has a different schema.
+    /// - [`Error::SchemaMismatch`] if the existing database has a different
+    ///   schema or was indexed under other lexical rules.
     /// - [`Error::SqliteUnsupported`] if SQLite lacks FTS5 `secure-delete`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref();
