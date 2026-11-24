@@ -50,17 +50,21 @@ pub(crate) fn word_segments(text: &str) -> Vec<&str> {
             continue;
         }
         // Cut between grapheme clusters only, so a mark stays with its base.
+        // A part is segmented again: the punctuation that joined `API.서버`
+        // into one segment no longer stands between two letters.
         let mut start = 0;
         let mut previous = None;
         for (index, grapheme) in segment.grapheme_indices(true) {
             let script = grapheme.chars().next().map(Script::of);
             if previous.is_some() && previous != script {
-                words.extend(Some(&segment[start..index]).filter(|part| is_word(part)));
+                let part = &segment[start..index];
+                words.extend(part.split_word_bounds().filter(|part| is_word(part)));
                 start = index;
             }
             previous = script;
         }
-        words.extend(Some(&segment[start..]).filter(|part| is_word(part)));
+        let part = &segment[start..];
+        words.extend(part.split_word_bounds().filter(|part| is_word(part)));
     }
     words
 }
@@ -174,6 +178,11 @@ mod tests {
         assert_eq!(word_segments("人々2人"), ["人", "々", "2", "人"]);
         // A mark stays with the Hangul it follows.
         assert_eq!(word_segments("가\u{300}a"), ["가\u{300}", "a"]);
+        // Punctuation between the scripts stays with neither.
+        assert_eq!(word_segments("API.서버"), ["API", "서버"]);
+        assert_eq!(word_segments("色々.API"), ["色", "々", "API"]);
+        assert_eq!(word_segments("됩니다.다음"), ["됩니다", "다음"]);
+        assert_eq!(word_segments("v1.2가"), ["v1.2", "가"]);
         // Katakana joins an underscore as Latin letters do.
         assert_eq!(word_segments("データ_ID"), ["データ_ID"]);
     }
