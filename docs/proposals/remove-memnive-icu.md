@@ -155,7 +155,7 @@ cargo test --locked -p memnive-core --no-default-features --features testing,tex
 2026-11-25 に次のように決めました。
 
 - **タイ語・ラオ語・クメール語・ビルマ語の字句検索は持ちません。** この 4 言語は 1〜2 文字の断片になります。意味検索（Vector）は影響を受けません。
-- **字句索引の規則の版（`RULES_VERSION`）は 1 のままにします。** 版は IPADIC を入れた変更（`9d838be`）で初めて入り、memnive はまだその前の版の memnive-core を使っています。memnive は版 1 の DB をまだ作っていないので、上げません。memnive が今の DB を開けなくなるのは IPADIC を入れた時点からで、作り直しは 1 回で済みます。版 1 の memnive-core（`9d838be`）で作った DB が手元にあれば、語が合わなくなるので作り直してください。
+- **字句索引の規則の版（`RULES_VERSION`）は 1 のままにします。** 版は IPADIC を入れた変更（`9d838be`）で初めて入り、memnive はまだその前の版の memnive-core を使っています。memnive は版 1 の DB をまだ作っていないので、上げません。memnive が今の DB を開けなくなるのは IPADIC を入れた時点からで、作り直しは 1 回で済みます。DB の移行（索引の作り直し）は持ちません。`9d838be` の memnive-core で作った DB は、版が同じなので開けますが、検索の語が合わなくなることがあります。
 - **`split()` の切れ目のずれを受け入れます。** 1 文が Embedding の上限を超えたときに、日本語の語の途中で切れることがあります。
 
 入れた変更は次のとおりです。
