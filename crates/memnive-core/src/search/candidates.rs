@@ -107,9 +107,7 @@ impl Snapshot<'_> {
             // All direct candidates pass here before lexical or Vector scoring.
             match evidence {
                 DirectEvidence::Text(text) => {
-                    if let Some(hit) =
-                        best_lexical_match(text, terms).map_err(Error::Segmentation)?
-                    {
+                    if let Some(hit) = best_lexical_match(text, terms)? {
                         let current = &mut matches.entry(key).or_default().lexical;
                         if current.as_ref().is_none_or(|old| old.score < hit.score) {
                             *current = Some(hit);

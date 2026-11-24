@@ -1,6 +1,7 @@
 //! Lexical matching and excerpts for search.
 
-use super::words::{lowercase, words};
+use super::words::{tokens, words};
+use crate::error::Result;
 use std::collections::BTreeSet;
 
 /// The first matching token in the best-scoring passage, in Unicode scalars.
@@ -17,8 +18,8 @@ pub(crate) struct LexicalMatch {
 /// Scores term coverage using normalized words, or returns no lexical match.
 ///
 /// # Errors
-/// Returns the ICU error code if word segmentation fails.
-pub(crate) fn lex(text: &str, terms: &[String]) -> Result<Option<f64>, i32> {
+/// Returns an error if word extraction fails.
+pub(crate) fn lex(text: &str, terms: &[String]) -> Result<Option<f64>> {
     let text = words(text)?.into_iter().collect::<BTreeSet<_>>();
     let found = terms.iter().filter(|t| text.contains(t.as_str())).count();
     Ok((found > 0).then_some(found as f64 / terms.len().max(1) as f64))
@@ -53,11 +54,8 @@ pub(crate) fn passages(text: &str) -> Vec<(usize, usize)> {
 /// Equal passage scores prefer the earliest passage and its first matching token.
 ///
 /// # Errors
-/// Returns the ICU error code if word segmentation fails.
-pub(crate) fn best_lexical_match(
-    text: &str,
-    terms: &[String],
-) -> Result<Option<LexicalMatch>, i32> {
+/// Returns an error if word extraction fails.
+pub(crate) fn best_lexical_match(text: &str, terms: &[String]) -> Result<Option<LexicalMatch>> {
     let mut best: Option<LexicalMatch> = None;
     let chars = text.chars().collect::<Vec<_>>();
     for (start, end) in passages(text) {
@@ -68,10 +66,11 @@ pub(crate) fn best_lexical_match(
         if best.as_ref().is_some_and(|m| m.score >= score) {
             continue;
         }
-        // ICU returns borrowed slices of the original text, without normalization.
-        let Some(token) = memnive_icu::word_segments(&passage)?
+        // Tokens are slices of the original text, whatever their keys.
+        let Some(token) = tokens(&passage)?
             .into_iter()
-            .find(|token| terms.contains(&lowercase(token)))
+            .find(|token| terms.contains(&token.key))
+            .map(|token| token.text)
         else {
             return Ok(None);
         };
@@ -202,12 +201,26 @@ mod tests {
     }
 
     #[test]
+    fn japanese_hits_point_at_the_original_characters() {
+        let hit = |text: &str, term: &str| {
+            let hit = best_lexical_match(text, &[term.to_owned()])
+                .unwrap()
+                .unwrap();
+            (hit.start, hit.end)
+        };
+        assert_eq!(hit("昨日は東京タワーに行った。", "タワー"), (5, 8));
+        assert_eq!(hit("昨日は東京タワーに行った。", "行く"), (9, 11));
+        assert_eq!(hit("ﾃﾞｰﾀﾍﾞｰｽを検索", "データベース"), (0, 8));
+        assert_eq!(hit("ﾃﾞｰﾀﾍﾞｰｽを検索", "検索"), (9, 11));
+    }
+
+    #[test]
     fn coverage_is_the_share_of_terms_found_in_the_best_passage() {
         let terms = ["alpha".to_owned(), "beta".to_owned()];
         let hit = best_lexical_match("alpha only. alpha beta here.", &terms)
             .unwrap()
             .unwrap();
         assert_eq!(hit.score, 1.0);
-        assert_eq!(lex("gamma", &terms), Ok(None));
+        assert_eq!(lex("gamma", &terms).unwrap(), None);
     }
 }

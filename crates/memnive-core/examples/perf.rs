@@ -7,6 +7,9 @@
 //! The first argument is the number of Memories in the Scope, the second the
 //! dimensions of every Vector. Claims are half the Memories, Entities a tenth.
 //! Each timing reports a median, a single run, or the slowest concurrent save.
+//! With `PERF_JAPANESE` set, the texts are Japanese sentences, which the
+//! lexical index analyzes with IPADIC; the rare words stay `memo…` and
+//! `claim…`.
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
@@ -16,6 +19,7 @@ use memnive_core::{
     SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef, Stage, SubjectVectors,
     TargetId, TargetKey, VectorSubject, VectorTarget,
 };
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -26,6 +30,89 @@ const SYLLABLES: [&str; 20] = [
 const GENERATOR: GeneratorId = GeneratorId::from_bytes([0; 32]);
 const COMMON: &str = "harbor";
 const CLAIM_BATCHES_WITH_CONCURRENT_SAVES: usize = 10;
+const NOUNS: [&str; 50] = [
+    "港",
+    "船",
+    "会議",
+    "資料",
+    "東京",
+    "大阪",
+    "データベース",
+    "検索",
+    "記憶",
+    "予定",
+    "天気",
+    "電車",
+    "駅",
+    "友人",
+    "家族",
+    "料理",
+    "仕事",
+    "設計",
+    "計画",
+    "報告",
+    "時間",
+    "場所",
+    "問題",
+    "結果",
+    "写真",
+    "映画",
+    "音楽",
+    "旅行",
+    "買い物",
+    "病院",
+    "学校",
+    "先生",
+    "学生",
+    "会社",
+    "部長",
+    "顧客",
+    "契約",
+    "請求書",
+    "メール",
+    "電話",
+    "エンジン",
+    "モデル",
+    "精度",
+    "画面",
+    "ボタン",
+    "ファイル",
+    "サーバー",
+    "ネットワーク",
+    "週末",
+    "明日",
+];
+const PARTICLES: [&str; 10] = [
+    "は", "が", "を", "に", "で", "と", "の", "から", "まで", "も",
+];
+const VERBS: [&str; 20] = [
+    "確認しました",
+    "送りました",
+    "作った",
+    "読んでいる",
+    "書きます",
+    "考えている",
+    "決めた",
+    "見つけた",
+    "話した",
+    "待っている",
+    "使います",
+    "変更した",
+    "届いた",
+    "準備している",
+    "始めました",
+    "終わった",
+    "調べている",
+    "買った",
+    "行った",
+    "来ます",
+];
+
+/// Whether the texts are Japanese (`PERF_JAPANESE`).
+fn japanese() -> bool {
+    static JAPANESE: OnceLock<bool> = OnceLock::new();
+    *JAPANESE.get_or_init(|| std::env::var_os("PERF_JAPANESE").is_some())
+}
 
 /// A small deterministic generator, so two runs measure the same data.
 struct Random(u64);
@@ -54,10 +141,31 @@ impl Random {
     }
 
     fn sentence(&mut self, words: usize) -> String {
+        if japanese() {
+            return self.japanese_sentence(words);
+        }
         (0..words)
             .map(|_| self.word())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Nouns with particles, and a verb after every fourth noun; low indexes
+    /// come up far more often, as in [`Random::word`].
+    fn japanese_sentence(&mut self, words: usize) -> String {
+        let mut pick =
+            |list: &[&'static str]| list[(self.unit().powi(3) * list.len() as f64) as usize];
+        let mut text = String::new();
+        for index in 0..words {
+            text.push_str(pick(&NOUNS));
+            if index % 4 == 3 || index + 1 == words {
+                text.push_str(pick(&VERBS));
+                text.push('。');
+            } else {
+                text.push_str(pick(&PARTICLES));
+            }
+        }
+        text
     }
 
     fn vector(&mut self, dimensions: usize) -> Vec<f32> {

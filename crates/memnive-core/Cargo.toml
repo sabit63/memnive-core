@@ -11,6 +11,7 @@ testing = []
 
 [dependencies]
 memnive-icu = { path = "../memnive-icu" }
+memnive-ipadic = { path = "../memnive-ipadic" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "backup", "cache", "hooks"] }
 sha2 = "0.11.1"
 uuid = { version = "1.29.2", features = ["v4"] }

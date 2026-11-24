@@ -69,6 +69,7 @@ flowchart LR
 | --- | --- | --- |
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
+| [日本語と英語の字句索引（形態素解析と語幹化）の検討](proposals/japanese-english-tokenization.md) | 一部実装（日本語の IPADIC） | FTS5 の `porter unicode61` と Lindera の辞書（IPADIC・UniDic・SudachiDict）の実測、Rust 側で基本形を作る構成 |
 
 ## 判断記録（`reviews/`）
 
