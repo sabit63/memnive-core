@@ -222,9 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_katakana_is_analyzed_as_katakana() {
+    fn compatibility_kana_is_analyzed_as_kana() {
         assert_eq!(words("10㌔走った").unwrap(), ["10", "キロ", "走る"]);
         assert_eq!(words("㌔").unwrap(), words("キロ").unwrap());
+        assert_eq!(words("🈀").unwrap(), ["ほか"]);
     }
 
     #[test]

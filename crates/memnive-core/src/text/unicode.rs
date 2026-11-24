@@ -21,7 +21,7 @@ const MAX_SENTENCE_TAIL: usize = 64;
 /// Returns the words of `text`, leaving out spaces, punctuation and symbols.
 ///
 /// A word is a UAX #29 segment with a letter, a decimal digit or a
-/// compatibility form of kanji or katakana ([`is_compatibility_cjk`]).
+/// compatibility form of kanji or kana ([`is_compatibility_cjk`]).
 /// Numeric symbols such as `½` and `①` do not make a word, and neither does a
 /// combining mark, which can follow punctuation.
 ///
@@ -99,13 +99,14 @@ impl Script {
     }
 }
 
-/// Whether a symbol stands for kanji or katakana, which NFKC writes out:
-/// `⽇` as `日` and `㌔` as `キロ`.
+/// Whether a symbol stands for kanji or kana, which NFKC writes out: `⽇` as
+/// `日` and `㌔` as `キロ`.
 pub(crate) fn is_compatibility_cjk(character: char) -> bool {
     matches!(character,
         '\u{2e80}'..='\u{2fdf}' // CJK and Kangxi radicals
         | '\u{32d0}'..='\u{32fe}' // Circled katakana
         | '\u{3300}'..='\u{3357}' // Squared katakana words
+        | '\u{1f200}'..='\u{1f202}' // Squared ほか, ココ and サ
     )
 }
 
@@ -188,8 +189,8 @@ mod tests {
     }
 
     #[test]
-    fn word_segments_keep_compatibility_katakana_and_drop_lone_marks() {
-        assert_eq!(word_segments("10㌔ ㋐"), ["10", "㌔", "㋐"]);
+    fn word_segments_keep_compatibility_kana_and_drop_lone_marks() {
+        assert_eq!(word_segments("10㌔ ㋐ 🈀"), ["10", "㌔", "㋐", "🈀"]);
         assert_eq!(word_segments("\u{345} `ﾞ` ㈱"), [""; 0]);
     }
 
