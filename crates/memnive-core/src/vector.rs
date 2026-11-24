@@ -144,7 +144,6 @@ impl Core {
     /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
     ///   with other parameters.
     /// - [`crate::Error::Invalid`] for an out-of-range limit or target.
-    /// - [`crate::Error::Segmentation`] if ICU fails to split a subject's text.
     pub fn missing_vector_chunks(
         &self,
         target: &VectorTarget,
@@ -220,8 +219,7 @@ impl Core {
     /// # Errors
     /// Returns [`crate::Error::VectorTargetMismatch`] if the target is
     /// registered with other parameters, or [`crate::Error::Invalid`] if
-    /// either parameter is zero. Returns [`crate::Error::Segmentation`] if
-    /// ICU fails to split a subject's text.
+    /// either parameter is zero.
     pub fn save_vectors(
         &self,
         target: &VectorTarget,
@@ -531,7 +529,6 @@ fn split_body<'a>(
     match pieces {
         Ok(pieces) => Ok(Some(pieces)),
         Err(SplitError::DoesNotFit) => Ok(None),
-        Err(SplitError::Segmentation(code)) => Err(Error::Segmentation(code)),
     }
 }
 

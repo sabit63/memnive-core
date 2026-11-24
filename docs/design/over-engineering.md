@@ -10,7 +10,7 @@
 - [1. DB・ファイル・復元・並行性](#1-dbファイル復元並行性)
 - [2. Scope 削除・忘却](#2-scope-削除忘却)
 - [3. SQL 実行計画・索引・状態表](#3-sql-実行計画索引状態表)
-- [4. 検索・`find`・テキスト処理・ICU](#4-検索findテキスト処理icu)
+- [4. 検索・`find`・テキスト処理](#4-検索findテキスト処理)
 - [5. LLM 連携・Entity 同一性判断・API クライアント・使用量](#5-llm-連携entity-同一性判断api-クライアント使用量)
 - [6. 過去レビューで見送り後に解消・対象外となった項目（参考）](#6-過去レビューで見送り後に解消対象外となった項目参考)
 
@@ -65,22 +65,21 @@
 
 ---
 
-## 4. 検索・`find`・テキスト処理・ICU
+## 4. 検索・`find`・テキスト処理
 
 | 項目 | 箇所 | 過剰／対応不要と判断した理由 |
 | --- | --- | --- |
 | `find` の cursor への HMAC 署名・暗号化導入 | [find/cursor.rs:32-72](../../crates/memnive-core/src/find/cursor.rs#L32-L72) | `core` は秘密鍵も認可も持たない設計であり、cursor 署名を `core` に入れるのは責務逸脱。ローカル個人利用では `row_id`・`memory_max` の露出も実害が薄く、外部公開 API に流す場合は Worker 側で署名する責務分離で足りる。 |
-| `best_lexical_match` / `first_match` の 1 パス化と `memnive-icu` の一時バッファ再利用 | [text/lexical.rs:57-87](../../crates/memnive-core/src/text/lexical.rs#L57-L87), [find/query.rs:283-302](../../crates/memnive-core/src/find/query.rs#L283-L302), [memnive-icu/src/lib.rs:78-87](../../crates/memnive-icu/src/lib.rs#L78-L87) | 重複する `chars().collect()` や長文入力時の一時バッファ確保は事実だが、実データの大半は短い会話文。[検索構造](../design/search.md#思い出すsearch) の方針どおり、`perf` や実運用で問題化してから着手するのが妥当。 |
-| `memnive-icu/shim.cpp` のスレッドローカル `UBreakIterator` 構造や FFI 境界の追加防御 | [crates/memnive-icu/shim.cpp](../../crates/memnive-icu/shim.cpp) | 現行の RAII 解放順序（`DetachText`）と長さ・容量検査で健全に保たれており、追加の抽象化は不要。 |
+| `best_lexical_match` / `first_match` の 1 パス化 | [text/lexical.rs:57-87](../../crates/memnive-core/src/text/lexical.rs#L57-L87), [find/query.rs:283-302](../../crates/memnive-core/src/find/query.rs#L283-L302) | 重複する `chars().collect()` は事実だが、実データの大半は短い会話文。[検索構造](../design/search.md#思い出すsearch) の方針どおり、`perf` や実運用で問題化してから着手するのが妥当。 |
 | `related` の並べ方を、続きの位置から索引で読み始められる順（種類と `row_id` の順など）に変える | [related.rs:262-274](../../crates/memnive-core/src/related.rs#L262-L274) | 各ページで 1 歩先を全件並べ直すので、全ページを読む時間は 1 歩先の数の 2 乗になる（プロフィール 20,000 の Entity から 20 件ずつ約 9.9 秒）。それでも 1 ページは約 11 ms、Topic だけなら約 0.01 ms で、重いのは大きなプロフィールのメンバーを全部読むときだけ。`find` と同じ時刻の順を保ち、実データで問題になってから変える（2026-11-24 にユーザーが判断。変えるときは cursor を作り直す）。[計測値](search.md#related-の計測値) |
 | `search::conditions::valid` の `ValidPeriodMode::Overlap`＋片側 `Unknown` の扱い変更 | [search/conditions.rs:141-170](../../crates/memnive-core/src/search/conditions.rs#L141-L170), [search/tests.rs:990-1029](../../crates/memnive-core/src/search/tests.rs#L990-L1029) | スキーマが `valid_from >= valid_to` を許容しているため、片端が `Unknown` のまま確定一致（`Matching`）にしない現行仕様は論理的に整合しておりテスト済み。 |
 | 字句索引の規則を変えたときの索引の作り直し（再索引） | [text/index.rs](../../crates/memnive-core/src/text/index.rs)（`RULES_VERSION`）, [db/open.rs](../../crates/memnive-core/src/db/open.rs)（`require_schema`） | リリース前は移行を持たない方針。規則の版が違う DB は開くときと復元するときに `SchemaMismatch` で拒むだけにし、DB を作り直してもらう。作り直しには長い書込み・キャンセル・`secure-delete` の扱いが要る（2026-11-24 にユーザーが判断）。 |
 | 検索で FTS5 が返した記録を解析し直す回数・量を減らす（日本語） | [text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs), [search/candidates.rs](../../crates/memnive-core/src/search/candidates.rs) | 一致した記録を文ごとに解析し直すため、日本語では IPADIC の分だけ延びる（`perf` の `PERF_JAPANESE`、よくある語の字句検索が Memory 8,000 件で ASCII の 110 ms に対して 472 ms、40,000 件で 639 ms に対して 2,357 ms）。[検索構造](search.md#思い出すsearch) の「全件採点」の方針どおり、実データで遅いと分かってから上限や解析結果の保存を考える（2026-11-24 にユーザーが判断）。 |
-| 日本語の並びを見つけるための ICU の辞書による区切りを省く | [text/words.rs](../../crates/memnive-core/src/text/words.rs)（`tokens`） | 並びの中の ICU の区切りは使わずに捨てているが、日本語約 30 万バイトで約 21 ms。上と同じく実測で問題になってから。 |
 | FTS5 の表の一覧を 1 つの定数にまとめる | [db/open.rs](../../crates/memnive-core/src/db/open.rs), [db/sweeper.rs](../../crates/memnive-core/src/db/sweeper.rs), [delete/scopes.rs](../../crates/memnive-core/src/delete/scopes.rs) | 3 か所に `memory_fts` と `knowledge_fts` が並ぶが、表を増やす予定がない。増やすときにまとめる。 |
 | 符号と `unicode61` の約束を `fts5vocab` で直接確かめるテスト | [text/index.rs](../../crates/memnive-core/src/text/index.rs) | トークナイザーは表の定義の文に入っていて、変えると `SchemaMismatch` になる。MATCH を通す今のテストで足りる。 |
 | IPADIC の辞書を圧縮して組み込み、最初の解析で展開する | [crates/memnive-ipadic](../../crates/memnive-ipadic) | 組み込む量は約 15.5 MB から約 5.7 MB になるが、展開に約 63 ms かかり、メモリが 15.5 MB 増える。使わない詳細を除いた辞書で足りる（2026-11-24 にユーザーが判断）。 |
 | 語の途中の一致（文字 n-gram）・表記ゆれ（正規化形を持つ辞書）・英語の語幹化 | [text/words.rs](../../crates/memnive-core/src/text/words.rs) | n-gram は誤ヒットと索引の大きさ、表記ゆれは SudachiDict など大きな辞書（Lindera 版で 131 MB の zip）、語幹化は Porter のまとめすぎ（`organ`・`univers`）が代償になる。意味検索（Vector）で補える。[検討](../proposals/japanese-english-tokenization.md)（2026-11-24 にユーザーが判断）。 |
+| タイ語・ラオ語・クメール語・ビルマ語を語に区切る（ICU4C の辞書、ICU4X の LSTM） | [text/unicode.rs](../../crates/memnive-core/src/text/unicode.rs) | この 4 言語は 1〜2 文字の断片になり、字句検索には使えない。区切るには同梱の ICU4C（C++ のビルド、`unsafe` の FFI、4MB のデータ）を持ち続けるか、ICU4X の区切りにする必要があり、後者は結合文字で終わる語を落とし、NFD のかなで日本語の語が変わった。主な対象は日本語と英語で、意味検索（Vector）は影響を受けない。[調査](../proposals/remove-memnive-icu.md)（2026-11-25 にユーザーが判断）。 |
 
 ---
 

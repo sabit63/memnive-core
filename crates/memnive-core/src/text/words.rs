@@ -1,15 +1,14 @@
 //! The stop words and word extraction of the lexical indexes.
 //!
-//! A text is first split into ICU words. ICU words of Japanese script that
-//! follow one another with nothing between them form a run, and IPADIC
-//! analyzes each run again: ICU's dictionary keeps compounds such as
-//! `東京タワー` whole and cuts inflections apart (`食べた` into `食` and
-//! `べた`), while the morphological analysis splits the compound and gives
-//! each inflected word its base form (`食べる`). Particles, auxiliary verbs,
-//! symbols unless their nonempty surfaces consist entirely of Han characters,
-//! and non-independent verbs and adjectives (`いる` in `走っている`) are left
-//! out. The stop word `こと` is also omitted. Every other ICU word is kept as
-//! it is. Text in kanji alone, such as Chinese, is analyzed as Japanese too.
+//! Unicode word boundaries split kanji and hiragana one character at a time
+//! and keep consecutive katakana together. Adjacent segments of Japanese
+//! script form a run that IPADIC analyzes. It splits compounds such as
+//! `東京タワー` and gives inflected words their base form (`食べる` for
+//! `食べた`). Particles, auxiliary verbs, symbols unless their nonempty
+//! surfaces consist entirely of Han characters, and non-independent verbs
+//! and adjectives (`いる` in `走っている`) are left out. The stop word `こと`
+//! is also omitted. Segments outside Japanese runs are normalized individually.
+//! Text in kanji alone, such as Chinese, is analyzed as Japanese too.
 //!
 //! Spaces and punctuation end a run, so a run never crosses the end of a
 //! passage and a passage gives the words it gives inside the whole text.
@@ -41,8 +40,7 @@ pub(crate) struct Token<'a> {
 /// and single hiragana characters.
 ///
 /// # Errors
-/// Returns [`Error::Segmentation`] if ICU fails and [`Error::Analysis`] if
-/// the morphological analysis fails.
+/// Returns [`Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn words(text: &str) -> Result<Vec<String>> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
@@ -69,10 +67,9 @@ fn is_term(key: &str) -> bool {
 /// leaves them out.
 ///
 /// # Errors
-/// Returns [`Error::Segmentation`] if ICU fails and [`Error::Analysis`] if
-/// the morphological analysis fails.
+/// Returns [`Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
-    let segments = unicode::word_segments(text).map_err(Error::Segmentation)?;
+    let segments = unicode::word_segments(text);
     let mut tokens = Vec::with_capacity(segments.len());
     let mut index = 0;
     while index < segments.len() {
@@ -81,7 +78,7 @@ pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
         if !is_japanese(segment) {
             tokens.push(Token {
                 text: segment,
-                key: normalize(segment)?,
+                key: normalize(segment),
             });
             continue;
         }
@@ -101,7 +98,7 @@ pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
 
 /// Appends the tokens of a run of Japanese script.
 fn japanese_tokens<'a>(run: &'a str, tokens: &mut Vec<Token<'a>>) -> Result<()> {
-    let normalized = NormalizedRun::new(run)?;
+    let normalized = NormalizedRun::new(run);
     let morphemes = memnive_ipadic::morphemes(&normalized.text)
         .map_err(|error| Error::Analysis(error.to_string()))?;
     for morpheme in morphemes {
@@ -112,7 +109,7 @@ fn japanese_tokens<'a>(run: &'a str, tokens: &mut Vec<Token<'a>>) -> Result<()> 
         // The surface is part of normalized text; a base form comes from the
         // dictionary and is normalized like any other word.
         let key = match morpheme.base_form {
-            Some(base) if base != surface => normalize(&base)?,
+            Some(base) if base != surface => normalize(&base),
             _ => surface.to_owned(),
         };
         let (start, end) = normalized.original(morpheme.start, morpheme.end);
@@ -134,25 +131,25 @@ struct NormalizedRun {
 }
 
 impl NormalizedRun {
-    fn new(run: &str) -> Result<Self> {
-        let text = normalize(run)?;
+    fn new(run: &str) -> Self {
+        let text = normalize(run);
         if text == run {
-            return Ok(Self {
+            return Self {
                 text,
                 bounds: Vec::new(),
-            });
+            };
         }
         // Normalizing one grapheme at a time keeps every boundary in place.
         // In Japanese script a composition such as `ﾃ` with `ﾞ` stays
         // inside one grapheme.
         let mut text = String::with_capacity(run.len());
         let mut bounds = Vec::new();
-        for grapheme in unicode::grapheme_segments(run).map_err(Error::Segmentation)? {
+        for grapheme in unicode::grapheme_segments(run) {
             bounds.push((text.len(), offset(run, grapheme)));
-            text.push_str(&normalize(grapheme)?);
+            text.push_str(&normalize(grapheme));
         }
         bounds.push((text.len(), run.len()));
-        Ok(Self { text, bounds })
+        Self { text, bounds }
     }
 
     /// The byte range in the run of the graphemes that a range of `text`
@@ -172,9 +169,8 @@ impl NormalizedRun {
     }
 }
 
-/// Whether every character of an ICU word is Japanese script: kana, kanji
-/// or the marks written with them.
-pub(super) fn is_japanese(word: &str) -> bool {
+/// Whether a segment consists entirely of kana, kanji and marks written with them.
+fn is_japanese(word: &str) -> bool {
     word.chars().all(|c| {
         matches!(c,
             '\u{2e80}'..='\u{2fdf}' // CJK and Kangxi radicals
@@ -203,19 +199,25 @@ fn offset(text: &str, part: &str) -> usize {
 ///
 /// The word is put in NFKC_Casefold form: full-width and half-width forms
 /// become their ordinary forms (`ＡＢＣ` and `ﾃﾞｰﾀ` to `abc` and `データ`),
-/// case is folded, and `Σ`, `σ` and `ς` all become `σ`. ICU segments every
-/// width the same way, so normalizing each word gives the words of the
-/// normalized text while each word stays a slice of the original.
-///
-/// # Errors
-/// Returns [`Error::Segmentation`] if ICU fails.
-pub(crate) fn normalize(word: &str) -> Result<String> {
-    unicode::nfkc_casefold(word).map_err(Error::Segmentation)
+/// case is folded, and `Σ`, `σ` and `ς` all become `σ`. Tokens keep their
+/// slices of the original text alongside the normalized keys.
+pub(crate) fn normalize(word: &str) -> String {
+    unicode::nfkc_casefold(word)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kangxi_radicals_join_japanese_runs() {
+        assert_eq!(words("⽇本").unwrap(), ["日本"]);
+    }
+
+    #[test]
+    fn numeric_symbols_do_not_become_terms() {
+        assert_eq!(words("½ ① 3rd").unwrap(), ["3rd"]);
+    }
 
     #[test]
     fn every_width_gives_the_same_words() {

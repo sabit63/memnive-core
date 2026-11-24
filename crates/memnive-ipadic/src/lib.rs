@@ -9,7 +9,7 @@
 //! words unless their nonempty surface consists entirely of Han characters.
 //! Among non-independent words, only verbs and adjectives are function words.
 //! The reduced files are vendored and checked against their pinned checksums
-//! like the ICU data, so building needs no network. The segmenter runs in
+//! at build time, so building needs no network. The segmenter runs in
 //! Lindera's decompose mode, which splits long compounds such as
 //! `関西国際空港` into the words a search looks for.
 

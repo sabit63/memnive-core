@@ -103,8 +103,6 @@ pub enum Error {
     VectorTargetMismatch,
     /// The destination of a backup already exists.
     DestinationExists,
-    /// ICU failed to segment or normalize text; carries the ICU error code.
-    Segmentation(i32),
     /// The Japanese morphological analyzer failed; carries its message.
     Analysis(String),
     /// A file-system failure.
@@ -141,9 +139,6 @@ impl fmt::Display for Error {
                 f.write_str("the vector target was registered with other parameters")
             }
             Self::DestinationExists => f.write_str("the destination already exists"),
-            Self::Segmentation(code) => {
-                write!(f, "ICU failed to segment or normalize text ({code})")
-            }
             Self::Analysis(message) => write!(f, "morphological analysis failed: {message}"),
             Self::Io(error) => write!(f, "I/O error: {error}"),
             Self::Sqlite(error) => write!(f, "SQLite error: {error}"),

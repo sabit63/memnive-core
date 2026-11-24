@@ -484,7 +484,6 @@ fn read_chunk(
                 .next()
                 .ok_or(Error::Corrupt("empty Memory split"))?,
             Err(SplitError::DoesNotFit) => return Ok(false),
-            Err(SplitError::Segmentation(code)) => return Err(Error::Segmentation(code)),
         };
         let bytes = entry.view(piece).markdown_bytes();
         chunk.push(entry, piece, bytes);

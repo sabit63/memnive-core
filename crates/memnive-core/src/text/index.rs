@@ -8,7 +8,7 @@
 //! A word goes into the index as a token of ASCII lowercase letters and
 //! digits. FTS5's `unicode61` tokenizer would otherwise cut a word at its
 //! punctuation (`can't` into `can` and `t`) and drop diacritics (`café` to
-//! `cafe`), and a match would no longer be a whole word as ICU segments it.
+//! `cafe`), and a match would no longer be a whole extracted word.
 //! With the encoding a match is always an exact word after NFKC_Casefold
 //! ([`super::words::normalize`]), so case and full-width or half-width forms
 //! do not matter.
@@ -47,13 +47,13 @@ impl KnowledgeText {
     }
 }
 
-/// The version of the rules that turn a text into index terms: the ICU
-/// words and normalization, the IPADIC analysis, the stop words and the token
+/// The version of the rules for turning text into index terms with Unicode
+/// word boundaries, NFKC_Casefold, IPADIC analysis, stop words and token
 /// encoding. A database keeps the version it was indexed under in
 /// `PRAGMA user_version` and is refused under another, since its stored terms
 /// would no longer meet the terms of a query. Raise it whenever
 /// [`index_terms`] can give another result for some text.
-pub(crate) const RULES_VERSION: i64 = 1;
+pub(crate) const RULES_VERSION: i64 = 2;
 
 /// The longest token stored as written, in bytes. FTS5 cuts a token at
 /// 32,768 bytes, far above this.
@@ -96,8 +96,7 @@ fn digest_token(word: &str) -> String {
 /// The words of `text` as stored in the `terms` column.
 ///
 /// # Errors
-/// Returns [`crate::Error::Segmentation`] if ICU fails and
-/// [`crate::Error::Analysis`] if the morphological analysis fails.
+/// Returns [`crate::Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn index_terms(text: &str) -> Result<String> {
     Ok(words(text)?
         .iter()

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/memnive-core", "crates/memnive-icu", "crates/memnive-ipadic"]
+members = ["crates/memnive-core", "crates/memnive-ipadic"]
 resolver = "3"
 
 [workspace.package]

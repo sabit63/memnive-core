@@ -1,177 +1,113 @@
-//! Backend selection for the ICU replacement investigation.
-//! See `docs/proposals/remove-memnive-icu.md`.
+//! UAX #29 word, sentence and grapheme boundaries, and NFKC_Casefold.
+//!
+//! Word boundaries use no dictionary. Kanji and hiragana split one character
+//! at a time, and scripts such as Thai split into fragments close to grapheme
+//! clusters.
 
-#[cfg(any(feature = "text-icu4x", feature = "text-unicode"))]
 mod casefold;
-#[cfg(feature = "text-icu4x")]
-mod icu4x;
-#[cfg(all(
-    test,
-    feature = "text-icu4c",
-    feature = "text-icu4x",
-    feature = "text-unicode"
-))]
-mod probe;
-#[cfg(feature = "text-unicode")]
-mod uax29;
 
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    all(
-        any(
-            feature = "text-icu4x",
-            all(feature = "text-icu4c", feature = "text-unicode")
-        ),
-        not(all(
-            test,
-            feature = "text-icu4c",
-            feature = "text-icu4x",
-            feature = "text-unicode"
-        ))
-    ),
-    expect(
-        dead_code,
-        reason = "only the probes select alternatives to the default"
-    )
-)]
-enum Backend {
-    #[cfg(feature = "text-icu4c")]
-    Icu4c,
-    #[cfg(feature = "text-icu4x")]
-    Icu4x,
-    #[cfg(feature = "text-icu4x")]
-    Icu4xDictionary,
-    /// The `Icu4x` boundaries with the word test of `Uax29` in place of
-    /// ICU4X's word type.
-    #[cfg(feature = "text-icu4x")]
-    Icu4xAlphanumeric,
-    #[cfg(feature = "text-unicode")]
-    Uax29,
-}
+use icu_properties::{CodePointMapData, props::GeneralCategory};
+use unicode_segmentation::UnicodeSegmentation;
 
-#[cfg(feature = "text-icu4c")]
-const DEFAULT_BACKEND: Backend = Backend::Icu4c;
-#[cfg(all(not(feature = "text-icu4c"), feature = "text-icu4x"))]
-const DEFAULT_BACKEND: Backend = Backend::Icu4x;
-#[cfg(all(
-    not(any(feature = "text-icu4c", feature = "text-icu4x")),
-    feature = "text-unicode"
-))]
-const DEFAULT_BACKEND: Backend = Backend::Uax29;
-#[cfg(not(any(
-    feature = "text-icu4c",
-    feature = "text-icu4x",
-    feature = "text-unicode"
-)))]
-const DEFAULT_BACKEND: Backend = compile_error!("enable text-icu4c, text-icu4x, or text-unicode");
-
-#[cfg(not(test))]
-const fn backend() -> Backend {
-    DEFAULT_BACKEND
-}
-
-#[cfg(test)]
-fn backend() -> Backend {
-    BACKEND_OVERRIDE.get().unwrap_or(DEFAULT_BACKEND)
-}
-
-#[cfg(test)]
-thread_local! {
-    static BACKEND_OVERRIDE: std::cell::Cell<Option<Backend>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-#[cfg_attr(
-    not(all(
-        feature = "text-icu4c",
-        feature = "text-icu4x",
-        feature = "text-unicode"
-    )),
-    expect(dead_code, reason = "the probes require all three features")
-)]
-fn with_backend<T>(backend: Backend, run: impl FnOnce() -> T) -> T {
-    struct RestoreBackend(Option<Backend>);
-
-    impl Drop for RestoreBackend {
-        fn drop(&mut self) {
-            BACKEND_OVERRIDE.set(self.0);
-        }
-    }
-
-    let _restore = RestoreBackend(BACKEND_OVERRIDE.replace(Some(backend)));
-    run()
-}
-
-/// Returns word-like segments, leaving out spaces and punctuation.
-pub(crate) fn word_segments(text: &str) -> Result<Vec<&str>, i32> {
-    match backend() {
-        #[cfg(feature = "text-icu4c")]
-        Backend::Icu4c => memnive_icu::word_segments(text),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4x => Ok(icu4x::word_segments(text, icu4x::auto())),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4xDictionary => Ok(icu4x::word_segments(text, icu4x::dictionary())),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4xAlphanumeric => Ok(icu4x::alphanumeric_segments(text, icu4x::auto())),
-        #[cfg(feature = "text-unicode")]
-        Backend::Uax29 => Ok(uax29::word_segments(text)),
-    }
+/// Returns segments containing an alphabetic character, a CJK radical or
+/// a decimal digit. Numeric symbols such as `½` and `①` do not count as words.
+/// Radicals such as `⽇` count because NFKC maps them to Han ideographs.
+pub(crate) fn word_segments(text: &str) -> Vec<&str> {
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    text.split_word_bound_indices()
+        .map(|(_, part)| part)
+        .filter(|part| {
+            part.chars().any(|character| {
+                character.is_alphabetic()
+                    || matches!(character, '\u{2e80}'..='\u{2fdf}')
+                    || categories.get(character) == GeneralCategory::DecimalNumber
+            })
+        })
+        .collect()
 }
 
 /// Splits at word boundaries, retaining the entire text.
-pub(crate) fn word_boundaries(text: &str) -> Result<Vec<&str>, i32> {
-    match backend() {
-        #[cfg(feature = "text-icu4c")]
-        Backend::Icu4c => memnive_icu::word_boundaries(text),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4x | Backend::Icu4xAlphanumeric => {
-            Ok(icu4x::word_boundaries(text, icu4x::auto()))
-        }
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4xDictionary => Ok(icu4x::word_boundaries(text, icu4x::dictionary())),
-        #[cfg(feature = "text-unicode")]
-        Backend::Uax29 => Ok(uax29::word_boundaries(text)),
-    }
+pub(crate) fn word_boundaries(text: &str) -> Vec<&str> {
+    text.split_word_bound_indices()
+        .map(|(_, part)| part)
+        .collect()
 }
 
 /// Splits at sentence boundaries, retaining the entire text.
-pub(crate) fn sentence_segments(text: &str) -> Result<Vec<&str>, i32> {
-    match backend() {
-        #[cfg(feature = "text-icu4c")]
-        Backend::Icu4c => memnive_icu::sentence_segments(text),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4x | Backend::Icu4xDictionary | Backend::Icu4xAlphanumeric => {
-            Ok(icu4x::sentence_segments(text))
-        }
-        #[cfg(feature = "text-unicode")]
-        Backend::Uax29 => Ok(uax29::sentence_segments(text)),
-    }
+pub(crate) fn sentence_segments(text: &str) -> Vec<&str> {
+    text.split_sentence_bound_indices()
+        .map(|(_, part)| part)
+        .collect()
 }
 
 /// Splits into extended grapheme clusters, retaining the entire text.
-pub(crate) fn grapheme_segments(text: &str) -> Result<Vec<&str>, i32> {
-    match backend() {
-        #[cfg(feature = "text-icu4c")]
-        Backend::Icu4c => memnive_icu::grapheme_segments(text),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4x | Backend::Icu4xDictionary | Backend::Icu4xAlphanumeric => {
-            Ok(icu4x::grapheme_segments(text))
-        }
-        #[cfg(feature = "text-unicode")]
-        Backend::Uax29 => Ok(uax29::grapheme_segments(text)),
-    }
+pub(crate) fn grapheme_segments(text: &str) -> Vec<&str> {
+    text.grapheme_indices(true).map(|(_, part)| part).collect()
 }
 
-/// Returns the backend's compatibility-normalized, case-folded form.
-pub(crate) fn nfkc_casefold(text: &str) -> Result<String, i32> {
-    match backend() {
-        #[cfg(feature = "text-icu4c")]
-        Backend::Icu4c => memnive_icu::nfkc_casefold(text),
-        #[cfg(feature = "text-icu4x")]
-        Backend::Icu4x | Backend::Icu4xDictionary | Backend::Icu4xAlphanumeric => {
-            Ok(casefold::nfkc_casefold(text))
+/// Returns the compatibility-normalized, case-folded form of the text.
+pub(crate) fn nfkc_casefold(text: &str) -> String {
+    casefold::nfkc_casefold(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_segments_keep_letters_decimal_digits_and_radicals() {
+        assert_eq!(word_segments("3rd ½ Ⅳ ① x_y _ 🙂"), ["3rd", "Ⅳ", "x_y"]);
+        assert_eq!(word_segments("⽇本"), ["⽇", "本"]);
+        assert_eq!(word_segments("cafe\u{301}"), ["cafe\u{301}"]);
+    }
+
+    #[test]
+    fn sentences_keep_punctuation_whitespace_and_utf8() {
+        let text = "「本番は30日です。」 検証は7日です。\nA is 3.14. B is 2.";
+        let sentences = sentence_segments(text);
+        assert_eq!(sentences.concat(), text);
+        assert_eq!(
+            sentences,
+            [
+                "「本番は30日です。」 ",
+                "検証は7日です。\n",
+                "A is 3.14. ",
+                "B is 2."
+            ]
+        );
+    }
+
+    #[test]
+    fn nfkc_casefold_unifies_widths_and_case() {
+        for (text, expected) in [
+            ("", ""),
+            ("ＡＢＣ１２３", "abc123"),
+            ("ﾃﾞｰﾀﾍﾞｰｽ", "データベース"),
+            ("ｶﾞｲﾄﾞ", "ガイド"),
+            ("Ｒｕｓｔ", "rust"),
+            ("東京　大阪", "東京 大阪"),
+            ("ΟΔΟΣ ς", "οδοσ σ"),
+            ("Straße", "strasse"),
+            ("①㈱", "1(株)"),
+            ("ﬁle", "file"),
+            ("a\u{200d}b", "ab"),
+            ("データ", "データ"),
+            ("\u{fdfa}", "صلى الله عليه وسلم"),
+            ("ΣσςＡＢＣﾃﾞｰﾀ", "σσσabcデータ"),
+        ] {
+            assert_eq!(nfkc_casefold(text), expected, "{text:?}");
         }
-        #[cfg(feature = "text-unicode")]
-        Backend::Uax29 => Ok(casefold::nfkc_casefold(text)),
+    }
+
+    #[test]
+    fn nfkc_casefold_applies_each_mapping_before_nfc() {
+        // Mapping each character first turns U+0345 into iota, then NFC
+        // composes the acute accent with that iota.
+        assert_eq!(nfkc_casefold("\u{3b1}\u{345}\u{301}"), "αί");
+    }
+
+    #[test]
+    fn nfkc_casefold_removes_soft_hyphens() {
+        assert_eq!(nfkc_casefold("a\u{ad}b"), "ab");
     }
 }
