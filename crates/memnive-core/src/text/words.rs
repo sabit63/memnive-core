@@ -169,24 +169,26 @@ impl NormalizedRun {
     }
 }
 
-/// Whether a segment consists entirely of kana, kanji and marks written with them.
+/// Whether a segment consists entirely of kana, kanji, their compatibility
+/// forms and the marks written with them.
 fn is_japanese(word: &str) -> bool {
     word.chars().all(|c| {
-        matches!(c,
-            '\u{2e80}'..='\u{2fdf}' // CJK and Kangxi radicals
-            | '\u{3005}'..='\u{3007}' // 々 〆 〇
-            | '\u{3031}'..='\u{3035}' // Vertical kana repeat marks
-            | '\u{3041}'..='\u{309f}' // Hiragana
-            | '\u{30a0}'..='\u{30ff}' // Katakana
-            | '\u{31f0}'..='\u{31ff}' // Katakana phonetic extensions
-            | '\u{3400}'..='\u{4dbf}' // CJK unified ideographs extension A
-            | '\u{4e00}'..='\u{9fff}' // CJK unified ideographs
-            | '\u{f900}'..='\u{faff}' // CJK compatibility ideographs
-            | '\u{fe00}'..='\u{fe0f}' // Variation selectors
-            | '\u{ff66}'..='\u{ff9f}' // Half-width katakana
-            | '\u{20000}'..='\u{3ffff}' // Supplementary and tertiary ideographs
-            | '\u{e0100}'..='\u{e01ef}' // Ideographic variation selectors
-        )
+        unicode::is_compatibility_cjk(c)
+            || matches!(c,
+                '\u{3005}'..='\u{3007}' // 々 〆 〇
+                | '\u{303b}' // 〻
+                | '\u{3031}'..='\u{3035}' // Vertical kana repeat marks
+                | '\u{3041}'..='\u{309f}' // Hiragana
+                | '\u{30a0}'..='\u{30ff}' // Katakana
+                | '\u{31f0}'..='\u{31ff}' // Katakana phonetic extensions
+                | '\u{3400}'..='\u{4dbf}' // CJK unified ideographs extension A
+                | '\u{4e00}'..='\u{9fff}' // CJK unified ideographs
+                | '\u{f900}'..='\u{faff}' // CJK compatibility ideographs
+                | '\u{fe00}'..='\u{fe0f}' // Variation selectors
+                | '\u{ff66}'..='\u{ff9f}' // Half-width katakana
+                | '\u{20000}'..='\u{3ffff}' // Supplementary and tertiary ideographs
+                | '\u{e0100}'..='\u{e01ef}' // Ideographic variation selectors
+            )
     })
 }
 
@@ -217,6 +219,19 @@ mod tests {
     #[test]
     fn numeric_symbols_do_not_become_terms() {
         assert_eq!(words("½ ① 3rd").unwrap(), ["3rd"]);
+    }
+
+    #[test]
+    fn compatibility_katakana_is_analyzed_as_katakana() {
+        assert_eq!(words("10㌔走った").unwrap(), ["10", "キロ", "走る"]);
+        assert_eq!(words("㌔").unwrap(), words("キロ").unwrap());
+    }
+
+    #[test]
+    fn japanese_and_hangul_leave_the_latin_words_they_touch() {
+        assert_eq!(words("色々API").unwrap(), ["色々", "api"]);
+        assert_eq!(words("API를 사용").unwrap(), ["api", "를", "사용"]);
+        assert_eq!(words("버전2").unwrap(), ["버전", "2"]);
     }
 
     #[test]
