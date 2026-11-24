@@ -4,6 +4,7 @@
 pub(crate) mod index;
 pub(crate) mod lexical;
 pub(crate) mod split;
+mod unicode;
 pub(crate) mod words;
 
 pub use lexical::Excerpt;

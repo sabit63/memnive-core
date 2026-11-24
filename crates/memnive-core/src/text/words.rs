@@ -14,6 +14,7 @@
 //! Spaces and punctuation end a run, so a run never crosses the end of a
 //! passage and a passage gives the words it gives inside the whole text.
 
+use super::unicode;
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 
@@ -71,7 +72,7 @@ fn is_term(key: &str) -> bool {
 /// Returns [`Error::Segmentation`] if ICU fails and [`Error::Analysis`] if
 /// the morphological analysis fails.
 pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
-    let segments = memnive_icu::word_segments(text).map_err(Error::Segmentation)?;
+    let segments = unicode::word_segments(text).map_err(Error::Segmentation)?;
     let mut tokens = Vec::with_capacity(segments.len());
     let mut index = 0;
     while index < segments.len() {
@@ -146,7 +147,7 @@ impl NormalizedRun {
         // inside one grapheme.
         let mut text = String::with_capacity(run.len());
         let mut bounds = Vec::new();
-        for grapheme in memnive_icu::grapheme_segments(run).map_err(Error::Segmentation)? {
+        for grapheme in unicode::grapheme_segments(run).map_err(Error::Segmentation)? {
             bounds.push((text.len(), offset(run, grapheme)));
             text.push_str(&normalize(grapheme)?);
         }
@@ -173,7 +174,7 @@ impl NormalizedRun {
 
 /// Whether every character of an ICU word is Japanese script: kana, kanji
 /// or the marks written with them.
-fn is_japanese(word: &str) -> bool {
+pub(super) fn is_japanese(word: &str) -> bool {
     word.chars().all(|c| {
         matches!(c,
             '\u{3005}'..='\u{3007}' // 々 〆 〇
@@ -208,7 +209,7 @@ fn offset(text: &str, part: &str) -> usize {
 /// # Errors
 /// Returns [`Error::Segmentation`] if ICU fails.
 pub(crate) fn normalize(word: &str) -> Result<String> {
-    memnive_icu::nfkc_casefold(word).map_err(Error::Segmentation)
+    unicode::nfkc_casefold(word).map_err(Error::Segmentation)
 }
 
 #[cfg(test)]

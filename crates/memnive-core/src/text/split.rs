@@ -1,5 +1,7 @@
 //! Lossless splitting within a caller-provided budget.
 
+use super::unicode;
+
 const SEGMENTATION_LOOKAHEAD: usize = 256;
 
 /// Why a text could not be split.
@@ -40,12 +42,12 @@ pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>
             let window_end =
                 remaining.ceil_char_boundary(limit.saturating_add(SEGMENTATION_LOOKAHEAD));
             let window = &remaining[..window_end];
-            end = last_end(memnive_icu::sentence_segments(window), limit)?;
+            end = last_end(unicode::sentence_segments(window), limit)?;
             if end.is_none() {
-                end = last_end(memnive_icu::word_boundaries(window), limit)?;
+                end = last_end(unicode::word_boundaries(window), limit)?;
             }
             if end.is_none() {
-                end = last_end(memnive_icu::grapheme_segments(window), limit)?;
+                end = last_end(unicode::grapheme_segments(window), limit)?;
             }
         }
         let end = end.filter(|end| *end > 0).ok_or(SplitError::DoesNotFit)?;
