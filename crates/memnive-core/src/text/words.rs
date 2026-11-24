@@ -5,8 +5,10 @@
 //! analyzes each run again: ICU's dictionary keeps compounds such as
 //! `東京タワー` whole and cuts inflections apart (`食べた` into `食` and
 //! `べた`), while the morphological analysis splits the compound and gives
-//! each inflected word its base form (`食べる`). Particles, auxiliary verbs
-//! and symbols are left out. Every other ICU word is kept as it is.
+//! each inflected word its base form (`食べる`). Particles, auxiliary verbs,
+//! symbols and words used non-independently (`いる` in `走っている`) are left
+//! out. Every other ICU word is kept as it is. Text in kanji alone, such as
+//! Chinese, is analyzed as Japanese too.
 //!
 //! Spaces and punctuation end a run, so a run never crosses the end of a
 //! passage and a passage gives the words it gives inside the whole text.
@@ -14,16 +16,14 @@
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 
+/// Keys that never become terms. Japanese function words are left out by the
+/// morphological analysis and single hiragana characters by [`is_term`], so
+/// only the Japanese words that still come out of the analysis are listed,
+/// as the keys they come out as.
 const STOP: &[&str] = &[
     "the", "a", "an", "and", "or", "is", "are", "to", "of", "for", "with", "i", "my", "it", "this",
-    "that", "は", "が", "を", "に", "の", "で", "と", "も", "です", "ます", "た", "て", "な", "だ",
-    "から", "する", "し", "たい", "こと", "その", "これ", "それ", "どう", "よう", "した", "って",
-    "いて", "えて",
+    "that", "する", "たい", "その", "これ", "それ", "どう", "よう", "えて",
 ];
-
-/// The IPADIC parts of speech that never become terms: particles (助詞),
-/// auxiliary verbs (助動詞) and symbols (記号).
-const SKIPPED_PARTS_OF_SPEECH: &[&str] = &["助詞", "助動詞", "記号"];
 
 /// One word of a text as the lexical rules see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,7 +102,7 @@ fn japanese_tokens<'a>(run: &'a str, tokens: &mut Vec<Token<'a>>) -> Result<()> 
     let morphemes = memnive_ipadic::morphemes(&normalized.text)
         .map_err(|error| Error::Analysis(error.to_string()))?;
     for morpheme in morphemes {
-        if SKIPPED_PARTS_OF_SPEECH.contains(&morpheme.part_of_speech.as_str()) {
+        if morpheme.function_word {
             continue;
         }
         let surface = &normalized.text[morpheme.start..morpheme.end];
@@ -246,6 +246,11 @@ mod tests {
                 &["明日", "打ち合わせ", "15", "時"],
             ),
             ("Rustで書く", &["rust", "書く"]),
+            ("走っている", &["走る"]),
+            ("確認してください", &["確認"]),
+            ("読みやすい", &["読む"]),
+            ("使うことができる", &["使う", "できる"]),
+            ("家にいる", &["家", "いる"]),
             ("The quick brown fox", &["quick", "brown", "fox"]),
         ] {
             assert_eq!(words(text).unwrap(), expected, "{text:?}");

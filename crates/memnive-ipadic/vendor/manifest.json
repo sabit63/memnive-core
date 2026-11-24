@@ -2,11 +2,11 @@
   "lindera": "7.0.0",
   "sourceUrl": "https://github.com/lindera/lindera/releases/download/v7.0.0/lindera-ipadic-7.0.0.zip",
   "sourceSha256": "92d9fae076aa0872dfceac53e89bbf6ab822f36a5eafc2b34a51cf2b949b8b33",
-  "reduction": "examples/reduce_dictionary.rs: part of speech and base forms that differ from the surface only; every other detail field is *",
+  "reduction": "examples/reduce_dictionary.rs: part of speech, the first subcategory where it is 非自立, and base forms that differ from the surface; every other detail field is *",
   "files": {
     "lindera-ipadic-7.0.0-reduced.zip": {
-      "sha256": "2b8146191466d4f02bd1bf8c4ef3b8f18db41726dee18d9399aa41529a8af20b",
-      "bytes": 5723190
+      "sha256": "258c564619a73d17246de6f60bbe80022c06d1e4ee31aaf6cbd15184ce329df1",
+      "bytes": 5724698
     },
     "NOTICE.txt": {
       "sha256": "2cf235bf0842d6d61eb0244fb22e645a321b12408a3cf75feb3a53577d885bde",
@@ -31,11 +31,11 @@
       "bytes": 1303488
     },
     "dict.words": {
-      "sha256": "2dc46cb0cf5195fa9715362fb1723ed73b7e9dd9a45de6f825d1d12038ec3541",
-      "bytes": 612811
+      "sha256": "4ee2056ca6445044b6d16c29fed2f04d381812e8070d169027c4496dc07ecdc6",
+      "bytes": 616649
     },
     "dict.wordsidx": {
-      "sha256": "d2a0948696ed70763b19ee04cbf6b74a0669afd06ad56874497f5e3d246683b8",
+      "sha256": "a4dc7a51b16fdf65be0c26f7ac5e5d59adfbcecb4cfe143da97b2c27791c7672",
       "bytes": 1568504
     },
     "matrix.mtx": {

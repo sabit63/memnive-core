@@ -1,8 +1,9 @@
 //! Japanese morphological analysis with an embedded IPADIC.
 //!
 //! The dictionary is Lindera's build of IPADIC reduced to what memnive reads
-//! (`examples/reduce_dictionary.rs`): each word keeps its part of speech and,
-//! where it differs from the surface, its base form. Everything segmentation
+//! (`examples/reduce_dictionary.rs`): each word keeps its part of speech,
+//! whether it is non-independent (非自立) and, where it differs from the
+//! surface, its base form. Everything segmentation
 //! reads is kept as it was, so texts segment as with the full dictionary.
 //! The reduced files are vendored and checked against their pinned checksums
 //! like the ICU data, so building needs no network. The segmenter runs in
@@ -22,8 +23,19 @@ mod embedded {
 
 /// The IPADIC field that holds the part of speech (品詞).
 const PART_OF_SPEECH: usize = 0;
+/// The IPADIC field that holds the first subcategory (品詞細分類1).
+const SUBCATEGORY: usize = 1;
 /// The IPADIC field that holds the base form (原形).
 const BASE_FORM: usize = 6;
+
+/// Whether an IPADIC word only serves the words around it: a particle
+/// (助詞), an auxiliary verb (助動詞), a symbol (記号), or a word used
+/// non-independently (非自立), such as `いる` in `走っている`, `くださる` in
+/// `確認してください` or `こと` in `使うことができる`. `いる` in `家にいる`
+/// stands on its own.
+fn function_word(part_of_speech: &str, subcategory: &str) -> bool {
+    matches!(part_of_speech, "助詞" | "助動詞" | "記号") || subcategory == "非自立"
+}
 
 /// One morpheme of an analyzed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,8 +44,9 @@ pub struct Morpheme {
     pub start: usize,
     /// The byte offset where the morpheme ends in the analyzed text.
     pub end: usize,
-    /// The part of speech, such as `名詞`, `動詞` or `助詞`.
-    pub part_of_speech: String,
+    /// Whether the word only serves the words around it: a particle, an
+    /// auxiliary verb, a symbol or a word used non-independently.
+    pub function_word: bool,
     /// The base form of an inflected word, such as `食べる` for `食べ`, or
     /// `None` when the word is its own base form or the dictionary does not
     /// know it.
@@ -92,15 +105,17 @@ pub fn morphemes(text: &str) -> Result<Vec<Morpheme>, Error> {
                 // Reading the fields in order allocates nothing for the ones
                 // in between.
                 let mut details = token.details_iter();
-                let part_of_speech = details.next().unwrap_or("*").to_owned();
+                let part_of_speech = details.next().unwrap_or("*");
+                let subcategory = details.nth(SUBCATEGORY - PART_OF_SPEECH - 1).unwrap_or("*");
+                let function_word = function_word(part_of_speech, subcategory);
                 let base_form = details
-                    .nth(BASE_FORM - PART_OF_SPEECH - 1)
+                    .nth(BASE_FORM - SUBCATEGORY - 1)
                     .filter(|form| *form != "*")
                     .map(str::to_owned);
                 Morpheme {
                     start,
                     end,
-                    part_of_speech,
+                    function_word,
                     base_form,
                 }
             })
@@ -112,11 +127,11 @@ pub fn morphemes(text: &str) -> Result<Vec<Morpheme>, Error> {
 mod tests {
     use super::*;
 
-    fn analyzed(text: &str) -> Vec<(&str, String, Option<String>)> {
+    fn analyzed(text: &str) -> Vec<(&str, bool, Option<String>)> {
         morphemes(text)
             .unwrap()
             .into_iter()
-            .map(|m| (&text[m.start..m.end], m.part_of_speech, m.base_form))
+            .map(|m| (&text[m.start..m.end], m.function_word, m.base_form))
             .collect()
     }
 
@@ -127,30 +142,55 @@ mod tests {
             .collect()
     }
 
+    fn word<'a>(
+        surface: &'a str,
+        function_word: bool,
+        base: Option<&str>,
+    ) -> (&'a str, bool, Option<String>) {
+        (surface, function_word, base.map(str::to_owned))
+    }
+
     #[test]
     fn compounds_split_and_inflections_carry_their_base_form() {
-        let word = |surface, part: &str, base: Option<&str>| {
-            (surface, part.to_owned(), base.map(str::to_owned))
-        };
         assert_eq!(
             analyzed("東京タワーに行った"),
             [
-                word("東京", "名詞", None),
-                word("タワー", "名詞", None),
-                word("に", "助詞", None),
-                word("行っ", "動詞", Some("行く")),
-                word("た", "助動詞", None),
+                word("東京", false, None),
+                word("タワー", false, None),
+                word("に", true, None),
+                word("行っ", false, Some("行く")),
+                word("た", true, None),
             ]
         );
         assert_eq!(
             analyzed("食べました"),
             [
-                word("食べ", "動詞", Some("食べる")),
-                word("まし", "助動詞", Some("ます")),
-                word("た", "助動詞", None),
+                word("食べ", false, Some("食べる")),
+                word("まし", true, Some("ます")),
+                word("た", true, None),
             ]
         );
         assert_eq!(surfaces("関西国際空港"), ["関西", "国際", "空港"]);
+    }
+
+    #[test]
+    fn non_independent_words_are_function_words() {
+        assert_eq!(
+            analyzed("走っている"),
+            [
+                word("走っ", false, Some("走る")),
+                word("て", true, None),
+                word("いる", true, None),
+            ]
+        );
+        assert_eq!(
+            analyzed("家にいる"),
+            [
+                word("家", false, None),
+                word("に", true, None),
+                word("いる", false, None),
+            ]
+        );
     }
 
     #[test]
@@ -158,7 +198,10 @@ mod tests {
         let text = "メムニブの設計";
         let first = &morphemes(text).unwrap()[0];
         assert_eq!(&text[first.start..first.end], "メムニブ");
-        assert_eq!(first.base_form, None);
+        assert_eq!(
+            (first.function_word, first.base_form.as_deref()),
+            (false, None)
+        );
         assert!(morphemes("").unwrap().is_empty());
         assert_eq!(surfaces("東京 大阪"), ["東京", "大阪"]);
     }

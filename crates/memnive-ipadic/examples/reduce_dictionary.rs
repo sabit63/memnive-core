@@ -1,11 +1,13 @@
 //! Writes the reduced IPADIC in `vendor/` from Lindera's build of IPADIC.
 //!
-//! memnive reads two fields of a word: its part of speech and its base form.
-//! The reduced dictionary keeps the part of speech, keeps the base form only
-//! where it differs from the word's own surface, writes every other field
-//! as `*` and stores each distinct entry once. Whether a base form is the
-//! surface is checked for every word by looking the base form up in the
-//! dictionary, so nothing is guessed. The files that segmentation reads (the
+//! memnive reads three fields of a word: its part of speech, whether it is
+//! non-independent (非自立, the first subcategory) and its base form. The
+//! reduced dictionary keeps the part of speech, keeps the first subcategory
+//! only where it is 非自立, keeps the base form only where it differs from
+//! the word's own surface, writes every other field as `*` and stores each
+//! distinct entry once. Whether a base form is the surface is checked for
+//! every word by looking the base form up in the dictionary, so nothing is
+//! guessed. The files that segmentation reads (the
 //! trie, the word entries and costs, the connection matrix, the character
 //! and unknown-word definitions and the metadata) are copied unchanged, so
 //! the reduced dictionary segments every text as the original does.
@@ -53,7 +55,10 @@ const COPIED: [&str; 7] = [
     "unk.bin",
 ];
 const PART_OF_SPEECH: usize = 0;
+const SUBCATEGORY: usize = 1;
 const BASE_FORM: usize = 6;
+/// The only first subcategory memnive reads.
+const NON_INDEPENDENT: &str = "非自立";
 /// The detail fields of an IPADIC entry, after the four common columns.
 const DETAIL_FIELDS: usize = 9;
 
@@ -105,7 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "lindera": "7.0.0",
         "sourceUrl": SOURCE_URL,
         "sourceSha256": SOURCE_SHA256,
-        "reduction": "examples/reduce_dictionary.rs: part of speech and base forms that differ from the surface only; every other detail field is *",
+        "reduction": "examples/reduce_dictionary.rs: part of speech, the first subcategory where it is 非自立, and base forms that differ from the surface; every other detail field is *",
         "files": {
             ARCHIVE: entry(&packed),
             "NOTICE.txt": entry(&notice),
@@ -198,6 +203,9 @@ fn reduce(dictionary: &Dictionary) -> Reduced {
         }
         let mut fields = ["*"; DETAIL_FIELDS];
         fields[PART_OF_SPEECH] = details[PART_OF_SPEECH];
+        if details[SUBCATEGORY] == NON_INDEPENDENT {
+            fields[SUBCATEGORY] = NON_INDEPENDENT;
+        }
         fields[BASE_FORM] = base;
         let joined = fields.join("\0");
         let offset = if let Some(offset) = offsets.get(&joined) {
