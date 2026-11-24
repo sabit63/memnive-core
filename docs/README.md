@@ -69,8 +69,6 @@ flowchart LR
 | --- | --- | --- |
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
-| [`memnive-icu`（同梱の ICU4C）を外せるかの調査](proposals/remove-memnive-icu.md) | 実装済み（ICU4C を外した） | `unicode-segmentation` と ICU4X を ICU4C と比べた結果（索引の語・正規化・ビルド時間・大きさ）、決めたことと入れた変更 |
-| [日本語と英語の字句索引（形態素解析と語幹化）の検討](proposals/japanese-english-tokenization.md) | 一部実装（日本語の IPADIC） | FTS5 の `porter unicode61` と Lindera の辞書（IPADIC・UniDic・SudachiDict）の実測、Rust 側で基本形を作る構成 |
 
 ## 判断記録（`reviews/`）
 
@@ -79,17 +77,3 @@ flowchart LR
 | ドキュメント | 位置付け | 扱う内容 |
 | --- | --- | --- |
 | [過剰実装と判断した指摘一覧](design/over-engineering.md) | 判断記録 | 共通の線引きと、DB・削除・SQL実行計画・検索・LLM連携で過剰実装／対応不要とした指摘と理由 |
-
----
-
-## 正本の分担
-
-同じ内容を複数の文書に重複して書かないため、詳細の正本は次のように分けています。
-
-- **データモデル・ライフサイクル・忘却・再構築**: [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md)
-- **読取り操作・検索順位・知識の条件・記録時点**: [検索構造](design/search.md)
-- **4段階のLLM入出力・検証・札と指紋・プロンプト変更時の挙動**: [知識グラフ構築時のLLM呼出し](design/llm-execution.md)
-- **SQLiteの物理ファイル・索引・実行計画・secure-delete・復元**: [DBの設計](design/database.md)
-- **HTTPクライアントの仕様と現行の固定設定値**: [EmbeddingとLLMのAPIの部品](design/api-clients.md)
-- **effort・上限を決めた評価データと経緯**: [生成モデルの設定の決め方](evaluation/llm-model-settings.md)
-- **呼び出し側（Worker）の責務と運用手順**: [Workerの責務](design/worker-responsibilities.md)
