@@ -53,7 +53,7 @@ impl KnowledgeText {
 /// `PRAGMA user_version` and is refused under another, since its stored terms
 /// would no longer meet the terms of a query. Raise it whenever
 /// [`index_terms`] can give another result for some text.
-pub(crate) const RULES_VERSION: i64 = 2;
+pub(crate) const RULES_VERSION: i64 = 1;
 
 /// The longest token stored as written, in bytes. FTS5 cuts a token at
 /// 32,768 bytes, far above this.
