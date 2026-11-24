@@ -1,6 +1,6 @@
 //! Lexical matching and excerpts for search.
 
-use super::words::{lowercase, words};
+use super::words::{normalize, words};
 use std::collections::BTreeSet;
 
 /// The first matching token in the best-scoring passage, in Unicode scalars.
@@ -69,10 +69,14 @@ pub(crate) fn best_lexical_match(
             continue;
         }
         // ICU returns borrowed slices of the original text, without normalization.
-        let Some(token) = memnive_icu::word_segments(&passage)?
-            .into_iter()
-            .find(|token| terms.contains(&lowercase(token)))
-        else {
+        let mut found = None;
+        for token in memnive_icu::word_segments(&passage)? {
+            if terms.contains(&normalize(token)?) {
+                found = Some(token);
+                break;
+            }
+        }
+        let Some(token) = found else {
             return Ok(None);
         };
         let byte = token.as_ptr() as usize - passage.as_ptr() as usize;

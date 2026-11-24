@@ -1,4 +1,6 @@
 // Minimal owned ICU boundary: no ICU handles or global settings reach the host.
+#include "unicode/bytestream.h"
+#include "unicode/normalizer2.h"
 #include "unicode/ubrk.h"
 #include "unicode/udata.h"
 #include "unicode/utext.h"
@@ -99,4 +101,21 @@ extern "C" int32_t memnive_icu_word_bounds(const char *input, int32_t length,
 extern "C" int32_t memnive_icu_graphemes(const char *input, int32_t length,
                                        Boundary *output, int32_t capacity) {
   return segments(input, length, output, capacity, UBRK_CHARACTER);
+}
+// Writes the NFKC_Casefold form of the UTF-8 input and returns its length in
+// bytes. A length above `capacity` means the output did not fit: nothing
+// usable was written and the caller retries with that capacity.
+extern "C" int32_t memnive_icu_nfkc_casefold(const char *input, int32_t length,
+                                           char *output, int32_t capacity) {
+  UErrorCode error = U_ZERO_ERROR;
+  const icu::Normalizer2 *normalizer =
+      icu::Normalizer2::getNFKCCasefoldInstance(error);
+  if (U_FAILURE(error)) return -error;
+  icu::CheckedArrayByteSink sink(output, capacity);
+  normalizer->normalizeUTF8(0, icu::StringPiece(input, length), sink, nullptr,
+                            error);
+  if (U_FAILURE(error)) return -error;
+  // The sink counts every byte offered to it, including those past capacity.
+  if (sink.NumberOfBytesAppended() == INT32_MAX) return -U_BUFFER_OVERFLOW_ERROR;
+  return sink.NumberOfBytesAppended();
 }

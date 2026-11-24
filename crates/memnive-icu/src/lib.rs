@@ -1,5 +1,6 @@
-//! Private, statically linked ICU 78.3 text segmentation. The ICU symbols and
-//! C++ namespace are suffixed to coexist with an embedding application's ICU.
+//! Private, statically linked ICU 78.3 text segmentation and normalization.
+//! The ICU symbols and C++ namespace are suffixed to coexist with an embedding
+//! application's ICU.
 use std::sync::OnceLock;
 include!(concat!(env!("OUT_DIR"), "/data.rs"));
 #[repr(C)]
@@ -34,6 +35,12 @@ unsafe extern "C" {
         output: *mut Boundary,
         capacity: i32,
     ) -> i32;
+    fn memnive_icu_nfkc_casefold(
+        input: *const u8,
+        length: i32,
+        output: *mut u8,
+        capacity: i32,
+    ) -> i32;
 }
 /// Returns the ICU words that contain letters, numbers, kana or ideographs,
 /// skipping spaces and punctuation.
@@ -64,17 +71,50 @@ pub fn word_boundaries(text: &str) -> Result<Vec<&str>, i32> {
 pub fn grapheme_segments(text: &str) -> Result<Vec<&str>, i32> {
     segments(text, memnive_icu_graphemes)
 }
-fn segments(
-    text: &str,
-    segment: unsafe extern "C" fn(*const u8, i32, *mut Boundary, i32) -> i32,
-) -> Result<Vec<&str>, i32> {
+/// Returns the NFKC_Casefold form of `text`: compatibility characters such
+/// as full-width and half-width forms become their ordinary forms, case is
+/// folded (`Σ`, `σ` and `ς` all become `σ`) and default ignorable code points
+/// such as zero-width joiners are removed.
+///
+/// # Errors
+/// Returns the ICU status code if initialization or normalization fails.
+pub fn nfkc_casefold(text: &str) -> Result<String, i32> {
+    initialize()?;
+    let length = i32::try_from(text.len()).map_err(|_| 1)?;
+    // Most text keeps or shrinks its length; a longer result is retried once
+    // with the length ICU reported.
+    let mut capacity = length;
+    for _ in 0..2 {
+        let mut output = vec![0u8; usize::try_from(capacity).map_err(|_| 1)?];
+        // SAFETY: `length` and `capacity` describe the live input and output
+        // allocations, which outlive this synchronous call. ICU writes at most
+        // `capacity` bytes and retains no pointer.
+        let needed = unsafe {
+            memnive_icu_nfkc_casefold(text.as_ptr(), length, output.as_mut_ptr(), capacity)
+        };
+        if needed < 0 {
+            return Err(-needed);
+        }
+        if needed <= capacity {
+            output.truncate(usize::try_from(needed).map_err(|_| 1)?);
+            return String::from_utf8(output).map_err(|_| 1);
+        }
+        capacity = needed;
+    }
+    Err(1)
+}
+fn initialize() -> Result<(), i32> {
     static INITIALIZED: OnceLock<i32> = OnceLock::new();
     // SAFETY: DATA is an aligned, immutable static, so the pointer ICU retains
     // stays valid for the process lifetime. OnceLock runs this exactly once.
     let status = *INITIALIZED.get_or_init(|| unsafe { memnive_icu_initialize(DATA.0.as_ptr()) });
-    if status != 0 {
-        return Err(status);
-    }
+    if status == 0 { Ok(()) } else { Err(status) }
+}
+fn segments(
+    text: &str,
+    segment: unsafe extern "C" fn(*const u8, i32, *mut Boundary, i32) -> i32,
+) -> Result<Vec<&str>, i32> {
+    initialize()?;
     let length = i32::try_from(text.len()).map_err(|_| 1)?;
     let capacity = i32::try_from(text.chars().count())
         .map_err(|_| 1)?
@@ -114,6 +154,28 @@ mod tests {
         word_boundaries,
         grapheme_segments,
     ];
+
+    #[test]
+    fn nfkc_casefold_unifies_widths_and_case() {
+        for (text, expected) in [
+            ("", ""),
+            ("ＡＢＣ１２３", "abc123"),
+            ("ﾃﾞｰﾀﾍﾞｰｽ", "データベース"),
+            ("ｶﾞｲﾄﾞ", "ガイド"),
+            ("Ｒｕｓｔ", "rust"),
+            ("東京　大阪", "東京 大阪"),
+            ("ΟΔΟΣ ς", "οδοσ σ"),
+            ("Straße", "strasse"),
+            ("①㈱", "1(株)"),
+            ("ﬁle", "file"),
+            ("a\u{200d}b", "ab"),
+            ("データ", "データ"),
+        ] {
+            assert_eq!(nfkc_casefold(text).unwrap(), expected, "{text:?}");
+        }
+        // U+FDFA grows from 3 to 33 bytes, past the first capacity.
+        assert_eq!(nfkc_casefold("\u{fdfa}").unwrap(), "صلى الله عليه وسلم");
+    }
 
     #[test]
     fn sentences_keep_punctuation_whitespace_and_utf8() {

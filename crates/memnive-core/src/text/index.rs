@@ -9,7 +9,9 @@
 //! digits. FTS5's `unicode61` tokenizer would otherwise cut a word at its
 //! punctuation (`can't` into `can` and `t`) and drop diacritics (`café` to
 //! `cafe`), and a match would no longer be a whole word as ICU segments it.
-//! With the encoding a match is always an exact word, case aside.
+//! With the encoding a match is always an exact word after NFKC_Casefold
+//! ([`super::words::normalize`]), so case and full-width or half-width forms
+//! do not matter.
 
 use super::words::words;
 use crate::error::{Error, Result};
@@ -275,6 +277,34 @@ mod tests {
         };
         assert!(matches(&first));
         assert!(!matches(&second));
+    }
+
+    #[test]
+    fn full_width_and_half_width_forms_find_each_other() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SCHEMA).unwrap();
+        for (row_id, body) in [
+            (1, "ＡＰＩキーはﾃﾞｰﾀﾍﾞｰｽに保存"),
+            (2, "API key is in the database"),
+            (3, "iPhone15を買った"),
+        ] {
+            index_memory(&db, row_id, body).unwrap();
+        }
+        let rows = |text: &str| -> Vec<i64> {
+            let expression = match_expression(&words(text).unwrap(), Combine::Any).unwrap();
+            db.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rowid")
+                .unwrap()
+                .query_map([expression], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(rows("api"), [1, 2]);
+        assert_eq!(rows("ＡＰＩ"), [1, 2]);
+        assert_eq!(rows("データベース"), [1]);
+        assert_eq!(rows("ﾃﾞｰﾀﾍﾞｰｽ"), [1]);
+        assert_eq!(rows("ｉＰｈｏｎｅ１５"), [3]);
+        assert_eq!(rows("IPHONE15"), [3]);
     }
 
     #[test]
