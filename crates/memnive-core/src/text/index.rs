@@ -323,6 +323,8 @@ mod tests {
             (1, "東京タワーに行った"),
             (2, "寿司を食べました"),
             (3, "京都に住む"),
+            (4, "会議の日は来週"),
+            (5, "𠮷田さんに会った"),
         ] {
             index_memory(&db, row_id, body).unwrap();
         }
@@ -341,6 +343,11 @@ mod tests {
         assert_eq!(rows("食べる"), [2]);
         assert_eq!(rows("寿司を食べた"), [2]);
         assert_eq!(rows("京都"), [3]);
+        // A word kept in a query of its own is also kept inside a sentence.
+        assert_eq!(rows("会議 日"), [4]);
+        // A kanji that IPADIC does not know is still a word.
+        assert_eq!(rows("𠮷田"), [5]);
+        assert_eq!(rows("𠮷"), [5]);
     }
 
     #[test]

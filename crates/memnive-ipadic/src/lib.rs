@@ -5,6 +5,9 @@
 //! whether it is non-independent (非自立) and, where it differs from the
 //! surface, its base form. Everything segmentation
 //! reads is kept as it was, so texts segment as with the full dictionary.
+//! Particles and auxiliary verbs are function words. Symbols are function
+//! words unless their nonempty surface consists entirely of Han characters.
+//! Among non-independent words, only verbs and adjectives are function words.
 //! The reduced files are vendored and checked against their pinned checksums
 //! like the ICU data, so building needs no network. The segmenter runs in
 //! Lindera's decompose mode, which splits long compounds such as
@@ -28,13 +31,31 @@ const SUBCATEGORY: usize = 1;
 /// The IPADIC field that holds the base form (原形).
 const BASE_FORM: usize = 6;
 
-/// Whether an IPADIC word only serves the words around it: a particle
-/// (助詞), an auxiliary verb (助動詞), a symbol (記号), or a word used
-/// non-independently (非自立), such as `いる` in `走っている`, `くださる` in
-/// `確認してください` or `こと` in `使うことができる`. `いる` in `家にいる`
-/// stands on its own.
-fn function_word(part_of_speech: &str, subcategory: &str) -> bool {
-    matches!(part_of_speech, "助詞" | "助動詞" | "記号") || subcategory == "非自立"
+/// Whether an IPADIC word only serves the words around it. Particles (助詞)
+/// and auxiliary verbs (助動詞) are function words. Symbols (記号) are function
+/// words unless their nonempty surface consists entirely of Han characters.
+/// Of non-independent words (非自立), only verbs and adjectives are function
+/// words, such as `いる` in `走っている` and `くださる` in `確認してください`.
+/// `いる` in `家にいる` stands on its own.
+fn function_word(part_of_speech: &str, subcategory: &str, surface: &str) -> bool {
+    if matches!(part_of_speech, "助詞" | "助動詞") {
+        return true;
+    }
+    if part_of_speech == "記号" {
+        return !is_han_word(surface);
+    }
+    matches!(part_of_speech, "動詞" | "形容詞") && subcategory == "非自立"
+}
+
+/// Whether `surface` is nonempty and every character is in a Han block.
+fn is_han_word(surface: &str) -> bool {
+    !surface.is_empty()
+        && surface.chars().all(|character| {
+            matches!(
+                character as u32,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF
+            )
+        })
 }
 
 /// One morpheme of an analyzed text.
@@ -45,7 +66,8 @@ pub struct Morpheme {
     /// The byte offset where the morpheme ends in the analyzed text.
     pub end: usize,
     /// Whether the word only serves the words around it: a particle, an
-    /// auxiliary verb, a symbol or a word used non-independently.
+    /// auxiliary verb, a symbol unless its nonempty surface consists entirely
+    /// of Han characters, or a non-independent verb or adjective.
     pub function_word: bool,
     /// The base form of an inflected word, such as `食べる` for `食べ`, or
     /// `None` when the word is its own base form or the dictionary does not
@@ -107,7 +129,7 @@ pub fn morphemes(text: &str) -> Result<Vec<Morpheme>, Error> {
                 let mut details = token.details_iter();
                 let part_of_speech = details.next().unwrap_or("*");
                 let subcategory = details.nth(SUBCATEGORY - PART_OF_SPEECH - 1).unwrap_or("*");
-                let function_word = function_word(part_of_speech, subcategory);
+                let function_word = function_word(part_of_speech, subcategory, &text[start..end]);
                 let base_form = details
                     .nth(BASE_FORM - SUBCATEGORY - 1)
                     .filter(|form| *form != "*")
@@ -174,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn non_independent_words_are_function_words() {
+    fn only_non_independent_verbs_and_adjectives_are_function_words() {
         assert_eq!(
             analyzed("走っている"),
             [
@@ -190,6 +212,19 @@ mod tests {
                 word("に", true, None),
                 word("いる", false, None),
             ]
+        );
+        assert_eq!(
+            analyzed("会議の日"),
+            [
+                word("会議", false, None),
+                word("の", true, None),
+                word("日", false, None),
+            ]
+        );
+        assert!(
+            analyzed("𠮷野家")
+                .iter()
+                .any(|(surface, function_word, _)| *surface == "𠮷" && !function_word)
         );
     }
 

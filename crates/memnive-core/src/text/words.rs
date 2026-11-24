@@ -6,9 +6,10 @@
 //! `東京タワー` whole and cuts inflections apart (`食べた` into `食` and
 //! `べた`), while the morphological analysis splits the compound and gives
 //! each inflected word its base form (`食べる`). Particles, auxiliary verbs,
-//! symbols and words used non-independently (`いる` in `走っている`) are left
-//! out. Every other ICU word is kept as it is. Text in kanji alone, such as
-//! Chinese, is analyzed as Japanese too.
+//! symbols unless their nonempty surfaces consist entirely of Han characters,
+//! and non-independent verbs and adjectives (`いる` in `走っている`) are left
+//! out. The stop word `こと` is also omitted. Every other ICU word is kept as
+//! it is. Text in kanji alone, such as Chinese, is analyzed as Japanese too.
 //!
 //! Spaces and punctuation end a run, so a run never crosses the end of a
 //! passage and a passage gives the words it gives inside the whole text.
@@ -19,10 +20,11 @@ use std::collections::HashSet;
 /// Keys that never become terms. Japanese function words are left out by the
 /// morphological analysis and single hiragana characters by [`is_term`], so
 /// only the Japanese words that still come out of the analysis are listed,
-/// as the keys they come out as.
+/// as the keys they come out as. `こと` is a non-independent noun, which the
+/// analysis keeps.
 const STOP: &[&str] = &[
     "the", "a", "an", "and", "or", "is", "are", "to", "of", "for", "with", "i", "my", "it", "this",
-    "that", "する", "たい", "その", "これ", "それ", "どう", "よう", "えて",
+    "that", "する", "こと", "たい", "その", "これ", "それ", "どう", "よう", "えて",
 ];
 
 /// One word of a text as the lexical rules see it.
@@ -245,9 +247,17 @@ mod tests {
                 "明日の打ち合わせは15時から",
                 &["明日", "打ち合わせ", "15", "時"],
             ),
+            ("会議の日", &["会議", "日"]),
+            ("部屋の中", &["部屋", "中"]),
+            (
+                "𠮷野家で牛丼を食べた",
+                &["𠮷", "野家", "牛", "丼", "食べる"],
+            ),
+            ("𠮟る", &["𠮟"]),
             ("Rustで書く", &["rust", "書く"]),
             ("走っている", &["走る"]),
             ("確認してください", &["確認"]),
+            ("食べてほしい", &["食べる"]),
             ("読みやすい", &["読む"]),
             ("使うことができる", &["使う", "できる"]),
             ("家にいる", &["家", "いる"]),
