@@ -1,0 +1,15 @@
+{
+  "lindera": "7.0.0",
+  "sourceUrl": "https://github.com/lindera/lindera/releases/download/v7.0.0/lindera-ipadic-7.0.0.zip",
+  "sourceSha256": "92d9fae076aa0872dfceac53e89bbf6ab822f36a5eafc2b34a51cf2b949b8b33",
+  "files": {
+    "lindera-ipadic-7.0.0.zip": {
+      "sha256": "92d9fae076aa0872dfceac53e89bbf6ab822f36a5eafc2b34a51cf2b949b8b33",
+      "bytes": 10519912
+    },
+    "NOTICE.txt": {
+      "sha256": "2cf235bf0842d6d61eb0244fb22e645a321b12408a3cf75feb3a53577d885bde",
+      "bytes": 4092
+    }
+  }
+}

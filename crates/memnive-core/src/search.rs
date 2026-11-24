@@ -324,7 +324,7 @@ impl Core {
                 return Err(Invalid::new("min_similarity", InvalidReason::OutOfRange).into());
             }
         }
-        let terms = words(&input.query).map_err(Error::Segmentation)?;
+        let terms = words(&input.query)?;
         let expression = match_expression(&terms, Combine::Any);
         let mut scope_ids = Vec::with_capacity(input.scope_ids.len());
         for &scope in &input.scope_ids {

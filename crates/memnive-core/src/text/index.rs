@@ -14,7 +14,7 @@
 //! do not matter.
 
 use super::words::words;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::hash::sha256;
 use rusqlite::{Connection, params};
 use std::fmt::Write;
@@ -88,10 +88,10 @@ fn digest_token(word: &str) -> String {
 /// The words of `text` as stored in the `terms` column.
 ///
 /// # Errors
-/// Returns [`Error::Segmentation`] if ICU fails.
+/// Returns [`crate::Error::Segmentation`] if ICU fails and
+/// [`crate::Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn index_terms(text: &str) -> Result<String> {
-    Ok(words(text)
-        .map_err(Error::Segmentation)?
+    Ok(words(text)?
         .iter()
         .map(|word| token(word))
         .collect::<Vec<_>>()
@@ -101,7 +101,7 @@ pub(crate) fn index_terms(text: &str) -> Result<String> {
 /// Indexes the body of the Memory stored at `row_id`.
 ///
 /// # Errors
-/// Returns an error if ICU or SQLite fails.
+/// Returns an error if word extraction or SQLite fails.
 pub(crate) fn index_memory(db: &Connection, row_id: i64, body: &str) -> Result<()> {
     db.prepare_cached("INSERT INTO memory_fts(rowid, terms) VALUES (?, ?)")?
         .execute(params![row_id, index_terms(body)?])?;
@@ -121,7 +121,7 @@ pub(crate) fn unindex_memory(db: &Connection, row_id: i64) -> Result<()> {
 /// Indexes one text of a knowledge record.
 ///
 /// # Errors
-/// Returns an error if ICU or SQLite fails.
+/// Returns an error if word extraction or SQLite fails.
 pub(crate) fn index_knowledge(
     db: &Connection,
     kind: KnowledgeText,
@@ -305,6 +305,34 @@ mod tests {
         assert_eq!(rows("ﾃﾞｰﾀﾍﾞｰｽ"), [1]);
         assert_eq!(rows("ｉＰｈｏｎｅ１５"), [3]);
         assert_eq!(rows("IPHONE15"), [3]);
+    }
+
+    #[test]
+    fn japanese_words_match_inside_compounds_and_across_inflections() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SCHEMA).unwrap();
+        for (row_id, body) in [
+            (1, "東京タワーに行った"),
+            (2, "寿司を食べました"),
+            (3, "京都に住む"),
+        ] {
+            index_memory(&db, row_id, body).unwrap();
+        }
+        let rows = |text: &str| -> Vec<i64> {
+            let expression = match_expression(&words(text).unwrap(), Combine::All).unwrap();
+            db.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rowid")
+                .unwrap()
+                .query_map([expression], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(rows("東京"), [1]);
+        assert_eq!(rows("タワー"), [1]);
+        assert_eq!(rows("行く"), [1]);
+        assert_eq!(rows("食べる"), [2]);
+        assert_eq!(rows("寿司を食べた"), [2]);
+        assert_eq!(rows("京都"), [3]);
     }
 
     #[test]

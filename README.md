@@ -15,6 +15,7 @@ SQLite データベースを単独で所有し、会話記録とそこから構�
 | --- | --- |
 | [`crates/memnive-core`](crates/memnive-core) | コア本体（DB 管理・検索・知識グラフ・API クライアント） |
 | [`crates/memnive-icu`](crates/memnive-icu) | 語の区切りを行う ICU クレート |
+| [`crates/memnive-ipadic`](crates/memnive-ipadic) | 日本語の形態素解析を行う IPADIC（Lindera）クレート |
 
 ## 開発
 

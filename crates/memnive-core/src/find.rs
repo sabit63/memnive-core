@@ -165,7 +165,7 @@ impl Core {
 
         let terms = if let Some(text) = &input.words {
             validate_text("words", text, usize::MAX)?;
-            words(text).map_err(Error::Segmentation)?
+            words(text)?
         } else {
             Vec::new()
         };
