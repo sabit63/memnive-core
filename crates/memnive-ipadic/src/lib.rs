@@ -1,9 +1,13 @@
 //! Japanese morphological analysis with an embedded IPADIC.
 //!
-//! The dictionary is Lindera's build of IPADIC, vendored and checked against
-//! its pinned checksum like the ICU data, so building needs no network. The
-//! segmenter runs in Lindera's decompose mode, which splits long compounds
-//! such as `関西国際空港` into the words a search looks for.
+//! The dictionary is Lindera's build of IPADIC reduced to what memnive reads
+//! (`examples/reduce_dictionary.rs`): each word keeps its part of speech and,
+//! where it differs from the surface, its base form. Everything segmentation
+//! reads is kept as it was, so texts segment as with the full dictionary.
+//! The reduced files are vendored and checked against their pinned checksums
+//! like the ICU data, so building needs no network. The segmenter runs in
+//! Lindera's decompose mode, which splits long compounds such as
+//! `関西国際空港` into the words a search looks for.
 
 use lindera_segmenter::mode::{Mode, Penalty};
 use lindera_segmenter::segmenter::Segmenter;
@@ -30,8 +34,9 @@ pub struct Morpheme {
     pub end: usize,
     /// The part of speech, such as `名詞`, `動詞` or `助詞`.
     pub part_of_speech: String,
-    /// The base form of the word, such as `食べる` for `食べ`, or `None` for
-    /// a word the dictionary does not know.
+    /// The base form of an inflected word, such as `食べる` for `食べ`, or
+    /// `None` when the word is its own base form or the dictionary does not
+    /// know it.
     pub base_form: Option<String>,
 }
 
@@ -124,16 +129,25 @@ mod tests {
 
     #[test]
     fn compounds_split_and_inflections_carry_their_base_form() {
-        let word =
-            |surface, part: &str, base: &str| (surface, part.to_owned(), Some(base.to_owned()));
+        let word = |surface, part: &str, base: Option<&str>| {
+            (surface, part.to_owned(), base.map(str::to_owned))
+        };
         assert_eq!(
             analyzed("東京タワーに行った"),
             [
-                word("東京", "名詞", "東京"),
-                word("タワー", "名詞", "タワー"),
-                word("に", "助詞", "に"),
-                word("行っ", "動詞", "行く"),
-                word("た", "助動詞", "た"),
+                word("東京", "名詞", None),
+                word("タワー", "名詞", None),
+                word("に", "助詞", None),
+                word("行っ", "動詞", Some("行く")),
+                word("た", "助動詞", None),
+            ]
+        );
+        assert_eq!(
+            analyzed("食べました"),
+            [
+                word("食べ", "動詞", Some("食べる")),
+                word("まし", "助動詞", Some("ます")),
+                word("た", "助動詞", None),
             ]
         );
         assert_eq!(surfaces("関西国際空港"), ["関西", "国際", "空港"]);

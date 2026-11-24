@@ -17,5 +17,12 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2
 # Gives zip's deflate the pure Rust backend, as memnive-icu's build uses.
 flate2 = "1.1.11"
 
+# For examples/reduce_dictionary.rs, which writes the vendored dictionary.
+[dev-dependencies]
+sha2 = "0.11.1"
+serde_json.workspace = true
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1.1.11"
+
 [lints]
 workspace = true
