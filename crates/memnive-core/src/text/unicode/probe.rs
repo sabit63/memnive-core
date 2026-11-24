@@ -280,6 +280,19 @@ fn probe_speed() -> io::Result<()> {
         "{} inputs, {bytes} bytes, best of {TIMING_RUNS} runs",
         inputs.len()
     );
+    // Every backend normalizes the reference's words, so the timings compare
+    // the normalizers alone.
+    let segments: Vec<_> = with_backend(REFERENCE, || {
+        inputs
+            .iter()
+            .flat_map(|input| word_segments(&input.text).unwrap())
+            .collect()
+    });
+    let segment_bytes: usize = segments.iter().map(|segment| segment.len()).sum();
+    println!(
+        "nfkc_casefold input: {} words, {segment_bytes} bytes",
+        segments.len()
+    );
     for backend in [REFERENCE].into_iter().chain(ALTERNATIVES) {
         with_backend(backend, || {
             let words = best_time(|| {
@@ -297,24 +310,16 @@ fn probe_speed() -> io::Result<()> {
                     black_box(sentence_segments(&input.text).unwrap());
                 }
             });
-            let segments: Vec<_> = inputs
-                .iter()
-                .flat_map(|input| word_segments(&input.text).unwrap())
-                .collect();
             let casefold = best_time(|| {
                 for segment in &segments {
                     black_box(nfkc_casefold(segment).unwrap());
                 }
             });
-            let segment_bytes: usize = segments.iter().map(|segment| segment.len()).sum();
             println!("  {backend:?}");
             println!(
                 "    words={words:?}, word_segments={word_segments_time:?}, sentence_segments={sentences:?}"
             );
-            println!(
-                "    nfkc_casefold={casefold:?} ({} words, {segment_bytes} bytes)",
-                segments.len()
-            );
+            println!("    nfkc_casefold={casefold:?}");
         });
     }
     Ok(())
