@@ -45,7 +45,7 @@ flowchart LR
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
 | [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) | 知識グラフ・保存処理の開発者 | 全体構成、用語と保存単位、保存から公開・Vector・判断・忘却・再構築・Scope削除までのライフサイクル |
-| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`related`・`get`・`get_knowledge`・`export_memories`、RRFと意味の下限、知識の条件、記録時点、Vector/LLMなし時の挙動 |
+| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`related`・`get`・`get_knowledge`・`export_memories`、RRF（IDF・訂正伝播・区間重なり・時間順位）と意味の下限、知識の条件、記録時点・記録区間、Vector/LLMなし時の挙動 |
 | [知識グラフ構築時のLLM呼出し](design/llm-execution.md) | プロンプト・LLM連携の開発者 | 4段階（`plan`・`contents`・`entity`・`claim`）の呼出し手順、準備の札と指紋、入力Markdown・出力Schema・検証・保存・作り直し |
 | [DBの設計](design/database.md) | DB・スキーマ・削除処理の開発者 | SQLiteのファイル・排他ロック・スキーマ検証、接続と耐久性、索引と実行計画の工夫、字句索引、secure-delete、バックアップと復元 |
 | [EmbeddingとLLMのAPIの部品](design/api-clients.md) | APIクライアント利用者・拡張者 | `Generator` / `Embedder` トレイトと `HttpGenerator` / `HttpEmbedder` の設計、対応モデルの考え方、要求・通信・取消しの規則 |
@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- | --- |
 | [生成モデルの設定の決め方](evaluation/llm-model-settings.md) | モデル設定を見直す開発者 | `gpt-6-luna` と `claude-haiku-5-5` の段階ごとの effort・入力上限・出力上限を決めた評価結果と経緯、未決事項 |
 | [プロンプトのテスト項目](evaluation/prompt-tests.md) | プロンプトを修正・評価する開発者 | 4段階・79項目の評価基準、指示文の行との対応、`prompt_eval` の実行手順（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
-| [検索ランキングの評価データと使い方](evaluation/search-tests.md) | 検索順位を変更・評価する開発者 | 37問の検索評価データ（`search-cases/`）・事前計算 Vector キャッシュの仕組み、`search_eval` の実行・再生成・検証手順と現行ベースライン値 |
+| [検索ランキングの評価データと使い方](evaluation/search-tests.md) | 検索順位を変更・評価する開発者 | 40問の検索評価データ（`search-cases/`）・事前計算 Vector キャッシュの仕組み、`search_eval` の実行・再生成・検証手順と Phase 0〜4 の比較結果 |
 
 ## 設計案（`proposals/`）
 
@@ -69,7 +69,7 @@ flowchart LR
 | --- | --- | --- |
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
-| [時間を扱う検索方式と RRF の順位（設計案）](proposals/temporal-search-ranking.md) | 設計案（未実装） | 現在有効・スナップショット・バイテンポラル・区間・差分の検索方式の対応状況と、RRF に足せる順位（IDF 重みの字句・グラフ近傍・新しさ・時間近接・区間重なり）の実装可能性 |
+| [時間を扱う検索方式と RRF の順位（設計案）](proposals/temporal-search-ranking.md) | Phase 0〜4 実装済み（残タスク整理済み） | Phase 0〜4 の要約と不採用理由（現行仕様は [検索構造](design/search.md)）。残タスクは `changes_between`（先送り）と `firstHit` 未達 2 問の検証項目 |
 
 ## 判断記録
 

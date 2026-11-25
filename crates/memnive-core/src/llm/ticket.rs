@@ -3,8 +3,9 @@
 //! Pass the ticket returned by [`Core::prepare_llm_input`](crate::Core::prepare_llm_input)
 //! directly to [`Core::save_llm_response`](crate::Core::save_llm_response) or
 //! [`Core::mark_llm_failed`](crate::Core::mark_llm_failed). The core rebuilds the
-//! input for extraction and Claim work. For an Entity it checks the
-//! membership and candidate matches recorded on the ticket.
+//! input for extraction and Claim work. For an Entity it checks the restore ID,
+//! judgment mark, membership, candidate matches, and shown extra members recorded
+//! on the ticket.
 //! Marking an Entity failure also checks whether a pair was added to the
 //! source since preparation. A Claim failure applies to the pairs described
 //! by the rebuilt input, including the first pair if it did not fit.

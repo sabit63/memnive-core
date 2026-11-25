@@ -1134,3 +1134,177 @@ fn ordinary_entity_input_fits_the_haiku_model_limit() {
     let bytes = call.instructions.len() + call.input.len() + call.response_schema.len();
     assert!(bytes <= request.input_limit_bytes as usize);
 }
+
+#[test]
+fn tickets_expire_after_restore_when_row_ids_are_reused() {
+    let mut db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &cancel).unwrap();
+
+    entity(&db, scope, "Mercury", Some("First planet"));
+    let (_, _, mercury_second) = entity(&db, scope, "Mercury", Some("Smallest planet"));
+    let normal = prepare(&db, scope, mercury_second);
+    assert!(normal.request.is_some());
+    let mut small = work(&db, scope, mercury_second);
+    small.input_limit_bytes = total_limit(Stage::Entity, 0);
+    let oversized = db.prepare_llm_input(&small, &cancel).unwrap().unwrap();
+    assert!(oversized.request.is_none());
+
+    db.close();
+    crate::Core::restore(db.db_path(), &copy).unwrap();
+    db.reopen();
+
+    let (_, _, paris_fr) = entity(&db, scope, "Paris", Some("Capital of France"));
+    let (_, _, paris_tx) = entity(&db, scope, "Paris", Some("City in Texas"));
+    for ticket in [&normal.ticket, &oversized.ticket] {
+        assert_eq!(save(&db, ticket, EXISTING), Stale);
+        assert!(!db.mark_llm_failed(ticket, &cancel).unwrap());
+    }
+    assert_eq!(profile(&db, scope, paris_fr, i64::MAX).members, [paris_fr]);
+    assert_eq!(profile(&db, scope, paris_tx, i64::MAX).members, [paris_tx]);
+    assert_eq!(db.count("llm_failure"), 0);
+    let listed = list(&db, Stage::Entity, scope);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].target_key, key(&db, paris_tx));
+
+    let fresh = prepare(&db, scope, paris_tx);
+    assert_eq!(save(&db, &fresh.ticket, &new_name("Paris")), Published);
+    assert!(list(&db, Stage::Entity, scope).is_empty());
+}
+
+#[test]
+fn tickets_survive_reopen_without_restore() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let (_, _, first) = entity(&db, scope, "Mercury", Some("First planet"));
+    let (_, _, second) = entity(&db, scope, "Mercury", Some("Smallest planet"));
+    let prepared = prepare(&db, scope, second);
+
+    db.reopen();
+    assert_eq!(save(&db, &prepared.ticket, EXISTING), Published);
+    assert_eq!(
+        profile(&db, scope, second, i64::MAX).members,
+        [first, second]
+    );
+}
+
+#[test]
+fn forgetting_or_moving_a_shown_extra_member_invalidates_the_ticket() {
+    let setup = |db: &TestDb, scope: ScopeId| {
+        let (_, _, e1) = entity(db, scope, "Beacon", Some("Profile anchor"));
+        let m2 = db.memory(scope, "Extra memory");
+        let c2 = db.claim(
+            scope,
+            &format!("Extra member claim {}", "x".repeat(2_000)),
+            &[m2],
+        );
+        let e2 = db.entity(scope, "Beacon", Some("Extra member detail"), &[(c2, true)]);
+        db.join_profile(e2, e1);
+        let (_, _, e3) = entity(db, scope, "Beacon", Some("Matched member"));
+        db.join_profile(e3, e1);
+        let (_, _, e4) = entity(db, scope, "Beacon", Some("Source entity"));
+
+        let full = prepare(db, scope, e4);
+        let full_text = markdown(&full);
+        let partial_bytes = full_text.find("Extra member claim").unwrap();
+        let omitted_bytes = full_text.find("Extra member detail").unwrap();
+
+        let mut partial_req = work(db, scope, e4);
+        partial_req.input_limit_bytes = total_limit(Stage::Entity, partial_bytes as u32);
+        let partial = db
+            .prepare_llm_input(&partial_req, &Cancel::new())
+            .unwrap()
+            .unwrap();
+        let partial_text = markdown(&partial);
+        assert!(partial_text.contains("Extra member detail"));
+        assert!(!partial_text.contains("Extra member claim"));
+        assert!(!partial_text.contains("Profile anchor"));
+
+        let mut omitted_req = work(db, scope, e4);
+        omitted_req.input_limit_bytes = total_limit(Stage::Entity, omitted_bytes as u32);
+        let omitted = db
+            .prepare_llm_input(&omitted_req, &Cancel::new())
+            .unwrap()
+            .unwrap();
+        let omitted_text = markdown(&omitted);
+        assert!(omitted_text.contains("Matched member"));
+        assert!(!omitted_text.contains("Extra member detail"));
+        assert!(!omitted_text.contains("Profile anchor"));
+
+        (m2, e1, e2, e3, e4, full, partial, omitted)
+    };
+
+    // Forgetting a shown extra member invalidates full and heading-only tickets,
+    // while leaving a ticket that omitted it valid.
+    {
+        let db = TestDb::new();
+        let cancel = Cancel::new();
+        let scope = db.scope("project");
+        let (m2, e1, _, e3, e4, full, partial, omitted) = setup(&db, scope);
+
+        assert_eq!(db.forget(scope, &[m2], &cancel).unwrap(), [m2]);
+        for stale in [&full.ticket, &partial.ticket] {
+            assert_eq!(save(&db, stale, EXISTING), Stale);
+            assert!(!db.mark_llm_failed(stale, &cancel).unwrap());
+        }
+        assert_eq!(db.count("llm_failure"), 0);
+        let listed = list(&db, Stage::Entity, scope);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].target_key, key(&db, e4));
+
+        assert_eq!(save(&db, &omitted.ticket, EXISTING), Published);
+        assert_eq!(profile(&db, scope, e4, i64::MAX).members, [e1, e3, e4]);
+    }
+
+    // Moving a shown extra member to another profile invalidates the ticket.
+    {
+        let db = TestDb::new();
+        let cancel = Cancel::new();
+        let scope = db.scope("project");
+        let (_, _, other) = entity(&db, scope, "Unrelated", None);
+        let (_, _, e2, _, _, _, partial, _) = setup(&db, scope);
+
+        db.join_profile(e2, other);
+        assert_eq!(save(&db, &partial.ticket, EXISTING), Stale);
+        assert!(!db.mark_llm_failed(&partial.ticket, &cancel).unwrap());
+    }
+
+    // Adding a new member to the candidate profile after preparation leaves the ticket valid.
+    {
+        let db = TestDb::new();
+        let scope = db.scope("project");
+        let (_, e1, e2, e3, e4, _, partial, _) = setup(&db, scope);
+        let (_, _, e5) = entity(&db, scope, "Unrelated", None);
+        db.join_profile(e5, e1);
+
+        assert_eq!(save(&db, &partial.ticket, EXISTING), Published);
+        assert_eq!(
+            profile(&db, scope, e4, i64::MAX).members,
+            [e1, e2, e3, e4, e5]
+        );
+    }
+}
+
+#[test]
+fn extra_member_profile_check_uses_current_membership_index() {
+    let db = TestDb::new();
+    let plan = db
+        .read(&Cancel::new(), |reader| {
+            let mut select = reader.prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::EXTRA_MEMBER_PROFILE_SQL
+            ))?;
+            Ok(select
+                .query_map([1], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        plan,
+        [
+            "SEARCH entity_profile_member USING INDEX entity_profile_member_current (entity_row_id=?)"
+        ]
+    );
+}

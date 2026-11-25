@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Pages copied between two looks at the cancel flag.
-const BACKUP_STEP_PAGES: i32 = 256;
+pub(super) const BACKUP_STEP_PAGES: i32 = 256;
 
 /// The pause before retrying when the source is busy.
 const BACKUP_RETRY_PAUSE: Duration = Duration::from_millis(10);
@@ -109,8 +109,10 @@ impl Core {
     /// Copies the whole database to a new file at `destination` with
     /// SQLite's backup mechanism. The database stays open and usable.
     ///
-    /// The copy holds Memories, knowledge and Vectors. It is one file,
-    /// created for the owner only and complete from the moment it appears.
+    /// Pins a WAL read snapshot so the copy can finish while saves continue.
+    /// If a foreground deletion commits during the copy, the backup retries.
+    /// The copy holds Memories, knowledge and Vectors. It is one file, created
+    /// for the owner only and complete from the moment it appears.
     ///
     /// # Errors
     /// - [`Error::DestinationExists`] if `destination` already exists.
@@ -132,29 +134,50 @@ impl Core {
         if copied.is_err() {
             discard(&temporary);
         }
-        self.db.retry_truncate();
         copied
     }
 
     fn copy_to(&self, temporary: &Path, cancel: &Cancel) -> Result<()> {
-        drop(create_private(temporary)?);
-        let mut copy = Connection::open_with_flags(
-            temporary,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        copy.pragma_update(None, "synchronous", "FULL")?;
-        {
-            let source = self.db.lease(cancel)?;
-            let backup = Backup::new(&source.db, &mut copy)?;
+        let mut retrying = false;
+        #[cfg(test)]
+        let mut attempt = 0usize;
+        let copy = self.read(cancel, |reader| {
+            if retrying {
+                discard(temporary);
+            }
+            retrying = true;
+            #[cfg(test)]
+            {
+                attempt += 1;
+            }
+            // Pin SQLite's WAL read snapshot inside the deferred read transaction
+            // before `Backup::new`, so concurrent saves do not restart from page 1.
+            let _ = core_state(reader)?;
+            drop(create_private(temporary)?);
+            let mut copy = Connection::open_with_flags(
+                temporary,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            copy.pragma_update(None, "synchronous", "FULL")?;
+            let backup = Backup::new(reader, &mut copy)?;
             loop {
-                cancel.check()?;
+                reader.check()?;
                 match backup.step(BACKUP_STEP_PAGES)? {
-                    StepResult::Done => break,
-                    StepResult::More => {}
+                    StepResult::Done => {
+                        #[cfg(test)]
+                        super::tests::after_backup_step(attempt, backup.progress());
+                        break;
+                    }
+                    StepResult::More => {
+                        #[cfg(test)]
+                        super::tests::after_backup_step(attempt, backup.progress());
+                    }
                     _ => std::thread::sleep(BACKUP_RETRY_PAUSE),
                 }
             }
-        }
+            drop(backup);
+            Ok(copy)
+        })?;
         leave_wal(&copy)?;
         drop(copy);
         // The last look at the flag: after it the copy is published.

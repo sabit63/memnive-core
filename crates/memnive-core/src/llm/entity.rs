@@ -59,6 +59,7 @@ struct ProfileMatch {
     profile: i64,
     name_version: i64,
     pairs: Vec<Pair>,
+    extra_members: Vec<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,7 @@ struct Pair {
 /// Exact pair rows fix the request IDs, or the complete pending snapshot without a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ComparisonTicket {
+    restore_id: [u8; 16],
     mark: [u8; 32],
     source: Membership,
     matches: Vec<ProfileMatch>,
@@ -124,6 +126,9 @@ const NEWEST_PAIR_ROW_ID_SQL: &str =
     "SELECT max(row_id) FROM entity_candidate INDEXED BY entity_candidate_by_right
      WHERE right_entity_row_id = ?";
 
+const EXTRA_MEMBER_PROFILE_SQL: &str =
+    "SELECT profile_row_id FROM entity_profile_member WHERE entity_row_id = ? AND known_to IS NULL";
+
 pub(super) fn newest_pair_row_id(db: &ReadView<'_>, source: i64) -> Result<Option<i64>> {
     Ok(db
         .prepare_cached(NEWEST_PAIR_ROW_ID_SQL)?
@@ -159,6 +164,7 @@ fn ready_matches(
                 profile,
                 name_version: row.get(3)?,
                 pairs: Vec::new(),
+                extra_members: Vec::new(),
             });
         }
         matches[index].pairs.push(pair);
@@ -204,6 +210,7 @@ pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<Pr
     if matches.is_empty() {
         return Ok(None);
     }
+    let restore_id = crate::db::core_state(db)?.restore_id;
     let source = source_membership(db, scope, entity)?
         .ok_or(crate::Error::Corrupt("published Entity membership"))?;
     let evidence = input::render(db, scope, entity, matches.clone(), ticket.markdown_limit())?;
@@ -212,6 +219,7 @@ pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<Pr
         None => (None, matches, None),
     };
     ticket.entity_comparison = Some(ComparisonTicket {
+        restore_id,
         mark,
         source,
         matches,
@@ -227,7 +235,8 @@ pub(super) fn matches_ticket(writer: &Writer<'_>, ticket: &Ticket) -> Result<boo
         return Ok(false);
     };
     let db = ReadView::Writer(writer);
-    if data.mark != judge::judgment_mark(writer, ticket.scope_id, Stage::Entity)?
+    if data.restore_id != crate::db::core_state(writer)?.restore_id
+        || data.mark != judge::judgment_mark(writer, ticket.scope_id, Stage::Entity)?
         || source_membership(&db, ticket.scope_id, source)? != Some(data.source)
     {
         return Ok(false);
@@ -243,6 +252,7 @@ pub(super) fn matches_ticket(writer: &Writer<'_>, ticket: &Ticket) -> Result<boo
            AND e.scope_id = :scope AND e.known_from IS NOT NULL AND {}",
         pending_condition("c", "p", "m"),
     ))?;
+    let mut member_profile = writer.prepare_cached(EXTRA_MEMBER_PROFILE_SQL)?;
     for profile in &data.matches {
         for pair in &profile.pairs {
             writer.check()?;
@@ -256,6 +266,15 @@ pub(super) fn matches_ticket(writer: &Writer<'_>, ticket: &Ticket) -> Result<boo
                 )
                 .optional()?;
             if found != Some((profile.profile, profile.name_version)) {
+                return Ok(false);
+            }
+        }
+        for &member in &profile.extra_members {
+            writer.check()?;
+            let current: Option<i64> = member_profile
+                .query_row([member], |row| row.get(0))
+                .optional()?;
+            if current != Some(profile.profile) {
                 return Ok(false);
             }
         }

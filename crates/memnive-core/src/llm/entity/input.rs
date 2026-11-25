@@ -302,13 +302,16 @@ pub(super) fn render(
             if !candidate.has_room {
                 break;
             }
-            candidate.has_room = append_member(
-                &mut context,
-                pair.member,
-                &mut next_member_id,
-                &mut candidate.text,
-                &mut budget,
-            )?;
+            candidate.has_room = matches!(
+                append_member(
+                    &mut context,
+                    pair.member,
+                    &mut next_member_id,
+                    &mut candidate.text,
+                    &mut budget,
+                )?,
+                AppendMember::Complete
+            );
         }
         available = budget.total;
         candidate.budget = budget.side;
@@ -326,8 +329,7 @@ pub(super) fn render(
         if !candidate.has_room {
             continue;
         }
-        let profile = &candidate.profile;
-        let mut rows = members.query(params![profile.profile, entity])?;
+        let mut rows = members.query(params![candidate.profile.profile, entity])?;
         let mut budget = Budget {
             total: available,
             side: candidate.budget,
@@ -335,21 +337,27 @@ pub(super) fn render(
         while let Some(row) = rows.next()? {
             db.check()?;
             let member = row.get(0)?;
-            if profile
+            if candidate
+                .profile
                 .pairs
                 .binary_search_by_key(&member, |pair| pair.member)
                 .is_ok()
             {
                 continue;
             }
-            if !append_member(
+            match append_member(
                 &mut context,
                 member,
                 &mut next_member_id,
                 &mut candidate.text,
                 &mut budget,
             )? {
-                break;
+                AppendMember::Omitted => break,
+                AppendMember::Partial => {
+                    candidate.profile.extra_members.push(member);
+                    break;
+                }
+                AppendMember::Complete => candidate.profile.extra_members.push(member),
             }
         }
         available = budget.total;
@@ -368,20 +376,32 @@ pub(super) fn render(
     }))
 }
 
+enum AppendMember {
+    Omitted,
+    Partial,
+    Complete,
+}
+
 fn append_member(
     context: &mut Context<'_>,
     member: i64,
     next_id: &mut usize,
     text: &mut String,
     budget: &mut Budget,
-) -> Result<bool> {
+) -> Result<AppendMember> {
     let mut heading = String::new();
     context.entity(member, &format!("e{next_id}"), "#####", &mut heading)?;
     if !budget.append(text, &heading) {
-        return Ok(false);
+        return Ok(AppendMember::Omitted);
     }
     *next_id += 1;
-    context.append_claims(member, ClaimSide::Member, text, budget)
+    Ok(
+        if context.append_claims(member, ClaimSide::Member, text, budget)? {
+            AppendMember::Complete
+        } else {
+            AppendMember::Partial
+        },
+    )
 }
 
 pub(super) fn source_contains(

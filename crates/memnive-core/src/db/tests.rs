@@ -10,10 +10,29 @@ use std::fs;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Sender};
 
+type AfterBackupStep = Box<dyn FnMut(usize, rusqlite::backup::Progress)>;
+const BACKUP_SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
+
 thread_local! {
     static READER_WAITING: Cell<Option<Sender<()>>> = const { Cell::new(None) };
     pub(super) static SWEEP_RETRY: Cell<Option<SweepRetryTest>> = const { Cell::new(None) };
     pub(super) static BEFORE_RESTORE_UPDATE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static AFTER_BACKUP_STEP: Cell<Option<AfterBackupStep>> = const { Cell::new(None) };
+}
+
+pub(super) fn after_backup_step(attempt: usize, progress: rusqlite::backup::Progress) {
+    if let Some(mut hook) = AFTER_BACKUP_STEP.take() {
+        hook(attempt, progress);
+        AFTER_BACKUP_STEP.set(Some(hook));
+    }
+}
+
+struct ResetAfterBackupStep;
+
+impl Drop for ResetAfterBackupStep {
+    fn drop(&mut self) {
+        AFTER_BACKUP_STEP.set(None);
+    }
 }
 
 pub(super) struct SweepRetryTest {
@@ -1109,4 +1128,225 @@ fn a_restore_stops_when_a_stranger_keeps_the_old_wal_alive() {
     drop(stranger);
     db.reopen();
     assert_eq!(restore_id(&db), original_id);
+}
+
+fn seed_large_database(db: &TestDb, scope: ScopeId) {
+    let filler = "p".repeat(5_000);
+    let inputs: Vec<_> = (0..250)
+        .map(|index| SaveInput {
+            scope_id: scope,
+            body: format!("seed{index:03} {filler}"),
+            speaker: None,
+            occurred_at: None,
+            source_tag: None,
+            conversation_id: None,
+            dedupe_key: None,
+        })
+        .collect();
+    assert_eq!(
+        db.save_many(&inputs, &Cancel::new()).unwrap().len(),
+        inputs.len()
+    );
+    assert!(db.query_i64("PRAGMA page_count") > i64::from(backup::BACKUP_STEP_PAGES));
+}
+
+fn backup_leftovers(db: &TestDb) -> usize {
+    fs::read_dir(db.directory())
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(".backup-"))
+        .count()
+}
+
+#[test]
+fn a_backup_pins_its_snapshot_across_concurrent_saves() {
+    let mut db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("p");
+    seed_large_database(&db, scope);
+    let before = db
+        .save(
+            &SaveInput {
+                scope_id: scope,
+                body: "saved before backup".into(),
+                speaker: None,
+                occurred_at: None,
+                source_tag: None,
+                conversation_id: None,
+                dedupe_key: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    let copy = db.directory().join("copy.db");
+
+    let (trigger_tx, trigger_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let recorded_steps = Arc::clone(&steps);
+    let reset = ResetAfterBackupStep;
+    AFTER_BACKUP_STEP.set(Some(Box::new(move |attempt, progress| {
+        assert_eq!(attempt, 1);
+        let mut recorded = recorded_steps.lock().unwrap();
+        recorded.push(progress.remaining);
+        if recorded.len() == 1 {
+            assert!(progress.remaining > 0);
+            trigger_tx.send(()).unwrap();
+            done_rx
+                .recv_timeout(BACKUP_SIGNAL_TIMEOUT)
+                .expect("save must finish during backup");
+        }
+    })));
+
+    let after = std::thread::scope(|threads| {
+        let shared = &db;
+        let writer = threads.spawn(move || {
+            trigger_rx
+                .recv_timeout(BACKUP_SIGNAL_TIMEOUT)
+                .expect("backup must signal its first step before save");
+            let saved = shared
+                .save(
+                    &SaveInput {
+                        scope_id: scope,
+                        body: "saved during backup".into(),
+                        speaker: None,
+                        occurred_at: None,
+                        source_tag: None,
+                        conversation_id: None,
+                        dedupe_key: None,
+                    },
+                    &Cancel::new(),
+                )
+                .unwrap();
+            done_tx.send(()).unwrap();
+            saved
+        });
+        db.backup(&copy, &cancel).unwrap();
+        writer.join().unwrap()
+    });
+    drop(reset);
+
+    let recorded = steps.lock().unwrap();
+    assert!(recorded.len() >= 2, "steps: {recorded:?}");
+    assert!(
+        recorded.windows(2).all(|pair| pair[0] > pair[1]),
+        "remaining pages must strictly decrease without restarting: {recorded:?}"
+    );
+    assert_eq!(recorded.last().copied(), Some(0));
+    assert_eq!(backup_leftovers(&db), 0);
+
+    db.close();
+    Core::restore(db.db_path(), &copy).unwrap();
+    db.reopen();
+    assert!(db.get(scope, before, &cancel).unwrap().is_some());
+    assert!(db.get(scope, after, &cancel).unwrap().is_none());
+    let integrity = db
+        .read(&cancel, |reader| {
+            Ok(reader.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?)
+        })
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
+
+#[test]
+fn a_backup_retries_when_a_concurrent_forget_commits_during_copy() {
+    let mut db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("p");
+    seed_large_database(&db, scope);
+    let kept = db
+        .save(
+            &SaveInput {
+                scope_id: scope,
+                body: "kept during backup".into(),
+                speaker: None,
+                occurred_at: None,
+                source_tag: None,
+                conversation_id: None,
+                dedupe_key: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    let forgotten = db
+        .save(
+            &SaveInput {
+                scope_id: scope,
+                body: "forgottenmarker removed during backup".into(),
+                speaker: None,
+                occurred_at: None,
+                source_tag: None,
+                conversation_id: None,
+                dedupe_key: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    let copy = db.directory().join("copy.db");
+
+    let (trigger_tx, trigger_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let attempts = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let recorded_attempts = Arc::clone(&attempts);
+    let reset = ResetAfterBackupStep;
+    AFTER_BACKUP_STEP.set(Some(Box::new(move |attempt, progress| {
+        let mut recorded = recorded_attempts.lock().unwrap();
+        match attempt {
+            1 => {
+                recorded.0.push(progress.remaining);
+                if recorded.0.len() == 1 {
+                    assert!(progress.remaining > 0);
+                    trigger_tx.send(()).unwrap();
+                    done_rx
+                        .recv_timeout(BACKUP_SIGNAL_TIMEOUT)
+                        .expect("forget must finish during backup");
+                }
+            }
+            2 => recorded.1.push(progress.remaining),
+            _ => panic!("unexpected backup attempt {attempt}"),
+        }
+    })));
+
+    std::thread::scope(|threads| {
+        let shared = &db;
+        let deleter = threads.spawn(move || {
+            trigger_rx
+                .recv_timeout(BACKUP_SIGNAL_TIMEOUT)
+                .expect("backup must signal its first step before forget");
+            assert_eq!(
+                shared.forget(scope, &[forgotten], &Cancel::new()).unwrap(),
+                [forgotten]
+            );
+            done_tx.send(()).unwrap();
+        });
+        db.backup(&copy, &cancel).unwrap();
+        deleter.join().unwrap();
+    });
+    drop(reset);
+
+    let recorded = attempts.lock().unwrap();
+    assert!(recorded.0.len() >= 2, "attempt 1 steps: {:?}", recorded.0);
+    assert!(recorded.1.len() >= 2, "attempt 2 steps: {:?}", recorded.1);
+    for (label, steps) in [("attempt 1", &recorded.0), ("attempt 2", &recorded.1)] {
+        assert!(
+            steps.windows(2).all(|pair| pair[0] > pair[1]),
+            "{label} must strictly decrease: {steps:?}"
+        );
+        assert_eq!(steps.last().copied(), Some(0), "{label}");
+    }
+    assert!(!db.truncate_is_pending());
+    assert_eq!(backup_leftovers(&db), 0);
+    assert!(!contains(&bytes_of(&copy), b"forgottenmarker"));
+
+    db.close();
+    Core::restore(db.db_path(), &copy).unwrap();
+    db.reopen();
+    assert!(db.get(scope, kept, &cancel).unwrap().is_some());
+    assert!(db.get(scope, forgotten, &cancel).unwrap().is_none());
+    let integrity = db
+        .read(&cancel, |reader| {
+            Ok(reader.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?)
+        })
+        .unwrap();
+    assert_eq!(integrity, "ok");
 }
