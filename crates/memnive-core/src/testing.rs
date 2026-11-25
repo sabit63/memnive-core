@@ -20,6 +20,8 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod search_eval;
+
 /// A database in its own directory under `target/`, removed when dropped.
 ///
 /// Dereferences to the open [`Core`].
@@ -222,6 +224,12 @@ impl TestDb {
     #[must_use]
     pub fn count(&self, table: &str) -> i64 {
         self.query_i64(&format!("SELECT count(*) FROM {table}"))
+    }
+
+    /// The latest write timestamp stored in `core_state`.
+    #[must_use]
+    pub fn last_write_at(&self) -> i64 {
+        self.query_i64("SELECT last_write_at FROM core_state WHERE id = 1")
     }
 
     /// Creates a Project Scope.
@@ -432,6 +440,22 @@ impl TestDb {
     /// Panics if the Topic has no Claims.
     #[must_use]
     pub fn topic(&self, scope_id: ScopeId, title: &str, claims: &[ClaimId]) -> TopicId {
+        self.topic_with_category(scope_id, title, TopicCategory::Semantic, claims)
+    }
+
+    /// Saves a published Topic with an explicit category and indexes its title.
+    /// The Topic joins the section of its first Claim.
+    ///
+    /// # Panics
+    /// Panics if the Topic has no Claims.
+    #[must_use]
+    pub fn topic_with_category(
+        &self,
+        scope_id: ScopeId,
+        title: &str,
+        category: TopicCategory,
+        claims: &[ClaimId],
+    ) -> TopicId {
         let topic_id = TopicId::random();
         self.put(|w| {
             let section = self.section_of(w, claims);
@@ -443,7 +467,7 @@ impl TestDb {
                     scope_id,
                     section,
                     title,
-                    TopicCategory::Semantic.as_str(),
+                    category.as_str(),
                     w.now(),
                 ],
             )?;
@@ -588,6 +612,25 @@ impl TestDb {
             Ok(())
         })
         .expect("write the Claim judgment fixture");
+    }
+
+    /// Closes the currently open judgment of a source Claim about a candidate.
+    ///
+    /// # Panics
+    /// Panics if no open judgment matches the pair.
+    pub fn close_claim_judgment(&self, source: ClaimId, candidate: ClaimId) {
+        self.write(&Cancel::new(), |w| {
+            let source = row_id(w, "claim", "claim_id", source.as_bytes());
+            let candidate = row_id(w, "claim", "claim_id", candidate.as_bytes());
+            let updated = w.execute(
+                "UPDATE claim_judgment SET known_to = ?
+                 WHERE source_claim_row_id = ? AND candidate_claim_row_id = ? AND known_to IS NULL",
+                params![w.now(), source, candidate],
+            )?;
+            assert_eq!(updated, 1, "expected one open Claim judgment to close");
+            Ok(())
+        })
+        .expect("close the Claim judgment fixture");
     }
 
     /// Gives the profile of a singleton creator a new name.
