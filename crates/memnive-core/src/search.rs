@@ -167,6 +167,35 @@ impl Default for SearchConditions {
     }
 }
 
+/// Which time axis to prefer more recent records on when ranking results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecencyAxis {
+    /// Utterance time (or saved time) for Memories, newest evidence time for Claims,
+    /// and publication time for Topics and Entities (`SearchHit::at`).
+    At,
+    /// Record time: saved time for Memories and publication time (`known_from`)
+    /// for Claims, Topics and Entities.
+    Recorded,
+    /// Resolved validity start (`valid_from`) for Claims only; `Unbounded`,
+    /// `Unknown`, inverted bounds and non-Claims receive no recency rank.
+    ValidFrom,
+    /// Elapsed time since a Claim's last valid millisecond, or zero if its end
+    /// is in the future or unbounded. A known future start, unresolved end,
+    /// inverted interval or non-Claim receives no recency rank.
+    Expiry,
+}
+
+/// Optional temporal ranking preferences beyond the default lexical, semantic,
+/// relation, correction and period-overlap ranks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchRanking {
+    /// Prefer more recent records on this axis, relative to the record time or
+    /// the requested validity instant.
+    pub recency: Option<RecencyAxis>,
+    /// Softly prefer records close to this instant in UTC Unix milliseconds without filtering.
+    pub near_time: Option<i64>,
+}
+
 /// The input of `search`. A nonempty query is required.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchInput {
@@ -183,6 +212,11 @@ pub struct SearchInput {
     pub scope: SearchScope,
     /// The knowledge conditions.
     pub conditions: SearchConditions,
+    /// Optional temporal ranking preferences.
+    pub ranking: SearchRanking,
+    /// The exclusive lower bound for record time: returns only records that
+    /// became visible after this time (up to and including `known_at`).
+    pub known_since: Option<i64>,
     /// The record time, defaulting to the time of the last write.
     pub known_at: Option<i64>,
     /// The most results (1 to 100, defaulting to 20).
@@ -281,7 +315,7 @@ pub struct SearchHit {
     pub at: i64,
     /// The record's content.
     pub record: SearchRecord,
-    /// The share of query terms in the best matching passage, or zero.
+    /// The IDF-weighted share of query terms in the best matching passage, or zero.
     pub lexical: f64,
     /// The measured Vector similarity for a direct match, if available.
     pub similarity: Option<f64>,
@@ -300,13 +334,219 @@ pub struct SearchOutput {
     pub known_at: i64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RankOptions {
+    pub(super) idf: bool,
+    pub(super) correction_propagation: bool,
+    pub(super) period_overlap: bool,
+    pub(super) tied_direct_ranks: bool,
+    pub(super) temporal_ranking: bool,
+}
+
+impl Default for RankOptions {
+    fn default() -> Self {
+        Self {
+            idf: true,
+            correction_propagation: true,
+            period_overlap: true,
+            tied_direct_ranks: true,
+            temporal_ranking: true,
+        }
+    }
+}
+
+/// Internal ranking feature switches for baseline comparisons in evaluation and tests.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchEvalOptions {
+    /// Use IDF-weighted lexical coverage instead of unweighted term coverage.
+    pub idf: bool,
+    /// Follow open correction and withdrawal judgments forward from matched Claims.
+    pub correction_propagation: bool,
+    /// Rank `validity: Period` candidates by `(coverage, tightness)`.
+    pub period_overlap: bool,
+    /// Assign competition ranks to tied lexical or semantic scores.
+    pub tied_direct_ranks: bool,
+    /// Apply opt-in `SearchRanking` preferences (`recency` and `near_time`).
+    pub temporal_ranking: bool,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Default for SearchEvalOptions {
+    fn default() -> Self {
+        Self {
+            idf: true,
+            correction_propagation: true,
+            period_overlap: true,
+            tied_direct_ranks: true,
+            temporal_ranking: true,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl SearchEvalOptions {
+    /// Options matching the pre-Phase-3 baseline ranking behavior.
+    #[must_use]
+    pub const fn baseline() -> Self {
+        Self {
+            idf: false,
+            correction_propagation: false,
+            period_overlap: false,
+            tied_direct_ranks: false,
+            temporal_ranking: false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl From<SearchEvalOptions> for RankOptions {
+    fn from(options: SearchEvalOptions) -> Self {
+        Self {
+            idf: options.idf,
+            correction_propagation: options.correction_propagation,
+            period_overlap: options.period_overlap,
+            tied_direct_ranks: options.tied_direct_ranks,
+            temporal_ranking: options.temporal_ranking,
+        }
+    }
+}
+
+/// One ranking channel in [`SearchExplainHit`].
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExplainChannel {
+    /// Direct IDF-weighted lexical match.
+    Lexical,
+    /// Direct Vector similarity match.
+    Semantic,
+    /// One-hop relation from a matching Topic or Entity.
+    Relation,
+    /// Forward multi-hop correction or withdrawal from a matching Claim.
+    Correction,
+    /// Validity period overlap or coverage quality.
+    Overlap,
+    /// Opt-in recency on the requested time axis.
+    Recency,
+    /// Opt-in proximity to the requested `near_time` instant.
+    Proximity,
+}
+
+/// One active channel's rank, weight and raw score for a hit.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChannelContribution {
+    /// The ranking channel.
+    pub channel: ExplainChannel,
+    /// The 1-based rank within the hit's verification group.
+    pub rank: usize,
+    /// The channel weight in weighted RRF.
+    pub weight: f64,
+    /// The RRF term `weight / (60 + rank)`.
+    pub contribution: f64,
+    /// The primary raw score on this channel, if scalar (coverage/tightness/similarity).
+    pub raw_score: Option<f64>,
+    /// Secondary raw score (tightness for `Overlap` mode).
+    pub secondary_score: Option<f64>,
+}
+
+/// A search hit with its fused RRF score and active channel breakdown.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchExplainHit {
+    /// The regular search hit.
+    pub hit: SearchHit,
+    /// The fused weighted RRF score.
+    pub fused: f64,
+    /// Active channels that contributed to `fused`.
+    pub channels: Vec<ChannelContribution>,
+}
+
+/// Diagnostic output returned by [`Core::search_explain`].
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchExplainOutput {
+    /// Hits in the same order as [`Core::search`], with rank breakdowns.
+    pub hits: Vec<SearchExplainHit>,
+    /// Eligible candidates before `limit`.
+    pub candidates: u64,
+    /// The clamped record time used for the search.
+    pub known_at: i64,
+}
+
+struct PreparedSearch {
+    terms: Vec<String>,
+    expression: Option<String>,
+    scopes: String,
+    limit: usize,
+}
+
+impl PreparedSearch {
+    fn snapshot<'a>(
+        &'a self,
+        reader: &'a db::Reader<'a>,
+        input: &'a SearchInput,
+        options: RankOptions,
+    ) -> Result<candidates::Snapshot<'a>> {
+        for &scope in &input.scope_ids {
+            reader.check()?;
+            db::require_scope(reader, scope)?;
+        }
+        let known_at = db::known_at(reader, input.known_at)?;
+        Ok(candidates::Snapshot {
+            reader,
+            scopes: &self.scopes,
+            known_at,
+            input,
+            options,
+        })
+    }
+}
+
 impl Core {
-    /// Returns the closest records by combining lexical, semantic and relation ranks.
+    /// Returns the closest records by combining lexical, semantic, relation,
+    /// correction, period-overlap and optional temporal ranking preferences.
     ///
     /// # Errors
     /// Returns an error for invalid input, unknown Scopes, conflicting Vector
     /// target parameters, cancellation or a failure reading the database.
     pub fn search(&self, input: &SearchInput, cancel: &Cancel) -> Result<SearchOutput> {
+        let prepared = self.prepare_search(input, cancel)?;
+        self.read(cancel, |reader| {
+            let snapshot = prepared.snapshot(reader, input, RankOptions::default())?;
+            snapshot.search(
+                &prepared.terms,
+                prepared.expression.as_deref(),
+                prepared.limit,
+            )
+        })
+    }
+
+    /// Runs `search` with explicit internal ranking switches and returns
+    /// channel-level rank and score breakdowns.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Core::search`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn search_explain(
+        &self,
+        input: &SearchInput,
+        options: SearchEvalOptions,
+        cancel: &Cancel,
+    ) -> Result<SearchExplainOutput> {
+        let prepared = self.prepare_search(input, cancel)?;
+        self.read(cancel, |reader| {
+            let snapshot = prepared.snapshot(reader, input, options.into())?;
+            snapshot.search_explain(
+                &prepared.terms,
+                prepared.expression.as_deref(),
+                prepared.limit,
+            )
+        })
+    }
+
+    fn prepare_search(&self, input: &SearchInput, cancel: &Cancel) -> Result<PreparedSearch> {
+        let _ = self;
         cancel.check()?;
         validate_text("query", &input.query, usize::MAX)?;
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
@@ -333,19 +573,11 @@ impl Core {
         }
         let scopes = serde_json::to_string(&scope_ids)
             .map_err(|_| Error::Corrupt("failed to encode search Scopes"))?;
-        self.read(cancel, |reader| {
-            for &scope in &input.scope_ids {
-                reader.check()?;
-                db::require_scope(reader, scope)?;
-            }
-            let known_at = db::known_at(reader, input.known_at)?;
-            let snapshot = candidates::Snapshot {
-                reader,
-                scopes: &scopes,
-                known_at,
-                input,
-            };
-            snapshot.search(&terms, expression.as_deref(), limit as usize)
+        Ok(PreparedSearch {
+            terms,
+            expression,
+            scopes,
+            limit: limit as usize,
         })
     }
 }

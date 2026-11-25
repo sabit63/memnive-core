@@ -13,12 +13,15 @@ use crate::llm::write_name_candidates;
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
+use crate::time::system_now_ms;
 use crate::types::VectorTarget;
 use crate::vector::{ChunkVector, SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub mod search_eval;
 
 /// A database in its own directory under `target/`, removed when dropped.
 ///
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 pub struct TestDb {
     core: Option<Core>,
     directory: PathBuf,
+    record_clock: fn() -> i64,
 }
 
 impl Deref for TestDb {
@@ -134,14 +138,20 @@ impl TestDb {
     /// Panics if the directory or the database cannot be created.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_clock(system_now_ms)
+    }
+
+    fn with_clock(record_clock: fn() -> i64) -> Self {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-db")
             .join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&directory).expect("create the test directory");
-        let core = Core::open(directory.join("core.db")).expect("open the test database");
+        let core = Core::open_with_clock(&directory.join("core.db"), record_clock)
+            .expect("open the test database");
         Self {
             core: Some(core),
             directory,
+            record_clock,
         }
     }
 
@@ -168,7 +178,10 @@ impl TestDb {
     /// Panics if the database cannot be opened.
     pub fn reopen(&mut self) {
         self.core = None;
-        self.core = Some(Core::open(self.db_path()).expect("reopen the test database"));
+        self.core = Some(
+            Core::open_with_clock(&self.db_path(), self.record_clock)
+                .expect("reopen the test database"),
+        );
     }
 
     /// Waits for every hidden Scope to be removed.
@@ -222,6 +235,12 @@ impl TestDb {
     #[must_use]
     pub fn count(&self, table: &str) -> i64 {
         self.query_i64(&format!("SELECT count(*) FROM {table}"))
+    }
+
+    /// The latest write timestamp stored in `core_state`.
+    #[must_use]
+    pub fn last_write_at(&self) -> i64 {
+        self.query_i64("SELECT last_write_at FROM core_state WHERE id = 1")
     }
 
     /// Creates a Project Scope.
@@ -432,6 +451,22 @@ impl TestDb {
     /// Panics if the Topic has no Claims.
     #[must_use]
     pub fn topic(&self, scope_id: ScopeId, title: &str, claims: &[ClaimId]) -> TopicId {
+        self.topic_with_category(scope_id, title, TopicCategory::Semantic, claims)
+    }
+
+    /// Saves a published Topic with an explicit category and indexes its title.
+    /// The Topic joins the section of its first Claim.
+    ///
+    /// # Panics
+    /// Panics if the Topic has no Claims.
+    #[must_use]
+    pub fn topic_with_category(
+        &self,
+        scope_id: ScopeId,
+        title: &str,
+        category: TopicCategory,
+        claims: &[ClaimId],
+    ) -> TopicId {
         let topic_id = TopicId::random();
         self.put(|w| {
             let section = self.section_of(w, claims);
@@ -443,7 +478,7 @@ impl TestDb {
                     scope_id,
                     section,
                     title,
-                    TopicCategory::Semantic.as_str(),
+                    category.as_str(),
                     w.now(),
                 ],
             )?;
@@ -588,6 +623,25 @@ impl TestDb {
             Ok(())
         })
         .expect("write the Claim judgment fixture");
+    }
+
+    /// Closes the currently open judgment of a source Claim about a candidate.
+    ///
+    /// # Panics
+    /// Panics if no open judgment matches the pair.
+    pub fn close_claim_judgment(&self, source: ClaimId, candidate: ClaimId) {
+        self.write(&Cancel::new(), |w| {
+            let source = row_id(w, "claim", "claim_id", source.as_bytes());
+            let candidate = row_id(w, "claim", "claim_id", candidate.as_bytes());
+            let updated = w.execute(
+                "UPDATE claim_judgment SET known_to = ?
+                 WHERE source_claim_row_id = ? AND candidate_claim_row_id = ? AND known_to IS NULL",
+                params![w.now(), source, candidate],
+            )?;
+            assert_eq!(updated, 1, "expected one open Claim judgment to close");
+            Ok(())
+        })
+        .expect("close the Claim judgment fixture");
     }
 
     /// Gives the profile of a singleton creator a new name.

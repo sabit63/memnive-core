@@ -1,0 +1,898 @@
+{
+  "version": 1,
+  "description": "Search ranking evaluation queries covering baseline, Phase 0 (known_since), Phase 3 (correction, overlap, IDF), hybrid vectors, bitemporal snapshots, and Phase 4 guards.",
+  "queries": [
+    {
+      "id": "idf-01",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "日本語2語（高頻度『会議』＋希少『PgBouncer』）で、希少語を含む本命 Claim が『会議』だけの多数ノイズに勝つ。",
+      "input": {
+        "scopes": ["project"],
+        "query": "会議 PgBouncer",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_idf_pgbouncer", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_idf_pgbouncer"],
+        "preferOrder": [
+          ["c_idf_pgbouncer", "m_idf_mtls_long"],
+          ["c_idf_pgbouncer", "c_bg_01"],
+          ["c_idf_pgbouncer", "m_bg_18"]
+        ]
+      }
+    },
+    {
+      "id": "idf-02",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "日本語3語（高頻度『本番』『設定』＋希少『雪柳』）で、高頻度2語一致より希少1語一致の本命 Claim が上位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "本番 設定 雪柳",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_idf_yukiyanagi", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_idf_yukiyanagi"],
+        "preferOrder": [
+          ["c_idf_yukiyanagi", "c_bg_01"],
+          ["c_idf_yukiyanagi", "c_bg_03"]
+        ]
+      }
+    },
+    {
+      "id": "idf-03",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "1,000字超の複数文 Memory 内で、高頻度語2語（会議・確認）を含む先頭文ではなく、希少語2語（mTLS・ローテーション）を含む末尾文が最良文・抜粋位置として選ばれる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "会議 確認 mTLS ローテーション",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "m_idf_mtls_long", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["m_idf_mtls_long"],
+        "preferOrder": [
+          ["m_idf_mtls_long", "c_bg_01"]
+        ],
+        "excerptContains": {
+          "id": "m_idf_mtls_long",
+          "substring": "mTLS"
+        }
+      }
+    },
+    {
+      "id": "idf-04",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "英語の高頻度語『config』『deploy』と希少パーツ『walg』の混在で、scripts/walg_backup.sh を含む Memory が最上位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "config deploy walg",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "m_idf_walg", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["m_idf_walg"],
+        "preferOrder": [
+          ["m_idf_walg", "c_bg_07"],
+          ["m_idf_walg", "c_bg_08"]
+        ]
+      }
+    },
+    {
+      "id": "idf-05",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "同じ検索語集合（『Quorum』『設定』）を含む未抽出 Memory と Claim が、横断共通 IDF の下で同じ字句スコアになり不当な種別逆転が起きない。",
+      "input": {
+        "scopes": ["project"],
+        "query": "Quorum 設定",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_idf_claim_parity", "grade": 3 },
+        { "id": "m_idf_memory_parity", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_idf_claim_parity", "m_idf_memory_parity"],
+        "preferOrder": [
+          ["c_idf_claim_parity", "c_bg_01"],
+          ["m_idf_memory_parity", "c_bg_01"]
+        ]
+      }
+    },
+    {
+      "id": "idf-06",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "呼称・説明・プロフィール名に同じ語『金木犀』を持つ Entity を入口にしても df が膨らまず、関連 Claim が最上位に届く。",
+      "input": {
+        "scopes": ["project"],
+        "query": "設定 金木犀",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_idf_kinmokusei", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_idf_kinmokusei"]
+      }
+    },
+    {
+      "id": "idf-07",
+      "category": "idf",
+      "targetPhase": "baseline",
+      "description": "1語クエリでは IDF 重みが約分されて 1.0 になり、ベースラインと同じ結果になる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "PgBouncer",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_idf_pgbouncer", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_idf_pgbouncer"],
+        "mustExclude": ["c_other_01", "c_future_noise_01"]
+      }
+    },
+    {
+      "id": "idf-08-hybrid",
+      "category": "idf",
+      "targetPhase": "phase3_idf",
+      "description": "実 Vector 併用時でも、高頻度語＋希少語クエリで希少語の本命 Claim がノイズに勝つ。",
+      "input": {
+        "scopes": ["project"],
+        "query": "会議 PgBouncer",
+        "useVector": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_idf_pgbouncer", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_idf_pgbouncer"],
+        "preferOrder": [
+          ["c_idf_pgbouncer", "m_idf_mtls_long"],
+          ["c_idf_pgbouncer", "c_bg_01"]
+        ]
+      }
+    },
+
+    {
+      "id": "corr-01",
+      "category": "correction",
+      "targetPhase": "phase3_correction",
+      "description": "1段訂正: 検索語（北星・本番ログ）を含まない新 Claim c_ret_v2 が、include_changed_claims=false で訂正元 c_ret_v1 から伝播して返る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星 本番ログ 保持期間",
+        "useVector": false,
+        "includeChangedClaims": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ret_v2", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ret_v2"],
+        "mustExclude": ["c_ret_v1"]
+      }
+    },
+    {
+      "id": "corr-02",
+      "category": "correction",
+      "targetPhase": "phase3_correction",
+      "description": "2段多段訂正（v1 ← v2 ← v3）: include_changed_claims=false で v1・v2 が外れても最終版 v3 に届く。",
+      "input": {
+        "scopes": ["project"],
+        "query": "青灯 8080",
+        "useVector": false,
+        "includeChangedClaims": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_port_v3", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_port_v3"],
+        "mustExclude": ["c_port_v1", "c_port_v2"]
+      }
+    },
+    {
+      "id": "corr-03",
+      "category": "correction",
+      "targetPhase": "phase3_correction",
+      "description": "撤回（withdraws）: 『那覇』を含まない撤回 Claim c_trip_cancel が、include_changed_claims=false で出張予定から伝播して返る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "那覇 カンファレンス 出張",
+        "useVector": false,
+        "includeChangedClaims": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_trip_cancel", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_trip_cancel"],
+        "mustExclude": ["c_trip_plan"]
+      }
+    },
+    {
+      "id": "corr-04",
+      "category": "correction",
+      "targetPhase": "phase3_correction",
+      "description": "通常検索（include_changed_claims=true）でも、既定オンの訂正伝播により訂正先 c_ret_v2 が候補に入る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星 本番ログ 保持期間",
+        "useVector": false,
+        "includeChangedClaims": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ret_v2", "grade": 3 },
+        { "id": "c_ret_v1", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ret_v2", "c_ret_v1"]
+      }
+    },
+    {
+      "id": "corr-05-open",
+      "category": "correction",
+      "targetPhase": "phase3_correction",
+      "description": "判断が開いている時点 t2_updates では、c_temp_corr_v1 から c_temp_corr_v2 へ伝播する。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 午前 2時",
+        "useVector": false,
+        "includeChangedClaims": false,
+        "knownAt": "t2_updates"
+      },
+      "judgments": [
+        { "id": "c_temp_corr_v2", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_temp_corr_v2"],
+        "mustExclude": ["c_temp_corr_v1"]
+      }
+    },
+    {
+      "id": "corr-05-closed",
+      "category": "correction",
+      "targetPhase": "baseline",
+      "description": "判断が閉じた時点 t3_closed では、c_temp_corr_v1 が訂正済み扱いにならずそのまま返り、c_temp_corr_v2 は伝播しない。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 午前 2時",
+        "useVector": false,
+        "includeChangedClaims": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_temp_corr_v1", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_temp_corr_v1"],
+        "mustExclude": ["c_temp_corr_v2"]
+      }
+    },
+    {
+      "id": "corr-06-reverse",
+      "category": "correction",
+      "targetPhase": "baseline",
+      "description": "逆向き非伝播: 最終版 v3 にだけ一致する検索語『9443』では、古い v1・v2 へ逆向きに伝播しない。",
+      "input": {
+        "scopes": ["project"],
+        "query": "9443",
+        "useVector": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_port_v3", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_port_v3"],
+        "mustExclude": ["c_port_v1", "c_port_v2"]
+      }
+    },
+    {
+      "id": "corr-07-hybrid-now",
+      "category": "correction",
+      "targetPhase": "phase3_correction",
+      "description": "方式 B（現在有効な情報: validity=At + include_changed_claims=false + 実 Vector）で最新の保持期間 90 日が 1 位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星 本番ログ 保持期間",
+        "useVector": true,
+        "includeChangedClaims": false,
+        "validity": { "at": "2026-06-15T00:00:00Z" },
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ret_v2", "grade": 3 }
+      ],
+      "assertions": {
+        "firstHit": "c_ret_v2",
+        "mustExclude": ["c_ret_v1"]
+      }
+    },
+
+    {
+      "id": "ovl-01",
+      "category": "overlap",
+      "targetPhase": "phase3_overlap",
+      "description": "Overlap モード（2026年6月）で、期間ぴったり c_ovl_exact > 通年 c_ovl_year > 無期限 c_ovl_unbounded > 前半 c_ovl_half > 3日重なり c_ovl_short > 未確認 c_ovl_unknown の順になり、5月末終了の c_ovl_before は除外される。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "validity": {
+          "from": "2026-06-01T00:00:00Z",
+          "to": "2026-07-01T00:00:00Z",
+          "mode": "overlap"
+        },
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 },
+        { "id": "c_ovl_year", "grade": 2 },
+        { "id": "c_ovl_unbounded", "grade": 2 },
+        { "id": "c_ovl_half", "grade": 1 },
+        { "id": "c_ovl_short", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact", "c_ovl_year", "c_ovl_unbounded", "c_ovl_half", "c_ovl_short", "c_ovl_unknown"],
+        "mustExclude": ["c_ovl_before"],
+        "preferOrder": [
+          ["c_ovl_exact", "c_ovl_year"],
+          ["c_ovl_year", "c_ovl_unbounded"],
+          ["c_ovl_unbounded", "c_ovl_half"],
+          ["c_ovl_half", "c_ovl_short"],
+          ["c_ovl_short", "c_ovl_unknown"]
+        ]
+      }
+    },
+    {
+      "id": "ovl-02",
+      "category": "overlap",
+      "targetPhase": "phase3_overlap",
+      "description": "Covers モード（2026年6月10日〜20日）で、より狭い区間 c_ovl_exact > 通年 c_ovl_year > 無期限 c_ovl_unbounded の密着度順に並び、部分被覆は除外される。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "validity": {
+          "from": "2026-06-10T00:00:00Z",
+          "to": "2026-06-20T00:00:00Z",
+          "mode": "covers"
+        },
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 },
+        { "id": "c_ovl_year", "grade": 2 },
+        { "id": "c_ovl_unbounded", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact", "c_ovl_year", "c_ovl_unbounded"],
+        "mustExclude": ["c_ovl_half", "c_ovl_short", "c_ovl_before"],
+        "preferOrder": [
+          ["c_ovl_exact", "c_ovl_year"],
+          ["c_ovl_year", "c_ovl_unbounded"]
+        ]
+      }
+    },
+    {
+      "id": "ovl-03-hybrid",
+      "category": "overlap",
+      "targetPhase": "phase3_overlap",
+      "description": "実 Vector 併用時の Overlap モードでも、6月限定の c_ovl_exact が 3日重なり c_ovl_short より上位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": true,
+        "validity": {
+          "from": "2026-06-01T00:00:00Z",
+          "to": "2026-07-01T00:00:00Z",
+          "mode": "overlap"
+        },
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 },
+        { "id": "c_ovl_year", "grade": 2 },
+        { "id": "c_ovl_unbounded", "grade": 2 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact", "c_ovl_short"],
+        "mustExclude": ["c_ovl_before"],
+        "preferOrder": [
+          ["c_ovl_exact", "c_ovl_short"]
+        ]
+      }
+    },
+    {
+      "id": "ovl-04-occurred",
+      "category": "overlap",
+      "targetPhase": "baseline",
+      "description": "occurred_period（2026年6月）では完全包含される c_occ_short・c_occ_long が確かな候補に入り、部分重なり c_occ_partial は未確認グループに置かれる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "負荷試験 カモメ",
+        "useVector": false,
+        "occurredPeriod": {
+          "from": "2026-06-01T00:00:00Z",
+          "to": "2026-07-01T00:00:00Z"
+        },
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_occ_short", "grade": 3 },
+        { "id": "c_occ_long", "grade": 3 },
+        { "id": "c_occ_partial", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_occ_short", "c_occ_long", "c_occ_partial"],
+        "preferOrder": [
+          ["c_occ_short", "c_occ_partial"],
+          ["c_occ_long", "c_occ_partial"]
+        ]
+      }
+    },
+
+    {
+      "id": "bt-01",
+      "category": "bitemporal",
+      "targetPhase": "baseline",
+      "description": "記録時点スナップショット（known_at=t1_initial）では訂正前の c_ret_v1 のみ見え、t2 の c_ret_v2 は見えない。",
+      "input": {
+        "scopes": ["project"],
+        "query": "保持期間 保存上限",
+        "useVector": false,
+        "knownAt": "t1_initial"
+      },
+      "judgments": [
+        { "id": "c_ret_v1", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ret_v1"],
+        "mustExclude": ["c_ret_v2"]
+      }
+    },
+    {
+      "id": "bt-02",
+      "category": "bitemporal",
+      "targetPhase": "baseline",
+      "description": "バイテンポラル（known_at=t2_updates × validity=At(2026-03-15)）で、4月以降有効の c_ret_v2 は除外され 3月時点で有効だった c_ret_v1 が残る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "保持期間 保存上限",
+        "useVector": false,
+        "validity": { "at": "2026-03-15T00:00:00Z" },
+        "knownAt": "t2_updates"
+      },
+      "judgments": [
+        { "id": "c_ret_v1", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ret_v1"],
+        "mustExclude": ["c_ret_v2"]
+      }
+    },
+    {
+      "id": "bt-03-profile-before",
+      "category": "bitemporal",
+      "targetPhase": "baseline",
+      "description": "共通プロフィール統合前（t1_initial）では『北星』検索で Hokusei v2.4 の新 Claim は見えない。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星",
+        "useVector": false,
+        "knownAt": "t1_initial"
+      },
+      "judgments": [
+        { "id": "c_ret_v1", "grade": 3 },
+        { "id": "c_hyb_oncall", "grade": 2 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ret_v1", "c_hyb_oncall"],
+        "mustExclude": ["c_hokusei_new"]
+      }
+    },
+    {
+      "id": "bt-03-profile-after",
+      "category": "bitemporal",
+      "targetPhase": "baseline",
+      "description": "共通プロフィール統合後（t2_updates）では『北星』検索から同一プロフィールの Hokusei 側 Claim c_hokusei_new にも届く。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星",
+        "useVector": false,
+        "knownAt": "t2_updates"
+      },
+      "judgments": [
+        { "id": "c_ret_v1", "grade": 2 },
+        { "id": "c_hokusei_new", "grade": 3 },
+        { "id": "c_hyb_oncall", "grade": 2 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ret_v1", "c_hokusei_new", "c_hyb_oncall"]
+      }
+    },
+    {
+      "id": "bt-04-applies-to",
+      "category": "bitemporal",
+      "targetPhase": "baseline",
+      "description": "applies_to に『北星』を指定すると、共通プロフィール経由で Hokusei 対象の c_hokusei_new にも一致する。",
+      "input": {
+        "scopes": ["project"],
+        "query": "メトリクス 収集",
+        "useVector": false,
+        "appliesTo": "e_hokusei_1",
+        "includeUnknown": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_hokusei_new", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_hokusei_new"]
+      }
+    },
+
+    {
+      "id": "since-01",
+      "category": "known_since",
+      "targetPhase": "phase0",
+      "description": "記録時間の区間 (t1_initial, t2_updates] で、t2 期間に新規記録された c_time_status_2026 のみ返り、t1 以前の c_time_status_2025 は除外される。",
+      "input": {
+        "scopes": ["project"],
+        "query": "検索エンジン p99 レイテンシ",
+        "useVector": false,
+        "knownSince": "t1_initial",
+        "knownAt": "t2_updates"
+      },
+      "judgments": [
+        { "id": "c_time_status_2026", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_time_status_2026"],
+        "mustExclude": ["c_time_status_2025"]
+      }
+    },
+    {
+      "id": "since-02",
+      "category": "known_since",
+      "targetPhase": "phase0",
+      "description": "入口の Entity（t1 以前からある『北星』）に known_since 下限をかけないため、統合後に増えた c_hokusei_new に届く。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星",
+        "useVector": false,
+        "knownSince": "t1_initial",
+        "knownAt": "t2_updates"
+      },
+      "judgments": [
+        { "id": "c_hokusei_new", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_hokusei_new"],
+        "mustExclude": ["c_ret_v1", "c_hyb_oncall"]
+      }
+    },
+    {
+      "id": "since-03",
+      "category": "known_since",
+      "targetPhase": "phase0",
+      "description": "t2 に作った新 Topic t_new_old_link から t1 以前の古い Claim c_ret_v1 へは known_since 最終フィルタにより届かない。",
+      "input": {
+        "scopes": ["project"],
+        "query": "既存 棚卸し",
+        "useVector": false,
+        "knownSince": "t1_initial",
+        "knownAt": "t2_updates"
+      },
+      "judgments": [],
+      "assertions": {
+        "mustExclude": ["c_ret_v1"],
+        "expectEmpty": true
+      }
+    },
+    {
+      "id": "since-04",
+      "category": "known_since",
+      "targetPhase": "phase0",
+      "description": "新規書込みがない区間 (t4_final, t4_final] ではエラーにせず空結果を返す。",
+      "input": {
+        "scopes": ["project"],
+        "query": "HNSW",
+        "useVector": false,
+        "knownSince": "t4_final",
+        "knownAt": "t4_final"
+      },
+      "judgments": [],
+      "assertions": {
+        "expectEmpty": true
+      }
+    },
+
+    {
+      "id": "hyb-01",
+      "category": "vector_hybrid",
+      "targetPhase": "baseline",
+      "description": "日本語言い換え: 字句が一致しない『システム異常の通報ルート』で、実 Vector によりインシデント連絡 Claim c_hyb_oncall が上位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "システム異常の通報ルート",
+        "useVector": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_hyb_oncall", "grade": 3 },
+        { "id": "c_guard_runbook", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_hyb_oncall"]
+      }
+    },
+    {
+      "id": "hyb-02",
+      "category": "vector_hybrid",
+      "targetPhase": "baseline",
+      "description": "日英クロスリンガル: 英語クエリ『database backup retention policy』で日本語バックアップ保持 Claim c_hyb_backup_ja が実 Vector で上位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "database backup retention policy",
+        "useVector": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_hyb_backup_ja", "grade": 3 },
+        { "id": "c_ret_v2", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_hyb_backup_ja"]
+      }
+    },
+    {
+      "id": "hyb-03",
+      "category": "vector_hybrid",
+      "targetPhase": "baseline",
+      "description": "ハイブリッド三経路: 字句＋意味＋Topic/Entity 関係が重なる『北星 オンコール 初報』で c_hyb_oncall が 1 位になる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "北星 オンコール 初報",
+        "useVector": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_hyb_oncall", "grade": 3 }
+      ],
+      "assertions": {
+        "firstHit": "c_hyb_oncall",
+        "preferOrder": [
+          ["c_hyb_oncall", "c_ovl_unbounded"]
+        ]
+      }
+    },
+
+    {
+      "id": "guard-01",
+      "category": "guard",
+      "targetPhase": "baseline",
+      "description": "副作用ガード: 2024年記録の普遍的な復旧手順 c_guard_runbook が、2026年11月の雑談 Memory m_recent_chat に負けないこと。",
+      "input": {
+        "scopes": ["project"],
+        "query": "本番 データベース 復旧手順",
+        "useVector": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_guard_runbook", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_guard_runbook"],
+        "preferOrder": [
+          ["c_guard_runbook", "m_recent_chat"]
+        ]
+      }
+    },
+    {
+      "id": "guard-02-with-unknown",
+      "category": "guard",
+      "targetPhase": "baseline",
+      "description": "include_unknown=true でも確かな候補（c_ovl_*）の並び順が変わらない基準クエリ。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "validity": {
+          "from": "2026-06-01T00:00:00Z",
+          "to": "2026-07-01T00:00:00Z",
+          "mode": "overlap"
+        },
+        "includeUnknown": true,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact", "c_ovl_unknown"]
+      }
+    },
+    {
+      "id": "guard-02-no-unknown",
+      "category": "guard",
+      "targetPhase": "baseline",
+      "description": "include_unknown=false の結果が guard-02-with-unknown の確かな候補列と完全一致すること。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "validity": {
+          "from": "2026-06-01T00:00:00Z",
+          "to": "2026-07-01T00:00:00Z",
+          "mode": "overlap"
+        },
+        "includeUnknown": false,
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact"],
+        "mustExclude": ["c_ovl_unknown"],
+        "verifiedPrefixMatches": "guard-02-with-unknown"
+      }
+    },
+
+    {
+      "id": "time-01",
+      "category": "recency",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（新しさ recency=at）: 同じ p99 改善プロジェクトで 2026年10月のフェーズ2報告が 2025年4月のフェーズ1報告より上に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "検索エンジン p99 レイテンシ 改善",
+        "useVector": false,
+        "recency": "at",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_time_status_2026", "grade": 3 },
+        { "id": "c_time_status_2025", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_time_status_2026", "c_time_status_2025"],
+        "preferOrder": [
+          ["c_time_status_2026", "c_time_status_2025"]
+        ]
+      }
+    },
+    {
+      "id": "time-02",
+      "category": "near_time",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（時間近接 near_time）: 2026年5月20日付近の OAuth2 変更を尋ねたとき、5月15日のパッチが1月10日の初期導入より上に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "OAuth2",
+        "useVector": false,
+        "nearTime": "2026-05-20T00:00:00Z",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_time_event_may", "grade": 3 },
+        { "id": "c_time_event_jan", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_time_event_may", "c_time_event_jan"],
+        "preferOrder": [
+          ["c_time_event_may", "c_time_event_jan"]
+        ]
+      }
+    },
+    {
+      "id": "time-03-near-jan",
+      "category": "near_time",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（時間近接 near_time）: 2026年1月12日付近の OAuth2 変更を尋ねたとき、新しさ同点なら後ろになる1月10日の初期導入が5月15日のパッチより1位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "OAuth2",
+        "useVector": false,
+        "nearTime": "2026-01-12T00:00:00Z",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_time_event_jan", "grade": 3 },
+        { "id": "c_time_event_may", "grade": 1 }
+      ],
+      "assertions": {
+        "firstHit": "c_time_event_jan",
+        "mustInclude": ["c_time_event_jan", "c_time_event_may"],
+        "preferOrder": [
+          ["c_time_event_jan", "c_time_event_may"]
+        ]
+      }
+    },
+    {
+      "id": "time-04-valid-from",
+      "category": "recency",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（recency=valid_from）: At(2026-06-10) の下で valid_from が新しい 6月開始（c_ovl_exact・c_ovl_half）が1月開始（c_ovl_year）より上に、無期限（c_ovl_unbounded）は中立で後ろに並ぶ。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "validity": { "at": "2026-06-10T00:00:00Z" },
+        "recency": "valid_from",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 },
+        { "id": "c_ovl_half", "grade": 3 },
+        { "id": "c_ovl_year", "grade": 2 },
+        { "id": "c_ovl_unbounded", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact", "c_ovl_half", "c_ovl_year", "c_ovl_unbounded"],
+        "preferOrder": [
+          ["c_ovl_exact", "c_ovl_year"],
+          ["c_ovl_half", "c_ovl_year"],
+          ["c_ovl_year", "c_ovl_unbounded"]
+        ]
+      }
+    },
+    {
+      "id": "time-05-expiry",
+      "category": "recency",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（recency=expiry）: 無期限・有効中の Claim が先、失効が新しい順（7月終了 > 6月終了）、境界不明（c_ovl_unknown）が最後になる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "recency": "expiry",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_unbounded", "grade": 3 },
+        { "id": "c_ovl_exact", "grade": 2 },
+        { "id": "c_ovl_before", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_unbounded", "c_ovl_exact", "c_ovl_before", "c_ovl_unknown"],
+        "preferOrder": [
+          ["c_ovl_unbounded", "c_ovl_exact"],
+          ["c_ovl_exact", "c_ovl_before"],
+          ["c_ovl_unbounded", "c_ovl_before"],
+          ["c_ovl_before", "c_ovl_unknown"]
+        ]
+      }
+    }
+  ]
+}

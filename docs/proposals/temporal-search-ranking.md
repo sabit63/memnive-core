@@ -1,10 +1,11 @@
 # 時間を扱う検索方式と RRF の順位（設計案）
 
 - **作成日**: 2026-11-25
-- **最終更新**: 2026-11-25（実装方針の検討を反映しました。[13 章](#13-後からの変更)）
-- **ステータス**: 設計案（未実装）。[9. 実装の前に決めること](#9-実装の前に決めること)に推奨案を整理済みで、最終合意待ちの項目が残っています
+- **最終更新**: 2026-11-25（Phase 0〜4 を実装・検証済み。8.3 `changes_between` のみ増分エクスポート設計に合わせて別タスク）
+- **ステータス**: Phase 0〜4 実装済み（8.3 `changes_between` のみ未着手・別タスク）
 - **関連文書**:
   - [検索構造](../design/search.md)（「並べ方」「知識の条件」「記録時点」）
+  - [検索ランキングの評価データと使い方](../evaluation/search-tests.md)（評価データ・`search_eval` の実行とキャッシュ再生成手順）
   - [過剰実装と判断した指摘一覧](../design/over-engineering.md)（「判断の前提」）
   - [Workerの責務](../design/worker-responsibilities.md)（「読取りの入口」）
   - [サーバークライアント型時系列知識グラフへの拡張設計](client-server-temporal-knowledge-graph.md)（増分エクスポート）
@@ -104,7 +105,7 @@ FTS5 の `bm25()` をそのまま使うのは勧めません。理由は 2 つ�
 - **1 パス解析＋メモリ上 2 パス採点**: 今の `best_lexical_match`（[lexical.rs:58](../../crates/memnive-core/src/text/lexical.rs#L58)）は、`lex` で `index_words`（内部で `index_tokens`）を呼び、最良更新時に位置取得のため `index_tokens` をもう 1 回呼んでいます。代わりに FTS5 行の走査（パス 1）で各文を `index_tokens` 1 回だけ回し、**(a) 文ごとの一致検索語インデックス集合と最初の一致位置**、**(b) `Key` 単位の一致検索語の和集合（= 文書単位の `df`）** を同時に集めます。これにより、Entity の呼称・説明・プロフィール名の複数行も `Key` 単位で自然に 1 文書へ集約され、保存済みの `fts.terms` を読み直す必要もありません。パス 2 では IDF を確定した後、メモリ上で各候補の一致文から IDF 重み付き被覆率が最も高い文（同点は先頭の文）を選びます。IPADIC の呼び出し回数は増えず、むしろ減ります。
 - **1 語クエリの省略**: IDF 重み付き被覆率では、検索語が 1 語だけのとき重みが約分されて常に `1.0` になります。そのため `terms.len() == 1` の検索では `COUNT(*)` と IDF 計算を丸ごと省けます。
 - **`COUNT(*)` の性能注意点**: 全体の数 `N` は FTS5 が返す行と同じ条件で `COUNT(*)` を実行しますが、`memory_input` には `saved_at` を含む索引がなく（[schema.sql:49](../../crates/memnive-core/src/schema.sql#L49)）、`!include_represented` では `NOT EXISTS (claim_evidence ...)` も伴います（[candidates.rs:269](../../crates/memnive-core/src/search/candidates.rs#L269)）。40,000 件の Scope で 2 語以上の希少語検索（従来は FTS5 で数行しか読まず 1ms 未満）を行う場合、`COUNT(*)` の全件走査が遅延の支配項になる恐れがあります。実装前に `examples/perf.rs` で実測し、重い場合は `N` の定義（`NOT EXISTS` を省いた可視件数など）や索引の要否を判断します。
-- **`SearchHit::lexical` の扱い**: IDF 重み付き被覆率を採用する場合、値域は今の被覆率と同じ `0..=1` です。抜粋の選定・字句の順位・返却値の単調性をそろえるため、`SearchHit::lexical` も重み付き被覆率にする案を勧めます。
+- **`SearchHit::lexical` の扱い（既定オン）**: 評価で優位性を確かめたうえで、現行の単純被覆率を IDF 重み付き被覆率で置き換え、公開 API にオン／オフの切替えは設けません。値域は今の被覆率と同じ `0..=1` であり、抜粋の選定・字句の順位・返却値の単調性をそろえるため、`SearchHit::lexical` も重み付き被覆率に更新します。
 - **境界の場合**: 読取り Scope が空、検索語から語が抽出できない、文書数が 0 の語（例: スムージング `ln((N + 1) / (df + 1)) + 1` で正の値を保つ）、を仕様に入れます。
 
 計算の形は 2 案あります。
@@ -132,6 +133,7 @@ FTS5 の `bm25()` をそのまま使うのは勧めません。理由は 2 つ�
 - **入口にします。** 検索語に直接一致した Claim を、Topic・Entity と同じ段階で入口にします（[candidates.rs:151](../../crates/memnive-core/src/search/candidates.rs#L151)）。入口は `period`・知識の条件・`include_changed_claims: false` の除外より前に選ぶので、期限切れや訂正済みで外される古い Claim も入口になれます。
 - **向きは 1 つ、多段 BFS で最後までたどります。** 判断の `candidate`（訂正・撤回された古い Claim）から `source`（訂正・撤回した Claim）へだけたどります。今の Claim どうしの 1 歩（[relations.rs:190](../../crates/memnive-core/src/search/relations.rs#L190) の `claim_peers_sql`）は両向きなので、そのまま使いません。条件は、同じ Scope、判断が記録時点で開いている、`source` が公開済み、の 3 つです。A を B が訂正し B を C が訂正している連鎖で `include_changed_claims: false` のとき、1 歩では B しか届かず B も外れるため、開いている判断を最後までたどります。`claim_judgment` には `source_claim_row_id <> candidate_claim_row_id` しか制約がなく循環を禁じていないため（[schema.sql:235](../../crates/memnive-core/src/schema.sql#L235)）、必ず `visited` 集合を持つ BFS で終了を保証します。
 - **専用チャネルに分離します（推奨）。** Topic（Vector を持たない）と Claim（Vector を持つ）を同じ入口の並びで比べると尺度がそろわず、訂正がないクエリでも既存の Topic・Entity 入口順位に影響しかねません。7 章の可変チャネル化を活かし、訂正先への伝播は Topic・Entity の `Relation` チャネルとは別の **専用チャネル（例: `Correction`）** にします。直接一致した Claim どうしで入口順位を付け、たどった先には最もよい入口の順位を渡したうえで、確かな候補・未確認の候補のグループごとに 1 から振り直します（同順位の扱いは `relation_ranks` と同じ）。これにより、既存 `Relation` 順位を乱さず、重みも独立に調整でき、Topic 経由かつ訂正先である Claim には両方の順位が付きます。
+- **既定オンで適用します。** Topic・Entity からの 1 歩伝播（現行も切替えフラグなし）と同じく、`Claim` が検索対象に入るときは既定で訂正・撤回先へ伝播させます。これにより、`include_changed_claims: true` では訂正・撤回した Claim も候補に入り、`include_changed_claims: false` では古い Claim を外しつつ代わりの新しい Claim が残ります（既存の [search/tests.rs:685](../../crates/memnive-core/src/search/tests.rs#L685)・[search/tests.rs:692](../../crates/memnive-core/src/search/tests.rs#L692) などの期待値も新仕様に合わせて更新します）。
 - **たどった先にも条件をかけます。** たどった先の Claim は、ほかの候補と重複を除いた後で、期間・知識の条件・訂正済みの除外を通します。`candidates` の数に入るのは、条件を通った新しい候補だけです。
 
 原文から Claim への伝播は費用が大きくなります。今は、Claim の根拠になっている原文を SQL の段階で候補から外し、処理の量を抑えています（[candidates.rs:269](../../crates/memnive-core/src/search/candidates.rs#L269)）。伝播するには、その原文も検索して解析し直す必要があります。
@@ -145,7 +147,7 @@ FTS5 の `bm25()` をそのまま使うのは勧めません。理由は 2 つ�
 | 発生側の時刻（今の `at`） | 発言日時（なければ保存時刻） | 根拠の Memory ごとの発言日時（なければ保存時刻）の一番新しい値（[candidates.rs:228](../../crates/memnive-core/src/search/candidates.rs#L228)） | 公開した時刻 | 最近話したこと |
 | 記録した時刻 | 保存時刻 | 公開した時刻（`known_from`） | 公開した時刻 | 最近覚えたこと |
 | 有効期間の開始 | なし | `valid_from`（解決済みのみ。`Unbounded`・`Unknown` はなし） | なし | その時点で一番新しい状態（D・E） |
-| 失効からの経過 | なし | 基準の時刻 − `valid_to`（終わりが基準より後か無期限なら 0） | なし | もう当てはまらない事実を下げる |
+| 失効からの経過 | なし | 開始前と分かる場合は順位なし。終了が基準より後か無期限なら 0、終了済みなら最後の有効ミリ秒からの経過 | なし | もう当てはまらない事実を下げる |
 
 基準の時刻は、B と C では記録時点、D と E では有効時間に指定した時刻 t です。基準より後の時刻の候補には順位を付けません。
 
@@ -237,22 +239,19 @@ FTS5 の `bm25()` をそのまま使うのは勧めません。理由は 2 つ�
 新しい順位を足す前に、合わせ方を次のように変えます。
 
 1. **順位の数を可変にします。** `ranks: [Option<usize>; 3]` を、順位の種類を表す enum（`Lexical`, `Semantic`, `Relation`, `Correction`, `Overlap`, `Recency`, `Proximity` 等）で引く固定長配列にします。
-2. **重みを付けた RRF にします。** `Σ 重み_c / (60 + 順位_c)`。今の 3 つの重みは 1 にし、新しい順位はまず既定で切ります。そうすれば今の順は変わらず、今のテストもそのまま通ります。
+2. **重みを付けた RRF にします。** `Σ 重み_c / (60 + 順位_c)`。今の 3 つの重みは 1 にします。Phase 2（RRF 基盤の一般化）の段階では新チャネルは空なので今の順は変わらず、今のテストもそのまま通ります。その後 Phase 3 で評価データにより優位性を確かめた項目（訂正先への伝播・`validity: Period` 時の区間重なり・IDF 重み付き被覆率）は、公開 API に切替えフラグを増やさず **既定オン** で採用します。Phase 4（新しさ・時間近接）は副作用や基準時刻指定があるため、指定したときだけ有効（既定オフ）のままにします。
 3. **足す順を今と同じにします。** 今の `fuse` は浮動小数点の結果をそろえるため、順位の小さい順、つまり寄与の大きい順に足しています（[rank.rs:81](../../crates/memnive-core/src/search/rank.rs#L81)）。重みを付けた後も、順位のない値（および重み 0）を除き、寄与 `重み_c / (60 + 順位_c)` の大きい順に足します。小さい順に足すと、重みがすべて 1 でも値が変わります。たとえば順位の組 `{3, 30, 30}` と `{10, 18, 31}` は、大きい順ならどちらも `0.0380952380952381` で同点になり、`tie_key` で並びます。小さい順だと後者が `0.03809523809523809` になって後ろに回ります。`fuse` は最終の候補と入口の両方で使うので（[candidates.rs:162](../../crates/memnive-core/src/search/candidates.rs#L162)、[candidates.rs:207](../../crates/memnive-core/src/search/candidates.rs#L207)）、両方で同じにします。
 4. **今の約束を保ちます。** 新しい順位も、確かな候補と未確認の候補のグループごとに付けます。同点の順（`tie_key`）も変えません。
 5. **時間の順位では、同じ値に同じ順位を付けます。** 今の字句と意味の順位は、同じ値でも `tie_key` の順に別々の順位を付けます（[rank.rs:29](../../crates/memnive-core/src/search/rank.rs#L29)）。時間の順位で同じ付け方をすると、たとえば `At(t)` で確かな Claim の適用期間の距離はすべて 0 なのに、`tie_key` の新しい順に 1, 2, 3… と順位が付きます。新しさが RRF の点として紛れ込むので、同じ値には同じ順位を付けます（今の関係の順位と同じ付け方です。[rank.rs:50](../../crates/memnive-core/src/search/rank.rs#L50)）。
-6. **テスト用の順位内訳は専用 API に分離します。** 評価と調整のためにチャネル別順位・生スコア・合算値を取り出せるようにしますが、`SearchHit`（[search.rs:277](../../crates/memnive-core/src/search.rs#L277)）に `#[cfg(feature = "testing")]` でフィールドを直接足すと、feature の有無で公開構造体のレイアウトや網羅マッチが変わってしまいます。代わりに `#[cfg(feature = "testing")]` の専用メソッド（例: `Core::search_explain`）を設け、`SearchHit` 自体は変更しません。重みを呼び出し側が渡せるようにするのも、評価で要ると分かってからにします。
+6. **テスト用の順位内訳と比較切替えは専用 API に分離します。** 評価と調整のためにチャネル別順位・生スコア・合算値を取り出せるようにしますが、`SearchHit`（[search.rs:277](../../crates/memnive-core/src/search.rs#L277)）に `#[cfg(feature = "testing")]` でフィールドを直接足すと、feature の有無で公開構造体のレイアウトや網羅マッチが変わってしまいます。代わりに `#[cfg(feature = "testing")]` の専用メソッド（例: `Core::search_explain`）を設け、`SearchHit` 自体は変更しません。Phase 3 各項目のベースライン比較（オン／オフ切替え）もこの `testing` 側の内部設定で行い、公開 `SearchInput` には不要な切替えフラグを残しません。重みを呼び出し側が渡せるようにするのも、評価で要ると分かってからにします。
 
-指定の形の案です（名前は仮です。`conditions` はハード制約、`ranking` はソフトな順位付けとして直交させます）。
+Phase 4 で追加するオプトイン指定の形の案です（名前は仮です。Phase 0〜3 の項目は既定オンのため、`SearchRanking` 自体は Phase 4 まで公開 API に足さずに済みます）。`conditions` はハード制約、`ranking` はソフトな順位付けとして直交させます。
 
 ```rust
-/// How `search` ranks candidates beyond the lexical, semantic and relation ranks.
+/// Optional temporal ranking preferences beyond the default lexical, semantic,
+/// relation, correction and period-overlap ranks (Phase 4).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRanking {
-    /// Rank Claims that transitively correct or withdraw a directly matching Claim (4.3).
-    pub follow_changes: bool,
-    /// Rank Claims by how much of the requested `validity` period they cover (4.6).
-    pub overlap: bool,
     /// Rank by recency on this axis, relative to the record time or the validity instant (4.4).
     pub recency: Option<RecencyAxis>,
     /// Softly prefer records close to this instant in UTC Unix milliseconds without filtering (4.5).
@@ -260,7 +259,7 @@ pub struct SearchRanking {
 }
 ```
 
-時間の条件を指定したときに区間重なりを自動で入れる案や、IDF 重み付き被覆率を既定の字句採点に置き換える案もあります。その場合、今の呼出しの並びが変わるので、評価データで優位性を確かめたうえで [9](#9-実装の前に決めること) で決めます。
+Phase 3 の項目を既定オンにするため、多語検索の字句スコア・訂正済み Claim の候補数・`validity: Period` 指定時の並びは現行から変わります。リリース前の段階で評価データによる優位性を確かめたうえで既定の挙動を更新し、該当する既存テスト（[search/tests.rs:305](../../crates/memnive-core/src/search/tests.rs#L305)・[search/tests.rs:685](../../crates/memnive-core/src/search/tests.rs#L685) 等）も新仕様へ合わせます。
 
 RRF は値の差を捨てます。時間の順位では、1 日前と 1 年前が隣の順位なら同じ差にしかなりません。差を効かせたい順位（新しさ）を Phase 4 で検討する際は、軸を持たない記録を優遇しない非負ブースト形（4.4）を候補にします。
 
@@ -300,20 +299,20 @@ RRF は値の差を捨てます。時間の順位では、1 日前と 1 年前�
 
 ## 9. 実装の前に決めること
 
-各項目の推奨案を整理しました。着手前に特に合意が要るのは **#1（評価データの範囲）・#2/#5（既定オンにするかオプトインから始めるか）・#4（Phase 4 を後回しにするか）** です。
+各項目の決定事項・推奨案を整理しました。**評価データ方式（#1）と既定オン方針（#2・#5）は確定済み**で、残る確認点は **#4（Phase 4 の着手時期）** です。
 
-| # | 項目 | 推奨案 | 確認したい点 |
+| # | 項目 | 方針・推奨案 | 状態 / 確認したい点 |
 | --- | --- | --- | --- |
-| 1 | 検索の評価データ | `testing` feature 付きの確定コーパス＋クエリ集（`TestDb`・日英混在・合成 Vector・MRR / NDCG@k・ベースライン比較）から始める | 実会話ログや実 Embedding モデルを使ったベンチマークも同時に用意するか |
-| 2 | 字句の計算と `SearchHit::lexical` | IDF 重み付き被覆率を採用し、`SearchHit::lexical` も同じ値に更新する（4.2） | 既定の字句採点自体を置き換えるか、まずオプトインにするか（#5 と連動） |
-| 3 | 文書数と全体の数の母集団（4.2） | 検索対象横断の共通 IDF、Entity は `Key` 単位、1 パス `index_tokens` で一致語集合を集める（`fts.terms` は読まない）。1 語は省略 | 2 語以上の `memory_input` `COUNT(*)` の費用を `perf.rs` で確認後、必要なら `N` の定義を調整 |
-| 4 | 新しさの軸と基準（4.4） | Phase 4 に後ろ倒し。RRF 後に効かせる場合は軸なし記録が中立になる非負ブースト形にする | Phase 3 までで十分か、最初から新しさも必要か |
-| 5 | 既定 | まずすべて既定オフ（オプトイン）で実装・評価し、明確に勝つ項目（IDF・区間重なり等）をリリース前に既定オンへ昇格するか判断する | リリース前の段階で最初から既定オンを前提にするか |
-| 6 | 重み | 初期は `core` 内で固定値にし、公開 API を増やさない | — |
-| 7 | 有効時間を順位に使う指定の形（4.5） | `prefer_validity` フラグではなく、`conditions` と直交な `SearchRanking::near_time: Option<i64>` とする | — |
-| 8 | 現在有効な情報の検索（方式 B） | `Worker` の読取り入口で構成する（`now` の決定や未抽出 Memory の扱いは利用側ポリシー。[Workerの責務](../design/worker-responsibilities.md) と整合）。`core` は `follow_changes` 等の直交部品を提供 | — |
-| 9 | 訂正先への伝播の範囲（4.3） | 循環対策（`visited`）付きの多段 BFS で開いている判断を最後までたどり、既存 `Relation` とは別の専用チャネル（`Correction`）で順位付けする | — |
-| 10 | `known_since` を入口にかけるか（8.2） | 入口にはかけない（`period` と揃える）。候補の最終フィルタで `(known_since, known_at]` を適用し、判断開閉の差分は混ぜない | — |
+| 1 | 検索の評価データ | `crates/memnive-core/search-cases/` に確定コーパス・クエリ集（`TestDb`・日英混在・MRR / NDCG@k・ベースライン比較）と、軽量ローカル Embedding モデル（`granite-embedding-107m-multilingual` 等）による事前計算キャッシュ（`vectors.json`、SHA-256 検証付き）を同梱し、既存の `HttpEmbedder`（`/v1/embeddings`）でいつでも再生成・検証できるようにする | **決定（A: 事前計算キャッシュ同梱＋`HttpEmbedder` 再生成）** |
+| 2 | 字句の計算と `SearchHit::lexical` | IDF 重み付き被覆率で現行の単純被覆率を置き換え、`SearchHit::lexical` も同じ値に更新する（4.2） | **決定（既定オン）** |
+| 3 | 文書数と全体の数の母集団（4.2） | 検索対象横断の共通 IDF、Entity は `Key` 単位、1 パス `index_tokens` で一致語集合を集める（`fts.terms` は読まない）。1 語は省略 | 推奨案（2 語以上の `memory_input` `COUNT(*)` の費用を `perf.rs` で確認後、必要なら `N` の定義を調整） |
+| 4 | 新しさの軸と基準（4.4） | Phase 4 に後ろ倒し。RRF 後に効かせる場合は軸なし記録が中立になる非負ブースト形にする | 要確認: Phase 3 までを今回の主目標にし、Phase 4 は評価結果を見てから詰めるか |
+| 5 | 既定 | Phase 3 の 3 項目（訂正先への伝播・`validity: Period` 時の区間重なり・IDF 重み付き被覆率）は、評価データで優位性を確かめたうえで **既定オン（公開トグルなし）** で採用する。Phase 4（`recency`・`near_time`）のみオプトイン（`Option` 指定時） | **決定（既定オン）** |
+| 6 | 重み | 初期は `core` 内で固定値にし、公開 API を増やさない | 推奨案 |
+| 7 | 有効時間を順位に使う指定の形（4.5） | `prefer_validity` フラグではなく、`conditions` と直交な `SearchRanking::near_time: Option<i64>` とする | 推奨案 |
+| 8 | 現在有効な情報の検索（方式 B） | `Worker` の読取り入口で構成する（`now` の決定や未抽出 Memory の扱いは利用側ポリシー。[Workerの責務](../design/worker-responsibilities.md) と整合）。`core` は `known_at`・`validity`・`include_changed_claims` と既定オンの訂正伝播を提供 | 推奨案 |
+| 9 | 訂正先への伝播の範囲（4.3） | 循環対策（`visited`）付きの多段 BFS で開いている判断を最後までたどり、既存 `Relation` とは別の専用チャネル（`Correction`）で既定オンとして順位付けする | 推奨案（既定オン） |
+| 10 | `known_since` を入口にかけるか（8.2） | 入口にはかけない（`period` と揃える）。候補の最終フィルタで `(known_since, known_at]` を適用し、判断開閉の差分は混ぜない | 推奨案 |
 
 ## 10. 進め方
 
@@ -322,24 +321,24 @@ RRF は値の差を捨てます。時間の順位では、1 日前と 1 年前�
 1. **Phase 0: `known_since`（独立切り出し可）**
    - `Snapshot::candidate()` に `saved_at` / `known_from` を 1 列足し、`(known_since, known_at]` フィルタと境界仕様（8.2）を実装します。RRF にも評価データにも依存しません。
 2. **Phase 1: 測れるようにする（評価ハーネス＋`search_explain`）**
-   - `#[cfg(feature = "testing")]` に専用メソッド `search_explain` を足し、`SearchHit` を汚さずにチャネル別順位・生スコア・合算値を取り出せるようにします。
-   - `TestDb`＋合成 Vector による確定的な評価データ（日英混在。IDF ケース、訂正・撤回チェーン、`Overlap` / `Covers`、副作用チェック用の普遍的事実、バイテンポラルを含む）と、MRR・NDCG@k・ベースライン差分を出力する評価ランナーを作ります。
+   - `crates/memnive-core/search-cases/` に確定的な評価データ（`corpus.json`・`queries.json`・`vectors.json`。日英混在で IDF ケース、訂正・撤回チェーン、`Overlap` / `Covers`、副作用チェック用の普遍的事実、バイテンポラル、`known_since` を網羅）と、MRR・NDCG@k・ペア順序・ベースライン差分を出力し `HttpEmbedder` で `vectors.json` を再生成・検証できる評価ランナー（`examples/search_eval.rs`）を作ります（作成済み。使い方は [検索ランキングの評価データと使い方](../evaluation/search-tests.md)）。
+   - `#[cfg(feature = "testing")]` に専用メソッド `search_explain`（評価用の内部オン／オフ切替え設定付き）を足し、`SearchHit` や公開 `SearchInput` を汚さずにチャネル別順位・生スコア・合算値とベースライン比較を取り出せるようにします。
 3. **Phase 2: 合わせ方を変える（可変チャネル RRF＋`ClaimTimes` キャッシュ）**
    - 可変チャネル化・重み付き RRF（寄与の大きい順の加算）・同値同順位の共通ヘルパを実装します（7）。
    - `Candidate` に `Option<ClaimTimes>` を持たせ、条件判定と結果組み立ての二重読取りを解消します。
    - この段階では既定の並びは一切変わりません。
-4. **Phase 3: 小さく効く順位から順に足して評価する**
-   - **訂正先への伝播（`follow_changes`）**: 多段 BFS＋専用チャネル `Correction`。評価データで「訂正・撤回した Claim が上位に来る問い」を確認します。
-   - **区間重なり（`overlap`）**: `validity: Period` に対し `Overlap` は `(被覆率, 密着度)`、`Covers` は密着度で順位付けします。評価データで「期間一致の Claim が上に上がる問い」を確認します。
-   - **IDF 重み付き被覆率**: 1 パス解析＋メモリ上 2 パス採点・横断共通 IDF・1 語省略。評価データで「希少語一致が汎用語一致に勝つ問い」を確認し、`examples/perf.rs` で 2 語以上の希少語検索を含む `COUNT(*)` 費用を実測します。
-5. **Phase 4: 時間の順位（新しさ・`near_time`）**
-   - Phase 3 までの評価結果を見たうえで、必要な軸・非負ブースト形またはウィンドウ付き順位・`near_time` を、指定したときだけ使える形で足します。
+4. **Phase 3: 小さく効く順位から順に足して評価し、既定オンで組み込む**
+   - **訂正先への伝播**: 多段 BFS＋専用チャネル `Correction`。評価データで「訂正・撤回した Claim が上位に来る問い」を確認したうえで既定オンにし、該当する既存テスト（[search/tests.rs:685](../../crates/memnive-core/src/search/tests.rs#L685)・[search/tests.rs:692](../../crates/memnive-core/src/search/tests.rs#L692) 等）を更新します。
+   - **区間重なり**: `validity: Period` 指定時に自動で有効にし、`Overlap` は `(被覆率, 密着度)`、`Covers` は密着度で順位付けします。評価データで「期間一致の Claim が上に上がる問い」を確認します。
+   - **IDF 重み付き被覆率**: 1 パス解析＋メモリ上 2 パス採点・横断共通 IDF・1 語省略。評価データで「希少語一致が汎用語一致に勝つ問い」を確認し、`examples/perf.rs` で 2 語以上の希少語検索を含む `COUNT(*)` 費用を実測したうえで既定の字句採点を置き換えます（[search/tests.rs:305](../../crates/memnive-core/src/search/tests.rs#L305) 等の期待値を更新）。
+5. **Phase 4: 時間の順位（新しさ・`near_time`、オプトイン）**
+   - Phase 3 までの評価結果を見たうえで、必要な軸・非負ブースト形またはウィンドウ付き順位・`near_time` を、`SearchRanking` で指定したときだけ使える形で足します。
 
 見送るもの: FTS5 の `bm25()`、多段の一般グラフ・PageRank。
 
 ## 11. テスト
 
-- 新しい順位をすべて切ったとき、今の並べ方のテストがすべてそのまま通ること。
+- Phase 2（RRF 基盤のみ）および Phase 4 のオプトイン指定を切ったとき、既存の並べ方のテストがそのまま通ること。Phase 3 の既定オン採用時は、IDF・訂正伝播・区間重なりによる期待値の変化を該当テストへ反映し、`testing` のベースライン比較で意図しない回帰がないこと。
 - 重みを付けた RRF で、順位の組 `{3, 30, 30}` と `{10, 18, 31}` のように今は同点になる組が、今と同じ順で並ぶこと（7 の 3）。
 - 新しい順位（IDF・時間の順位）の値が、記録時点を固定すると変わらないこと。記録時点は、結果が返した切り詰めた後の `known_at` を指定し直します（未来の時刻を渡すと、書込みの後に切り詰めの結果が進むためです）。IDF は、次の 2 つでそれぞれ変わらないことを確かめます。
   - 読取り Scope の外の Scope への書込み
@@ -370,10 +369,45 @@ RRF は値の差を捨てます。時間の順位では、1 日前と 1 年前�
 | RRF の後に `2^(-経過/半減期)` をペナルティとして掛ける | その軸を持たない記録（Memory・Topic・Entity 等）が `× 1.0` のまま優遇され、時刻を持つ記録より上に来ます。非負のブースト形にします（4.4） |
 | `SearchRanking::prefer_validity: bool` で `SearchConditions::validity` の意味を上書きする | ハード制約とソフト優先度が絡み合い、`validity: None`・`Covers`・`include_unknown: false` との組み合わせが複雑になります。`near_time` として直交させます（4.5・7） |
 | `SearchHit` に `#[cfg(feature = "testing")]` フィールドを直接追加する | Cargo の feature 有無で公開構造体のレイアウトや網羅マッチが変わります。専用の `search_explain` メソッドに分離します（7） |
+| Phase 3 の順位（IDF・訂正伝播・区間重なり）に公開 API のオン／オフ切替えを持たせる | リリース前であり、評価で優位性が確認できた改善は既定オンにする方が公開 API を簡潔に保てます。評価時のベースライン比較は `testing` 側の内部設定で行います（7・9） |
 | 訂正先への伝播を既存 `Relation` チャネルに混ぜる | Vector を持たない Topic と Claim の入口比較が歪み、訂正のない検索の既存順位にも影響し得ます。専用チャネルに分離します（4.3） |
 | 多段グラフ・PageRank | 今の 1 歩の関係と共通プロフィールで足りないと評価で分かってから考えます。[判断の前提](../design/over-engineering.md#判断の前提共通の線引き)の「実測に基づく最適化」に合わせます |
 
 ## 13. 後からの変更
+
+### 2026-11-25: Phase 4（オプトイン `SearchRanking`：`recency`・`near_time`）を実装・検証しました
+
+Phase 4（`SearchInput::ranking: SearchRanking { recency: Option<RecencyAxis>, near_time: Option<i64> }`）を実装し、評価クエリも `time-03-near-jan`・`time-04-valid-from`・`time-05-expiry` を加えて 40 問へ拡充したうえで、`time-02` を含む全 Phase 4 ケースを有効化・検証しました。
+
+実装時の確定仕様は次の 4 点です。
+
+1. **7 チャネル可変・重み付き RRF（`Recency`・`Proximity` の重みは `0.5`）**: 既存の既定 5 チャネル（`Lexical`・`Semantic`・`Relation`・`Correction`・`Overlap`）の重み `1.0` に対し、オプトインの `Recency`・`Proximity` は重み `0.5` としました。これにより一致の関連性を主役に保ちつつ、同じ関連度帯や同点帯で新しさ・時間近接が効果的に順位を分け、基準時刻外・軸のない記録（`Unbounded` の `valid_from`、`Unknown`、逆順、Topic/Entity）は順位なし（寄与 0 で中立）として優遇を防いでいます（加算は従来どおり寄与の大きい順、`SearchRanking::default()` 時は未動作で既存順位は不変です）。
+2. **`RecencyAxis` 4 軸と基準時刻**: `At`（`validity: At(t)` 時は `t`、それ以外は `known_at`）、`Recorded`（常に `known_at` 基準の `saved_at` / `known_from`）、`ValidFrom`（解決済み `valid_from`、基準時刻は `At(t)` なら `t`、`Period` なら `to.saturating_sub(1)`、`None` なら `known_at`）、`Expiry`（開始前と分かる場合は順位なし。終了が将来か無期限なら経過 0、終了済みは半開区間 `[start, end)` の最終有効 ms `end - 1` 基準で `(ref_time - end + 1)` ms）を定義しました。
+3. **`near_time` の離散ミリ秒距離と `occurred` 副順位・フォールバック**: 半開区間 `[start, end)` は包含が `0`、`target < start` が `start - target`、`target >= end` が `target - end + 1`（片側 `Unknown` でも範囲外確定なら算出、逆順・判定不能は順位なし）とし、Memory は `|at - target|`（距離 0 は `occurred_distance = Some(0)`）、Claim は `min(valid_dist, occurred_dist)` に加え距離 0 時の第 2 キーとして `occurred_dist` を使うことで、`At(t)` 下での Claim 同士の差異化および `Unknown` 適用期間へのフォールバックを両立しました（Topic・Entity は順位なし、`u128`/`i128` 演算で `i64::MIN`/`MAX` も安全です）。
+4. **評価結果（`search_eval --compare-baseline`）**: 全 40 問（待機 `Pend = 0`）で、合格数は `23/40 → 38/40`、MRR は `0.717 → 0.908 (+0.191)`、NDCG@5 は `0.658 → 0.902 (+0.244)`、Pairs は `18/34 → 34/34`、`phase4` は `2/5 → 5/5`（NDCG@5 `0.719 → 0.921`, Pairs `4/10 → 10/10`）となりました。未達の 2 件は既知の `firstHit`（`corr-07-hybrid-now`・`hyb-03` でいずれも 2 位）です。
+
+### 2026-11-25: Phase 0〜3 を実装・検証し、確定仕様を反映しました
+
+Phase 0（`known_since`）、Phase 1（`search_explain`・`--compare-baseline`）、Phase 2（5 チャネル可変 RRF・`ClaimTimes` キャッシュ）、Phase 3（訂正・撤回先への伝播・`validity: Period` 区間重なり・IDF 重み付き被覆率）を既定オンで実装し、Phase 4（`recency`・`near_time`）は評価結果を踏まえた別タスクとして切り分けました。
+
+実装時の確認で確定した詳細仕様は次の 4 点です。
+
+1. **IDF の母集団 `N` を一致済み固有 `Key` 数 `N_matched` に確定しました**: 全可視件数 `N_total` の `COUNT(*)` を使うと `ln((N+1)/(df+1))+1` で `idf-02`・`idf-04` の汎用語 2 語の和が希少語 1 語を上回り、40,000 件規模での全件走査遅延リスクも生じるため、検索対象横断で字句一致した固有 `Key` 数 `N_matched` による `ln((N_matched + 1) / (df + 1)) + 1` を採用しました。これにより `COUNT(*)` なしで `idf-01`〜`08` がすべて成立し、`examples/perf.rs`（8,000 件・1024 次元）でも希少語 2 語検索 `0.388 ms`、共通語検索 `67.401 ms` で動作しました。
+2. **`direct_ranks` の同点順位を競技順位（`1, 1, 1, 1, 1, 6`）に変更しました**: 現行の別順位付け（`tie_key` 順に `1, 2, 3...`）では `ovl-01` 等で字句が同点の 5 件に別順位が付き、全チャネル重み `1.0` のままでは区間重なりが逆転できません。`direct_ranks` で同点スコアに競技順位を付ける形に統一し、関連テスト（[search/tests.rs](../../crates/memnive-core/src/search/tests.rs)）を更新しました（`SearchEvalOptions::baseline()` は比較のため旧非同点順位を保持）。
+3. **`since-03` クエリの語を調整しました**: `since-03` の旧クエリ `"既存保持方針 棚卸し"` は IPADIC で `"保持"` を含み、`c_ret_v1` に直接一致して `t2` の訂正先 `c_ret_v2` へ伝播してしまうため、「新 Topic 経由で旧 Claim が返らない」の意図に沿って `"既存 棚卸し"` に改めました（`useVector: false` のため `vectors.json` の変更不要）。
+4. **評価結果（`search_eval --compare-baseline`）**: 実行 36 問の合格数は `22/36 → 34/36`、MRR は `0.699 → 0.912`、NDCG@5 は `0.659 → 0.902`、Pairs は `15/25 → 25/25` でした。`corr-07-hybrid-now` と `hyb-03` は期待する Claim が 2 位で、1 位条件は未達です。`phase4` の `time-02` は待機中です。
+
+### 2026-11-25: 評価データの方式（事前計算キャッシュ同梱＋`HttpEmbedder` 再生成）を反映しました
+
+9 章 #1 を確定し、`crates/memnive-core/search-cases/` に確定コーパス・クエリ集と軽量ローカル Embedding モデルによる事前計算キャッシュ（`vectors.json`、SHA-256 検証付き）を同梱する構成と、既存の `HttpEmbedder`（`/v1/embeddings`）で再生成・検証する `examples/search_eval.rs` の方針を 9 章・10 章に反映しました。
+
+### 2026-11-25: Phase 3 の既定オン方針を反映しました
+
+Phase 3 の 3 項目（訂正先への伝播・`validity: Period` 時の区間重なり・IDF 重み付き被覆率）を、評価で優位性を確かめたうえで既定オンとする方針に合わせ、公開 API とテスト方針を整理しました。
+
+- 4.2・4.3・7・9・10・11・12 を更新し、Phase 3 の 3 項目は公開 API にオン／オフ切替えを持たせず既定オンで採用する形にしました（評価時のベースライン比較は `#[cfg(feature = "testing")]` 側の内部設定で行います）。
+- これにより `SearchRanking` は Phase 4 のオプトイン項目（`recency`・`near_time`）だけに絞り、Phase 0〜3 の間は公開 API を増やさずに進めます。
+- 既定オン化で期待値が変わる既存テスト（[search/tests.rs:305](../../crates/memnive-core/src/search/tests.rs#L305)・[search/tests.rs:685](../../crates/memnive-core/src/search/tests.rs#L685)・[search/tests.rs:692](../../crates/memnive-core/src/search/tests.rs#L692) 等）を新仕様へ更新する方針を明記しました。
 
 ### 2026-11-25: 実装方針の検討を反映しました
 

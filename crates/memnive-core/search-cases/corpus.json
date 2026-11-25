@@ -1,0 +1,1148 @@
+{
+  "version": 1,
+  "description": "Temporal knowledge graph search evaluation corpus (Japanese + English mixed, 2 scopes, 4 record-time checkpoints).",
+  "scopes": [
+    {
+      "id": "project",
+      "kind": "project",
+      "name": "eval-project"
+    },
+    {
+      "id": "other",
+      "kind": "project",
+      "name": "eval-other"
+    }
+  ],
+  "events": [
+    {
+      "type": "memory",
+      "id": "m_bg_01",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-01-05T09:00:00Z",
+      "body": "週次の定例会議で本番環境の設定と運用手順の確認を行った。次回の会議でも設定変更の報告を共有する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_01",
+      "scope": "project",
+      "text": "週次の定例会議で本番環境の設定と運用手順の確認を行い、設定変更の報告を共有する。",
+      "evidence": ["m_bg_01"],
+      "position": "asserted",
+      "validFrom": "2026-01-05T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_02",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-01-08T10:00:00Z",
+      "body": "検証環境の設定ファイルを更新した。本番デプロイ前の確認項目は設計レビューの会議で決定する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_02",
+      "scope": "project",
+      "text": "検証環境の設定ファイルを更新し、本番デプロイ前の確認項目は設計レビューの会議で決定する。",
+      "evidence": ["m_bg_02"],
+      "position": "planned",
+      "validFrom": "2026-01-08T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_03",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-01-12T11:00:00Z",
+      "body": "本番環境の監視設定を見直し、アラート通知の確認と運用報告のテンプレートを更新した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_03",
+      "scope": "project",
+      "text": "本番環境の監視設定を見直し、アラート通知の確認と運用報告のテンプレートを更新した。",
+      "evidence": ["m_bg_03"],
+      "position": "performed",
+      "validFrom": "2026-01-12T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_04",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-01-15T14:00:00Z",
+      "body": "定例会議で Redis キャッシュの有効期限設定を確認した。本番環境のメモリ使用量も継続して報告する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_04",
+      "scope": "project",
+      "text": "定例会議で Redis キャッシュの有効期限設定を確認し、本番環境のメモリ使用量を継続して報告する。",
+      "evidence": ["m_bg_04"],
+      "position": "asserted",
+      "validFrom": "2026-01-15T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_05",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-01-18T15:00:00Z",
+      "body": "Docker イメージのビルド設定を更新し、検証環境への自動 deploy と config チェックを確認した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_05",
+      "scope": "project",
+      "text": "Docker イメージのビルド設定を更新し、検証環境への自動 deploy と config チェックを確認した。",
+      "evidence": ["m_bg_05"],
+      "position": "performed",
+      "validFrom": "2026-01-18T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_06",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-01-20T09:30:00Z",
+      "body": "本番環境のリリース会議で変更手順の最終確認を行い、運用担当への共有と対応予定をまとめた。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_06",
+      "scope": "project",
+      "text": "本番環境のリリース会議で変更手順の最終確認を行い、運用担当への共有と対応予定をまとめた。",
+      "evidence": ["m_bg_06"],
+      "position": "performed",
+      "validFrom": "2026-01-20T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_07",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-01-24T13:00:00Z",
+      "body": "Production deploy config review completed. Every config change requires review before deploy."
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_07",
+      "scope": "project",
+      "text": "Every production config change requires a review before deploy.",
+      "evidence": ["m_bg_07"],
+      "position": "asserted",
+      "validFrom": "2026-01-24T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_08",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-01-27T16:00:00Z",
+      "body": "Staging deploy config was updated after the review meeting. Check the deploy logs in staging."
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_08",
+      "scope": "project",
+      "text": "Staging deploy config was updated after the review meeting and deploy logs should be checked.",
+      "evidence": ["m_bg_08"],
+      "position": "performed",
+      "validFrom": "2026-01-27T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_09",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-02-01T10:00:00Z",
+      "body": "設計会議で本番環境の設定項目と変更履歴の運用ルールを確認した。対応結果は週次報告に記載する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_09",
+      "scope": "project",
+      "text": "設計会議で本番環境の設定項目と変更履歴の運用ルールを確認し、対応結果は週次報告に記載する。",
+      "evidence": ["m_bg_09"],
+      "position": "asserted",
+      "validFrom": "2026-02-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_10",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-02-04T11:30:00Z",
+      "body": "検証環境でバックアップ設定の動作確認を実施し、会議で結果を報告した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_10",
+      "scope": "project",
+      "text": "検証環境でバックアップ設定の動作確認を実施し、会議で結果を報告した。",
+      "evidence": ["m_bg_10"],
+      "position": "performed",
+      "validFrom": "2026-02-04T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_11",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-02-08T14:00:00Z",
+      "body": "本番環境のロードバランサ設定を更新予定。変更前に会議で影響範囲を確認し、運用チームへ共有する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_11",
+      "scope": "project",
+      "text": "本番環境のロードバランサ設定を更新予定で、変更前に会議で影響範囲を確認し運用チームへ共有する。",
+      "evidence": ["m_bg_11"],
+      "position": "planned",
+      "validFrom": "2026-02-08T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_12",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-02-11T15:30:00Z",
+      "body": "CI config and deploy pipeline settings were reviewed during the weekly meeting."
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_12",
+      "scope": "project",
+      "text": "The CI config and deploy pipeline settings were reviewed during the weekly meeting.",
+      "evidence": ["m_bg_12"],
+      "position": "performed",
+      "validFrom": "2026-02-11T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_13",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-02-14T09:00:00Z",
+      "body": "本番の監視ログ収集設定を確認した。変更があれば定例会議で対応方針を共有する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_13",
+      "scope": "project",
+      "text": "本番の監視ログ収集設定を確認し、変更があれば定例会議で対応方針を共有する。",
+      "evidence": ["m_bg_13"],
+      "position": "asserted",
+      "validFrom": "2026-02-14T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_14",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-02-18T11:00:00Z",
+      "body": "PostgreSQL のスロークエリ設定を検証環境で確認し、本番適用に向けた運用設計を報告した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_bg_14",
+      "scope": "project",
+      "text": "PostgreSQL のスロークエリ設定を検証環境で確認し、本番適用に向けた運用設計を報告した。",
+      "evidence": ["m_bg_14"],
+      "position": "performed",
+      "validFrom": "2026-02-18T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_15",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-02-22T10:00:00Z",
+      "body": "定例会議の議事録メモ。来週の本番設定更新と deploy config の確認予定を忘れず共有すること。"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_16",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-02-25T17:00:00Z",
+      "body": "Quick note on deploy config: verify environment variables in staging before production deploy."
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_17",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-02-27T12:00:00Z",
+      "body": "会議室で本番運用の設定チェックリストを確認した。設計資料の更新も予定どおり対応中。"
+    },
+    {
+      "type": "memory",
+      "id": "m_bg_18",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-01T09:00:00Z",
+      "body": "Redis と PostgreSQL の監視アラート設定を会議で確認済み。本番環境の運用負荷を毎週報告する。"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_idf_pgbouncer",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-03-02T10:00:00Z",
+      "body": "接続枯渇を防ぐため PgBouncer のトランザクションプーリング上限を 200 に調整した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_idf_pgbouncer",
+      "scope": "project",
+      "text": "PgBouncer のトランザクションプーリング上限は 200 に調整した。",
+      "evidence": ["m_idf_pgbouncer"],
+      "position": "performed",
+      "validFrom": "2026-03-02T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_idf_yukiyanagi",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-03-03T11:00:00Z",
+      "body": "雪柳クラスタのレプリケーション遅延閾値は 500ms に決めた。"
+    },
+    {
+      "type": "claim",
+      "id": "c_idf_yukiyanagi",
+      "scope": "project",
+      "text": "雪柳クラスタのレプリケーション遅延閾値は 500ms である。",
+      "evidence": ["m_idf_yukiyanagi"],
+      "position": "asserted",
+      "validFrom": "2026-03-03T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_idf_mtls_long",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-04T14:00:00Z",
+      "body": "昨日の会議で設定の方針と進め方を確認しました。続いて関係部署との日程調整や資料の体裁、連絡窓口の整理、議事録の保管場所、次回アジェンダの案、出席者の点呼方法、オンライン接続の事前チェック、音声品質の改善案、画面共有の手順、録画データの取り扱い、参加できないメンバーへの要約配布、質問箱の運用方法、資料の版番号の付け方、図表の配色ルール、用語集のメンテナンス担当、外部レビューの依頼時期、フィードバック反映の締切、承認フローの簡略化、週報への転記ルール、新メンバーへのオンボーディング案内、ドキュメント棚卸しの周期、不要ページの整理基準、リンク切れ点検の自動化、検索タグの命名規則、テンプレートの改訂履歴、問い合わせ窓口の一次受け、回答時間の目安、定型文の見直し、引き継ぎチェックリストの項目、休暇中の代理体制、夜間連絡の控え方、テスト端末の貸出管理、備品発注の申請手順、ライセンス更新の棚卸し、契約書控えの保管先、請求処理の締切整理、予算消化の進捗共有、四半期振り返りの進め方、改善提案の募集方法、勉強会テーマの投票、発表資料の公開範囲、外部登壇時の事前審査、ブログ記事の校正体制、図版素材の権利整理、翻訳チェックの担当分け、多言語表記のガイドライン、アクセシビリティ観点の点検、キーボード操作の検証、表示崩れの報告形式、端末別の動作確認表、キャッシュ削除の手順案内、サポート窓口の営業時間、よくある質問の追記手順、ユーザー会の日程候補、アンケート集計の締め日、次期ロードマップの素案づくり、社内ポータルの見出し整理、定例資料のフォルダ階層、出張精算の領収書提出ルール、備品棚のラベル貼り替え、来客用入館証の返却手続き、会議室プロジェクタのケーブル交換、共有ホワイトボードの清掃当番、季節イベントの幹事交代、社内報の原稿締切、防災備蓄の賞味期限点検、避難経路図の掲示場所、空調の室温目安、照明タイマーの時刻見直し、郵便物の仕分け手順、宅配便の受取窓口、印刷用紙の補充連絡、シュレッダーのゴミ交換、観葉植物の水やり当番、給湯室の衛生管理、ゴミ分別ラベルの張り直し、電源タップのたこ足防止点検、入退室カードの紛失時対応、ゲスト向けネットワーク案内の更新手続き、新入社員向け座席表の配布タイミングなど、日常の事務連絡を一通りまとめて終えました。ここまでが前半の一般連絡メモであり、後半に技術メモを記します。\nクライアント証明書は mTLS で自動更新し、ローテーション周期は 30 日です。"
+    },
+    {
+      "type": "memory",
+      "id": "m_idf_walg",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-03-05T15:00:00Z",
+      "body": "scripts/walg_backup.sh archives PostgreSQL WAL segments to S3 every five minutes."
+    },
+    {
+      "type": "memory",
+      "id": "m_idf_memory_parity",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-03-06T09:00:00Z",
+      "body": "Quorum は 3 ノード以上を維持し、設定変更も同じ基準とする。"
+    },
+    {
+      "type": "memory",
+      "id": "m_idf_claim_parity_ev",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-03-06T09:30:00Z",
+      "body": "合意形成クラスタでは Quorum に 3 ノード以上が必要で、設定変更時も同じ基準を守る。"
+    },
+    {
+      "type": "claim",
+      "id": "c_idf_claim_parity",
+      "scope": "project",
+      "text": "合意形成クラスタは Quorum に 3 ノード以上を維持し、設定変更時も同じ基準を守る。",
+      "evidence": ["m_idf_claim_parity_ev"],
+      "position": "asserted",
+      "validFrom": "2026-03-06T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_idf_kinmokusei",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-07T10:00:00Z",
+      "body": "金木犀で監査ログを暗号化して外部ストレージへ転送している。"
+    },
+    {
+      "type": "claim",
+      "id": "c_idf_kinmokusei",
+      "scope": "project",
+      "text": "監査ログを暗号化して外部ストレージへ転送する。",
+      "evidence": ["m_idf_kinmokusei"],
+      "position": "asserted",
+      "validFrom": "2026-03-07T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "entity",
+      "id": "e_idf_kinmokusei",
+      "scope": "project",
+      "name": "金木犀",
+      "description": "金木犀は監査ログ転送用の内部サービス",
+      "claims": [
+        { "id": "c_idf_kinmokusei", "isTarget": true }
+      ]
+    },
+    {
+      "type": "renameProfile",
+      "entity": "e_idf_kinmokusei",
+      "name": "金木犀サービス"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_ret_v1",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-01-10T09:00:00Z",
+      "body": "北星の本番ログ保持期間は 30 日に設定しています。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ret_v1",
+      "scope": "project",
+      "text": "北星の本番ログ保持期間は 30 日である。",
+      "evidence": ["m_ret_v1"],
+      "position": "asserted",
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_port_v1",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-01-11T10:00:00Z",
+      "body": "青灯ゲートウェイのヘルスチェック監視ポートは 8080 番で動かしている。"
+    },
+    {
+      "type": "claim",
+      "id": "c_port_v1",
+      "scope": "project",
+      "text": "青灯ゲートウェイのヘルスチェック監視ポートは 8080 番である。",
+      "evidence": ["m_port_v1"],
+      "position": "asserted",
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_trip_plan",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-03-08T12:00:00Z",
+      "body": "2026 年 8 月に那覇のカンファレンスへ出張する予定で航空券を押さえた。"
+    },
+    {
+      "type": "claim",
+      "id": "c_trip_plan",
+      "scope": "project",
+      "text": "2026 年 8 月に那覇のカンファレンスへ出張する予定である。",
+      "evidence": ["m_trip_plan"],
+      "position": "planned",
+      "validFrom": "2026-08-01T00:00:00Z",
+      "validTo": "2026-08-10T00:00:00Z",
+      "occurredFrom": "2026-08-03T00:00:00Z",
+      "occurredTo": "2026-08-05T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_temp_corr_v1",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-03-09T08:00:00Z",
+      "body": "白樺の夜間バッチ実行枠は毎日午前 2 時に固定している。"
+    },
+    {
+      "type": "claim",
+      "id": "c_temp_corr_v1",
+      "scope": "project",
+      "text": "白樺の夜間バッチ実行枠は毎日午前 2 時に固定している。",
+      "evidence": ["m_temp_corr_v1"],
+      "position": "asserted",
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_ovl_exact",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T09:00:00Z",
+      "body": "白樺のメンテナンス体制は 6 月限定で 2 名交代制にする。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_exact",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制は 6 月限定で 2 名交代制にする。",
+      "evidence": ["m_ovl_exact"],
+      "position": "approved",
+      "validFrom": "2026-06-01T00:00:00Z",
+      "validTo": "2026-07-01T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_ovl_unbounded",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T09:10:00Z",
+      "body": "白樺のメンテナンス体制は原則オンコール当番が担当する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_unbounded",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制は原則オンコール当番が担当する。",
+      "evidence": ["m_ovl_unbounded"],
+      "position": "asserted",
+      "validFrom": "unbounded",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_ovl_half",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T09:20:00Z",
+      "body": "白樺のメンテナンス体制を 6 月前半のみ強化する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_half",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制を 6 月前半のみ強化する。",
+      "evidence": ["m_ovl_half"],
+      "position": "planned",
+      "validFrom": "2026-06-01T00:00:00Z",
+      "validTo": "2026-06-16T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_ovl_short",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T09:30:00Z",
+      "body": "白樺のメンテナンス体制は 6 月末の移行期間だけ夜間待機を置く。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_short",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制は 6 月末の移行期間だけ夜間待機を置く。",
+      "evidence": ["m_ovl_short"],
+      "position": "planned",
+      "validFrom": "2026-06-28T00:00:00Z",
+      "validTo": "2026-07-05T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_ovl_year",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T09:40:00Z",
+      "body": "白樺のメンテナンス体制は 2026 年通年で SRE チームが統括する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_year",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制は 2026 年通年で SRE チームが統括する。",
+      "evidence": ["m_ovl_year"],
+      "position": "asserted",
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validTo": "2027-01-01T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_ovl_before",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T09:50:00Z",
+      "body": "白樺のメンテナンス体制は 5 月末まで旧シフトで回す。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_before",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制は 5 月末まで旧シフトで回す。",
+      "evidence": ["m_ovl_before"],
+      "position": "asserted",
+      "validFrom": "2026-05-01T00:00:00Z",
+      "validTo": "2026-06-01T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_ovl_unknown",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-03-10T10:00:00Z",
+      "body": "白樺のメンテナンス体制について担当者を見直す案がある。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ovl_unknown",
+      "scope": "project",
+      "text": "白樺のメンテナンス体制について担当者を見直す案がある。",
+      "evidence": ["m_ovl_unknown"],
+      "position": "proposed",
+      "validFrom": "unknown",
+      "validTo": "unknown"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_occ_short",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-06-14T10:00:00Z",
+      "body": "負荷試験カモメの本番再現テストを 6 月 10 日から 3 日間実施した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_occ_short",
+      "scope": "project",
+      "text": "負荷試験カモメの本番再現テストを 6 月 10 日から 3 日間実施した。",
+      "evidence": ["m_occ_short"],
+      "position": "performed",
+      "occurredFrom": "2026-06-10T00:00:00Z",
+      "occurredTo": "2026-06-13T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_occ_long",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-06-28T10:00:00Z",
+      "body": "負荷試験カモメの事前計測を 6 月 2 日から 25 日間継続した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_occ_long",
+      "scope": "project",
+      "text": "負荷試験カモメの事前計測を 6 月 2 日から 25 日間継続した。",
+      "evidence": ["m_occ_long"],
+      "position": "performed",
+      "occurredFrom": "2026-06-02T00:00:00Z",
+      "occurredTo": "2026-06-27T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_occ_partial",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-07-11T10:00:00Z",
+      "body": "負荷試験カモメの結果分析を 6 月 25 日から 7 月 10 日まで行った。"
+    },
+    {
+      "type": "claim",
+      "id": "c_occ_partial",
+      "scope": "project",
+      "text": "負荷試験カモメの結果分析を 6 月 25 日から 7 月 10 日まで行った。",
+      "evidence": ["m_occ_partial"],
+      "position": "performed",
+      "occurredFrom": "2026-06-25T00:00:00Z",
+      "occurredTo": "2026-07-10T00:00:00Z"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_hyb_oncall",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-02-10T10:00:00Z",
+      "body": "インシデントが起きたらまず PagerDuty で当番エンジニアを呼び出し、15 分以内に Slack の専用チャンネルへ初報を流すこと。"
+    },
+    {
+      "type": "claim",
+      "id": "c_hyb_oncall",
+      "scope": "project",
+      "text": "インシデント発生時はまず PagerDuty で当番エンジニアを呼び出し、15 分以内に Slack の専用チャンネルへ初報を流す。",
+      "evidence": ["m_hyb_oncall"],
+      "position": "asserted",
+      "validFrom": "unbounded",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_hyb_backup_ja",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-02-12T10:00:00Z",
+      "body": "PostgreSQL の日次スナップショットは暗号化バケットに 90 日間保管し、四半期ごとに復元訓練を行う。"
+    },
+    {
+      "type": "claim",
+      "id": "c_hyb_backup_ja",
+      "scope": "project",
+      "text": "PostgreSQL の日次スナップショットは暗号化バケットに 90 日間保管し、四半期ごとに復元訓練を行う。",
+      "evidence": ["m_hyb_backup_ja"],
+      "position": "asserted",
+      "validFrom": "2026-01-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "entity",
+      "id": "e_hokusei_1",
+      "scope": "project",
+      "name": "北星",
+      "description": "本番監視プラットフォーム",
+      "claims": [
+        { "id": "c_ret_v1", "isTarget": true },
+        { "id": "c_hyb_oncall", "isTarget": false }
+      ]
+    },
+    {
+      "type": "topic",
+      "id": "t_hokusei",
+      "scope": "project",
+      "title": "北星の監視運用",
+      "category": "semantic",
+      "claims": ["c_ret_v1", "c_hyb_oncall"]
+    },
+
+    {
+      "type": "memory",
+      "id": "m_guard_runbook",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2024-03-10T09:00:00Z",
+      "body": "本番データベース障害の復旧手順は WAL アーカイブからポイントインタイムリカバリを実行する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_guard_runbook",
+      "scope": "project",
+      "text": "本番データベース障害の復旧手順は WAL アーカイブからポイントインタイムリカバリを実行する。",
+      "evidence": ["m_guard_runbook"],
+      "position": "asserted",
+      "validFrom": "unbounded",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "topic",
+      "id": "t_guard_proc",
+      "scope": "project",
+      "title": "本番データベース復旧手順",
+      "category": "procedural",
+      "claims": ["c_guard_runbook"]
+    },
+    {
+      "type": "memory",
+      "id": "m_time_status_2025",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2025-04-10T10:00:00Z",
+      "body": "検索エンジンの p99 レイテンシ改善プロジェクトはフェーズ 1 の計測を完了した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_time_status_2025",
+      "scope": "project",
+      "text": "検索エンジンの p99 レイテンシ改善プロジェクトはフェーズ 1 の計測を完了した。",
+      "evidence": ["m_time_status_2025"],
+      "position": "performed",
+      "validFrom": "2025-04-10T00:00:00Z",
+      "validTo": "2025-12-31T00:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_time_event_jan",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-01-10T10:00:00Z",
+      "body": "1 月 10 日に OAuth2 の初期認証フローを導入した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_time_event_jan",
+      "scope": "project",
+      "text": "1 月 10 日に OAuth2 の初期認証フローを導入した。",
+      "evidence": ["m_time_event_jan"],
+      "position": "performed",
+      "validFrom": "2026-01-10T00:00:00Z",
+      "validTo": "2026-01-11T00:00:00Z",
+      "occurredFrom": "2026-01-10T10:00:00Z",
+      "occurredTo": "2026-01-10T12:00:00Z"
+    },
+    {
+      "type": "memory",
+      "id": "m_time_event_may",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-05-15T14:00:00Z",
+      "body": "5 月 15 日に OAuth2 トークン失効バグの緊急パッチをリリースした。"
+    },
+    {
+      "type": "claim",
+      "id": "c_time_event_may",
+      "scope": "project",
+      "text": "5 月 15 日に OAuth2 トークン失効バグの緊急パッチをリリースした。",
+      "evidence": ["m_time_event_may"],
+      "position": "performed",
+      "validFrom": "2026-05-15T00:00:00Z",
+      "validTo": "2026-05-16T00:00:00Z",
+      "occurredFrom": "2026-05-15T14:00:00Z",
+      "occurredTo": "2026-05-15T15:00:00Z"
+    },
+
+    {
+      "type": "checkpoint",
+      "name": "t1_initial"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_ret_v2",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-04-01T09:00:00Z",
+      "body": "監査要件に合わせて保存上限を 90 日へ延長した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_ret_v2",
+      "scope": "project",
+      "text": "監査要件に合わせて保存上限を 90 日へ延長した。",
+      "evidence": ["m_ret_v2"],
+      "position": "approved",
+      "validFrom": "2026-04-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "judgment",
+      "source": "c_ret_v2",
+      "candidate": "c_ret_v1",
+      "decision": "corrects"
+    },
+    {
+      "type": "memory",
+      "id": "m_port_v2",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-04-10T10:00:00Z",
+      "body": "TLS 化に伴い待機番号を 8443 へ切り替えた。"
+    },
+    {
+      "type": "claim",
+      "id": "c_port_v2",
+      "scope": "project",
+      "text": "TLS 化に伴い待機番号を 8443 へ切り替えた。",
+      "evidence": ["m_port_v2"],
+      "position": "performed",
+      "validFrom": "2026-04-10T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "judgment",
+      "source": "c_port_v2",
+      "candidate": "c_port_v1",
+      "decision": "corrects"
+    },
+    {
+      "type": "memory",
+      "id": "m_port_v3",
+      "scope": "project",
+      "speaker": "takahashi",
+      "occurredAt": "2026-05-01T10:00:00Z",
+      "body": "最終構成では 9443 番を内部専用として使用する。"
+    },
+    {
+      "type": "claim",
+      "id": "c_port_v3",
+      "scope": "project",
+      "text": "最終構成では 9443 番を内部専用として使用する。",
+      "evidence": ["m_port_v3"],
+      "position": "approved",
+      "validFrom": "2026-05-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "judgment",
+      "source": "c_port_v3",
+      "candidate": "c_port_v2",
+      "decision": "corrects"
+    },
+    {
+      "type": "memory",
+      "id": "m_trip_cancel",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-07-01T10:00:00Z",
+      "body": "オンライン開催への切替えに伴い現地訪問は中止になった。"
+    },
+    {
+      "type": "claim",
+      "id": "c_trip_cancel",
+      "scope": "project",
+      "text": "オンライン開催への切替えに伴い現地訪問は中止になった。",
+      "evidence": ["m_trip_cancel"],
+      "position": "withdrawn",
+      "validFrom": "2026-07-01T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "judgment",
+      "source": "c_trip_cancel",
+      "candidate": "c_trip_plan",
+      "decision": "withdraws"
+    },
+    {
+      "type": "memory",
+      "id": "m_temp_corr_v2",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-04-12T08:00:00Z",
+      "body": "ジョブの実行枠を早朝帯へ移す暫定案を出した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_temp_corr_v2",
+      "scope": "project",
+      "text": "ジョブの実行枠を早朝帯へ移す暫定案を出した。",
+      "evidence": ["m_temp_corr_v2"],
+      "position": "proposed",
+      "validFrom": "2026-04-12T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "judgment",
+      "source": "c_temp_corr_v2",
+      "candidate": "c_temp_corr_v1",
+      "decision": "corrects"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_hokusei_new",
+      "scope": "project",
+      "speaker": "sato",
+      "occurredAt": "2026-05-20T11:00:00Z",
+      "body": "Hokusei v2.4 リリースでメトリクス収集間隔を 10 秒へ短縮した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_hokusei_new",
+      "scope": "project",
+      "text": "Hokusei v2.4 リリースでメトリクス収集間隔を 10 秒へ短縮した。",
+      "evidence": ["m_hokusei_new"],
+      "position": "performed",
+      "validFrom": "2026-05-20T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "entity",
+      "id": "e_hokusei_2",
+      "scope": "project",
+      "name": "Hokusei",
+      "description": "Hokusei monitoring platform",
+      "claims": [
+        { "id": "c_hokusei_new", "isTarget": true }
+      ]
+    },
+    {
+      "type": "joinProfile",
+      "entity": "e_hokusei_2",
+      "existing": "e_hokusei_1"
+    },
+    {
+      "type": "topic",
+      "id": "t_new_old_link",
+      "scope": "project",
+      "title": "既存保持方針の棚卸し",
+      "category": "episodic",
+      "claims": ["c_ret_v1"]
+    },
+    {
+      "type": "memory",
+      "id": "m_recent_chat",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-11-20T18:00:00Z",
+      "body": "そういえば昨日の雑談でデータベースの話題が出たけど詳細はまた今度。"
+    },
+    {
+      "type": "memory",
+      "id": "m_time_status_2026",
+      "scope": "project",
+      "speaker": "tanaka",
+      "occurredAt": "2026-10-15T10:00:00Z",
+      "body": "検索エンジンの p99 レイテンシ改善プロジェクトはフェーズ 2 の最適化を本番反映した。"
+    },
+    {
+      "type": "claim",
+      "id": "c_time_status_2026",
+      "scope": "project",
+      "text": "検索エンジンの p99 レイテンシ改善プロジェクトはフェーズ 2 の最適化を本番反映した。",
+      "evidence": ["m_time_status_2026"],
+      "position": "performed",
+      "validFrom": "2026-10-15T00:00:00Z",
+      "validTo": "unbounded"
+    },
+    {
+      "type": "memory",
+      "id": "m_since_only",
+      "scope": "project",
+      "speaker": "suzuki",
+      "occurredAt": "2026-10-20T15:00:00Z",
+      "body": "新機能 HNSW インデックスの検証メモを起票した。"
+    },
+
+    {
+      "type": "checkpoint",
+      "name": "t2_updates"
+    },
+
+    {
+      "type": "closeJudgment",
+      "source": "c_temp_corr_v2",
+      "candidate": "c_temp_corr_v1"
+    },
+
+    {
+      "type": "checkpoint",
+      "name": "t3_closed"
+    },
+
+    {
+      "type": "memory",
+      "id": "m_other_01",
+      "scope": "other",
+      "occurredAt": "2026-11-01T09:00:00Z",
+      "body": "PgBouncer と 雪柳 と mTLS と Quorum の別プロジェクトメモ 1。"
+    },
+    {
+      "type": "memory",
+      "id": "m_other_02",
+      "scope": "other",
+      "occurredAt": "2026-11-01T09:05:00Z",
+      "body": "PgBouncer と 雪柳 と mTLS と Quorum の別プロジェクトメモ 2。"
+    },
+    {
+      "type": "memory",
+      "id": "m_other_03",
+      "scope": "other",
+      "occurredAt": "2026-11-01T09:10:00Z",
+      "body": "PgBouncer と 雪柳 と mTLS と Quorum の別プロジェクトメモ 3。"
+    },
+    {
+      "type": "memory",
+      "id": "m_other_04",
+      "scope": "other",
+      "occurredAt": "2026-11-01T09:15:00Z",
+      "body": "PgBouncer と 雪柳 と mTLS と Quorum の別プロジェクトメモ 4。"
+    },
+    {
+      "type": "memory",
+      "id": "m_other_05",
+      "scope": "other",
+      "occurredAt": "2026-11-01T09:20:00Z",
+      "body": "PgBouncer と 雪柳 と mTLS と Quorum の別プロジェクトメモ 5。"
+    },
+    {
+      "type": "claim",
+      "id": "c_other_01",
+      "scope": "other",
+      "text": "別スコープの PgBouncer・雪柳・mTLS・Quorum に関する運用メモ 1。",
+      "evidence": ["m_other_01"]
+    },
+    {
+      "type": "claim",
+      "id": "c_other_02",
+      "scope": "other",
+      "text": "別スコープの PgBouncer・雪柳・mTLS・Quorum に関する運用メモ 2。",
+      "evidence": ["m_other_02"]
+    },
+    {
+      "type": "claim",
+      "id": "c_other_03",
+      "scope": "other",
+      "text": "別スコープの PgBouncer・雪柳・mTLS・Quorum に関する運用メモ 3。",
+      "evidence": ["m_other_03"]
+    },
+    {
+      "type": "memory",
+      "id": "m_future_noise_01",
+      "scope": "project",
+      "occurredAt": "2026-11-22T10:00:00Z",
+      "body": "t3 以降に追加された PgBouncer と 雪柳 の未来ノイズ 1。"
+    },
+    {
+      "type": "memory",
+      "id": "m_future_noise_02",
+      "scope": "project",
+      "occurredAt": "2026-11-22T10:05:00Z",
+      "body": "t3 以降に追加された PgBouncer と 雪柳 の未来ノイズ 2。"
+    },
+    {
+      "type": "memory",
+      "id": "m_future_noise_03",
+      "scope": "project",
+      "occurredAt": "2026-11-22T10:10:00Z",
+      "body": "t3 以降に追加された PgBouncer と 雪柳 の未来ノイズ 3。"
+    },
+    {
+      "type": "memory",
+      "id": "m_future_noise_04",
+      "scope": "project",
+      "occurredAt": "2026-11-22T10:15:00Z",
+      "body": "t3 以降に追加された PgBouncer と 雪柳 の未来ノイズ 4。"
+    },
+    {
+      "type": "claim",
+      "id": "c_future_noise_01",
+      "scope": "project",
+      "text": "t3 以降に公開された PgBouncer・雪柳の未来ノイズ Claim 1。",
+      "evidence": ["m_future_noise_01"]
+    },
+    {
+      "type": "claim",
+      "id": "c_future_noise_02",
+      "scope": "project",
+      "text": "t3 以降に公開された PgBouncer・雪柳の未来ノイズ Claim 2。",
+      "evidence": ["m_future_noise_02"]
+    },
+    {
+      "type": "claim",
+      "id": "c_future_noise_03",
+      "scope": "project",
+      "text": "t3 以降に公開された PgBouncer・雪柳の未来ノイズ Claim 3。",
+      "evidence": ["m_future_noise_03"]
+    },
+    {
+      "type": "claim",
+      "id": "c_future_noise_04",
+      "scope": "project",
+      "text": "t3 以降に公開された PgBouncer・雪柳の未来ノイズ Claim 4。",
+      "evidence": ["m_future_noise_04"]
+    },
+
+    {
+      "type": "checkpoint",
+      "name": "t4_final"
+    }
+  ]
+}

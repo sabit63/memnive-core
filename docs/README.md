@@ -30,7 +30,7 @@ flowchart LR
 ## 目的別の読み方
 
 - **初めて全体像を掴む**: [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) → [検索構造](design/search.md) → [Workerの責務](design/worker-responsibilities.md)
-- **検索・取得・記録時点を変更する**: [検索構造](design/search.md) → [DBの設計](design/database.md)
+- **検索・取得・記録時点を変更する**: [検索構造](design/search.md) → [DBの設計](design/database.md) → [検索ランキングの評価データと使い方](evaluation/search-tests.md)
 - **知識グラフ構築のLLM呼出し・プロンプトを変更する**: [知識グラフ構築時のLLM呼出し](design/llm-execution.md) → [プロンプトのテスト項目](evaluation/prompt-tests.md) → [生成モデルの設定の決め方](evaluation/llm-model-settings.md)
 - **SQLiteスキーマ・索引・削除・バックアップを変更する**: [DBの設計](design/database.md) → [過剰実装と判断した指摘一覧](design/over-engineering.md)
 - **Workerや組み込みの呼び出し側を実装する**: [Workerの責務](design/worker-responsibilities.md) → [EmbeddingとLLMのAPIの部品](design/api-clients.md)
@@ -59,6 +59,7 @@ flowchart LR
 | --- | --- | --- |
 | [生成モデルの設定の決め方](evaluation/llm-model-settings.md) | モデル設定を見直す開発者 | `gpt-6-luna` と `claude-haiku-5-5` の段階ごとの effort・入力上限・出力上限を決めた評価結果と経緯、未決事項 |
 | [プロンプトのテスト項目](evaluation/prompt-tests.md) | プロンプトを修正・評価する開発者 | 4段階・79項目の評価基準、指示文の行との対応、`prompt_eval` の実行手順（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
+| [検索ランキングの評価データと使い方](evaluation/search-tests.md) | 検索順位を変更・評価する開発者 | 37問の検索評価データ（`search-cases/`）・事前計算 Vector キャッシュの仕組み、`search_eval` の実行・再生成・検証手順と現行ベースライン値 |
 
 ## 設計案（`proposals/`）
 

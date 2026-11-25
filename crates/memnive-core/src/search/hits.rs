@@ -21,7 +21,7 @@ pub(super) struct ClaimTimes {
 impl Snapshot<'_> {
     pub(super) fn hit(
         &self,
-        candidate: Candidate,
+        mut candidate: Candidate,
         profiles: &mut HashMap<i64, ProfileView>,
     ) -> Result<SearchHit> {
         let row_id = candidate.key.row;
@@ -54,7 +54,7 @@ impl Snapshot<'_> {
                     excerpt: excerpt(&body, anchor),
                 }
             }
-            Claim => self.claim_hit(&candidate)?,
+            Claim => self.claim_hit(&mut candidate)?,
             Topic => SearchRecord::Topic(self.topic(row_id, candidate.scope)?),
             Entity => {
                 let (entity, description, known_from) = self.reader.prepare_cached(
@@ -80,7 +80,7 @@ impl Snapshot<'_> {
         })
     }
 
-    fn claim_hit(&self, candidate: &Candidate) -> Result<SearchRecord> {
+    fn claim_hit(&self, candidate: &mut Candidate) -> Result<SearchRecord> {
         let row_id = candidate.key.row;
         let (id, text, position, known_from): (_, _, Option<String>, _) = self
             .reader
@@ -90,7 +90,11 @@ impl Snapshot<'_> {
             .query_row([row_id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?;
-        let times = self.claim_times(row_id)?;
+        let times = if let Some(times) = candidate.claim_times.take() {
+            times
+        } else {
+            self.claim_times(row_id)?
+        };
         let evidence = self.collect(
             "SELECT m.input_id, e.start_char, e.end_char
              FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
