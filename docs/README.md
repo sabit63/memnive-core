@@ -1,7 +1,6 @@
 # ドキュメント一覧
 
-`memnive-core` の設計・仕様・評価・設計案・判断記録をまとめたディレクトリです。  
-文書の性格ごとに 4 つのディレクトリに分けています。
+`memnive-core` の設計・仕様・評価・設計案・判断記録をまとめたディレクトリです。
 
 ## 全体マップ
 
@@ -33,9 +32,9 @@ flowchart LR
 - **初めて全体像を掴む**: [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) → [検索構造](design/search.md) → [Workerの責務](design/worker-responsibilities.md)
 - **検索・取得・記録時点を変更する**: [検索構造](design/search.md) → [DBの設計](design/database.md)
 - **知識グラフ構築のLLM呼出し・プロンプトを変更する**: [知識グラフ構築時のLLM呼出し](design/llm-execution.md) → [プロンプトのテスト項目](evaluation/prompt-tests.md) → [生成モデルの設定の決め方](evaluation/llm-model-settings.md)
-- **SQLiteスキーマ・索引・削除・バックアップを変更する**: [DBの設計](design/database.md) → [過剰実装と判断した指摘一覧](reviews/over-engineering.md)
+- **SQLiteスキーマ・索引・削除・バックアップを変更する**: [DBの設計](design/database.md) → [過剰実装と判断した指摘一覧](design/over-engineering.md)
 - **Workerや組み込みの呼び出し側を実装する**: [Workerの責務](design/worker-responsibilities.md) → [EmbeddingとLLMのAPIの部品](design/api-clients.md)
-- **今後の拡張案・レビュー時の前提を確認する**: [`proposals/`](#設計案proposals) / [`reviews/`](#判断記録reviews)
+- **今後の拡張案・レビュー時の前提を確認する**: [設計案](#設計案proposals) / [判断記録](#判断記録)
 
 ---
 
@@ -70,7 +69,7 @@ flowchart LR
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
 
-## 判断記録（`reviews/`）
+## 判断記録
 
 レビューで議論し、現時点では対応不要・先送りと合意した判断の記録です。
 

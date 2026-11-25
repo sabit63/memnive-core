@@ -51,4 +51,4 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 | [生成モデルの設定の決め方](docs/evaluation/llm-model-settings.md) | 段階ごとの effort・入力と出力の上限を決めた評価と経緯 |
 | [プロンプトのテスト項目](docs/evaluation/prompt-tests.md) | 実 LLM を用いたプロンプト評価の基準と手順 |
 | [設計案（`docs/proposals/`）](docs/README.md#設計案proposals) | 未実装設計案 |
-| [判断記録（`docs/reviews/`）](docs/README.md#判断記録reviews) | 過剰実装と判断したレビュー指摘の一覧 |
+| [判断記録](docs/README.md#判断記録) | 過剰実装と判断したレビュー指摘の一覧 |
