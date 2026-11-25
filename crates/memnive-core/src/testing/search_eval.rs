@@ -346,7 +346,9 @@ pub struct QueryAssertions {
     pub expect_empty: bool,
     /// Expect a specific hit's Memory excerpt to contain a substring.
     pub excerpt_contains: Option<ExcerptExpectation>,
-    /// Expect this query's full hit sequence to equal the verified prefix of another query.
+    /// Expect this query's full hit sequence to equal the verified hits of
+    /// another query, in order. Unverified hits of that query are skipped
+    /// wherever they appear; unit tests pin that they follow the verified ones.
     pub verified_prefix_matches: Option<String>,
 }
 
