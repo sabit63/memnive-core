@@ -68,6 +68,7 @@ flowchart LR
 | --- | --- | --- |
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
+| [時間を扱う検索方式と RRF の順位（設計案）](proposals/temporal-search-ranking.md) | 設計案（未実装） | 現在有効・スナップショット・バイテンポラル・区間・差分の検索方式の対応状況と、RRF に足せる順位（IDF 重みの字句・グラフ近傍・新しさ・時間近接・区間重なり）の実装可能性 |
 
 ## 判断記録
 
