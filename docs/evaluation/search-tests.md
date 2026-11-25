@@ -71,9 +71,9 @@ cargo test --offline -p memnive-core --lib testing::search_eval
 
 このテストは次を検証します。
 
-1. `corpus.json`・`queries.json` のスキーマ厳格一致と、全 ID・チェックポイント・時刻文字列の参照整合。
+1. `corpus.json`・`queries.json` のスキーマ厳格一致と、全 ID・チェックポイント・時刻文字列の参照整合。`targetPhase` が下の一覧にない値のクエリは、読み込み時にエラーにします。
 2. `TestDb` 構築後の SQLite 外部キー整合（`pragma_foreign_key_check == 0`）。
-3. `vectors.json` が存在する場合、全エントリの次元数・有限性・非ゼロノルム、および**各テキストの SHA-256 が `corpus.json`・`queries.json` と完全一致すること**。
+3. `vectors.json` が存在する場合、全エントリの次元数・有限性・非ゼロノルム、および**各テキストの SHA-256 が `corpus.json`・`queries.json` と完全一致すること**。DB に保存するテキスト（Memory・Claim・Entity の名前と説明）が `maxChars` を超えて 1 チャンクに収まらない場合もエラーにします。
 4. ベースライン構成の基準15問と、現行構成の全41問を確認します。`corr-07-hybrid-now` は訂正先の1位、`corr-08-old-value` は直接一致する証明書が訂正先より上に来ることを要求します。Vector を使わない通常の `Core::search` でも、訂正前後の各時点で先頭の1件を検証します。
 5. 同梱ベクトルで1位条件が未達なのは `hyb-03` のみです。回帰テストでは、現在の2位ならその失敗が正しく報告されることを確認し、3位以下への後退や他の条件の失敗を検出します。
 
@@ -111,7 +111,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 | 引数 | 意味 |
 | --- | --- |
 | `--verbose` / `-v` | クエリごとの上位 6 件（ID・`fused`・チャネル順位・`lex`・`sim`・`unverified`）と失敗理由を表示 |
-| `--category <name>` | 指定したカテゴリのクエリだけを実行 |
+| `--category <name>` | 指定したカテゴリのクエリだけを実行（`verifiedPrefixMatches` が別カテゴリのクエリを指すときは、比較のためにそのクエリも実行し、集計には含めません） |
 | `--baseline` | Phase 3 以前の旧ベースライン構成（`SearchEvalOptions::baseline()`）で評価 |
 | `--compare-baseline` | 旧ベースライン構成と現行構成を両方実行し、差分表と現行レポートを表示 |
 | `--embed` | ローカル Embedding サーバーで全テキストを再計算し `vectors.json` を上書きしてから評価 |
@@ -253,6 +253,6 @@ cargo run --locked --offline -p memnive-core --example search_eval --features te
 
 ### ケースを追加・変更するとき
 
-1. [`corpus.json`](../../crates/memnive-core/search-cases/corpus.json) または [`queries.json`](../../crates/memnive-core/search-cases/queries.json) を編集します。
+1. [`corpus.json`](../../crates/memnive-core/search-cases/corpus.json) または [`queries.json`](../../crates/memnive-core/search-cases/queries.json) を編集します。新しい `targetPhase` を使うときは、[search_eval.rs](../../crates/memnive-core/src/testing/search_eval.rs) の `TARGET_PHASES` にも足します。
 2. テキストを追加・修正した場合は、ローカル Embedding サーバーを起動して `--embed` で [`vectors.json`](../../crates/memnive-core/search-cases/vectors.json) を再生成します（テキストを変えたのに再生成しないと、単体テストが SHA-256 不一致で失敗します）。
 3. `cargo test --offline -p memnive-core --lib testing::search_eval` と `cargo run --offline -p memnive-core --example search_eval --features testing -- --verbose` で整合と指標変化を確認します。

@@ -191,8 +191,9 @@ pub enum RecencyAxis {
 /// relation, correction and period-overlap ranks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRanking {
-    /// Prefer more recent records on this axis, relative to the record time or
-    /// the requested validity instant.
+    /// Prefer more recent records on this axis, relative to the record time,
+    /// the requested validity instant or the last millisecond of the requested
+    /// validity period.
     pub recency: Option<RecencyAxis>,
     /// Softly prefer records close to this instant in UTC Unix milliseconds without filtering.
     pub near_time: Option<i64>,
