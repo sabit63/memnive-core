@@ -179,9 +179,9 @@ pub enum RecencyAxis {
     /// Resolved validity start (`valid_from`) for Claims only; `Unbounded`,
     /// `Unknown`, inverted bounds and non-Claims receive no recency rank.
     ValidFrom,
-    /// Elapsed time since a Claim's resolved validity end (`valid_to`), with `0`
-    /// while still valid or `Unbounded`; `Unknown`, inverted bounds and non-Claims
-    /// receive no recency rank.
+    /// Elapsed time since a Claim's last valid millisecond, or zero if its end
+    /// is in the future or unbounded. A known future start, unresolved end,
+    /// inverted interval or non-Claim receives no recency rank.
     Expiry,
 }
 

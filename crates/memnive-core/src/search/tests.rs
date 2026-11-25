@@ -2133,6 +2133,8 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
         let future_end = last_write(&db) + 10_000_000;
         let c_unbounded = make_claim(ev_old, resolved(100), TimeBound::Unbounded);
         let c_active = make_claim(ev_mid, resolved(100), resolved(future_end));
+        let c_future = make_claim(ev_high, resolved(future_end - 1), resolved(future_end));
+        let c_future_unbounded = make_claim(ev_high, resolved(future_end), TimeBound::Unbounded);
         let c_edge_1000 = make_claim(ev_old, resolved(100), resolved(1000));
         let c_older_900 = make_claim(ev_mid, resolved(100), resolved(900));
         let c_unknown = make_claim(ev_high, resolved(100), TimeBound::Unknown);
@@ -2180,6 +2182,8 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
             assert_eq!(channel_rank(entry, ExplainChannel::Recency), None);
         }
         for neutral in [
+            SearchRef::Claim(c_future),
+            SearchRef::Claim(c_future_unbounded),
             SearchRef::Claim(c_unknown),
             SearchRef::Claim(c_inverted),
             SearchRef::Memory(m_mem),

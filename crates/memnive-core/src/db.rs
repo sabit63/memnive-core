@@ -11,7 +11,6 @@ mod sweeper;
 use crate::cancel::{CANCEL_POLL, Cancel};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::ScopeId;
-use crate::time::system_now_ms;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::Cell;
@@ -47,6 +46,7 @@ pub struct Core {
 
 struct Database {
     path: PathBuf,
+    record_clock: fn() -> i64,
     vector_save: Mutex<()>,
     writer: Mutex<Conn>,
     waiting_writers: AtomicUsize,
@@ -162,6 +162,7 @@ impl Reader<'_> {
 pub(crate) struct Writer<'a> {
     db: &'a Connection,
     cancel: &'a Cancel,
+    record_clock: fn() -> i64,
     last_write_at: i64,
     now: Cell<Option<i64>>,
     deleted: Cell<bool>,
@@ -186,7 +187,7 @@ impl Writer<'_> {
         if let Some(now) = self.now.get() {
             return now;
         }
-        let now = system_now_ms().max(self.last_write_at.saturating_add(1));
+        let now = (self.record_clock)().max(self.last_write_at.saturating_add(1));
         self.now.set(Some(now));
         now
     }
@@ -481,6 +482,7 @@ impl Database {
         let writer = Writer {
             db: &conn.db,
             cancel,
+            record_clock: self.record_clock,
             last_write_at: core_state(&conn.db)?.last_write_at,
             now: Cell::new(None),
             deleted: Cell::new(false),

@@ -13,6 +13,7 @@ use crate::llm::write_name_candidates;
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
+use crate::time::system_now_ms;
 use crate::types::VectorTarget;
 use crate::vector::{ChunkVector, SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -29,6 +30,7 @@ pub mod search_eval;
 pub struct TestDb {
     core: Option<Core>,
     directory: PathBuf,
+    record_clock: fn() -> i64,
 }
 
 impl Deref for TestDb {
@@ -136,14 +138,20 @@ impl TestDb {
     /// Panics if the directory or the database cannot be created.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_clock(system_now_ms)
+    }
+
+    fn with_clock(record_clock: fn() -> i64) -> Self {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-db")
             .join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&directory).expect("create the test directory");
-        let core = Core::open(directory.join("core.db")).expect("open the test database");
+        let core = Core::open_with_clock(&directory.join("core.db"), record_clock)
+            .expect("open the test database");
         Self {
             core: Some(core),
             directory,
+            record_clock,
         }
     }
 
@@ -170,7 +178,10 @@ impl TestDb {
     /// Panics if the database cannot be opened.
     pub fn reopen(&mut self) {
         self.core = None;
-        self.core = Some(Core::open(self.db_path()).expect("reopen the test database"));
+        self.core = Some(
+            Core::open_with_clock(&self.db_path(), self.record_clock)
+                .expect("reopen the test database"),
+        );
     }
 
     /// Waits for every hidden Scope to be removed.

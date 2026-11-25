@@ -169,7 +169,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 
 ### タイムラインとチェックポイント（`corpus.json`）
 
-`corpus.json` の `events` は時系列に DB へ書き込まれ、途中の `checkpoint` イベントで `core_state.last_write_at` を名前付き保存します。クエリの `knownAt`・`knownSince` はこの名前で参照するため、実行時刻に依存しません。
+評価DBは記録時刻の起点を `2026-11-25T00:00:00Z` に固定し、時刻を記録するトランザクションごとに 1 ミリ秒ずつ進めます。`corpus.json` の各 `checkpoint` は、その時点の `core_state.last_write_at` を保存します。これにより、同じコーパスであれば `knownAt` と `knownSince` は毎回同じ時刻を指し、新しさ・失効の順位を比較できます。
 
 | チェックポイント | 含まれる状態 | 主な検証用途 |
 | --- | --- | --- |

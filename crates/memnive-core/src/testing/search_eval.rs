@@ -1052,7 +1052,9 @@ impl EvalWorkspace {
             validate_vector_cache(cache, &corpus, &queries)?;
         }
 
-        let db = TestDb::new();
+        // The first recorded write is 2026-11-25 00:00 UTC. Subsequent writes
+        // advance by one millisecond through the normal monotonic write clock.
+        let db = TestDb::with_clock(|| 1_795_564_800_000);
         let mut scopes = HashMap::new();
         for spec in &corpus.scopes {
             let scope_id = match spec.kind.as_str() {
@@ -1971,6 +1973,34 @@ fn b64_val(byte: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_time_checkpoints_use_the_fixture_clock() {
+        let corpus = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "description": "",
+            "scopes": [{"id": "p", "name": "p", "kind": "project"}],
+            "events": [
+                {"type": "checkpoint", "name": "after_scope"},
+                {"type": "memory", "id": "m", "scope": "p", "body": "memory"},
+                {"type": "checkpoint", "name": "after_memory"}
+            ]
+        }))
+        .unwrap();
+        let queries = QueriesFile {
+            version: 1,
+            description: String::new(),
+            queries: vec![],
+        };
+        let workspace = EvalWorkspace::build(corpus, queries, None).unwrap();
+        let start = parse_timestamp_ms("2026-11-25T00:00:00Z").unwrap();
+        assert_eq!(workspace.checkpoints["after_scope"], start);
+        assert_eq!(workspace.checkpoints["after_memory"], start + 1);
+        assert_eq!(
+            workspace.db.query_i64("SELECT saved_at FROM memory_input"),
+            start + 1
+        );
+    }
 
     #[test]
     fn f32_base64_round_trips_exact_bits() {

@@ -189,7 +189,7 @@ pub(super) fn compute_recency(
         RecencyAxis::Expiry => {
             let times = candidate.claim_times.as_ref()?;
             let (start, end) = (times.valid_from.resolved_at(), times.valid_to.resolved_at());
-            if start.zip(end).is_some_and(|(s, e)| s >= e) {
+            if start.is_some_and(|s| s > ref_time) || start.zip(end).is_some_and(|(s, e)| s >= e) {
                 return None;
             }
             match end {

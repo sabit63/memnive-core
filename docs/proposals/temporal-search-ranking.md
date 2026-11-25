@@ -147,7 +147,7 @@ FTS5 の `bm25()` をそのまま使うのは勧めません。理由は 2 つ�
 | 発生側の時刻（今の `at`） | 発言日時（なければ保存時刻） | 根拠の Memory ごとの発言日時（なければ保存時刻）の一番新しい値（[candidates.rs:228](../../crates/memnive-core/src/search/candidates.rs#L228)） | 公開した時刻 | 最近話したこと |
 | 記録した時刻 | 保存時刻 | 公開した時刻（`known_from`） | 公開した時刻 | 最近覚えたこと |
 | 有効期間の開始 | なし | `valid_from`（解決済みのみ。`Unbounded`・`Unknown` はなし） | なし | その時点で一番新しい状態（D・E） |
-| 失効からの経過 | なし | 基準の時刻 − `valid_to`（終わりが基準より後か無期限なら 0） | なし | もう当てはまらない事実を下げる |
+| 失効からの経過 | なし | 開始前と分かる場合は順位なし。終了が基準より後か無期限なら 0、終了済みなら最後の有効ミリ秒からの経過 | なし | もう当てはまらない事実を下げる |
 
 基準の時刻は、B と C では記録時点、D と E では有効時間に指定した時刻 t です。基準より後の時刻の候補には順位を付けません。
 
@@ -382,7 +382,7 @@ Phase 4（`SearchInput::ranking: SearchRanking { recency: Option<RecencyAxis>, n
 実装時の確定仕様は次の 4 点です。
 
 1. **7 チャネル可変・重み付き RRF（`Recency`・`Proximity` の重みは `0.5`）**: 既存の既定 5 チャネル（`Lexical`・`Semantic`・`Relation`・`Correction`・`Overlap`）の重み `1.0` に対し、オプトインの `Recency`・`Proximity` は重み `0.5` としました。これにより一致の関連性を主役に保ちつつ、同じ関連度帯や同点帯で新しさ・時間近接が効果的に順位を分け、基準時刻外・軸のない記録（`Unbounded` の `valid_from`、`Unknown`、逆順、Topic/Entity）は順位なし（寄与 0 で中立）として優遇を防いでいます（加算は従来どおり寄与の大きい順、`SearchRanking::default()` 時は未動作で既存順位は不変です）。
-2. **`RecencyAxis` 4 軸と基準時刻**: `At`（`validity: At(t)` 時は `t`、それ以外は `known_at`）、`Recorded`（常に `known_at` 基準の `saved_at` / `known_from`）、`ValidFrom`（解決済み `valid_from`、基準時刻は `At(t)` なら `t`、`Period` なら `to.saturating_sub(1)`、`None` なら `known_at`）、`Expiry`（有効中と `Unbounded` が elapsed `0` で同順位 1、終了済みは半開区間 `[start, end)` の最終有効 ms `end - 1` 基準で `(ref_time - end + 1)` ms）を定義しました。
+2. **`RecencyAxis` 4 軸と基準時刻**: `At`（`validity: At(t)` 時は `t`、それ以外は `known_at`）、`Recorded`（常に `known_at` 基準の `saved_at` / `known_from`）、`ValidFrom`（解決済み `valid_from`、基準時刻は `At(t)` なら `t`、`Period` なら `to.saturating_sub(1)`、`None` なら `known_at`）、`Expiry`（開始前と分かる場合は順位なし。終了が将来か無期限なら経過 0、終了済みは半開区間 `[start, end)` の最終有効 ms `end - 1` 基準で `(ref_time - end + 1)` ms）を定義しました。
 3. **`near_time` の離散ミリ秒距離と `occurred` 副順位・フォールバック**: 半開区間 `[start, end)` は包含が `0`、`target < start` が `start - target`、`target >= end` が `target - end + 1`（片側 `Unknown` でも範囲外確定なら算出、逆順・判定不能は順位なし）とし、Memory は `|at - target|`（距離 0 は `occurred_distance = Some(0)`）、Claim は `min(valid_dist, occurred_dist)` に加え距離 0 時の第 2 キーとして `occurred_dist` を使うことで、`At(t)` 下での Claim 同士の差異化および `Unknown` 適用期間へのフォールバックを両立しました（Topic・Entity は順位なし、`u128`/`i128` 演算で `i64::MIN`/`MAX` も安全です）。
 4. **評価結果（`search_eval --compare-baseline`）**: 全 40 問（待機 `Pend = 0`）で、合格数は `23/40 → 38/40`、MRR は `0.717 → 0.908 (+0.191)`、NDCG@5 は `0.658 → 0.902 (+0.244)`、Pairs は `18/34 → 34/34`、`phase4` は `2/5 → 5/5`（NDCG@5 `0.719 → 0.921`, Pairs `4/10 → 10/10`）となりました。未達の 2 件は既知の `firstHit`（`corr-07-hybrid-now`・`hyb-03` でいずれも 2 位）です。
 

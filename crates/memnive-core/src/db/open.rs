@@ -4,6 +4,7 @@ use super::{Conn, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
 use crate::schema::{APPLICATION_ID, SCHEMA};
 use crate::text::index::RULES_VERSION;
+use crate::time::system_now_ms;
 use rusqlite::Connection;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -205,7 +206,10 @@ impl Core {
     ///   schema or was indexed under other lexical rules.
     /// - [`Error::SqliteUnsupported`] if SQLite lacks FTS5 `secure-delete`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
-        let path = db_path.as_ref();
+        Self::open_with_clock(db_path.as_ref(), system_now_ms)
+    }
+
+    pub(crate) fn open_with_clock(path: &Path, record_clock: fn() -> i64) -> Result<Self> {
         refuse_symbolic_link(path)?;
         let lock = LockFile::acquire(path)?;
         require_sqlite_features()?;
@@ -258,6 +262,7 @@ impl Core {
             .collect::<Result<Vec<_>>>()?;
         let db = Arc::new(Database {
             path: path.to_path_buf(),
+            record_clock,
             vector_save: Mutex::new(()),
             writer: Mutex::new(writer),
             waiting_writers: AtomicUsize::new(0),
