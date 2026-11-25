@@ -213,7 +213,7 @@ pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<Pr
     let restore_id = crate::db::core_state(db)?.restore_id;
     let source = source_membership(db, scope, entity)?
         .ok_or(crate::Error::Corrupt("published Entity membership"))?;
-    let evidence = input::render(db, scope, entity, matches.clone(), ticket.markdown_limit())?;
+    let evidence = input::render(db, scope, entity, &matches, ticket.markdown_limit())?;
     let (markdown, matches, source_claims) = match evidence {
         Some(data) => (Some(data.markdown), data.shown, Some(data.source_claims)),
         None => (None, matches, None),

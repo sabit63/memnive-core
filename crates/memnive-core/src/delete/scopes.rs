@@ -168,54 +168,9 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: ScopeId) -> Result<Batch> {
     if remaining == 0 {
         return Ok(Batch::More(scope));
     }
-    // A profile goes with its children, so no batch looks at a profile twice.
-    let profiles = row_ids(
-        w,
-        "SELECT row_id FROM entity_profile WHERE scope_id = ? LIMIT ?",
-        params![scope, remaining],
-    )?;
-    for profile in profiles {
-        let names = row_ids(
-            w,
-            "SELECT row_id FROM entity_profile_name WHERE profile_row_id = ? LIMIT ?",
-            params![profile, remaining],
-        )?;
-        remaining -= names.len() as i64;
-        for name in names {
-            w.check()?;
-            crate::entity_profiles::delete_name(w, name)?;
-        }
-        if remaining == 0 {
-            return Ok(Batch::More(scope));
-        }
-
-        w.check()?;
-        let deleted = w
-            .prepare_cached(
-                "DELETE FROM entity_profile_member WHERE row_id IN (
-                     SELECT row_id FROM entity_profile_member WHERE profile_row_id = ? LIMIT ?
-                 )",
-            )?
-            .execute(params![profile, remaining])?;
-        if deleted > 0 {
-            w.mark_deleted();
-            remaining -= deleted as i64;
-        }
-        if remaining == 0 {
-            return Ok(Batch::More(scope));
-        }
-
-        w.check()?;
-        let deleted = w
-            .prepare_cached("DELETE FROM entity_profile WHERE row_id = ?")?
-            .execute([profile])?;
-        if deleted > 0 {
-            w.mark_deleted();
-            remaining -= 1;
-        }
-        if remaining == 0 {
-            return Ok(Batch::More(scope));
-        }
+    remaining = purge_profiles(w, scope, remaining)?;
+    if remaining == 0 {
+        return Ok(Batch::More(scope));
     }
     for (sql, delete) in KNOWLEDGE {
         let ids = row_ids(w, sql, params![scope, remaining])?;
@@ -278,6 +233,59 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: ScopeId) -> Result<Batch> {
         ],
     )?;
     Ok(Batch::Finished)
+}
+
+fn purge_profiles(w: &Writer<'_>, scope: ScopeId, mut remaining: i64) -> Result<i64> {
+    // A profile goes with its children, so no batch looks at a profile twice.
+    let profiles = row_ids(
+        w,
+        "SELECT row_id FROM entity_profile WHERE scope_id = ? LIMIT ?",
+        params![scope, remaining],
+    )?;
+    for profile in profiles {
+        let names = row_ids(
+            w,
+            "SELECT row_id FROM entity_profile_name WHERE profile_row_id = ? LIMIT ?",
+            params![profile, remaining],
+        )?;
+        remaining -= names.len() as i64;
+        for name in names {
+            w.check()?;
+            crate::entity_profiles::delete_name(w, name)?;
+        }
+        if remaining == 0 {
+            return Ok(remaining);
+        }
+
+        w.check()?;
+        let deleted = w
+            .prepare_cached(
+                "DELETE FROM entity_profile_member WHERE row_id IN (
+                     SELECT row_id FROM entity_profile_member WHERE profile_row_id = ? LIMIT ?
+                 )",
+            )?
+            .execute(params![profile, remaining])?;
+        if deleted > 0 {
+            w.mark_deleted();
+            remaining -= deleted as i64;
+        }
+        if remaining == 0 {
+            return Ok(remaining);
+        }
+
+        w.check()?;
+        let deleted = w
+            .prepare_cached("DELETE FROM entity_profile WHERE row_id = ?")?
+            .execute([profile])?;
+        if deleted > 0 {
+            w.mark_deleted();
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            return Ok(remaining);
+        }
+    }
+    Ok(remaining)
 }
 
 fn merge_indexes(w: &Writer<'_>) -> Result<bool> {

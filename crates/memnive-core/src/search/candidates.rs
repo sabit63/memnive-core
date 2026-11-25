@@ -6,6 +6,7 @@ use rusqlite::{Params, Row, named_params};
 use super::conditions::Filters;
 use super::hits::ClaimTimes;
 use super::rank::{self, Channel, CorrectionPriority, OverlapScore, ProximityScore, SemanticMatch};
+use super::relations::CorrectionEntry;
 use super::{
     DEFAULT_SIMILARITY, QueryVector, RankOptions, RecencyAxis, SearchInput, SearchOutput,
     SearchValidity,
@@ -13,9 +14,11 @@ use super::{
 use crate::db::Reader;
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
+use crate::knowledge::ProfileView;
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::text::index::KnowledgeText;
 use crate::text::lexical::{LexicalMatch, PassageMatch, scan_lexical_passages};
+use crate::types::Period;
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
 use crate::vector::math;
 
@@ -37,9 +40,16 @@ struct Matches {
     semantic: Option<SemanticMatch>,
 }
 
+#[derive(Default)]
 struct DocLexical {
     matched_terms: Vec<usize>,
     passages: Vec<PassageMatch>,
+}
+
+#[derive(Default)]
+struct ClaimEntryRanks {
+    related: HashMap<Key, usize>,
+    corrected: HashMap<Key, CorrectionEntry>,
 }
 
 pub(super) struct Candidate {
@@ -74,17 +84,13 @@ impl Snapshot<'_> {
         expression: Option<&str>,
         limit: usize,
     ) -> Result<SearchOutput> {
-        let candidates = self.search_candidates(terms, expression)?;
-        let count = candidates.len() as u64;
-        let mut profiles = HashMap::new();
-        let mut hits = Vec::with_capacity(limit.min(candidates.len()));
-        for candidate in candidates.into_iter().take(limit) {
-            self.reader.check()?;
-            hits.push(self.hit(candidate, &mut profiles)?);
-        }
+        let (hits, candidates) =
+            self.search_hits(terms, expression, limit, |candidate, profiles| {
+                self.hit(candidate, profiles)
+            })?;
         Ok(SearchOutput {
             hits,
-            candidates: count,
+            candidates,
             known_at: self.known_at,
         })
     }
@@ -96,29 +102,43 @@ impl Snapshot<'_> {
         expression: Option<&str>,
         limit: usize,
     ) -> Result<super::SearchExplainOutput> {
+        let weights = Channel::ALL.map(Channel::weight);
+        let (hits, candidates) =
+            self.search_hits(terms, expression, limit, |candidate, profiles| {
+                let fused = candidate.fused;
+                let correction_priority = candidate.correction_priority;
+                let channels = explain_channels(&candidate, weights);
+                let hit = self.hit(candidate, profiles)?;
+                Ok(super::SearchExplainHit {
+                    hit,
+                    fused,
+                    correction_priority,
+                    channels,
+                })
+            })?;
+        Ok(super::SearchExplainOutput {
+            hits,
+            candidates,
+            known_at: self.known_at,
+        })
+    }
+
+    fn search_hits<T>(
+        &self,
+        terms: &[String],
+        expression: Option<&str>,
+        limit: usize,
+        mut make_hit: impl FnMut(Candidate, &mut HashMap<i64, ProfileView>) -> Result<T>,
+    ) -> Result<(Vec<T>, u64)> {
         let candidates = self.search_candidates(terms, expression)?;
         let count = candidates.len() as u64;
-        let weights = Channel::ALL.map(Channel::weight);
         let mut profiles = HashMap::new();
         let mut hits = Vec::with_capacity(limit.min(candidates.len()));
         for candidate in candidates.into_iter().take(limit) {
             self.reader.check()?;
-            let fused = candidate.fused;
-            let correction_priority = candidate.correction_priority;
-            let channels = explain_channels(&candidate, weights);
-            let hit = self.hit(candidate, &mut profiles)?;
-            hits.push(super::SearchExplainHit {
-                hit,
-                fused,
-                correction_priority,
-                channels,
-            });
+            hits.push(make_hit(candidate, &mut profiles)?);
         }
-        Ok(super::SearchExplainOutput {
-            hits,
-            candidates: count,
-            known_at: self.known_at,
-        })
+        Ok((hits, count))
     }
 
     fn search_candidates(
@@ -144,16 +164,19 @@ impl Snapshot<'_> {
         {
             return Ok(Vec::new());
         }
-        self.collect_candidates(terms, expression, query, minimum)
+        let matches = self.collect_matches(terms, expression, query, minimum)?;
+        // A changed Claim can still lead to a visible correction.
+        let entry_ranks = self.claim_entry_ranks(&matches, minimum)?;
+        self.rank_candidates(matches, &entry_ranks, minimum)
     }
 
-    fn collect_candidates(
+    fn collect_matches(
         &self,
         terms: &[String],
         expression: Option<&str>,
         query: Option<&QueryVector>,
         minimum: f64,
-    ) -> Result<Vec<Candidate>> {
+    ) -> Result<HashMap<Key, Matches>> {
         let mut matches: HashMap<Key, Matches> = HashMap::new();
         let mut lexical_docs: HashMap<Key, DocLexical> = HashMap::new();
         let term_index: HashMap<&str, usize> = terms
@@ -175,10 +198,7 @@ impl Snapshot<'_> {
                     if passages.is_empty() {
                         return Ok(());
                     }
-                    let doc = lexical_docs.entry(key).or_insert_with(|| DocLexical {
-                        matched_terms: Vec::new(),
-                        passages: Vec::new(),
-                    });
+                    let doc = lexical_docs.entry(key).or_default();
                     for passage in passages {
                         for &idx in &passage.term_indices {
                             if !doc.matched_terms.contains(&idx) {
@@ -262,62 +282,62 @@ impl Snapshot<'_> {
             }
         }
 
-        let (related, corrected) = if kinds.contains(&Claim) {
-            let mut topic_entity_entries = Vec::new();
-            let mut claim_entries = Vec::new();
-            for (&key, scores) in &matches {
-                self.reader.check()?;
-                match key.kind {
-                    Topic | Entity => {
-                        if let Some(entry) =
-                            self.candidate(key, scores.lexical.clone(), scores.semantic)?
-                        {
-                            topic_entity_entries.push(entry);
-                        }
-                    }
-                    Claim if self.options.correction_propagation => {
-                        if let Some(entry) =
-                            self.candidate(key, scores.lexical.clone(), scores.semantic)?
-                        {
-                            claim_entries.push(entry);
-                        }
-                    }
-                    Memory | Claim => {}
-                }
+        Ok(matches)
+    }
+
+    fn claim_entry_ranks(
+        &self,
+        matches: &HashMap<Key, Matches>,
+        minimum: f64,
+    ) -> Result<ClaimEntryRanks> {
+        if !self.input.scope.kinds.contains(&Claim) {
+            return Ok(ClaimEntryRanks::default());
+        }
+        let mut topic_entity_entries = Vec::new();
+        let mut claim_entries = Vec::new();
+        for (&key, scores) in matches {
+            self.reader.check()?;
+            let entries = match key.kind {
+                Topic | Entity => &mut topic_entity_entries,
+                Claim if self.options.correction_propagation => &mut claim_entries,
+                Memory | Claim => continue,
+            };
+            if let Some(entry) = self.candidate(key, scores.lexical.clone(), scores.semantic)? {
+                entries.push(entry);
             }
+        }
+
+        rank::direct_ranks(
+            self.reader,
+            &mut topic_entity_entries,
+            minimum,
+            self.options.tied_direct_ranks,
+        )?;
+        rank::fuse_and_sort(self.reader, &mut topic_entity_entries)?;
+        let related = self.related_claim_entry_ranks(&topic_entity_entries)?;
+
+        let corrected = if self.options.correction_propagation {
             rank::direct_ranks(
                 self.reader,
-                &mut topic_entity_entries,
+                &mut claim_entries,
                 minimum,
                 self.options.tied_direct_ranks,
             )?;
-            for entry in &mut topic_entity_entries {
-                self.reader.check()?;
-                entry.fuse();
-            }
-            rank::sort(&mut topic_entity_entries);
-            let related = self.related_claim_entry_ranks(&topic_entity_entries)?;
-
-            let corrected = if self.options.correction_propagation {
-                rank::direct_ranks(
-                    self.reader,
-                    &mut claim_entries,
-                    minimum,
-                    self.options.tied_direct_ranks,
-                )?;
-                for entry in &mut claim_entries {
-                    self.reader.check()?;
-                    entry.fuse();
-                }
-                rank::sort(&mut claim_entries);
-                self.corrected_claim_entry_ranks(&claim_entries)?
-            } else {
-                HashMap::new()
-            };
-            (related, corrected)
+            rank::fuse_and_sort(self.reader, &mut claim_entries)?;
+            self.corrected_claim_entry_ranks(&claim_entries)?
         } else {
-            (HashMap::new(), HashMap::new())
+            HashMap::new()
         };
+        Ok(ClaimEntryRanks { related, corrected })
+    }
+
+    fn rank_candidates(
+        &self,
+        mut matches: HashMap<Key, Matches>,
+        entry_ranks: &ClaimEntryRanks,
+        minimum: f64,
+    ) -> Result<Vec<Candidate>> {
+        let ClaimEntryRanks { related, corrected } = entry_ranks;
         for &key in related.keys().chain(corrected.keys()) {
             self.reader.check()?;
             matches.entry(key).or_default();
@@ -328,58 +348,34 @@ impl Snapshot<'_> {
         let mut unverified = Vec::new();
         let mut has_full_match_correction = false;
         let period = self.input.period.unwrap_or_default();
-        let overlap_spec = if self.options.period_overlap {
-            match self.input.conditions.validity {
-                Some(SearchValidity::Period { range, mode }) => Some((range, mode)),
-                _ => None,
+        let overlap_spec = match self.input.conditions.validity {
+            Some(SearchValidity::Period { range, mode }) if self.options.period_overlap => {
+                Some((range, mode))
             }
-        } else {
-            None
+            _ => None,
         };
-        let recency_axis = self
-            .options
-            .temporal_ranking
-            .then_some(self.input.ranking.recency)
-            .flatten();
-        let near_time = self
-            .options
-            .temporal_ranking
-            .then_some(self.input.ranking.near_time)
-            .flatten();
+        let (recency_axis, near_time) = if self.options.temporal_ranking {
+            (self.input.ranking.recency, self.input.ranking.near_time)
+        } else {
+            (None, None)
+        };
         let needs_claim_times = matches!(
             recency_axis,
             Some(RecencyAxis::ValidFrom | RecencyAxis::Expiry)
         ) || near_time.is_some();
         for (key, scores) in matches {
             self.reader.check()?;
-            if !kinds.contains(&key.kind) || !filters.allows_relation(key) {
-                continue;
-            }
-            let Some(mut candidate) = self.candidate(key, scores.lexical, scores.semantic)? else {
-                continue;
-            };
-            if self
-                .input
-                .known_since
-                .is_some_and(|since| candidate.known_from <= since)
-                || !period.contains(candidate.at)
-                || (key.kind == Claim
-                    && !self.input.scope.include_changed_claims
-                    && !self.changes(key.row)?.is_empty())
-            {
-                continue;
-            }
-            let Some(is_unverified) = filters.unverified(self, &mut candidate)? else {
+            let Some(mut candidate) = self.filtered_candidate(key, scores, &filters, &period)?
+            else {
                 continue;
             };
             if key.kind == Claim && needs_claim_times && candidate.claim_times.is_none() {
                 candidate.claim_times = Some(self.claim_times(key.row)?);
             }
-            candidate.unverified = is_unverified;
             candidate.ranks[Channel::Relation.index()] = related.get(&key).copied();
             if let Some(source) = corrected.get(&key) {
                 candidate.ranks[Channel::Correction.index()] = Some(source.rank);
-                if source.full_match && !is_unverified {
+                if source.full_match && !candidate.unverified {
                     candidate.correction_priority = CorrectionPriority::Predecessor;
                     has_full_match_correction = true;
                 }
@@ -401,7 +397,7 @@ impl Snapshot<'_> {
             if let Some(target) = near_time {
                 candidate.proximity = rank::compute_proximity(target, &candidate);
             }
-            if is_unverified {
+            if candidate.unverified {
                 unverified.push(candidate);
             } else {
                 verified.push(candidate);
@@ -432,14 +428,41 @@ impl Snapshot<'_> {
             if near_time.is_some() {
                 rank::proximity_ranks(self.reader, group)?;
             }
-            for candidate in group.iter_mut() {
-                self.reader.check()?;
-                candidate.fuse();
-            }
-            rank::sort(group);
+            rank::fuse_and_sort(self.reader, group)?;
         }
         verified.append(&mut unverified);
         Ok(verified)
+    }
+
+    fn filtered_candidate(
+        &self,
+        key: Key,
+        scores: Matches,
+        filters: &Filters<'_>,
+        period: &Period,
+    ) -> Result<Option<Candidate>> {
+        if !self.input.scope.kinds.contains(&key.kind) || !filters.allows_relation(key) {
+            return Ok(None);
+        }
+        let Some(mut candidate) = self.candidate(key, scores.lexical, scores.semantic)? else {
+            return Ok(None);
+        };
+        if self
+            .input
+            .known_since
+            .is_some_and(|since| candidate.known_from <= since)
+            || !period.contains(candidate.at)
+            || (key.kind == Claim
+                && !self.input.scope.include_changed_claims
+                && !self.changes(key.row)?.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(unverified) = filters.unverified(self, &mut candidate)? else {
+            return Ok(None);
+        };
+        candidate.unverified = unverified;
+        Ok(Some(candidate))
     }
 
     fn candidate(
@@ -616,7 +639,7 @@ impl Snapshot<'_> {
     fn candidate_params<'a>(
         &'a self,
         kind: RecordKind,
-        period: &'a crate::types::Period,
+        period: &'a Period,
     ) -> Vec<(&'static str, &'a dyn ToSql)> {
         let mut params: Vec<(&str, &dyn ToSql)> =
             vec![(":known_at", &self.known_at), (":scopes", &self.scopes)];

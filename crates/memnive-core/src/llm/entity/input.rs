@@ -10,6 +10,7 @@ use rusqlite::{CachedStatement, OptionalExtension, params};
 use std::fmt::Write;
 
 const ANY_BYTES: usize = 16 * 1024;
+const CANDIDATES: &str = "\n## candidates\n";
 
 const CLAIMS: &str = "
     SELECT c.row_id, c.text FROM entity_claim AS ec
@@ -204,6 +205,100 @@ impl Context<'_> {
         }
         Ok(false)
     }
+
+    fn candidate_headings(
+        &self,
+        matches: &[ProfileMatch],
+        candidate_limit: usize,
+    ) -> Result<(Vec<CandidateInput>, usize)> {
+        let mut available = candidate_limit;
+        let mut candidates = Vec::new();
+        let mut names = self
+            .db
+            .prepare_cached("SELECT name FROM entity_profile_name WHERE row_id = ?")?;
+        for profile in matches {
+            self.db.check()?;
+            let name: String = names.query_row([profile.name_version], |row| row.get(0))?;
+            let index = candidates.len();
+            let profile_id = format!("p{}", index + 1);
+            let member_id = format!("e{}", index + 2);
+            let mut text = profile_heading(&profile_id, &name);
+            self.entity(profile.pairs[0].member, &member_id, "#####", &mut text)?;
+            if text.len() > available {
+                // A candidate sent alone gets the first profile and member IDs.
+                let alone_bytes =
+                    text.len() - profile_id.len() - member_id.len() + "p1".len() + "e2".len();
+                if alone_bytes > candidate_limit {
+                    continue;
+                }
+                break;
+            }
+            available -= text.len();
+            candidates.push(CandidateInput {
+                profile: profile.clone(),
+                text,
+                budget: ANY_BYTES,
+                has_room: true,
+            });
+        }
+        Ok((candidates, available))
+    }
+
+    fn append_extra_members(
+        &mut self,
+        entity: i64,
+        candidates: &mut [CandidateInput],
+        mut available: usize,
+        mut next_member_id: usize,
+    ) -> Result<()> {
+        let db = self.db;
+        let mut members = db.prepare_cached(
+            "SELECT entity_row_id FROM entity_profile_member
+         WHERE profile_row_id = ? AND known_to IS NULL AND entity_row_id <> ?
+         ORDER BY entity_row_id DESC",
+        )?;
+        for candidate in candidates {
+            if available == 0 {
+                break;
+            }
+            if !candidate.has_room {
+                continue;
+            }
+            let mut rows = members.query(params![candidate.profile.profile, entity])?;
+            let mut budget = Budget {
+                total: available,
+                side: candidate.budget,
+            };
+            while let Some(row) = rows.next()? {
+                db.check()?;
+                let member = row.get(0)?;
+                if candidate
+                    .profile
+                    .pairs
+                    .binary_search_by_key(&member, |pair| pair.member)
+                    .is_ok()
+                {
+                    continue;
+                }
+                match append_member(
+                    self,
+                    member,
+                    &mut next_member_id,
+                    &mut candidate.text,
+                    &mut budget,
+                )? {
+                    AppendMember::Omitted => break,
+                    AppendMember::Partial => {
+                        candidate.profile.extra_members.push(member);
+                        break;
+                    }
+                    AppendMember::Complete => candidate.profile.extra_members.push(member),
+                }
+            }
+            available = budget.total;
+        }
+        Ok(())
+    }
 }
 
 enum ClaimSide<'a> {
@@ -222,7 +317,7 @@ pub(super) fn render(
     db: &ReadView<'_>,
     scope: ScopeId,
     entity: i64,
-    matches: Vec<ProfileMatch>,
+    matches: &[ProfileMatch],
     limit: usize,
 ) -> Result<Option<Evidence>> {
     let mut context = Context {
@@ -238,38 +333,10 @@ pub(super) fn render(
         source.push_str(&claim_passage(&text, false, true));
         source_claims.push(row);
     }
-    const CANDIDATES: &str = "\n## candidates\n";
     let Some(candidate_limit) = limit.checked_sub(source.len() + CANDIDATES.len()) else {
         return Ok(None);
     };
-    let mut available = candidate_limit;
-    let mut candidates = Vec::new();
-    let mut names = db.prepare_cached("SELECT name FROM entity_profile_name WHERE row_id = ?")?;
-    for profile in matches {
-        db.check()?;
-        let name: String = names.query_row([profile.name_version], |row| row.get(0))?;
-        let index = candidates.len();
-        let profile_id = format!("p{}", index + 1);
-        let member_id = format!("e{}", index + 2);
-        let mut text = profile_heading(&profile_id, &name);
-        context.entity(profile.pairs[0].member, &member_id, "#####", &mut text)?;
-        if text.len() > available {
-            // A candidate sent alone gets the first profile and member IDs.
-            let alone_bytes =
-                text.len() - profile_id.len() - member_id.len() + "p1".len() + "e2".len();
-            if alone_bytes > candidate_limit {
-                continue;
-            }
-            break;
-        }
-        available -= text.len();
-        candidates.push(CandidateInput {
-            profile,
-            text,
-            budget: ANY_BYTES,
-            has_room: true,
-        });
-    }
+    let (mut candidates, available) = context.candidate_headings(matches, candidate_limit)?;
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -317,51 +384,7 @@ pub(super) fn render(
         candidate.budget = budget.side;
     }
 
-    let mut members = db.prepare_cached(
-        "SELECT entity_row_id FROM entity_profile_member
-         WHERE profile_row_id = ? AND known_to IS NULL AND entity_row_id <> ?
-         ORDER BY entity_row_id DESC",
-    )?;
-    for candidate in &mut candidates {
-        if available == 0 {
-            break;
-        }
-        if !candidate.has_room {
-            continue;
-        }
-        let mut rows = members.query(params![candidate.profile.profile, entity])?;
-        let mut budget = Budget {
-            total: available,
-            side: candidate.budget,
-        };
-        while let Some(row) = rows.next()? {
-            db.check()?;
-            let member = row.get(0)?;
-            if candidate
-                .profile
-                .pairs
-                .binary_search_by_key(&member, |pair| pair.member)
-                .is_ok()
-            {
-                continue;
-            }
-            match append_member(
-                &mut context,
-                member,
-                &mut next_member_id,
-                &mut candidate.text,
-                &mut budget,
-            )? {
-                AppendMember::Omitted => break,
-                AppendMember::Partial => {
-                    candidate.profile.extra_members.push(member);
-                    break;
-                }
-                AppendMember::Complete => candidate.profile.extra_members.push(member),
-            }
-        }
-        available = budget.total;
-    }
+    context.append_extra_members(entity, &mut candidates, available, next_member_id)?;
 
     source.push_str(CANDIDATES);
     let mut shown = Vec::with_capacity(candidates.len());

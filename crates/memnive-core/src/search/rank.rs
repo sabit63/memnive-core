@@ -407,13 +407,18 @@ pub(super) fn proximity_ranks(reader: &Reader<'_>, candidates: &mut [Candidate])
     )
 }
 
-pub(super) fn sort(candidates: &mut [Candidate]) {
+pub(super) fn fuse_and_sort(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
+    for candidate in &mut *candidates {
+        reader.check()?;
+        candidate.fuse();
+    }
     candidates.sort_unstable_by(|a, b| {
         b.correction_priority
             .cmp(&a.correction_priority)
             .then_with(|| b.fused.total_cmp(&a.fused))
             .then_with(|| a.tie_key().cmp(&b.tie_key()))
     });
+    Ok(())
 }
 
 impl Candidate {

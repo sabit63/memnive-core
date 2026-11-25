@@ -26,16 +26,9 @@ impl Cursor {
     pub(super) fn decode(encoded: &str) -> Result<Self> {
         let json = encoded.strip_prefix(PREFIX).ok_or(Error::InvalidCursor)?;
         let cursor: Self = serde_json::from_str(json).map_err(|_| Error::InvalidCursor)?;
-        cursor.last.kind()?;
-        if cursor.known_at < 0
-            || cursor.last.row_id <= 0
-            || cursor.last.at < 0
-            || cursor
-                .requested_at
-                .is_some_and(|requested| cursor.known_at > requested)
-        {
-            return Err(Error::InvalidCursor);
-        }
+        cursor
+            .last
+            .validate_for_cursor(cursor.known_at, cursor.requested_at)?;
         Ok(cursor)
     }
 

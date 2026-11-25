@@ -4,7 +4,7 @@
 //! - `corpus.json`: chronological events with named `known_at` checkpoints
 //! - `queries.json`: evaluation queries with graded relevance and structural assertions
 //! - `vectors.json`: optional precomputed embeddings verified by SHA-256 of each input text,
-//!   regenerated via [`HttpEmbedder`] (`cargo run --example search_eval --features testing -- --embed`).
+//!   regenerated via [`crate::HttpEmbedder`] (`cargo run --example search_eval --features testing -- --embed`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
