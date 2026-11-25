@@ -10,6 +10,12 @@
 //! is also omitted. Segments outside Japanese runs are normalized individually.
 //! Text in kanji alone, such as Chinese, is analyzed as Japanese too.
 //!
+//! For indexed text, a segment outside a Japanese run also gives its parts
+//! at runs of `.`, `_` and `:`, including characters normalized to those
+//! forms. A run between two decimal digits stays within its part. Each part
+//! is analyzed on its own. Queries keep their words whole, so `words` finds
+//! `words.rs` and `words.rs` finds only `words.rs`.
+//!
 //! Spaces and punctuation end a run, so a run never crosses the end of a
 //! passage and a passage gives the words it gives inside the whole text.
 
@@ -27,6 +33,10 @@ const STOP: &[&str] = &[
     "that", "する", "こと", "たい", "その", "これ", "それ", "どう", "よう", "えて",
 ];
 
+/// The characters, after NFKC_Casefold, at which an indexed word is also cut
+/// into parts.
+const JOINERS: [char; 3] = ['.', '_', ':'];
+
 /// One word of a text as the lexical rules see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Token<'a> {
@@ -36,20 +46,32 @@ pub(crate) struct Token<'a> {
     pub key: String,
 }
 
-/// Extracts distinct normalized terms in encounter order, omitting stop words
-/// and single hiragana characters.
+/// Extracts distinct normalized query terms in encounter order, omitting
+/// stop words and single hiragana characters.
 ///
 /// # Errors
 /// Returns [`Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn words(text: &str) -> Result<Vec<String>> {
+    Ok(distinct_terms(tokens(text)?))
+}
+
+/// Extracts distinct index terms, including parts, in encounter order.
+///
+/// # Errors
+/// Returns [`Error::Analysis`] if the morphological analysis fails.
+pub(crate) fn index_words(text: &str) -> Result<Vec<String>> {
+    Ok(distinct_terms(index_tokens(text)?))
+}
+
+fn distinct_terms(tokens: Vec<Token<'_>>) -> Vec<String> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
-    for token in tokens(text)? {
+    for token in tokens {
         if is_term(&token.key) && seen.insert(token.key.clone()) {
             result.push(token.key);
         }
     }
-    Ok(result)
+    result
 }
 
 /// Whether a key can be a term: not empty, not a stop word and not a single
@@ -69,6 +91,18 @@ fn is_term(key: &str) -> bool {
 /// # Errors
 /// Returns [`Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
+    tokens_with_parts(text, false)
+}
+
+/// Gives indexed tokens in order, with joined forms ahead of their parts.
+///
+/// # Errors
+/// Returns [`Error::Analysis`] if the morphological analysis fails.
+pub(crate) fn index_tokens(text: &str) -> Result<Vec<Token<'_>>> {
+    tokens_with_parts(text, true)
+}
+
+fn tokens_with_parts(text: &str, include_parts: bool) -> Result<Vec<Token<'_>>> {
     let segments = unicode::word_segments(text);
     let mut tokens = Vec::with_capacity(segments.len());
     let mut index = 0;
@@ -76,10 +110,14 @@ pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
         let segment = segments[index];
         index += 1;
         if !is_japanese(segment) {
-            tokens.push(Token {
-                text: segment,
-                key: normalize(segment),
-            });
+            let key = normalize(segment);
+            // A joiner normalizes to one of `JOINERS`, so a key without them
+            // has no parts.
+            let has_parts = include_parts && key.contains(JOINERS);
+            tokens.push(Token { text: segment, key });
+            if has_parts {
+                append_parts(segment, &mut tokens)?;
+            }
             continue;
         }
         let start = offset(text, segment);
@@ -94,6 +132,73 @@ pub(crate) fn tokens(text: &str) -> Result<Vec<Token<'_>>> {
         japanese_tokens(&text[start..end], &mut tokens)?;
     }
     Ok(tokens)
+}
+
+/// Appends tokens from the slices separated by runs of joining graphemes.
+///
+/// Graphemes that NFKC_Casefold removes, such as U+2060 WORD JOINER, are
+/// passed over as UAX #29 passes over them, so `3\u{2060}.14` stays one
+/// decimal as it does in the query.
+fn append_parts<'a>(segment: &'a str, output: &mut Vec<Token<'a>>) -> Result<()> {
+    let mut part_start = 0;
+    let mut joiner_start = None;
+    // A grapheme counts as a digit when it holds one, so a prepended mark
+    // such as U+0600 ARABIC NUMBER SIGN or a following combining mark does
+    // not hide it, as UAX #29 passes over those too.
+    let mut previous_digit = false;
+    for grapheme in unicode::graphemes(segment) {
+        let Some(first) = grapheme.chars().next() else {
+            continue;
+        };
+        if is_joiner(first) {
+            joiner_start.get_or_insert_with(|| offset(segment, grapheme));
+            continue;
+        }
+        if is_ignorable(first, grapheme) {
+            continue;
+        }
+
+        let digit = grapheme.chars().any(unicode::is_decimal_digit);
+        if let Some(end) = joiner_start.take()
+            && !(previous_digit && digit)
+        {
+            if part_start < end {
+                output.extend(tokens(&segment[part_start..end])?);
+            }
+            part_start = offset(segment, grapheme);
+        }
+        previous_digit = digit;
+    }
+
+    let end = joiner_start.unwrap_or(segment.len());
+    if part_start < end && (part_start != 0 || end != segment.len()) {
+        output.extend(tokens(&segment[part_start..end])?);
+    }
+    Ok(())
+}
+
+/// Whether a character is one of [`JOINERS`] after NFKC_Casefold.
+fn is_joiner(character: char) -> bool {
+    if character.is_ascii() {
+        return JOINERS.contains(&character);
+    }
+    if unicode::is_letter(character) || unicode::is_decimal_digit(character) {
+        return false;
+    }
+    let mut utf8 = [0; 4];
+    let normalized = normalize(character.encode_utf8(&mut utf8));
+    let [byte] = normalized.as_bytes() else {
+        return false;
+    };
+    JOINERS.contains(&char::from(*byte))
+}
+
+/// Whether NFKC_Casefold removes a grapheme that starts with `first`.
+fn is_ignorable(first: char, grapheme: &str) -> bool {
+    !first.is_ascii()
+        && !unicode::is_letter(first)
+        && !unicode::is_decimal_digit(first)
+        && normalize(grapheme).is_empty()
 }
 
 /// Appends the tokens of a run of Japanese script.
@@ -210,6 +315,154 @@ pub(crate) fn normalize(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_word_parts_follow_whole_index_words_in_encounter_order() {
+        for (text, expected) in [
+            (
+                "src/text/words.rs",
+                &["src", "text", "words.rs", "words", "rs"][..],
+            ),
+            (
+                "https://github.com/org/repo",
+                &["https", "github.com", "github", "com", "org", "repo"],
+            ),
+            (
+                "git@github.com:org/repo.git",
+                &[
+                    "git",
+                    "github.com:org",
+                    "github",
+                    "com",
+                    "org",
+                    "repo.git",
+                    "repo",
+                ],
+            ),
+            (
+                "foo_bar.py __init__ a.out",
+                &[
+                    "foo_bar.py",
+                    "foo",
+                    "bar",
+                    "py",
+                    "__init__",
+                    "init",
+                    "a.out",
+                    "out",
+                ],
+            ),
+            (
+                "file2.txt foo_1.2",
+                &["file2", "txt", "foo_1.2", "foo", "1.2"],
+            ),
+        ] {
+            assert_eq!(index_words(text).unwrap(), expected, "input {text:?}");
+        }
+        assert_eq!(
+            words("src/text/words.rs").unwrap(),
+            ["src", "text", "words.rs"]
+        );
+    }
+
+    #[test]
+    fn joined_word_parts_stay_inside_their_segment() {
+        // UAX #29 already cuts at a dot between a digit and a letter, and
+        // the query cuts there too, so nothing joins the two sides again.
+        let text = "file２．txt.bar";
+        assert_eq!(words(text).unwrap(), ["file2", "txt.bar"]);
+        assert_eq!(
+            index_words(text).unwrap(),
+            ["file2", "txt.bar", "txt", "bar"]
+        );
+        let text = "file2..txt file3. txt file4.設計";
+        assert_eq!(index_words(text).unwrap(), words(text).unwrap());
+    }
+
+    #[test]
+    fn joined_word_parts_keep_joiners_between_decimal_digits_and_keep_apostrophes() {
+        let text = "3.14 192.168.0.1 v1.2 python3.12 1_000 x86_64 can't o'neil";
+        assert_eq!(index_words(text).unwrap(), words(text).unwrap());
+        assert_eq!(
+            index_words("__x86__64__ foo_١.٢").unwrap(),
+            ["__x86__64__", "x86__64", "foo_١.٢", "foo", "١.٢"]
+        );
+    }
+
+    #[test]
+    fn joined_word_parts_pass_over_graphemes_that_normalization_removes() {
+        let text = "3\u{2060}.14 3.\u{200e}14 1\u{ad}_000";
+        assert_eq!(words(text).unwrap(), ["3.14", "1_000"]);
+        assert_eq!(index_words(text).unwrap(), words(text).unwrap());
+        // A prepended number sign and a combining mark stay in the digit's
+        // grapheme, which still counts as a digit.
+        let text = "\u{600}3.14 3\u{301}.14";
+        assert_eq!(index_words(text).unwrap(), words(text).unwrap());
+        assert_eq!(
+            index_words("words\u{2060}.rs").unwrap(),
+            ["words.rs", "words", "rs"]
+        );
+    }
+
+    #[test]
+    fn joined_word_parts_use_normalized_joiners_and_keep_original_slices() {
+        let text = "ｗｏｒｄｓ．ｒｓ";
+        assert_eq!(index_words(text).unwrap(), ["words.rs", "words", "rs"]);
+        let indexed = index_tokens(text).unwrap();
+        assert_eq!(tokens(text).unwrap(), indexed[..1]);
+        let pairs: Vec<_> = indexed
+            .iter()
+            .map(|token| (token.text, token.key.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("ｗｏｒｄｓ．ｒｓ", "words.rs"),
+                ("ｗｏｒｄｓ", "words"),
+                ("ｒｓ", "rs")
+            ]
+        );
+        assert_eq!(
+            index_words("foo﹍bar foo＿bar：baz").unwrap(),
+            ["foo_bar", "foo", "bar", "foo_bar:baz", "baz"]
+        );
+    }
+
+    #[test]
+    fn joined_word_parts_keep_marks_with_their_graphemes() {
+        let tokens = index_tokens("cafe\u{301}.\u{308}txt").unwrap();
+        let parts: Vec<_> = tokens[1..]
+            .iter()
+            .map(|token| (token.text, token.key.as_str()))
+            .collect();
+        assert_eq!(parts, [("cafe\u{301}", "café"), ("txt", "txt")]);
+    }
+
+    #[test]
+    fn joined_word_parts_are_analyzed_as_independent_texts() {
+        let text = "データベース_設計";
+        let part = "データベース".to_owned();
+        assert!(index_words(text).unwrap().contains(&part));
+        assert!(!words(text).unwrap().contains(&part));
+    }
+
+    #[test]
+    fn joined_word_parts_agree_between_passages_and_whole_text() {
+        let passages = [
+            "Open src/text/words.rs.",
+            "\nSee https://github.com/org/repo.",
+            " Then open docs/words.md.",
+        ];
+        let mut expected = Vec::new();
+        for passage in passages {
+            for word in index_words(passage).unwrap() {
+                if !expected.contains(&word) {
+                    expected.push(word);
+                }
+            }
+        }
+        assert_eq!(index_words(&passages.concat()).unwrap(), expected);
+    }
 
     #[test]
     fn kangxi_radicals_join_japanese_runs() {

@@ -1,6 +1,6 @@
 //! Lexical matching and excerpts for search.
 
-use super::words::{tokens, words};
+use super::words::{index_tokens, index_words};
 use crate::error::Result;
 use std::collections::BTreeSet;
 
@@ -20,7 +20,7 @@ pub(crate) struct LexicalMatch {
 /// # Errors
 /// Returns an error if word extraction fails.
 pub(crate) fn lex(text: &str, terms: &[String]) -> Result<Option<f64>> {
-    let text = words(text)?.into_iter().collect::<BTreeSet<_>>();
+    let text = index_words(text)?.into_iter().collect::<BTreeSet<_>>();
     let found = terms.iter().filter(|t| text.contains(t.as_str())).count();
     Ok((found > 0).then_some(found as f64 / terms.len().max(1) as f64))
 }
@@ -67,7 +67,7 @@ pub(crate) fn best_lexical_match(text: &str, terms: &[String]) -> Result<Option<
             continue;
         }
         // Tokens are slices of the original text, whatever their keys.
-        let Some(token) = tokens(&passage)?
+        let Some(token) = index_tokens(&passage)?
             .into_iter()
             .find(|token| terms.contains(&token.key))
             .map(|token| token.text)
@@ -212,6 +212,27 @@ mod tests {
         assert_eq!(hit("昨日は東京タワーに行った。", "行く"), (9, 11));
         assert_eq!(hit("ﾃﾞｰﾀﾍﾞｰｽを検索", "データベース"), (0, 8));
         assert_eq!(hit("ﾃﾞｰﾀﾍﾞｰｽを検索", "検索"), (9, 11));
+    }
+
+    #[test]
+    fn joined_word_parts_point_at_the_original_characters() {
+        let hit = best_lexical_match("open src/text/words.rs now", &["words".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.start, hit.end), (14, 19));
+    }
+
+    #[test]
+    fn joined_word_parts_count_toward_term_coverage() {
+        assert_eq!(
+            lex("src/text/words.rs", &["words".into(), "rs".into()]).unwrap(),
+            Some(1.0)
+        );
+        // An invisible mark inside a decimal does not make its digits words.
+        assert_eq!(
+            lex("温度 3\u{2060}.14", &["温度".into(), "14".into()]).unwrap(),
+            Some(0.5)
+        );
     }
 
     #[test]

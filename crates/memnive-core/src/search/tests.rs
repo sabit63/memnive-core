@@ -400,6 +400,24 @@ fn excerpts_use_scalar_offsets_at_lexical_match_or_strongest_vector_chunk() {
 }
 
 #[test]
+fn joined_word_parts_find_a_memory_and_anchor_its_excerpt() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let before = format!("{} open src/text/", "😀".repeat(1300));
+    let body = format!("{before}words.rs now {}", "界".repeat(1300));
+    let id = db.memory(scope, &body);
+
+    let output = run(&db, &input(scope, "words"));
+    assert_eq!(records(&output), [SearchRef::Memory(id)]);
+    let SearchRecord::Memory { excerpt, .. } = &output.hits[0].record else {
+        panic!("expected a Memory");
+    };
+    let start = before.chars().count();
+    assert!(excerpt.start <= start && start + "words".len() <= excerpt.end);
+    assert!(excerpt.text.contains("src/text/words.rs"));
+}
+
+#[test]
 fn memory_period_is_half_open_and_uses_saved_time_as_fallback() {
     let db = TestDb::new();
     let scope = db.global_scope();

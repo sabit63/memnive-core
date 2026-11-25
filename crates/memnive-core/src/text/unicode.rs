@@ -30,14 +30,9 @@ const MAX_SENTENCE_TAIL: usize = 64;
 /// segment is cut there, so `API를` gives `API` and `를`, and `色々API` ends
 /// in `々` and `API`.
 pub(crate) fn word_segments(text: &str) -> Vec<&str> {
-    let alphabetic = CodePointSetData::new::<Alphabetic>();
-    let categories = CodePointMapData::<GeneralCategory>::new();
-    let breaks = CodePointMapData::<WordBreak>::new();
     let is_word = |part: &str| {
         part.chars().any(|character| {
-            (alphabetic.contains(character) && breaks.get(character) != WordBreak::Extend)
-                || is_compatibility_cjk(character)
-                || categories.get(character) == GeneralCategory::DecimalNumber
+            is_letter(character) || is_compatibility_cjk(character) || is_decimal_digit(character)
         })
     };
     let mut words = Vec::new();
@@ -67,6 +62,17 @@ pub(crate) fn word_segments(text: &str) -> Vec<&str> {
         words.extend(part.split_word_bounds().filter(|part| is_word(part)));
     }
     words
+}
+
+/// Whether a character is alphabetic and can make a word on its own.
+pub(super) fn is_letter(character: char) -> bool {
+    CodePointSetData::new::<Alphabetic>().contains(character)
+        && CodePointMapData::<WordBreak>::new().get(character) != WordBreak::Extend
+}
+
+/// Whether a character has the Unicode general category `Nd`.
+pub(super) fn is_decimal_digit(character: char) -> bool {
+    CodePointMapData::<GeneralCategory>::new().get(character) == GeneralCategory::DecimalNumber
 }
 
 /// Whether [`Script`] is the same for every character of a segment.
@@ -151,7 +157,13 @@ pub(crate) fn sentence_segments(text: &str) -> Vec<&str> {
 
 /// Splits into extended grapheme clusters, retaining the entire text.
 pub(crate) fn grapheme_segments(text: &str) -> Vec<&str> {
-    text.graphemes(true).collect()
+    graphemes(text).collect()
+}
+
+/// Iterates over the extended grapheme clusters of `text` without collecting
+/// them.
+pub(crate) fn graphemes(text: &str) -> impl Iterator<Item = &str> {
+    text.graphemes(true)
 }
 
 /// Returns the compatibility-normalized, case-folded form of the text.

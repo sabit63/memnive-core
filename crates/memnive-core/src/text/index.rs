@@ -1,19 +1,21 @@
 //! The lexical indexes: what goes into FTS5 and how a query is written.
 //!
-//! Both indexes store the extracted words of a text, joined by spaces, in an
-//! ordinary FTS5 table with `secure-delete`, so deleting a row removes its
-//! words from the index at once. The Scope sweeper disables `secure-delete`
-//! for its own writes and removes the deleted words by merging segments.
+//! Both indexes store the extracted words of a text and the parts of words
+//! joined by `.`, `_` or `:`, as given by [`index_words`]. The terms are
+//! joined by spaces in an ordinary FTS5 table with `secure-delete`, so
+//! deleting a row removes its terms from the index at once. The Scope sweeper
+//! disables `secure-delete` for its own writes and removes the deleted words
+//! by merging segments.
 //!
 //! A word goes into the index as a token of ASCII lowercase letters and
 //! digits. FTS5's `unicode61` tokenizer would otherwise cut a word at its
 //! punctuation (`can't` into `can` and `t`) and drop diacritics (`café` to
 //! `cafe`), and a match would no longer be a whole extracted word.
-//! With the encoding a match is always an exact word after NFKC_Casefold
-//! ([`super::words::normalize`]), so case and full-width or half-width forms
-//! do not matter.
+//! With the encoding a query word from [`super::words::words`] matches an
+//! exact indexed term after NFKC_Casefold ([`super::words::normalize`]), so
+//! case and full-width or half-width forms do not matter.
 
-use super::words::words;
+use super::words::index_words;
 use crate::error::Result;
 use crate::hash::sha256;
 use rusqlite::{Connection, params};
@@ -48,12 +50,12 @@ impl KnowledgeText {
 }
 
 /// The version of the rules for turning text into index terms with Unicode
-/// word boundaries, NFKC_Casefold, IPADIC analysis, stop words and token
-/// encoding. A database keeps the version it was indexed under in
-/// `PRAGMA user_version` and is refused under another, since its stored terms
-/// would no longer meet the terms of a query. Raise it whenever
+/// word boundaries, NFKC_Casefold, IPADIC analysis, joined word parts, stop
+/// words and token encoding. A database keeps the version it was indexed under
+/// in `PRAGMA user_version` and is refused under another, since its stored
+/// terms would no longer meet the terms of a query. Raise it whenever
 /// [`index_terms`] can give another result for some text.
-pub(crate) const RULES_VERSION: i64 = 1;
+pub(crate) const RULES_VERSION: i64 = 2;
 
 /// The longest token stored as written, in bytes. FTS5 cuts a token at
 /// 32,768 bytes, far above this.
@@ -98,7 +100,7 @@ fn digest_token(word: &str) -> String {
 /// # Errors
 /// Returns [`crate::Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn index_terms(text: &str) -> Result<String> {
-    Ok(words(text)?
+    Ok(index_words(text)?
         .iter()
         .map(|word| token(word))
         .collect::<Vec<_>>()
@@ -199,6 +201,7 @@ pub(crate) fn match_expression(terms: &[String], combine: Combine) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::words::words;
 
     #[test]
     fn match_expressions_quote_every_word() {
@@ -312,6 +315,40 @@ mod tests {
         assert_eq!(rows("ﾃﾞｰﾀﾍﾞｰｽ"), [1]);
         assert_eq!(rows("ｉＰｈｏｎｅ１５"), [3]);
         assert_eq!(rows("IPHONE15"), [3]);
+    }
+
+    #[test]
+    fn joined_word_parts_match_in_fts() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SCHEMA).unwrap();
+        for (row_id, body) in [
+            (1, "see src/text/words.rs"),
+            (2, "https://github.com/org/repo"),
+            (3, "pi is 3.14"),
+            (4, "pi is 3\u{2060}.14"),
+        ] {
+            index_memory(&db, row_id, body).unwrap();
+        }
+        let mut statement = db
+            .prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rowid")
+            .unwrap();
+        for (query, expected) in [
+            ("words", &[1][..]),
+            ("words.rs", &[1]),
+            ("rs", &[1]),
+            ("github", &[2]),
+            ("github.com", &[2]),
+            ("14", &[]),
+            ("3.14", &[3, 4]),
+        ] {
+            let expression = match_expression(&words(query).unwrap(), Combine::Any).unwrap();
+            let rows: Vec<i64> = statement
+                .query_map([expression], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(rows, expected, "query {query:?}");
+        }
     }
 
     #[test]

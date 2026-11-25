@@ -266,6 +266,20 @@ fn a_match_is_a_whole_word_with_its_accents_and_punctuation() {
 }
 
 #[test]
+fn joined_word_parts_find_a_memory_by_its_url_host() {
+    let db = TestDb::new();
+    let scope = db.scope("URLs");
+    let id = db.memory(scope, "see https://github.com/org/repo");
+    let input = FindInput {
+        scope_ids: vec![scope],
+        words: Some("github".into()),
+        ..FindInput::default()
+    };
+    let page = db.find(&input, &Cancel::new()).unwrap();
+    assert_eq!(memory_ids(&page), [id]);
+}
+
+#[test]
 fn mixed_pages_keep_kind_ties_and_entity_matches_across_its_fields_once() {
     let db = TestDb::new();
     let scope = db.scope("mixed");
