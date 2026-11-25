@@ -23,7 +23,7 @@ use memnive_core::testing::search_eval::{
     EvalWorkspace, QueryEvalResult, calibrate_min_similarity, cases_dir, generate_vector_cache,
     load_specs, load_vector_cache, summarize, verify_vector_cache,
 };
-use memnive_core::{ApiKey, Cancel, HttpEmbedder, HttpEndpoint};
+use memnive_core::{ApiKey, Cancel, ExplainChannel, HttpEmbedder, HttpEndpoint, SearchEvalOptions};
 
 const MAX_CHARS: u32 = 2_000;
 const DEFAULT_EMBEDDING_URL: &str = "http://127.0.0.1:5455/v1";
@@ -65,6 +65,8 @@ fn run() -> Result<(), String> {
     let mut do_embed = false;
     let mut do_verify = false;
     let mut verbose = false;
+    let mut baseline_only = false;
+    let mut compare_baseline = false;
     let mut category_filter = None;
 
     let mut i = 0;
@@ -73,6 +75,8 @@ fn run() -> Result<(), String> {
             "--embed" => do_embed = true,
             "--verify-vectors" => do_verify = true,
             "--verbose" | "-v" => verbose = true,
+            "--baseline" => baseline_only = true,
+            "--compare-baseline" => compare_baseline = true,
             "--category" => {
                 i += 1;
                 let Some(cat) = args.get(i) else {
@@ -82,7 +86,7 @@ fn run() -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: search_eval [--embed | --verify-vectors] [--verbose] [--category <name>]"
+                    "Usage: search_eval [--embed | --verify-vectors] [--baseline | --compare-baseline] [--verbose] [--category <name>]"
                 );
                 return Ok(());
             }
@@ -165,9 +169,92 @@ fn run() -> Result<(), String> {
         ),
     }
 
-    let results = workspace.evaluate_all(category_filter.as_deref())?;
-    print_report(&results, verbose);
+    if compare_baseline {
+        let base_results = workspace.evaluate_all_with_options(
+            category_filter.as_deref(),
+            SearchEvalOptions::baseline(),
+        )?;
+        let cur_results = workspace.evaluate_all(category_filter.as_deref())?;
+        print_comparison(&base_results, &cur_results);
+        print_report(&cur_results, verbose);
+    } else {
+        let options = if baseline_only {
+            SearchEvalOptions::baseline()
+        } else {
+            SearchEvalOptions::default()
+        };
+        let results =
+            workspace.evaluate_all_with_options(category_filter.as_deref(), options)?;
+        print_report(&results, verbose);
+    }
     Ok(())
+}
+
+fn channel_tag(channel: ExplainChannel) -> &'static str {
+    match channel {
+        ExplainChannel::Lexical => "Lex",
+        ExplainChannel::Semantic => "Sem",
+        ExplainChannel::Relation => "Rel",
+        ExplainChannel::Correction => "Cor",
+        ExplainChannel::Overlap => "Ovl",
+    }
+}
+
+fn print_comparison(baseline: &[QueryEvalResult], current: &[QueryEvalResult]) {
+    let mut by_phase = BTreeMap::<&str, (Vec<QueryEvalResult>, Vec<QueryEvalResult>)>::new();
+    for (b, c) in baseline.iter().zip(current) {
+        let entry = by_phase.entry(c.target_phase.as_str()).or_default();
+        entry.0.push(b.clone());
+        entry.1.push(c.clone());
+    }
+    println!(
+        "\n{:<18} {:>11} {:>15} {:>15} {:>11}",
+        "TargetPhase", "Pass (B->C)", "MRR (B->C)", "NDCG@5 (B->C)", "Pairs"
+    );
+    println!("{}", "-".repeat(76));
+    for (phase, (b_group, c_group)) in &by_phase {
+        let b = summarize(b_group);
+        let c = summarize(c_group);
+        println!(
+            "{:<18} {:>2}/{:<2}->{:>2}/{:<2}  {:.3}->{:.3} ({:+.3})  {:.3}->{:.3} ({:+.3})  {:>2}/{:<2}->{:>2}/{:<2}",
+            phase,
+            b.passed,
+            b.executed,
+            c.passed,
+            c.executed,
+            b.mrr,
+            c.mrr,
+            c.mrr - b.mrr,
+            b.ndcg5,
+            c.ndcg5,
+            c.ndcg5 - b.ndcg5,
+            b.pairs_passed,
+            b.pairs_total,
+            c.pairs_passed,
+            c.pairs_total,
+        );
+    }
+    let b = summarize(baseline);
+    let c = summarize(current);
+    println!("{}", "-".repeat(76));
+    println!(
+        "{:<18} {:>2}/{:<2}->{:>2}/{:<2}  {:.3}->{:.3} ({:+.3})  {:.3}->{:.3} ({:+.3})  {:>2}/{:<2}->{:>2}/{:<2}",
+        "OVERALL",
+        b.passed,
+        b.executed,
+        c.passed,
+        c.executed,
+        b.mrr,
+        c.mrr,
+        c.mrr - b.mrr,
+        b.ndcg5,
+        c.ndcg5,
+        c.ndcg5 - b.ndcg5,
+        b.pairs_passed,
+        b.pairs_total,
+        c.pairs_passed,
+        c.pairs_total,
+    );
 }
 
 fn print_report(results: &[QueryEvalResult], verbose: bool) {
@@ -261,10 +348,18 @@ fn print_report(results: &[QueryEvalResult], verbose: bool) {
                 result.candidates
             );
             for (idx, hit) in result.hits.iter().take(6).enumerate() {
+                let channels = hit
+                    .channels
+                    .iter()
+                    .map(|c| format!("{}#{}", channel_tag(c.channel), c.rank))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 println!(
-                    "      #{}: {:<22} lex={:.3} sim={} unverified={}",
+                    "      #{}: {:<22} fused={:.5} [{}] lex={:.3} sim={} unverified={}",
                     idx + 1,
                     hit.id,
+                    hit.fused,
+                    channels,
                     hit.lexical,
                     hit.similarity
                         .map_or_else(|| "-".to_owned(), |v| format!("{v:.3}")),

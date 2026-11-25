@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::candidates::{Key, Snapshot};
+use super::candidates::{Candidate, Key, Snapshot};
 use super::{
     SearchConditions, SearchInput, SearchRef, SearchTimeRange, SearchValidity, ValidPeriodMode,
 };
@@ -9,6 +9,17 @@ use crate::model::TimeBound;
 use crate::types::RecordKind;
 
 pub(super) fn validate(input: &SearchInput) -> Result<()> {
+    if let Some(since) = input.known_since {
+        if since < 0 {
+            return Err(Invalid::new("known_since", InvalidReason::OutOfRange).into());
+        }
+        if input
+            .known_at
+            .is_some_and(|known_at| known_at >= 0 && since > known_at)
+        {
+            return Err(Invalid::new("known_since", InvalidReason::OutOfRange).into());
+        }
+    }
     let period = input.period.and_then(|period| period.from.zip(period.to));
     let validity = match input.conditions.validity {
         Some(SearchValidity::Period { range, .. }) => Some(range),
@@ -77,7 +88,12 @@ impl<'a> Filters<'a> {
                 .is_none_or(|subjects| !subjects.is_empty())
     }
 
-    pub(super) fn unverified(&self, snapshot: &Snapshot<'_>, key: Key) -> Result<Option<bool>> {
+    pub(super) fn unverified(
+        &self,
+        snapshot: &Snapshot<'_>,
+        candidate: &mut Candidate,
+    ) -> Result<Option<bool>> {
+        let key = candidate.key;
         let conditions = self.conditions;
         let wants_times = conditions.validity.is_some() || conditions.occurred_period.is_some();
         let mut unknown = false;
@@ -107,6 +123,7 @@ impl<'a> Filters<'a> {
                         Match::Matching => {}
                     }
                 }
+                candidate.claim_times = Some(times);
             }
             if let Some(subjects) = &self.subjects {
                 let targets = snapshot.claim_targets(key.row)?;

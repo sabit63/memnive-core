@@ -19,8 +19,9 @@ use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId, TopicId};
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::search::{
-    QueryVector, SearchConditions, SearchHit, SearchInput, SearchOutput, SearchRecord, SearchRef,
-    SearchScope, SearchTimeRange, SearchValidity, ValidPeriodMode,
+    ChannelContribution, QueryVector, SearchConditions, SearchEvalOptions, SearchExplainOutput,
+    SearchHit, SearchInput, SearchRecord, SearchRef, SearchScope, SearchTimeRange, SearchValidity,
+    ValidPeriodMode,
 };
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::types::{Period, RecordKind, VectorTarget};
@@ -465,6 +466,10 @@ pub struct HitSummary {
     pub similarity: Option<f64>,
     /// Whether marked unverified.
     pub unverified: bool,
+    /// Fused weighted RRF score reported by `search_explain`.
+    pub fused: f64,
+    /// Active ranking channels contributing to `fused`.
+    pub channels: Vec<ChannelContribution>,
 }
 
 /// Aggregate metrics over a set of queries.
@@ -1251,11 +1256,24 @@ impl EvalWorkspace {
         Self::build(corpus, queries, vector_cache)
     }
 
-    /// Evaluates every query in `queries.json` (optionally filtered by category).
+    /// Evaluates every query in `queries.json` (optionally filtered by category)
+    /// using the default Phase 0-3 ranking behavior.
     ///
     /// # Errors
     /// Returns an error if a search invocation itself returns an unexpected [`crate::Error`].
     pub fn evaluate_all(&self, category_filter: Option<&str>) -> Result<Vec<QueryEvalResult>, String> {
+        self.evaluate_all_with_options(category_filter, SearchEvalOptions::default())
+    }
+
+    /// Evaluates every query in `queries.json` with explicit ranking switches.
+    ///
+    /// # Errors
+    /// Returns an error if a search invocation itself returns an unexpected [`crate::Error`].
+    pub fn evaluate_all_with_options(
+        &self,
+        category_filter: Option<&str>,
+        options: SearchEvalOptions,
+    ) -> Result<Vec<QueryEvalResult>, String> {
         let cancel = Cancel::new();
         let mut results = Vec::new();
         let mut outputs_by_id = HashMap::<String, Vec<String>>::new();
@@ -1264,7 +1282,7 @@ impl EvalWorkspace {
             if category_filter.is_some_and(|cat| query.category != cat) {
                 continue;
             }
-            let result = self.evaluate_one(query, &cancel)?;
+            let result = self.evaluate_one(query, options, &cancel)?;
             outputs_by_id.insert(query.id.clone(), result.verified_ids.clone());
             results.push(result);
         }
@@ -1291,26 +1309,12 @@ impl EvalWorkspace {
         Ok(results)
     }
 
-    fn evaluate_one(&self, query: &EvalQuery, cancel: &Cancel) -> Result<QueryEvalResult, String> {
-        if query.input.known_since.is_some() {
-            return Ok(QueryEvalResult {
-                id: query.id.clone(),
-                category: query.category.clone(),
-                target_phase: query.target_phase.clone(),
-                pending_feature: Some("known_since (Phase 0)"),
-                ranked_ids: Vec::new(),
-                verified_ids: Vec::new(),
-                candidates: 0,
-                mrr: None,
-                ndcg5: None,
-                ndcg10: None,
-                recall10: None,
-                pairs_passed: 0,
-                pairs_total: query.assertions.prefer_order.len(),
-                failures: Vec::new(),
-                hits: Vec::new(),
-            });
-        }
+    fn evaluate_one(
+        &self,
+        query: &EvalQuery,
+        options: SearchEvalOptions,
+        cancel: &Cancel,
+    ) -> Result<QueryEvalResult, String> {
         if query.input.near_time.is_some() {
             return Ok(QueryEvalResult {
                 id: query.id.clone(),
@@ -1332,33 +1336,35 @@ impl EvalWorkspace {
         }
 
         let input = self.build_search_input(query)?;
-        let output: SearchOutput = self
+        let output: SearchExplainOutput = self
             .db
-            .search(&input, cancel)
+            .search_explain(&input, options, cancel)
             .map_err(|error| format!("search {:?} failed: {error}", query.id))?;
 
         let mut ranked_ids = Vec::with_capacity(output.hits.len());
         let mut verified_ids = Vec::new();
         let mut hits = Vec::with_capacity(output.hits.len());
-        let mut hit_by_id = HashMap::<String, &SearchHit>::new();
+        let mut hit_by_id = HashMap::<String, SearchHit>::new();
 
-        for hit in &output.hits {
+        for explain_hit in output.hits {
             let sym = self
                 .names
-                .get(&search_ref_of(&hit.record))
+                .get(&search_ref_of(&explain_hit.hit.record))
                 .cloned()
                 .ok_or_else(|| format!("unmapped record in search result for {:?}", query.id))?;
-            if !hit.unverified {
+            if !explain_hit.hit.unverified {
                 verified_ids.push(sym.clone());
             }
             ranked_ids.push(sym.clone());
-            hit_by_id.insert(sym.clone(), hit);
             hits.push(HitSummary {
-                id: sym,
-                lexical: hit.lexical,
-                similarity: hit.similarity,
-                unverified: hit.unverified,
+                id: sym.clone(),
+                lexical: explain_hit.hit.lexical,
+                similarity: explain_hit.hit.similarity,
+                unverified: explain_hit.hit.unverified,
+                fused: explain_hit.fused,
+                channels: explain_hit.channels,
             });
+            hit_by_id.insert(sym, explain_hit.hit);
         }
 
         let grades = query
@@ -1494,6 +1500,7 @@ impl EvalWorkspace {
             })
             .transpose()?;
         let related_to = spec.related_to.as_ref().map(|id| self.refs[id]);
+        let known_since = spec.known_since.as_ref().map(|cp| self.checkpoints[cp]);
         let known_at = spec.known_at.as_ref().map(|cp| self.checkpoints[cp]);
 
         let query_vector = if spec.use_vector {
@@ -1530,6 +1537,7 @@ impl EvalWorkspace {
                 applies_to,
                 include_unknown: spec.include_unknown,
             },
+            known_since,
             known_at,
             limit: spec.limit,
         })
@@ -1956,21 +1964,54 @@ mod tests {
         let workspace = EvalWorkspace::load_from_dir(&cases_dir()).unwrap();
         assert_eq!(workspace.db.count("pragma_foreign_key_check"), 0);
 
-        let results = workspace.evaluate_all(None).unwrap();
-        assert!(!results.is_empty());
-
-        for result in &results {
+        let base_results = workspace
+            .evaluate_all_with_options(None, SearchEvalOptions::baseline())
+            .unwrap();
+        assert!(!base_results.is_empty());
+        for result in &base_results {
             if result.target_phase != "baseline" {
                 continue;
             }
-            // Hybrid vector queries require `vectors.json` to match semantic paraphrases.
             if result.category == "vector_hybrid" && workspace.vector_cache.is_none() {
                 continue;
             }
             assert!(
                 result.failures.is_empty(),
-                "baseline query {:?} failed: {:?}",
+                "baseline-mode query {:?} failed: {:?}",
                 result.id,
+                result.failures
+            );
+        }
+
+        let results = workspace.evaluate_all(None).unwrap();
+        assert!(!results.is_empty());
+
+        for result in &results {
+            if !matches!(
+                result.target_phase.as_str(),
+                "baseline" | "phase0" | "phase3_correction" | "phase3_overlap" | "phase3_idf"
+            ) {
+                continue;
+            }
+            if workspace.vector_cache.is_none()
+                && matches!(
+                    result.id.as_str(),
+                    "hyb-01" | "hyb-02" | "hyb-03" | "corr-07-hybrid-now" | "ovl-03-hybrid"
+                )
+            {
+                continue;
+            }
+            assert!(
+                result.pending_feature.is_none(),
+                "query {:?} unexpectedly pending: {:?}",
+                result.id,
+                result.pending_feature
+            );
+            assert!(
+                result.failures.is_empty(),
+                "query {:?} ({}) failed: {:?}",
+                result.id,
+                result.target_phase,
                 result.failures
             );
         }

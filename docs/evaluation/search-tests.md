@@ -9,12 +9,12 @@
 - [ファイル構成](#ファイル構成)
 - [走らせ方](#走らせ方)
   - [オフライン評価](#オフライン評価)
-  - [単体テスト（契約・キャッシュ検証）](#単体テスト契約キャッシュ検証)
+  - [単体テスト（契約・キャッシュ・フェーズ検証）](#単体テスト契約キャッシュフェーズ検証)
   - [Vector キャッシュの再生成（`--embed`）](#vector-キャッシュの再生成--embed)
   - [キャッシュの再現性検証（`--verify-vectors`）](#キャッシュの再現性検証--verify-vectors)
   - [引数と環境変数](#引数と環境変数)
 - [指標と出力の見方](#指標と出力の見方)
-- [現行ベースラインの記録](#現行ベースラインの記録)
+- [ベースラインと Phase 0〜3 の比較記録](#ベースラインと-phase-03-の比較記録)
 - [評価データの設計と更新手順](#評価データの設計と更新手順)
 
 ---
@@ -45,9 +45,12 @@
 cargo run --offline -p memnive-core --example search_eval --features testing
 ```
 
-各クエリの上位ヒット・字句スコア・Vector 類似度・失敗したアサーションの内訳を見るには `--verbose` を付けます。特定のカテゴリだけに絞る場合は `--category` を使います。
+各クエリの上位ヒット・`fused` スコア・有効チャネル順位内訳（`[Lex#1 Sem#2 Ovl#1]` 等）・字句スコア・Vector 類似度・失敗したアサーションの内訳を見るには `--verbose` を付けます。特定のカテゴリだけに絞る場合は `--category` を、旧ベースラインとの比較表を出す場合は `--compare-baseline` を使います。
 
 ```sh
+# ベースライン（Phase 3 無効・非同点順位）と現行（Phase 0〜3 既定オン）を比較
+cargo run --offline -p memnive-core --example search_eval --features testing -- --compare-baseline
+
 # 全クエリの詳細を表示
 cargo run --offline -p memnive-core --example search_eval --features testing -- --verbose
 
@@ -55,7 +58,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 cargo run --offline -p memnive-core --example search_eval --features testing -- --category idf --verbose
 ```
 
-### 単体テスト（契約・キャッシュ検証）
+### 単体テスト（契約・キャッシュ・フェーズ検証）
 
 通常の `cargo test` でも `testing::search_eval::tests` が自動で走ります。
 
@@ -68,7 +71,8 @@ cargo test --offline -p memnive-core --lib testing::search_eval
 1. `corpus.json`・`queries.json` のスキーマ厳格一致と、全 ID・チェックポイント・時刻文字列の参照整合。
 2. `TestDb` 構築後の SQLite 外部キー整合（`pragma_foreign_key_check == 0`）。
 3. `vectors.json` が存在する場合、全エントリの次元数・有限性・非ゼロノルム、および**各テキストの SHA-256 が `corpus.json`・`queries.json` と完全一致すること**。
-4. `targetPhase == "baseline"` の全 15 問が構造アサーションをすべて満たすこと。
+4. `SearchEvalOptions::baseline()` 下で `targetPhase == "baseline"` の全 15 問が構造アサーションをすべて満たすこと。
+5. 既定構成（Phase 0〜3 既定オン）下で `baseline`・`phase0`・`phase3_correction`・`phase3_overlap`・`phase3_idf` の全 35 問が構造アサーションをすべて満たすこと。
 
 ### Vector キャッシュの再生成（`--embed`）
 
@@ -103,8 +107,10 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 
 | 引数 | 意味 |
 | --- | --- |
-| `--verbose` / `-v` | クエリごとの上位 6 件（ID・`lex`・`sim`・`unverified`）と失敗理由を表示 |
+| `--verbose` / `-v` | クエリごとの上位 6 件（ID・`fused`・チャネル順位・`lex`・`sim`・`unverified`）と失敗理由を表示 |
 | `--category <name>` | 指定したカテゴリのクエリだけを実行 |
+| `--baseline` | Phase 3 以前の旧ベースライン構成（`SearchEvalOptions::baseline()`）で評価 |
+| `--compare-baseline` | 旧ベースライン構成と現行構成を両方実行し、差分表と現行レポートを表示 |
 | `--embed` | ローカル Embedding サーバーで全テキストを再計算し `vectors.json` を上書きしてから評価 |
 | `--verify-vectors` | 実ローカルモデルで再計算し、既存の `vectors.json` との一致度（`min_cosine`・`max_abs_diff`）を表示 |
 | `--help` / `-h` | 使い方を表示 |
@@ -124,7 +130,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 | 列 | 意味 |
 | --- | --- |
 | `Pass` | 実行したクエリ（`Pend` を除く）のうち、`assertions` をすべて満たした件数 |
-| `Pend` | 未実装の入力項目（現在は Phase 0 の `knownSince` と Phase 4 の `nearTime`）を使うため待機中の件数 |
+| `Pend` | 未実装の入力項目（現在は Phase 4 の `nearTime` のみ）を使うため待機中の件数 |
 | `MRR` | 関連度 grade ≥ 1 の正解が最初に現れた順位の逆数（平均）。1.000 が最高 |
 | `NDCG@5` / `NDCG@10` | 段階的関連度（grade 1〜3）を使った上位 5 件・10 件の正規化割引累積利得 |
 | `Rec@10` | 関連度 grade ≥ 1 の正解のうち上位 10 件に入った割合 |
@@ -133,26 +139,29 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 `TargetPhase` は、そのクエリがどの段階で合格する想定かを表します。
 
 - `baseline`（15 問）: 現行実装で常に全問合格すべき基準（単体テストで回帰を強制チェック）。
-- `phase0`（4 問）: `known_since` 実装後に有効化・検証する記録時間区間クエリ。
-- `phase3_correction`（6 問）: 訂正・撤回先への伝播（既定オン）で改善を測るクエリ。
-- `phase3_overlap`（3 問）: `validity: Period` 時の区間重なり順位（既定オン）で改善を測るクエリ。
-- `phase3_idf`（7 問）: IDF 重み付き被覆率（既定オン）で改善を測るクエリ。
-- `phase4`（2 問）: 新しさ・時間近接（`near_time`）の検討用クエリ。
+- `phase0`（4 問）: `known_since` 実装で検証する記録時間区間クエリ（実装済み・合格）。
+- `phase3_correction`（6 問）: 訂正・撤回先への伝播（既定オン）で改善を測るクエリ（実装済み・合格）。
+- `phase3_overlap`（3 問）: `validity: Period` 時の区間重なり順位（既定オン）で改善を測るクエリ（実装済み・合格）。
+- `phase3_idf`（7 問）: IDF 重み付き被覆率（既定オン）で改善を測るクエリ（実装済み・合格）。
+- `phase4`（2 問）: 新しさ・時間近接（`near_time`）の検討用クエリ（`time-01` は実行、`time-02` は待機）。
 
 ---
 
-## 現行ベースラインの記録
+## ベースラインと Phase 0〜3 の比較記録
 
-2026-11-25 時点（Phase 0〜4 実装前、`vectors.json` は `text-embedding-bge-m3`・1024 次元・128 エントリ・`min_similarity = 0.73`、`--verify-vectors` で `min_cosine = 1.000000`, `max_abs_diff = 0` を確認）の基準値です。
+2026-11-25 時点（`vectors.json` は `text-embedding-bge-m3`・1024 次元・128 エントリ・`min_similarity = 0.73`、`search_eval --compare-baseline` で実測）の比較結果です。`phase0`（`known_since`）は `SearchInput::known_since` として実装済みのため、`--baseline` でも 4/4 が実行対象になります。
 
-| TargetPhase | Pass | Pend | MRR | NDCG@5 | Pairs | 主な未達内容（改善対象） |
-| --- | --- | --- | --- | --- | --- | --- |
-| `baseline` | 15/15 | 0 | 0.793 | 0.826 | 4/4 | 全問合格（日英クロスリンガル `hyb-02`・日本語言い換え `hyb-01` を含む） |
-| `phase0` | 0/0 | 4 | — | — | — | `known_since` 未実装のため待機 |
-| `phase3_correction` | 1/6 | 0 | 0.194 | 0.022 | 0/0 | 1 段/2 段訂正・撤回の伝播先が未取得。実 Vector 併用の `corr-07-hybrid-now` でも訂正先が 6 位止まり |
-| `phase3_idf` | 3/7 | 0 | 0.670 | 0.662 | 7/12 | 希少語 `雪柳` が 20 位（`idf-02`）、`walg` が 7 位（`idf-04`）、1,042 字長文の抜粋が `mTLS` を取りこぼす（`idf-03`） |
-| `phase3_overlap` | 0/3 | 0 | 1.000 | 0.748 | 3/8 | `Overlap` / `Covers` で 6 月限定の期間一致 `c_ovl_exact` が 5 位・3 位止まり（同点時の新しい順に沈む） |
-| `phase4` | 1/1 | 1 | 1.000 | 1.000 | 1/1 | `time-02`（`near_time`）は未実装のため待機 |
+| TargetPhase | Pass (B → C) | MRR (B → C) | NDCG@5 (B → C) | Pairs (B → C) |
+| --- | --- | --- | --- | --- |
+| `baseline` | 15/15 → 15/15 | 0.793 → 0.933 (+0.140) | 0.826 → 0.909 (+0.084) | 4/4 → 4/4 |
+| `phase0` | 4/4 → 4/4 | 1.000 → 1.000 (+0.000) | 1.000 → 1.000 (+0.000) | 0/0 → 0/0 |
+| `phase3_correction` | 1/6 → 6/6 | 0.194 → 0.792 (+0.597) | 0.022 → 0.765 (+0.743) | 0/0 → 0/0 |
+| `phase3_idf` | 3/7 → 7/7 | 0.670 → 0.893 (+0.222) | 0.662 → 0.919 (+0.257) | 7/12 → 12/12 |
+| `phase3_overlap` | 0/3 → 3/3 | 1.000 → 1.000 (+0.000) | 0.748 → 1.000 (+0.252) | 3/8 → 8/8 |
+| `phase4` | 1/1 → 1/1 | 1.000 → 1.000 (+0.000) | 1.000 → 1.000 (+0.000) | 1/1 → 1/1 |
+| **OVERALL** | **24/36 → 36/36** | **0.699 → 0.912 (+0.213)** | **0.659 → 0.902 (+0.243)** | **15/25 → 25/25** |
+
+実装前の参考値（`phase0` 未接続時の初期ベースライン記録、`phase0` は `Pend=4`、ほか 32 問で `20/32`, `MRR=0.680`, `NDCG@5=0.637`, `Pairs=15/25`）と比べても、Phase 0〜3 の全カテゴリで期待通りの改善とゼロ回帰を確認しました。
 
 ---
 

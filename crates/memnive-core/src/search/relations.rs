@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rusqlite::{Connection, OptionalExtension, named_params};
 
@@ -84,6 +84,50 @@ impl Snapshot<'_> {
             }
         }
         Ok(ranks)
+    }
+
+    pub(super) fn corrected_claim_entry_ranks(
+        &self,
+        entries: &[Candidate],
+    ) -> Result<HashMap<Key, usize>> {
+        let mut ranks = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            self.reader.check()?;
+            let rank = index + 1;
+            let mut queue = VecDeque::from([entry.key.row]);
+            let mut visited = HashSet::from([entry.key.row]);
+            while let Some(current) = queue.pop_front() {
+                self.reader.check()?;
+                for target in self.correction_targets(current)? {
+                    self.reader.check()?;
+                    if target == entry.key.row || ranks.contains_key(&target) {
+                        continue;
+                    }
+                    if visited.insert(target) {
+                        ranks.insert(target, rank);
+                        queue.push_back(target);
+                    }
+                }
+            }
+        }
+        Ok(ranks
+            .into_iter()
+            .map(|(row, rank)| (Key::new(Claim, row), rank))
+            .collect())
+    }
+
+    pub(super) fn correction_targets(&self, candidate_row: i64) -> Result<Vec<i64>> {
+        let sql = correction_targets_sql();
+        self.collect(
+            &sql,
+            named_params! {
+                ":row": candidate_row,
+                ":known_at": self.known_at,
+                ":corrects": ClaimDecision::Corrects.as_str(),
+                ":withdraws": ClaimDecision::Withdraws.as_str(),
+            },
+            |row| row.get(0),
+        )
     }
 
     pub(super) fn profile_members(&self, root: i64) -> Result<Vec<i64>> {
@@ -183,6 +227,22 @@ pub(crate) fn require_membership(db: &Connection, entity_row: i64, known_at: i64
     } else {
         Err(Error::Corrupt("published Entity membership"))
     }
+}
+
+/// Selects published Claims in the same Scope that correct or withdraw the
+/// candidate Claim `:row` via an open judgment at `:known_at`.
+pub(super) fn correction_targets_sql() -> String {
+    format!(
+        "SELECT p.row_id FROM claim_judgment AS j
+         CROSS JOIN claim AS r ON r.row_id = j.candidate_claim_row_id
+         CROSS JOIN claim AS p ON p.row_id = j.source_claim_row_id AND p.scope_id = r.scope_id
+         WHERE j.candidate_claim_row_id = :row
+           AND j.decision IN (:corrects, :withdraws)
+           AND {} AND {}
+         ORDER BY p.row_id",
+        open_at("j"),
+        published_at("p")
+    )
 }
 
 /// Claims joined to the root Claim by an open correction or withdrawal, in

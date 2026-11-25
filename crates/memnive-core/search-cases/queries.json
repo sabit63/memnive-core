@@ -608,7 +608,7 @@
       "description": "t2 に作った新 Topic t_new_old_link から t1 以前の古い Claim c_ret_v1 へは known_since 最終フィルタにより届かない。",
       "input": {
         "scopes": ["project"],
-        "query": "既存保持方針 棚卸し",
+        "query": "既存 棚卸し",
         "useVector": false,
         "knownSince": "t1_initial",
         "knownAt": "t2_updates"

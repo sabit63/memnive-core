@@ -4,15 +4,15 @@ use rusqlite::types::ToSql;
 use rusqlite::{Params, Row, named_params};
 
 use super::conditions::Filters;
-use super::rank::{self, SemanticMatch};
-use super::{DEFAULT_SIMILARITY, QueryVector, SearchInput, SearchOutput};
+use super::hits::ClaimTimes;
+use super::rank::{self, Channel, OverlapScore, SemanticMatch};
+use super::{DEFAULT_SIMILARITY, QueryVector, RankOptions, SearchInput, SearchOutput, SearchValidity};
 use crate::db::Reader;
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::text::index::KnowledgeText;
-use crate::text::lexical::LexicalMatch;
-use crate::text::lexical::best_lexical_match;
+use crate::text::lexical::{LexicalMatch, PassageMatch, scan_lexical_passages};
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
 use crate::vector::math;
 
@@ -34,22 +34,21 @@ struct Matches {
     semantic: Option<SemanticMatch>,
 }
 
-enum DirectEvidence<'a> {
-    Text(&'a str),
-    Vector {
-        query: &'a [f32],
-        embedding: &'a [u8],
-        start: usize,
-    },
+struct DocLexical {
+    matched_terms: Vec<usize>,
+    passages: Vec<PassageMatch>,
 }
 
 pub(super) struct Candidate {
     pub(super) key: Key,
     pub(super) scope: ScopeId,
     pub(super) at: i64,
+    pub(super) known_from: i64,
     pub(super) lexical: Option<LexicalMatch>,
     pub(super) semantic: Option<SemanticMatch>,
-    pub(super) ranks: [Option<usize>; 3],
+    pub(super) claim_times: Option<ClaimTimes>,
+    pub(super) overlap: Option<OverlapScore>,
+    pub(super) ranks: [Option<usize>; Channel::COUNT],
     pub(super) fused: f64,
     pub(super) unverified: bool,
 }
@@ -59,6 +58,7 @@ pub(super) struct Snapshot<'a> {
     pub(super) scopes: &'a str,
     pub(super) known_at: i64,
     pub(super) input: &'a SearchInput,
+    pub(super) options: RankOptions,
 }
 
 impl Snapshot<'_> {
@@ -68,18 +68,7 @@ impl Snapshot<'_> {
         expression: Option<&str>,
         limit: usize,
     ) -> Result<SearchOutput> {
-        let query = self.input.query_vector.as_ref();
-        let minimum = query
-            .and_then(|q| q.min_similarity)
-            .unwrap_or(DEFAULT_SIMILARITY);
-        let query = query
-            .map(|query| {
-                crate::vector::target_registered(self.reader, &query.target)
-                    .map(|registered| registered.then_some(query))
-            })
-            .transpose()?
-            .flatten();
-        let candidates = self.collect_candidates(terms, expression, query, minimum)?;
+        let candidates = self.search_candidates(terms, expression)?;
         let count = candidates.len() as u64;
         let mut profiles = HashMap::new();
         let mut hits = Vec::with_capacity(limit.min(candidates.len()));
@@ -94,6 +83,62 @@ impl Snapshot<'_> {
         })
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn search_explain(
+        &self,
+        terms: &[String],
+        expression: Option<&str>,
+        limit: usize,
+    ) -> Result<super::SearchExplainOutput> {
+        let candidates = self.search_candidates(terms, expression)?;
+        let count = candidates.len() as u64;
+        let weights = Channel::ALL.map(Channel::weight);
+        let mut profiles = HashMap::new();
+        let mut hits = Vec::with_capacity(limit.min(candidates.len()));
+        for candidate in candidates.into_iter().take(limit) {
+            self.reader.check()?;
+            let fused = candidate.fused;
+            let channels = explain_channels(&candidate, weights);
+            let hit = self.hit(candidate, &mut profiles)?;
+            hits.push(super::SearchExplainHit {
+                hit,
+                fused,
+                channels,
+            });
+        }
+        Ok(super::SearchExplainOutput {
+            hits,
+            candidates: count,
+            known_at: self.known_at,
+        })
+    }
+
+    fn search_candidates(
+        &self,
+        terms: &[String],
+        expression: Option<&str>,
+    ) -> Result<Vec<Candidate>> {
+        let query = self.input.query_vector.as_ref();
+        let minimum = query
+            .and_then(|q| q.min_similarity)
+            .unwrap_or(DEFAULT_SIMILARITY);
+        let query = query
+            .map(|query| {
+                crate::vector::target_registered(self.reader, &query.target)
+                    .map(|registered| registered.then_some(query))
+            })
+            .transpose()?
+            .flatten();
+        if self
+            .input
+            .known_since
+            .is_some_and(|since| since >= self.known_at)
+        {
+            return Ok(Vec::new());
+        }
+        self.collect_candidates(terms, expression, query, minimum)
+    }
+
     fn collect_candidates(
         &self,
         terms: &[String],
@@ -102,39 +147,14 @@ impl Snapshot<'_> {
         minimum: f64,
     ) -> Result<Vec<Candidate>> {
         let mut matches: HashMap<Key, Matches> = HashMap::new();
+        let mut lexical_docs: HashMap<Key, DocLexical> = HashMap::new();
+        let term_index: HashMap<&str, usize> = terms
+            .iter()
+            .enumerate()
+            .map(|(idx, term)| (term.as_str(), idx))
+            .collect();
         let kinds = &self.input.scope.kinds;
-        let mut accept = |key, evidence: DirectEvidence<'_>| {
-            // All direct candidates pass here before lexical or Vector scoring.
-            match evidence {
-                DirectEvidence::Text(text) => {
-                    if let Some(hit) = best_lexical_match(text, terms)? {
-                        let current = &mut matches.entry(key).or_default().lexical;
-                        if current.as_ref().is_none_or(|old| old.score < hit.score) {
-                            *current = Some(hit);
-                        }
-                    }
-                }
-                DirectEvidence::Vector {
-                    query,
-                    embedding,
-                    start,
-                } => {
-                    let score = math::similarity(query, embedding)
-                        .ok_or(Error::Corrupt("incomparable stored Vector"))?;
-                    // A lexical hit can still report its measured similarity
-                    // when the score is too low to earn a semantic rank.
-                    if score >= minimum || matches.contains_key(&key) {
-                        let current = &mut matches.entry(key).or_default().semantic;
-                        if current.is_none_or(|old| {
-                            score > old.score || (score == old.score && start < old.start)
-                        }) {
-                            *current = Some(SemanticMatch { score, start });
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
+
         for kind in [Memory, Claim, Topic, Entity] {
             self.reader.check()?;
             let is_entry = matches!(kind, Topic | Entity) && kinds.contains(&Claim);
@@ -142,34 +162,152 @@ impl Snapshot<'_> {
                 continue;
             }
             if let Some(expression) = expression {
-                self.lexical(kind, expression, &mut accept)?;
+                self.lexical(kind, expression, &mut |key, text| {
+                    let passages = scan_lexical_passages(text, &term_index)?;
+                    if passages.is_empty() {
+                        return Ok(());
+                    }
+                    let doc = lexical_docs.entry(key).or_insert_with(|| DocLexical {
+                        matched_terms: Vec::new(),
+                        passages: Vec::new(),
+                    });
+                    for passage in passages {
+                        for &idx in &passage.term_indices {
+                            if !doc.matched_terms.contains(&idx) {
+                                doc.matched_terms.push(idx);
+                            }
+                        }
+                        if !doc
+                            .passages
+                            .iter()
+                            .any(|existing| existing.term_indices == passage.term_indices)
+                        {
+                            doc.passages.push(passage);
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             if let Some(query) = query {
-                self.semantic(kind, query, &mut accept)?;
+                self.semantic(kind, query, &mut |key, embedding, start| {
+                    let score = math::similarity(&query.vector, embedding)
+                        .ok_or(Error::Corrupt("incomparable stored Vector"))?;
+                    // A lexical hit can still report its measured similarity
+                    // when the score is too low to earn a semantic rank.
+                    if score >= minimum || lexical_docs.contains_key(&key) || matches.contains_key(&key) {
+                        let current = &mut matches.entry(key).or_default().semantic;
+                        if current.is_none_or(|old| {
+                            score > old.score || (score == old.score && start < old.start)
+                        }) {
+                            *current = Some(SemanticMatch { score, start });
+                        }
+                    }
+                    Ok(())
+                })?;
             }
         }
-        let related = if kinds.contains(&Claim) {
-            let mut entries = Vec::new();
-            for (&key, scores) in &matches {
+
+        let n_matched = lexical_docs.len();
+        let term_weights = if !self.options.idf || terms.len() <= 1 || n_matched == 0 {
+            vec![1.0; terms.len()]
+        } else {
+            let mut df = vec![0usize; terms.len()];
+            for doc in lexical_docs.values() {
                 self.reader.check()?;
-                if matches!(key.kind, Topic | Entity)
-                    && let Some(entry) =
-                        self.candidate(key, scores.lexical.clone(), scores.semantic)?
-                {
-                    entries.push(entry);
+                for &idx in &doc.matched_terms {
+                    df[idx] += 1;
                 }
             }
-            rank::direct_ranks(self.reader, &mut entries, minimum)?;
-            for entry in &mut entries {
+            df.into_iter()
+                .map(|count| ((n_matched + 1) as f64 / (count + 1) as f64).ln() + 1.0)
+                .collect()
+        };
+        let total_weight: f64 = term_weights.iter().sum();
+
+        for (key, doc) in lexical_docs {
+            self.reader.check()?;
+            let mut best: Option<LexicalMatch> = None;
+            for passage in doc.passages {
+                let score = if passage.term_indices.len() == terms.len() {
+                    1.0
+                } else {
+                    let matched_weight: f64 = passage
+                        .term_indices
+                        .iter()
+                        .map(|&idx| term_weights[idx])
+                        .sum();
+                    (matched_weight / total_weight).min(1.0)
+                };
+                if best.as_ref().is_none_or(|old| score > old.score) {
+                    best = Some(LexicalMatch {
+                        score,
+                        start: passage.start,
+                        end: passage.end,
+                    });
+                }
+            }
+            if let Some(hit) = best {
+                matches.entry(key).or_default().lexical = Some(hit);
+            }
+        }
+
+        let (related, corrected) = if kinds.contains(&Claim) {
+            let mut topic_entity_entries = Vec::new();
+            let mut claim_entries = Vec::new();
+            for (&key, scores) in &matches {
+                self.reader.check()?;
+                match key.kind {
+                    Topic | Entity => {
+                        if let Some(entry) =
+                            self.candidate(key, scores.lexical.clone(), scores.semantic)?
+                        {
+                            topic_entity_entries.push(entry);
+                        }
+                    }
+                    Claim if self.options.correction_propagation => {
+                        if let Some(entry) =
+                            self.candidate(key, scores.lexical.clone(), scores.semantic)?
+                        {
+                            claim_entries.push(entry);
+                        }
+                    }
+                    Memory | Claim => {}
+                }
+            }
+            rank::direct_ranks(
+                self.reader,
+                &mut topic_entity_entries,
+                minimum,
+                self.options.tied_direct_ranks,
+            )?;
+            for entry in &mut topic_entity_entries {
                 self.reader.check()?;
                 entry.fuse();
             }
-            rank::sort(&mut entries);
-            self.related_claim_entry_ranks(&entries)?
+            rank::sort(&mut topic_entity_entries);
+            let related = self.related_claim_entry_ranks(&topic_entity_entries)?;
+
+            let corrected = if self.options.correction_propagation {
+                rank::direct_ranks(
+                    self.reader,
+                    &mut claim_entries,
+                    minimum,
+                    self.options.tied_direct_ranks,
+                )?;
+                for entry in &mut claim_entries {
+                    self.reader.check()?;
+                    entry.fuse();
+                }
+                rank::sort(&mut claim_entries);
+                self.corrected_claim_entry_ranks(&claim_entries)?
+            } else {
+                HashMap::new()
+            };
+            (related, corrected)
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
-        for &key in related.keys() {
+        for &key in related.keys().chain(corrected.keys()) {
             self.reader.check()?;
             matches.entry(key).or_default();
         }
@@ -178,6 +316,14 @@ impl Snapshot<'_> {
         let mut verified = Vec::new();
         let mut unverified = Vec::new();
         let period = self.input.period.unwrap_or_default();
+        let overlap_spec = if self.options.period_overlap {
+            match self.input.conditions.validity {
+                Some(SearchValidity::Period { range, mode }) => Some((range, mode)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         for (key, scores) in matches {
             self.reader.check()?;
             if !kinds.contains(&key.kind) || !filters.allows_relation(key) {
@@ -186,18 +332,29 @@ impl Snapshot<'_> {
             let Some(mut candidate) = self.candidate(key, scores.lexical, scores.semantic)? else {
                 continue;
             };
-            if !period.contains(candidate.at)
+            if self
+                .input
+                .known_since
+                .is_some_and(|since| candidate.known_from <= since)
+                || !period.contains(candidate.at)
                 || (key.kind == Claim
                     && !self.input.scope.include_changed_claims
                     && !self.changes(key.row)?.is_empty())
             {
                 continue;
             }
-            let Some(is_unverified) = filters.unverified(self, key)? else {
+            let Some(is_unverified) = filters.unverified(self, &mut candidate)? else {
                 continue;
             };
             candidate.unverified = is_unverified;
-            candidate.ranks[2] = related.get(&key).copied();
+            candidate.ranks[Channel::Relation.index()] = related.get(&key).copied();
+            candidate.ranks[Channel::Correction.index()] = corrected.get(&key).copied();
+            if let Some((range, mode)) = overlap_spec
+                && let Some(times) = &candidate.claim_times
+            {
+                candidate.overlap =
+                    rank::compute_overlap(range, mode, &times.valid_from, &times.valid_to);
+            }
             if is_unverified {
                 unverified.push(candidate);
             } else {
@@ -205,9 +362,15 @@ impl Snapshot<'_> {
             }
         }
         for group in [&mut verified, &mut unverified] {
-            rank::direct_ranks(self.reader, group, minimum)?;
+            rank::direct_ranks(self.reader, group, minimum, self.options.tied_direct_ranks)?;
             if !related.is_empty() {
                 rank::relation_ranks(self.reader, group)?;
+            }
+            if !corrected.is_empty() {
+                rank::correction_ranks(self.reader, group)?;
+            }
+            if overlap_spec.is_some() {
+                rank::overlap_ranks(self.reader, group)?;
             }
             for candidate in group.iter_mut() {
                 self.reader.check()?;
@@ -237,22 +400,32 @@ impl Snapshot<'_> {
             }
             Topic | Entity => "r.known_from",
         };
+        let known_from = match key.kind {
+            Memory => "r.saved_at",
+            Claim | Topic | Entity => "r.known_from",
+        };
         let sql = format!(
-            "SELECT r.scope_id, {at} FROM {} AS r WHERE r.row_id = :row AND {}",
+            "SELECT r.scope_id, {at}, {known_from} FROM {} AS r WHERE r.row_id = :row AND {}",
             table(key.kind),
             visible("r", key.kind)
         );
-        let (scope, at): (_, Option<i64>) = self.reader.prepare_cached(&sql)?.query_row(
-            named_params! { ":row": key.row, ":known_at": self.known_at },
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (scope, at, known_from): (_, Option<i64>, i64) = self
+            .reader
+            .prepare_cached(&sql)?
+            .query_row(
+                named_params! { ":row": key.row, ":known_at": self.known_at },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
         Ok(at.map(|at| Candidate {
             key,
             scope,
             at,
+            known_from,
             lexical,
             semantic,
-            ranks: [None; 3],
+            claim_times: None,
+            overlap: None,
+            ranks: [None; Channel::COUNT],
             fused: 0.0,
             unverified: false,
         }))
@@ -283,7 +456,7 @@ impl Snapshot<'_> {
         &self,
         kind: RecordKind,
         expression: &str,
-        accept: &mut impl FnMut(Key, DirectEvidence<'_>) -> Result<()>,
+        accept: &mut impl FnMut(Key, &str) -> Result<()>,
     ) -> Result<()> {
         let conditions = self.conditions_sql(kind);
         let index = "knowledge_fts JOIN knowledge_text AS k ON k.row_id = knowledge_fts.rowid";
@@ -338,7 +511,7 @@ impl Snapshot<'_> {
         while let Some(row) = rows.next()? {
             self.reader.check()?;
             let text: String = row.get(1)?;
-            accept(Key::new(kind, row.get(0)?), DirectEvidence::Text(&text))?;
+            accept(Key::new(kind, row.get(0)?), &text)?;
         }
         Ok(())
     }
@@ -347,7 +520,7 @@ impl Snapshot<'_> {
         &self,
         kind: RecordKind,
         query: &QueryVector,
-        accept: &mut impl FnMut(Key, DirectEvidence<'_>) -> Result<()>,
+        accept: &mut impl FnMut(Key, &[u8], usize) -> Result<()>,
     ) -> Result<()> {
         let (vector_table, foreign_key) = match kind {
             Memory => ("memory_vector", "input_row_id"),
@@ -372,11 +545,8 @@ impl Snapshot<'_> {
             let embedding = row.get_ref(2)?.as_blob().map_err(rusqlite::Error::from)?;
             accept(
                 Key::new(kind, row.get(0)?),
-                DirectEvidence::Vector {
-                    query: &query.vector,
-                    embedding,
-                    start: row.get::<_, u32>(1)? as usize,
-                },
+                embedding,
+                row.get::<_, u32>(1)? as usize,
             )?;
         }
         Ok(())
@@ -409,6 +579,47 @@ impl Snapshot<'_> {
         }
         Ok(values)
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn explain_channels(
+    candidate: &Candidate,
+    weights: [f64; Channel::COUNT],
+) -> Vec<super::ChannelContribution> {
+    let mut contributions = Vec::new();
+    for channel in Channel::ALL {
+        let idx = channel.index();
+        let weight = weights[idx];
+        if weight <= 0.0 {
+            continue;
+        }
+        let Some(rank) = candidate.ranks[idx] else {
+            continue;
+        };
+        let (raw_score, secondary_score) = match channel {
+            Channel::Lexical => (candidate.lexical.as_ref().map(|hit| hit.score), None),
+            Channel::Semantic => (candidate.semantic.map(|hit| hit.score), None),
+            Channel::Relation | Channel::Correction => (None, None),
+            Channel::Overlap => match candidate.overlap {
+                Some(overlap) => match overlap.mode {
+                    super::ValidPeriodMode::Overlap => {
+                        (Some(overlap.coverage()), Some(overlap.tightness()))
+                    }
+                    super::ValidPeriodMode::Covers => (Some(overlap.tightness()), None),
+                },
+                None => (None, None),
+            },
+        };
+        contributions.push(super::ChannelContribution {
+            channel: channel.to_explain(),
+            rank,
+            weight,
+            contribution: weight / (rank::RRF_K + rank as f64),
+            raw_score,
+            secondary_score,
+        });
+    }
+    contributions
 }
 
 pub(super) fn readable(alias: &str) -> String {
