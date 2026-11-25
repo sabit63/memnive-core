@@ -519,8 +519,8 @@ pub fn load_specs(dir: &Path) -> Result<(CorpusFile, QueriesFile), String> {
         .map_err(|error| format!("read corpus.json: {error}"))?;
     let queries_text = std::fs::read_to_string(dir.join("queries.json"))
         .map_err(|error| format!("read queries.json: {error}"))?;
-    let corpus: CorpusFile =
-        serde_json::from_str(&corpus_text).map_err(|error| format!("parse corpus.json: {error}"))?;
+    let corpus: CorpusFile = serde_json::from_str(&corpus_text)
+        .map_err(|error| format!("parse corpus.json: {error}"))?;
     let queries: QueriesFile = serde_json::from_str(&queries_text)
         .map_err(|error| format!("parse queries.json: {error}"))?;
     validate_specs(&corpus, &queries)?;
@@ -555,7 +555,10 @@ pub fn load_vector_cache(
 /// Returns a descriptive error for any broken reference or invalid value.
 pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), String> {
     if corpus.version != 1 {
-        return Err(format!("unsupported corpus.json version {}", corpus.version));
+        return Err(format!(
+            "unsupported corpus.json version {}",
+            corpus.version
+        ));
     }
     if queries.version != 1 {
         return Err(format!(
@@ -680,7 +683,9 @@ pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), 
                     return Err(format!("self-judgment on {source:?}"));
                 }
                 if !open_judgments.insert((source.clone(), candidate.clone())) {
-                    return Err(format!("duplicate open judgment ({source:?}, {candidate:?})"));
+                    return Err(format!(
+                        "duplicate open judgment ({source:?}, {candidate:?})"
+                    ));
                 }
             }
             CorpusEvent::CloseJudgment { source, candidate } => {
@@ -855,7 +860,10 @@ pub fn validate_vector_cache(
     queries: &QueriesFile,
 ) -> Result<(), String> {
     if cache.version != 1 {
-        return Err(format!("unsupported vectors.json version {}", cache.version));
+        return Err(format!(
+            "unsupported vectors.json version {}",
+            cache.version
+        ));
     }
     if cache.dimensions == 0 || cache.max_chars == 0 {
         return Err("vectors.json dimensions and maxChars must be positive".to_owned());
@@ -1261,7 +1269,10 @@ impl EvalWorkspace {
     ///
     /// # Errors
     /// Returns an error if a search invocation itself returns an unexpected [`crate::Error`].
-    pub fn evaluate_all(&self, category_filter: Option<&str>) -> Result<Vec<QueryEvalResult>, String> {
+    pub fn evaluate_all(
+        &self,
+        category_filter: Option<&str>,
+    ) -> Result<Vec<QueryEvalResult>, String> {
         self.evaluate_all_with_options(category_filter, SearchEvalOptions::default())
     }
 
@@ -1918,10 +1929,8 @@ fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
         }
         let v2 = if pad2 { 0 } else { b64_val(chunk[2])? };
         let v3 = if pad3 { 0 } else { b64_val(chunk[3])? };
-        let n = (u32::from(v0) << 18)
-            | (u32::from(v1) << 12)
-            | (u32::from(v2) << 6)
-            | u32::from(v3);
+        let n =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
         out.push(((n >> 16) & 0xff) as u8);
         if !pad2 {
             out.push(((n >> 8) & 0xff) as u8);

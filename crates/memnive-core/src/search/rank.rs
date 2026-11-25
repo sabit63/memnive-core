@@ -62,9 +62,7 @@ pub(super) struct OverlapScore {
 impl OverlapScore {
     /// Compares two overlap scores, returning `Greater` when `self` ranks higher.
     pub(super) fn cmp_quality(&self, other: &Self) -> Ordering {
-        let (an, ad) = self
-            .claim_len
-            .map_or((0, 1), |len| (self.overlap_len, len));
+        let (an, ad) = self.claim_len.map_or((0, 1), |len| (self.overlap_len, len));
         let (bn, bd) = other
             .claim_len
             .map_or((0, 1), |len| (other.overlap_len, len));

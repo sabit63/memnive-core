@@ -6,7 +6,9 @@ use rusqlite::{Params, Row, named_params};
 use super::conditions::Filters;
 use super::hits::ClaimTimes;
 use super::rank::{self, Channel, OverlapScore, SemanticMatch};
-use super::{DEFAULT_SIMILARITY, QueryVector, RankOptions, SearchInput, SearchOutput, SearchValidity};
+use super::{
+    DEFAULT_SIMILARITY, QueryVector, RankOptions, SearchInput, SearchOutput, SearchValidity,
+};
 use crate::db::Reader;
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
@@ -194,7 +196,10 @@ impl Snapshot<'_> {
                         .ok_or(Error::Corrupt("incomparable stored Vector"))?;
                     // A lexical hit can still report its measured similarity
                     // when the score is too low to earn a semantic rank.
-                    if score >= minimum || lexical_docs.contains_key(&key) || matches.contains_key(&key) {
+                    if score >= minimum
+                        || lexical_docs.contains_key(&key)
+                        || matches.contains_key(&key)
+                    {
                         let current = &mut matches.entry(key).or_default().semantic;
                         if current.is_none_or(|old| {
                             score > old.score || (score == old.score && start < old.start)
@@ -409,10 +414,8 @@ impl Snapshot<'_> {
             table(key.kind),
             visible("r", key.kind)
         );
-        let (scope, at, known_from): (_, Option<i64>, i64) = self
-            .reader
-            .prepare_cached(&sql)?
-            .query_row(
+        let (scope, at, known_from): (_, Option<i64>, i64) =
+            self.reader.prepare_cached(&sql)?.query_row(
                 named_params! { ":row": key.row, ":known_at": self.known_at },
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;

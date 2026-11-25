@@ -308,7 +308,10 @@ fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
         .search_explain(&request, SearchEvalOptions::baseline(), &Cancel::new())
         .unwrap();
     assert_eq!(
-        (baseline.hits[0].hit.lexical, baseline.hits[0].hit.similarity),
+        (
+            baseline.hits[0].hit.lexical,
+            baseline.hits[0].hit.similarity
+        ),
         (0.5, Some(0.8))
     );
     assert_eq!(
@@ -1264,7 +1267,10 @@ fn idf_is_stable_at_clamped_known_at_and_late_vectors_or_forget_still_affect_res
     assert_eq!(records(&with_vec)[0], SearchRef::Memory(common_a));
 
     // Forgetting permanently removes the record even at the historical `clamped`.
-    assert_eq!(db.forget(scope, &[rare_m], &Cancel::new()).unwrap(), [rare_m]);
+    assert_eq!(
+        db.forget(scope, &[rare_m], &Cancel::new()).unwrap(),
+        [rare_m]
+    );
     let after_forget = run(
         &db,
         &SearchInput {
@@ -1319,7 +1325,12 @@ fn idf_preserves_invariants_entity_dedup_zero_df_and_rare_excerpts() {
         .map(|h| (record(h), h.lexical.to_bits()))
         .collect();
     assert_eq!(verified_prefix, no_unknown_hits);
-    assert!(with_unknown.hits.iter().any(|h| record(h) == SearchRef::Claim(c_unknown)));
+    assert!(
+        with_unknown
+            .hits
+            .iter()
+            .any(|h| record(h) == SearchRef::Claim(c_unknown))
+    );
     assert_eq!(records(&without_unknown)[0], SearchRef::Claim(c_rare));
     assert!(records(&without_unknown).contains(&SearchRef::Claim(c_common1)));
 
@@ -1344,14 +1355,23 @@ fn idf_preserves_invariants_entity_dedup_zero_df_and_rare_excerpts() {
     // Single-term query matches baseline 1.0.
     let single = run(&db, &input(scope, "rarebeacon"));
     let single_base = db
-        .search_explain(&input(scope, "rarebeacon"), SearchEvalOptions::baseline(), &Cancel::new())
+        .search_explain(
+            &input(scope, "rarebeacon"),
+            SearchEvalOptions::baseline(),
+            &Cancel::new(),
+        )
         .unwrap();
     assert_eq!(single.hits[0].lexical, 1.0);
     assert_eq!(single_base.hits[0].hit.lexical, 1.0);
 
     // Zero-df term still yields a finite score in (0, 1).
     let zero_df = run(&db, &input(scope, "harbor unseenquerytoken"));
-    assert!(zero_df.hits.iter().all(|h| h.lexical.is_finite() && h.lexical > 0.0 && h.lexical < 1.0));
+    assert!(
+        zero_df
+            .hits
+            .iter()
+            .all(|h| h.lexical.is_finite() && h.lexical > 0.0 && h.lexical < 1.0)
+    );
 
     // Multi-row Entity (name + description + profile_name) counts as one Key in `df`.
     let build_entity_db = |repeat_across_fields: bool| {
@@ -1535,7 +1555,10 @@ fn correction_propagation_follows_forward_chains_cycles_filters_and_preserves_re
             )?
             .collect::<rusqlite::Result<_>>()?;
         assert!(!details.is_empty());
-        assert!(details.iter().all(|d| !d.starts_with("SCAN ")), "{details:?}");
+        assert!(
+            details.iter().all(|d| !d.starts_with("SCAN ")),
+            "{details:?}"
+        );
         assert!(
             details
                 .iter()
@@ -1636,7 +1659,11 @@ fn correction_propagation_follows_forward_chains_cycles_filters_and_preserves_re
     // Cycle A <-> B terminates cleanly.
     let cyc_db = TestDb::new();
     let cyc_scope = cyc_db.global_scope();
-    let cyc_a = cyc_db.claim(cyc_scope, "cyclenode one", &[cyc_db.memory(cyc_scope, "e1")]);
+    let cyc_a = cyc_db.claim(
+        cyc_scope,
+        "cyclenode one",
+        &[cyc_db.memory(cyc_scope, "e1")],
+    );
     let cyc_b = cyc_db.claim(cyc_scope, "other node", &[cyc_db.memory(cyc_scope, "e2")]);
     cyc_db.claim_judgment(cyc_b, cyc_a, ClaimDecision::Corrects);
     cyc_db.claim_judgment(cyc_a, cyc_b, ClaimDecision::Corrects);

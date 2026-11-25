@@ -170,10 +170,8 @@ fn run() -> Result<(), String> {
     }
 
     if compare_baseline {
-        let base_results = workspace.evaluate_all_with_options(
-            category_filter.as_deref(),
-            SearchEvalOptions::baseline(),
-        )?;
+        let base_results = workspace
+            .evaluate_all_with_options(category_filter.as_deref(), SearchEvalOptions::baseline())?;
         let cur_results = workspace.evaluate_all(category_filter.as_deref())?;
         print_comparison(&base_results, &cur_results);
         print_report(&cur_results, verbose);
@@ -183,8 +181,7 @@ fn run() -> Result<(), String> {
         } else {
             SearchEvalOptions::default()
         };
-        let results =
-            workspace.evaluate_all_with_options(category_filter.as_deref(), options)?;
+        let results = workspace.evaluate_all_with_options(category_filter.as_deref(), options)?;
         print_report(&results, verbose);
     }
     Ok(())

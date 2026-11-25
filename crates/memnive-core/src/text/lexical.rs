@@ -380,6 +380,10 @@ mod tests {
         assert_eq!((scanned[0].start, scanned[0].end), (14, 19));
         assert_eq!(scanned[1].term_indices, vec![1]);
         assert_eq!((scanned[1].start, scanned[1].end), (28, 32));
-        assert!(scan_lexical_passages("anything", &HashMap::new()).unwrap().is_empty());
+        assert!(
+            scan_lexical_passages("anything", &HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 }
