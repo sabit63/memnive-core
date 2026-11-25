@@ -26,7 +26,7 @@
 | ファイル | 役割 |
 | --- | --- |
 | [`search-cases/corpus.json`](../../crates/memnive-core/search-cases/corpus.json) | 日英混在の時系列コーパス。2 Scope（`project`・`other`）と 4 つの記録時点チェックポイント（`t1_initial`〜`t4_final`）で、背景ノイズ・希少語・長文・訂正/撤回・閉じた判断・区間重なり・共通プロフィール統合を定義 |
-| [`search-cases/queries.json`](../../crates/memnive-core/search-cases/queries.json) | 評価クエリ 37 問。カテゴリ・対象フェーズ・段階的関連度（grade 1〜3）・構造アサーション（必須包含/除外・ペア順序・抜粋検証・未確認不変性）を定義 |
+| [`search-cases/queries.json`](../../crates/memnive-core/search-cases/queries.json) | 評価クエリ 37 問。カテゴリ・対象フェーズ・段階的関連度（grade 1〜3）・構造アサーション（1 位・必須包含/除外・ペア順序・抜粋検証・未確認不変性）を定義 |
 | [`search-cases/vectors.json`](../../crates/memnive-core/search-cases/vectors.json) | ローカル Embedding モデルで事前計算した Vector キャッシュ。モデル名・次元数・`min_similarity` と、各テキストの SHA-256 およびリトルエンディアン `f32` の Base64 を保持 |
 | [`src/testing/search_eval.rs`](../../crates/memnive-core/src/testing/search_eval.rs) | 厳格スキーマ検証（`deny_unknown_fields`）、SHA-256 整合検証、`TestDb` 構築、IR 指標計算、`min_similarity` キャリブレーション、オフライン単体テスト |
 | [`examples/search_eval.rs`](../../crates/memnive-core/examples/search_eval.rs) | 評価レポート表示・`HttpEmbedder` による `--embed` 再生成・`--verify-vectors` 再検証を行う CLI |
@@ -71,8 +71,8 @@ cargo test --offline -p memnive-core --lib testing::search_eval
 1. `corpus.json`・`queries.json` のスキーマ厳格一致と、全 ID・チェックポイント・時刻文字列の参照整合。
 2. `TestDb` 構築後の SQLite 外部キー整合（`pragma_foreign_key_check == 0`）。
 3. `vectors.json` が存在する場合、全エントリの次元数・有限性・非ゼロノルム、および**各テキストの SHA-256 が `corpus.json`・`queries.json` と完全一致すること**。
-4. `SearchEvalOptions::baseline()` 下で `targetPhase == "baseline"` の全 15 問が構造アサーションをすべて満たすこと。
-5. 既定構成（Phase 0〜3 既定オン）下で `baseline`・`phase0`・`phase3_correction`・`phase3_overlap`・`phase3_idf` の全 35 問が構造アサーションをすべて満たすこと。
+4. ベースライン構成の基準 15 問と既定構成の Phase 0〜3 までの 35 問で、各ケースの条件を確認します。
+5. `hyb-03` と `corr-07-hybrid-now` では、期待する記録が 1 位のときだけ評価に合格します。現在はいずれも 2 位です。回帰テストは、この場合に 1 位条件の失敗が報告されることを検証します。3 位以下への後退や、同じケースのほかの条件の失敗でも回帰テストが落ちます。
 
 ### Vector キャッシュの再生成（`--embed`）
 
@@ -138,9 +138,9 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 
 `TargetPhase` は、そのクエリがどの段階で合格する想定かを表します。
 
-- `baseline`（15 問）: 現行実装で常に全問合格すべき基準（単体テストで回帰を強制チェック）。
+- `baseline`（15 問）: 基準となるクエリ。現行実装では 14 問合格し、`hyb-03` が 1 位条件を満たしません。
 - `phase0`（4 問）: `known_since` 実装で検証する記録時間区間クエリ（実装済み・合格）。
-- `phase3_correction`（6 問）: 訂正・撤回先への伝播（既定オン）で改善を測るクエリ（実装済み・合格）。
+- `phase3_correction`（6 問）: 訂正・撤回先への伝播で改善を測るクエリ。現行実装では 5 問合格し、`corr-07-hybrid-now` が 1 位条件を満たしません。
 - `phase3_overlap`（3 問）: `validity: Period` 時の区間重なり順位（既定オン）で改善を測るクエリ（実装済み・合格）。
 - `phase3_idf`（7 問）: IDF 重み付き被覆率（既定オン）で改善を測るクエリ（実装済み・合格）。
 - `phase4`（2 問）: 新しさ・時間近接（`near_time`）の検討用クエリ（`time-01` は実行、`time-02` は待機）。
@@ -153,15 +153,15 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 
 | TargetPhase | Pass (B → C) | MRR (B → C) | NDCG@5 (B → C) | Pairs (B → C) |
 | --- | --- | --- | --- | --- |
-| `baseline` | 15/15 → 15/15 | 0.793 → 0.933 (+0.140) | 0.826 → 0.909 (+0.084) | 4/4 → 4/4 |
+| `baseline` | 14/15 → 14/15 | 0.793 → 0.933 (+0.140) | 0.826 → 0.909 (+0.084) | 4/4 → 4/4 |
 | `phase0` | 4/4 → 4/4 | 1.000 → 1.000 (+0.000) | 1.000 → 1.000 (+0.000) | 0/0 → 0/0 |
-| `phase3_correction` | 1/6 → 6/6 | 0.194 → 0.792 (+0.597) | 0.022 → 0.765 (+0.743) | 0/0 → 0/0 |
+| `phase3_correction` | 0/6 → 5/6 | 0.194 → 0.792 (+0.597) | 0.022 → 0.765 (+0.743) | 0/0 → 0/0 |
 | `phase3_idf` | 3/7 → 7/7 | 0.670 → 0.893 (+0.222) | 0.662 → 0.919 (+0.257) | 7/12 → 12/12 |
 | `phase3_overlap` | 0/3 → 3/3 | 1.000 → 1.000 (+0.000) | 0.748 → 1.000 (+0.252) | 3/8 → 8/8 |
 | `phase4` | 1/1 → 1/1 | 1.000 → 1.000 (+0.000) | 1.000 → 1.000 (+0.000) | 1/1 → 1/1 |
-| **OVERALL** | **24/36 → 36/36** | **0.699 → 0.912 (+0.213)** | **0.659 → 0.902 (+0.243)** | **15/25 → 25/25** |
+| **OVERALL** | **22/36 → 34/36** | **0.699 → 0.912 (+0.213)** | **0.659 → 0.902 (+0.243)** | **15/25 → 25/25** |
 
-実装前の参考値（`phase0` 未接続時の初期ベースライン記録、`phase0` は `Pend=4`、ほか 32 問で `20/32`, `MRR=0.680`, `NDCG@5=0.637`, `Pairs=15/25`）と比べても、Phase 0〜3 の全カテゴリで期待通りの改善とゼロ回帰を確認しました。
+`firstHit` は返却された先頭の ID を照合します。`corr-07-hybrid-now` の正解 `c_ret_v2` は旧構成の 6 位から 2 位に上がりました。`hyb-03` の正解 `c_hyb_oncall` は両構成とも 2 位でした。
 
 ---
 

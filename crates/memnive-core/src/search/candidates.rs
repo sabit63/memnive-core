@@ -227,7 +227,8 @@ impl Snapshot<'_> {
                 .map(|count| ((n_matched + 1) as f64 / (count + 1) as f64).ln() + 1.0)
                 .collect()
         };
-        let total_weight: f64 = term_weights.iter().sum();
+        let mut weights_to_sum = term_weights.clone();
+        let total_weight = sum_idf_weights(&mut weights_to_sum);
 
         for (key, doc) in lexical_docs {
             self.reader.check()?;
@@ -236,11 +237,10 @@ impl Snapshot<'_> {
                 let score = if passage.term_indices.len() == terms.len() {
                     1.0
                 } else {
-                    let matched_weight: f64 = passage
-                        .term_indices
-                        .iter()
-                        .map(|&idx| term_weights[idx])
-                        .sum();
+                    weights_to_sum.clear();
+                    weights_to_sum
+                        .extend(passage.term_indices.iter().map(|&idx| term_weights[idx]));
+                    let matched_weight = sum_idf_weights(&mut weights_to_sum);
                     (matched_weight / total_weight).min(1.0)
                 };
                 if best.as_ref().is_none_or(|old| score > old.score) {
@@ -582,6 +582,12 @@ impl Snapshot<'_> {
         }
         Ok(values)
     }
+}
+
+// Equal weight multisets must tie regardless of query term order.
+fn sum_idf_weights(weights: &mut [f64]) -> f64 {
+    weights.sort_unstable_by(f64::total_cmp);
+    weights.iter().sum()
 }
 
 #[cfg(any(test, feature = "testing"))]

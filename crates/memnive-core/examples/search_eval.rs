@@ -34,6 +34,18 @@ fn env_opt(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+fn parse_min_similarity(value: &str) -> Result<f64, String> {
+    let threshold = value
+        .parse::<f64>()
+        .map_err(|error| format!("invalid MEMNIVE_EMBEDDING_MIN_SIMILARITY: {error}"))?;
+    if !(0.0..=1.0).contains(&threshold) {
+        return Err(format!(
+            "MEMNIVE_EMBEDDING_MIN_SIMILARITY must be in 0..=1, got {value}"
+        ));
+    }
+    Ok(threshold)
+}
+
 fn build_embedder(cancel: &Cancel) -> Result<(HttpEmbedder, String, Option<String>), String> {
     let url = env_opt("MEMNIVE_EMBEDDING_URL").unwrap_or_else(|| DEFAULT_EMBEDDING_URL.to_owned());
     let model =
@@ -99,14 +111,12 @@ fn run() -> Result<(), String> {
     let cancel = Cancel::new();
 
     if do_embed {
+        let explicit_min = env_opt("MEMNIVE_EMBEDDING_MIN_SIMILARITY")
+            .as_deref()
+            .map(parse_min_similarity)
+            .transpose()?;
         let (corpus, queries) = load_specs(&dir)?;
         let (embedder, model, revision) = build_embedder(&cancel)?;
-        let explicit_min = env_opt("MEMNIVE_EMBEDDING_MIN_SIMILARITY")
-            .map(|v| {
-                v.parse::<f64>()
-                    .map_err(|error| format!("invalid MEMNIVE_EMBEDDING_MIN_SIMILARITY: {error}"))
-            })
-            .transpose()?;
 
         let mut cache = generate_vector_cache(
             &embedder,
@@ -366,6 +376,21 @@ fn print_report(results: &[QueryEvalResult], verbose: bool) {
             for failure in &result.failures {
                 println!("      ! {failure}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_min_similarity;
+
+    #[test]
+    fn embedding_threshold_accepts_only_numbers_in_the_unit_interval() {
+        for (input, expected) in [("0", 0.0), ("0.73", 0.73), ("1", 1.0)] {
+            assert_eq!(parse_min_similarity(input), Ok(expected));
+        }
+        for input in ["-0.1", "2", "NaN", "inf", "invalid"] {
+            assert!(parse_min_similarity(input).is_err(), "accepted {input}");
         }
     }
 }

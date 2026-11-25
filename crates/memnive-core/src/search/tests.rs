@@ -1675,6 +1675,39 @@ fn correction_propagation_follows_forward_chains_cycles_filters_and_preserves_re
 }
 
 #[test]
+fn correction_ranks_use_the_best_other_entry_in_a_cycle() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = [db.memory(scope, "evidence")];
+    let a = db.claim(scope, "cycle anchor", &evidence);
+    let b = db.claim(scope, "cycle", &evidence);
+    let c = db.claim(scope, "replacement", &evidence);
+    db.claim_judgment(b, a, ClaimDecision::Corrects);
+    db.claim_judgment(c, b, ClaimDecision::Corrects);
+    db.claim_judgment(a, c, ClaimDecision::Corrects);
+
+    let correction_ranks = |query| {
+        explain(&db, &input(scope, query))
+            .hits
+            .into_iter()
+            .filter_map(|hit| {
+                let channel = hit
+                    .channels
+                    .iter()
+                    .find(|channel| channel.channel == ExplainChannel::Correction)?;
+                Some((record(&hit.hit), channel.rank))
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let from_a = correction_ranks("anchor");
+    assert_eq!(from_a.get(&SearchRef::Claim(a)), None);
+    let from_both = correction_ranks("cycle anchor");
+    assert_eq!(from_both.get(&SearchRef::Claim(a)), Some(&2));
+    assert_eq!(from_both.get(&SearchRef::Claim(b)), Some(&1));
+    assert_eq!(from_both.get(&SearchRef::Claim(c)), Some(&1));
+}
+
+#[test]
 fn known_since_filters_half_open_interval_and_validates_bounds() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -1768,5 +1801,25 @@ fn known_since_filters_half_open_interval_and_validates_bounds() {
             Err(Error::Invalid(err))
                 if err.field == "known_since" && err.reason == InvalidReason::OutOfRange
         ));
+    }
+}
+
+#[test]
+fn idf_ties_and_scores_survive_reordering_query_terms() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let older = db.memory(scope, "orange apple peach");
+    let newer = db.memory(scope, "apple peach lemon");
+    let _ = db.memory(scope, "orange peach");
+    let _ = db.memory(scope, "lemon");
+
+    let result = run(&db, &input(scope, "orange apple peach lemon"));
+    assert_eq!(result.hits[0].lexical, result.hits[1].lexical);
+    assert_eq!(
+        &records(&result)[..2],
+        &[SearchRef::Memory(newer), SearchRef::Memory(older)]
+    );
+    for query in ["lemon apple peach orange", "peach lemon apple orange"] {
+        assert_eq!(result, run(&db, &input(scope, query)), "{query}");
     }
 }

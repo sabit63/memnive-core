@@ -333,7 +333,7 @@
         { "id": "c_ret_v2", "grade": 3 }
       ],
       "assertions": {
-        "mustInclude": ["c_ret_v2"],
+        "firstHit": "c_ret_v2",
         "mustExclude": ["c_ret_v1"]
       }
     },
@@ -690,7 +690,7 @@
         { "id": "c_hyb_oncall", "grade": 3 }
       ],
       "assertions": {
-        "mustInclude": ["c_hyb_oncall"],
+        "firstHit": "c_hyb_oncall",
         "preferOrder": [
           ["c_hyb_oncall", "c_ovl_unbounded"]
         ]

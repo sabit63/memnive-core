@@ -91,6 +91,7 @@ impl Snapshot<'_> {
         entries: &[Candidate],
     ) -> Result<HashMap<Key, usize>> {
         let mut ranks = HashMap::new();
+        let mut expanded_by = HashMap::<i64, u8>::new();
         for (index, entry) in entries.iter().enumerate() {
             self.reader.check()?;
             let rank = index + 1;
@@ -98,22 +99,23 @@ impl Snapshot<'_> {
             let mut visited = HashSet::from([entry.key.row]);
             while let Some(current) = queue.pop_front() {
                 self.reader.check()?;
+                // Each target can exclude only its own entry. Once two earlier
+                // entries have expanded this row, every descendant has its best rank.
+                let count = expanded_by.entry(current).or_default();
+                if *count == 2 {
+                    continue;
+                }
+                *count += 1;
                 for target in self.correction_targets(current)? {
                     self.reader.check()?;
-                    if target == entry.key.row || ranks.contains_key(&target) {
-                        continue;
-                    }
                     if visited.insert(target) {
-                        ranks.insert(target, rank);
+                        ranks.entry(Key::new(Claim, target)).or_insert(rank);
                         queue.push_back(target);
                     }
                 }
             }
         }
-        Ok(ranks
-            .into_iter()
-            .map(|(row, rank)| (Key::new(Claim, row), rank))
-            .collect())
+        Ok(ranks)
     }
 
     pub(super) fn correction_targets(&self, candidate_row: i64) -> Result<Vec<i64>> {

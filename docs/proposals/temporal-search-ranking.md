@@ -384,7 +384,7 @@ Phase 0（`known_since`）、Phase 1（`search_explain`・`--compare-baseline`�
 1. **IDF の母集団 `N` を一致済み固有 `Key` 数 `N_matched` に確定しました**: 全可視件数 `N_total` の `COUNT(*)` を使うと `ln((N+1)/(df+1))+1` で `idf-02`・`idf-04` の汎用語 2 語の和が希少語 1 語を上回り、40,000 件規模での全件走査遅延リスクも生じるため、検索対象横断で字句一致した固有 `Key` 数 `N_matched` による `ln((N_matched + 1) / (df + 1)) + 1` を採用しました。これにより `COUNT(*)` なしで `idf-01`〜`08` がすべて成立し、`examples/perf.rs`（8,000 件・1024 次元）でも希少語 2 語検索 `0.388 ms`、共通語検索 `67.401 ms` で動作しました。
 2. **`direct_ranks` の同点順位を競技順位（`1, 1, 1, 1, 1, 6`）に変更しました**: 現行の別順位付け（`tie_key` 順に `1, 2, 3...`）では `ovl-01` 等で字句が同点の 5 件に別順位が付き、全チャネル重み `1.0` のままでは区間重なりが逆転できません。`direct_ranks` で同点スコアに競技順位を付ける形に統一し、関連テスト（[search/tests.rs](../../crates/memnive-core/src/search/tests.rs)）を更新しました（`SearchEvalOptions::baseline()` は比較のため旧非同点順位を保持）。
 3. **`since-03` クエリの語を調整しました**: `since-03` の旧クエリ `"既存保持方針 棚卸し"` は IPADIC で `"保持"` を含み、`c_ret_v1` に直接一致して `t2` の訂正先 `c_ret_v2` へ伝播してしまうため、「新 Topic 経由で旧 Claim が返らない」の意図に沿って `"既存 棚卸し"` に改めました（`useVector: false` のため `vectors.json` の変更不要）。
-4. **評価結果（`search_eval --compare-baseline`）**: 実行 36 問が `24/36 → 36/36`（MRR `0.699 → 0.912`、NDCG@5 `0.659 → 0.902`、Pairs `15/25 → 25/25`）へ改善し、旧 `baseline` 15 問の回帰もありません（`phase4` の `time-02` のみ待機）。
+4. **評価結果（`search_eval --compare-baseline`）**: 実行 36 問の合格数は `22/36 → 34/36`、MRR は `0.699 → 0.912`、NDCG@5 は `0.659 → 0.902`、Pairs は `15/25 → 25/25` でした。`corr-07-hybrid-now` と `hyb-03` は期待する Claim が 2 位で、1 位条件は未達です。`phase4` の `time-02` は待機中です。
 
 ### 2026-11-25: 評価データの方式（事前計算キャッシュ同梱＋`HttpEmbedder` 再生成）を反映しました
 
