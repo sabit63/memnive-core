@@ -337,6 +337,30 @@
         "mustExclude": ["c_ret_v1"]
       }
     },
+    {
+      "id": "corr-08-old-value",
+      "category": "correction",
+      "targetPhase": "correction_ranking",
+      "description": "旧値「30日」で現在有効な情報を探すと、30日周期の証明書が訂正先の90日保持より上に来る。旧版の30日保持は結果から外れる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "30日",
+        "useVector": false,
+        "includeChangedClaims": false,
+        "includeUnknown": false,
+        "validity": { "at": "2026-06-15T00:00:00Z" },
+        "knownAt": "t4_final"
+      },
+      "judgments": [
+        { "id": "c_cert_rotation", "grade": 3 },
+        { "id": "c_ret_v2", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_cert_rotation", "c_ret_v2"],
+        "mustExclude": ["c_ret_v1"],
+        "preferOrder": [["c_cert_rotation", "c_ret_v2"]]
+      }
+    },
 
     {
       "id": "ovl-01",

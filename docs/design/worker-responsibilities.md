@@ -106,6 +106,7 @@ Worker は、未処理の一覧から保存と使用量の記録までをつな�
 ## Vectorの実行
 
 - 使う接続先を決め、Embedding の部品が返す接続先を Vector の操作のたびに渡します。`core` は「今の接続先」を持ちません。
+- Entity の名前・説明を保存する Core API は、接続先に応じた `SaveVectorsOptions::entity_min_similarity` を受け取れます。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
 - `missing_vector_chunks` で Vector のない記録を取り、Embedding を呼んで、1 つの記録のすべての片の Vector を `save_vectors` で渡します。失敗を記録に結び付けたいときは、1 つの記録ずつ Embedding に渡します。
 - 区切れない記録と保存を拒まれた記録には、`mark_vector_failed` で失敗の印を付けます。なぜ諦めたかは Worker が自分の記録に残します。
 - 接続先を変えたときに、前の接続先の Vector をいつ `delete_vectors` で消すかを決めます。

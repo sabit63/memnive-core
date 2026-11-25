@@ -19,9 +19,9 @@ use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId, TopicId};
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::search::{
-    ChannelContribution, QueryVector, RecencyAxis, SearchConditions, SearchEvalOptions,
-    SearchExplainOutput, SearchHit, SearchInput, SearchRanking, SearchRecord, SearchRef,
-    SearchScope, SearchTimeRange, SearchValidity, ValidPeriodMode,
+    ChannelContribution, CorrectionPriority, QueryVector, RecencyAxis, SearchConditions,
+    SearchEvalOptions, SearchExplainOutput, SearchHit, SearchInput, SearchRanking, SearchRecord,
+    SearchRef, SearchScope, SearchTimeRange, SearchValidity, ValidPeriodMode,
 };
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::types::{Period, RecordKind, VectorTarget};
@@ -472,6 +472,8 @@ pub struct HitSummary {
     pub unverified: bool,
     /// Fused weighted RRF score reported by `search_explain`.
     pub fused: f64,
+    /// Lexical precedence applied before comparing fused scores.
+    pub correction_priority: CorrectionPriority,
     /// Active ranking channels contributing to `fused`.
     pub channels: Vec<ChannelContribution>,
 }
@@ -1363,6 +1365,7 @@ impl EvalWorkspace {
                 similarity: explain_hit.hit.similarity,
                 unverified: explain_hit.hit.unverified,
                 fused: explain_hit.fused,
+                correction_priority: explain_hit.correction_priority,
                 channels: explain_hit.channels,
             });
             hit_by_id.insert(sym, explain_hit.hit);
@@ -2014,14 +2017,9 @@ mod tests {
     }
 
     fn assert_no_query_regression(result: &QueryEvalResult) {
-        // These two top-hit goals currently place second. Require the report to
-        // flag that miss and still catch regressions in every other assertion.
-        let expected_first = match result.id.as_str() {
-            "corr-07-hybrid-now" => Some("c_ret_v2"),
-            "hyb-03" => Some("c_hyb_oncall"),
-            _ => None,
-        };
-        if let Some(expected) = expected_first {
+        // Only the hybrid on-call goal still places second with the bundled vectors.
+        if result.id == "hyb-03" {
+            let expected = "c_hyb_oncall";
             match result.ranked_ids.iter().position(|id| id == expected) {
                 Some(0) => {}
                 Some(1) => {
@@ -2043,6 +2041,30 @@ mod tests {
             result.id,
             result.failures
         );
+    }
+
+    #[test]
+    fn current_retention_search_without_vectors_follows_the_record_time() {
+        let (corpus, queries) = load_specs(&cases_dir()).unwrap();
+        let workspace = EvalWorkspace::build(corpus, queries, None).unwrap();
+        let query = workspace
+            .queries
+            .queries
+            .iter()
+            .find(|q| q.id == "corr-07-hybrid-now")
+            .unwrap();
+        let mut input = workspace.build_search_input(query).unwrap();
+        assert!(input.query_vector.is_none());
+        input.limit = Some(1);
+        for (checkpoint, expected) in [("t1_initial", "c_ret_v1"), ("t3_closed", "c_ret_v2")] {
+            input.known_at = Some(workspace.checkpoints[checkpoint]);
+            let result = workspace.db.search(&input, &Cancel::new()).unwrap();
+            assert_eq!(
+                search_ref_of(&result.hits[0].record),
+                workspace.refs[expected],
+                "{checkpoint}"
+            );
+        }
     }
 
     #[test]
@@ -2076,13 +2098,14 @@ mod tests {
                     | "phase3_overlap"
                     | "phase3_idf"
                     | "phase4"
+                    | "correction_ranking"
             ) {
                 continue;
             }
             if workspace.vector_cache.is_none()
                 && matches!(
                     result.id.as_str(),
-                    "hyb-01" | "hyb-02" | "hyb-03" | "corr-07-hybrid-now" | "ovl-03-hybrid"
+                    "hyb-01" | "hyb-02" | "hyb-03" | "ovl-03-hybrid"
                 )
             {
                 continue;

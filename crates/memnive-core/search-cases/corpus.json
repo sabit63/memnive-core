@@ -1139,6 +1139,16 @@
       "text": "t3 以降に公開された PgBouncer・雪柳の未来ノイズ Claim 4。",
       "evidence": ["m_future_noise_04"]
     },
+    {
+      "type": "claim",
+      "id": "c_cert_rotation",
+      "scope": "project",
+      "text": "クライアント証明書の更新周期は 30 日である。",
+      "evidence": ["m_idf_mtls_long"],
+      "position": "asserted",
+      "validFrom": "2026-03-04T14:00:00Z",
+      "validTo": "unbounded"
+    },
 
     {
       "type": "checkpoint",

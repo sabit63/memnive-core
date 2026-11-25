@@ -10,6 +10,17 @@ use crate::types::RecordKind;
 // The smoothing constant used by search's reciprocal rank fusion.
 pub(super) const RRF_K: f64 = 60.0;
 
+/// Lexical precedence in a verified group containing a full-match correction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CorrectionPriority {
+    /// Ordinary RRF ordering.
+    Ordinary,
+    /// A predecessor in the open correction chain matched every query term.
+    Predecessor,
+    /// The returned record directly matched every query term.
+    Direct,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(usize)]
 pub(super) enum Channel {
@@ -398,13 +409,18 @@ pub(super) fn proximity_ranks(reader: &Reader<'_>, candidates: &mut [Candidate])
 
 pub(super) fn sort(candidates: &mut [Candidate]) {
     candidates.sort_unstable_by(|a, b| {
-        b.fused
-            .total_cmp(&a.fused)
+        b.correction_priority
+            .cmp(&a.correction_priority)
+            .then_with(|| b.fused.total_cmp(&a.fused))
             .then_with(|| a.tie_key().cmp(&b.tie_key()))
     });
 }
 
 impl Candidate {
+    pub(super) fn matches_all_terms(&self) -> bool {
+        self.lexical.as_ref().is_some_and(|hit| hit.score == 1.0)
+    }
+
     pub(super) fn fuse(&mut self) {
         self.fuse_with(Channel::ALL.map(Channel::weight));
     }

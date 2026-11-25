@@ -131,6 +131,24 @@ fn row_id(db: &Connection, table: &str, column: &str, id: &[u8; 16]) -> i64 {
     .unwrap_or_else(|error| panic!("{table} row for the fixture: {error}"))
 }
 
+#[cfg(test)]
+pub(crate) fn entity_peers(db: &TestDb, entity: EntityId) -> Vec<EntityId> {
+    db.read(&Cancel::new(), |reader| {
+        let mut select = reader.prepare(
+            "SELECT peer.entity_id FROM entity AS subject
+             JOIN entity_candidate AS c
+               ON subject.row_id IN (c.left_entity_row_id, c.right_entity_row_id)
+             JOIN entity AS peer ON peer.row_id = CASE WHEN subject.row_id = c.left_entity_row_id
+                    THEN c.right_entity_row_id ELSE c.left_entity_row_id END
+             WHERE subject.entity_id = ? ORDER BY peer.row_id",
+        )?;
+        Ok(select
+            .query_map([entity], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+    .unwrap()
+}
+
 impl TestDb {
     /// Creates and opens an empty database.
     ///

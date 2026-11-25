@@ -793,7 +793,7 @@ fn file_prefix(stage: Option<Stage>) -> &'static str {
     stage.map_or("common", Stage::as_str)
 }
 
-fn load_cases(stage: Option<Stage>, text: &str) -> Check<Vec<Case>> {
+pub(super) fn load_cases(stage: Option<Stage>, text: &str) -> Check<Vec<Case>> {
     let prefix = file_prefix(stage);
     let Object(file): Object<CaseFile> =
         serde_json::from_str(text).map_err(|error| format!("{prefix}.json: {error}"))?;

@@ -1,14 +1,14 @@
 use rusqlite::params;
 use std::sync::Barrier;
 
-use crate::testing::{TestClaim, TestDb, TestMemory};
+use crate::testing::{TestClaim, TestDb, TestMemory, entity_peers};
 use crate::{ConversationId, SaveInput};
 
 use super::math::encode;
 use super::{
     Cancel, ChunkVector, EntityId, Error, Invalid, InvalidReason, MissingVectors,
-    SaveVectorsOutcome, ScopeId, SubjectVectors, TargetId, VectorChunk, VectorRejection,
-    VectorSubject, VectorSubjectId, VectorTarget,
+    SaveVectorsOptions, SaveVectorsOutcome, ScopeId, SubjectVectors, TargetId, VectorChunk,
+    VectorRejection, VectorSubject, VectorSubjectId, VectorTarget,
 };
 
 fn target(value: u8) -> VectorTarget {
@@ -733,21 +733,87 @@ fn invalid_parameters_and_cancelled_writes_leave_no_target() {
     assert_eq!(db.count("memory_vector"), 0);
 }
 
-fn entity_peers(db: &TestDb, entity: EntityId) -> Vec<EntityId> {
-    db.read(&Cancel::new(), |reader| {
-        let mut select = reader.prepare(
-            "SELECT peer.entity_id FROM entity AS subject
-             JOIN entity_candidate AS c
-               ON subject.row_id IN (c.left_entity_row_id, c.right_entity_row_id)
-             JOIN entity AS peer ON peer.row_id = CASE WHEN subject.row_id = c.left_entity_row_id
-                    THEN c.right_entity_row_id ELSE c.left_entity_row_id END
-             WHERE subject.entity_id = ? ORDER BY peer.row_id",
-        )?;
-        Ok(select
-            .query_map([entity], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    })
-    .unwrap()
+#[test]
+fn entity_similarity_floor_is_inclusive_and_applies_only_to_new_saves() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let claim = db.claim(scope, "claim", &[db.memory(scope, "evidence")]);
+    let make = |name| db.entity(scope, name, Some("desc"), &[(claim, true)]);
+    let target = target(1);
+    let cancel = Cancel::new();
+    let save = |subject, vector: &[f32], floor| {
+        db.save_vectors_with_options(
+            &target,
+            &[input(subject, &[vector])],
+            SaveVectorsOptions {
+                entity_min_similarity: Some(floor),
+            },
+            &cancel,
+        )
+        .unwrap()
+    };
+    let name = VectorSubjectId::EntityName;
+    let desc = VectorSubjectId::EntityDescription;
+    let (a, b, c) = (make("a"), make("b"), make("c"));
+    db.vector(&target, name(a), &[1.0, 0.0]);
+    db.vector(&target, desc(a), &[1.0, 0.0]);
+    assert_eq!(save(name(b), &[3.0, 4.0], 0.9), [SaveVectorsOutcome::Saved]);
+    assert_eq!(
+        save(name(b), &[3.0, 4.0], 0.0),
+        [SaveVectorsOutcome::AlreadySaved]
+    );
+    assert!(entity_peers(&db, b).is_empty());
+    assert_eq!(save(desc(b), &[0.0, 1.0], 0.5), [SaveVectorsOutcome::Saved]);
+    assert_eq!(entity_peers(&db, b), [a]);
+    assert_eq!(
+        save(name(c), &[-1.0, 0.0], 0.0),
+        [SaveVectorsOutcome::Saved]
+    );
+    assert_eq!(entity_peers(&db, c), [a, b]);
+    assert_eq!(
+        save(desc(c), &[-1.0, 0.0], 1.0),
+        [SaveVectorsOutcome::Saved]
+    );
+    assert_eq!(entity_peers(&db, c), [a, b]);
+}
+
+#[test]
+fn invalid_entity_similarity_floor_rejects_the_batch_and_valid_floors_preserve_claim_pairs() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let evidence = db.memory(scope, "source");
+    let batch = [
+        input(
+            VectorSubjectId::Claim(db.claim(scope, "a", &[evidence])),
+            &[&[1.0, 0.0]],
+        ),
+        input(
+            VectorSubjectId::Claim(db.claim(scope, "b", &[evidence])),
+            &[&[-1.0, 0.0]],
+        ),
+    ];
+    let save = |floor| {
+        db.save_vectors_with_options(
+            &target(1),
+            &batch,
+            SaveVectorsOptions {
+                entity_min_similarity: Some(floor),
+            },
+            &Cancel::new(),
+        )
+    };
+    for floor in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            save(floor),
+            Err(Error::Invalid(Invalid {
+                field: "entity_min_similarity",
+                reason: InvalidReason::OutOfRange
+            }))
+        ));
+    }
+    assert_eq!(db.count("vector_target"), 0);
+    assert_eq!(save(1.0).unwrap(), [SaveVectorsOutcome::Saved; 2]);
+    assert_eq!(db.count("claim_candidate"), 1);
 }
 
 #[test]

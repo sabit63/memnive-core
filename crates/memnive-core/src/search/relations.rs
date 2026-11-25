@@ -3,11 +3,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
 use super::candidates::{Candidate, Key, Snapshot, readable, table, visible};
-use super::{ClaimChange, SearchRef};
+use super::{ClaimChange, SearchRef, SearchValidity};
 use crate::error::{Error, Result};
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::model::ClaimDecision;
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
+
+pub(super) struct CorrectionEntry {
+    pub(super) rank: usize,
+    pub(super) full_match: bool,
+}
 
 impl Snapshot<'_> {
     pub(super) fn resolve(&self, record: SearchRef) -> Result<Option<Key>> {
@@ -89,18 +94,28 @@ impl Snapshot<'_> {
     pub(super) fn corrected_claim_entry_ranks(
         &self,
         entries: &[Candidate],
-    ) -> Result<HashMap<Key, usize>> {
+    ) -> Result<HashMap<Key, CorrectionEntry>> {
+        let current_at = !self.input.scope.include_changed_claims
+            && matches!(self.input.conditions.validity, Some(SearchValidity::At(_)));
         let mut ranks = HashMap::new();
-        let mut expanded_by = HashMap::<i64, u8>::new();
+        let mut ordinary_expansions = HashMap::<i64, u8>::new();
+        let mut full_match_expansions = HashMap::<i64, u8>::new();
         for (index, entry) in entries.iter().enumerate() {
             self.reader.check()?;
             let rank = index + 1;
+            let full_match = current_at && entry.matches_all_terms();
+            let expanded_by = if full_match {
+                &mut full_match_expansions
+            } else {
+                &mut ordinary_expansions
+            };
             let mut queue = VecDeque::from([entry.key.row]);
             let mut visited = HashSet::from([entry.key.row]);
             while let Some(current) = queue.pop_front() {
                 self.reader.check()?;
-                // Each target can exclude only its own entry. Once two earlier
-                // entries have expanded this row, every descendant has its best rank.
+                // Each target can exclude only its own entry. Two earlier roots of
+                // this class suffice, even in cycles. A later full match must still
+                // propagate through rows already reached by partial matches.
                 let count = expanded_by.entry(current).or_default();
                 if *count == 2 {
                     continue;
@@ -109,7 +124,14 @@ impl Snapshot<'_> {
                 for target in self.correction_targets(current)? {
                     self.reader.check()?;
                     if visited.insert(target) {
-                        ranks.entry(Key::new(Claim, target)).or_insert(rank);
+                        let source =
+                            ranks
+                                .entry(Key::new(Claim, target))
+                                .or_insert(CorrectionEntry {
+                                    rank,
+                                    full_match: false,
+                                });
+                        source.full_match |= full_match;
                         queue.push_back(target);
                     }
                 }

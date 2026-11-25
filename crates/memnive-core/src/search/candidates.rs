@@ -5,7 +5,7 @@ use rusqlite::{Params, Row, named_params};
 
 use super::conditions::Filters;
 use super::hits::ClaimTimes;
-use super::rank::{self, Channel, OverlapScore, ProximityScore, SemanticMatch};
+use super::rank::{self, Channel, CorrectionPriority, OverlapScore, ProximityScore, SemanticMatch};
 use super::{
     DEFAULT_SIMILARITY, QueryVector, RankOptions, RecencyAxis, SearchInput, SearchOutput,
     SearchValidity,
@@ -54,6 +54,7 @@ pub(super) struct Candidate {
     pub(super) recency: Option<u128>,
     pub(super) proximity: Option<ProximityScore>,
     pub(super) ranks: [Option<usize>; Channel::COUNT],
+    pub(super) correction_priority: CorrectionPriority,
     pub(super) fused: f64,
     pub(super) unverified: bool,
 }
@@ -103,11 +104,13 @@ impl Snapshot<'_> {
         for candidate in candidates.into_iter().take(limit) {
             self.reader.check()?;
             let fused = candidate.fused;
+            let correction_priority = candidate.correction_priority;
             let channels = explain_channels(&candidate, weights);
             let hit = self.hit(candidate, &mut profiles)?;
             hits.push(super::SearchExplainHit {
                 hit,
                 fused,
+                correction_priority,
                 channels,
             });
         }
@@ -323,6 +326,7 @@ impl Snapshot<'_> {
         let filters = Filters::new(self)?;
         let mut verified = Vec::new();
         let mut unverified = Vec::new();
+        let mut has_full_match_correction = false;
         let period = self.input.period.unwrap_or_default();
         let overlap_spec = if self.options.period_overlap {
             match self.input.conditions.validity {
@@ -373,7 +377,13 @@ impl Snapshot<'_> {
             }
             candidate.unverified = is_unverified;
             candidate.ranks[Channel::Relation.index()] = related.get(&key).copied();
-            candidate.ranks[Channel::Correction.index()] = corrected.get(&key).copied();
+            if let Some(source) = corrected.get(&key) {
+                candidate.ranks[Channel::Correction.index()] = Some(source.rank);
+                if source.full_match && !is_unverified {
+                    candidate.correction_priority = CorrectionPriority::Predecessor;
+                    has_full_match_correction = true;
+                }
+            }
             if let Some((range, mode)) = overlap_spec
                 && let Some(times) = &candidate.claim_times
             {
@@ -395,6 +405,14 @@ impl Snapshot<'_> {
                 unverified.push(candidate);
             } else {
                 verified.push(candidate);
+            }
+        }
+        if has_full_match_correction {
+            for candidate in &mut verified {
+                self.reader.check()?;
+                if candidate.matches_all_terms() {
+                    candidate.correction_priority = CorrectionPriority::Direct;
+                }
             }
         }
         for group in [&mut verified, &mut unverified] {
@@ -468,6 +486,7 @@ impl Snapshot<'_> {
             recency: None,
             proximity: None,
             ranks: [None; Channel::COUNT],
+            correction_priority: CorrectionPriority::Ordinary,
             fused: 0.0,
             unverified: false,
         }))

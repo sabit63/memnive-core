@@ -363,8 +363,13 @@ fn print_report(results: &[QueryEvalResult], verbose: bool) {
                     .map(|c| format!("{}#{}", channel_tag(c.channel), c.rank))
                     .collect::<Vec<_>>()
                     .join(" ");
+                let priority = match hit.correction_priority {
+                    memnive_core::CorrectionPriority::Ordinary => "",
+                    memnive_core::CorrectionPriority::Predecessor => " full-match=predecessor",
+                    memnive_core::CorrectionPriority::Direct => " full-match=direct",
+                };
                 println!(
-                    "      #{}: {:<22} fused={:.5} [{}] lex={:.3} sim={} unverified={}",
+                    "      #{}: {:<22} fused={:.5} [{}] lex={:.3} sim={} unverified={}{priority}",
                     idx + 1,
                     hit.id,
                     hit.fused,

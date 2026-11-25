@@ -273,14 +273,20 @@ struct Peer {
 
 type PeerVectors = BTreeMap<i64, Peer>;
 
-// similarity maps cosine from [-1, 1] to [0, 1]. A cosine of 0.6 maps to 0.8.
-const ENTITY_MIN_SCORE_FOR_COSINE_0_6: f64 = 0.8;
-
 /// Caches the published peer embeddings read by one save call.
-#[derive(Default)]
-pub(super) struct VectorCandidates(HashMap<(ScopeId, TargetId, VectorSubject), PeerVectors>);
+pub(super) struct VectorCandidates {
+    entity_min_similarity: f64,
+    peers: HashMap<(ScopeId, TargetId, VectorSubject), PeerVectors>,
+}
 
 impl VectorCandidates {
+    pub(super) fn new(entity_min_similarity: f64) -> Self {
+        Self {
+            entity_min_similarity,
+            peers: HashMap::new(),
+        }
+    }
+
     /// Selects the nearest peers and includes this subject in later comparisons.
     pub(super) fn select(
         &mut self,
@@ -310,7 +316,7 @@ impl VectorCandidates {
             return Ok(Vec::new());
         };
 
-        let peers = match self.0.entry((scope, target, subject)) {
+        let peers = match self.peers.entry((scope, target, subject)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 entry.insert(load_peers(db, &storage, scope, target, row_id, &check)?)
@@ -335,7 +341,7 @@ impl VectorCandidates {
                 continue;
             };
             if info.profile.is_some() {
-                if score < ENTITY_MIN_SCORE_FOR_COSINE_0_6 {
+                if score < self.entity_min_similarity {
                     continue;
                 }
                 if let Some(index) = nearest

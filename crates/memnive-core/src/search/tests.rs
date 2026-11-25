@@ -1202,6 +1202,7 @@ fn weighted_rrf_sums_largest_contributions_first_and_skips_zero_weights() {
         recency: None,
         proximity: None,
         ranks,
+        correction_priority: super::CorrectionPriority::Ordinary,
         fused: 0.0,
         unverified: false,
     };
@@ -1674,6 +1675,66 @@ fn correction_propagation_follows_forward_chains_cycles_filters_and_preserves_re
     assert_eq!(run(&cyc_db, &cyc_req).candidates, 2);
     cyc_req.scope.include_changed_claims = false;
     assert_eq!(run(&cyc_db, &cyc_req).candidates, 0);
+}
+
+#[test]
+fn full_match_follows_an_open_chain_even_after_two_partial_entries() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = [db.memory(scope, "evidence")];
+    let exact = db.claim(scope, "retention policy", &evidence);
+    let middle = db.claim(scope, "intermediate", &evidence);
+    let latest = db.claim(scope, "replacement", &evidence);
+    let direct = db.claim(scope, "other retention policy", &evidence);
+    db.claim_judgment(middle, exact, ClaimDecision::Corrects);
+    db.claim_judgment(latest, middle, ClaimDecision::Corrects);
+    // Both partial entries outrank the lexical-only root in entry RRF and
+    // expand the shared intermediate before the full match reaches it.
+    let target = target();
+    for text in ["retention archive", "policy revision"] {
+        let partial = db.claim(scope, text, &evidence);
+        db.vector(&target, VectorSubjectId::Claim(partial), &[1.0, 0.0]);
+        db.claim_judgment(middle, partial, ClaimDecision::Corrects);
+    }
+    let verify = |claim| {
+        db.claim_time(claim, TimeAxis::ValidFrom, &TimeBound::Unbounded);
+        db.claim_time(claim, TimeAxis::ValidTo, &TimeBound::Unbounded);
+    };
+    verify(direct);
+    let mut req = input(scope, "retention policy");
+    req.scope.include_changed_claims = false;
+    req.conditions.validity = Some(SearchValidity::At(0));
+    req.conditions.include_unknown = true;
+    req.query_vector = Some(vector(target));
+    let priorities = || {
+        explain(&db, &req)
+            .hits
+            .into_iter()
+            .map(|h| (record(&h.hit), h.correction_priority))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    // An unverified correction cannot change the order of verified results.
+    assert_eq!(
+        priorities()[&SearchRef::Claim(direct)],
+        CorrectionPriority::Ordinary
+    );
+    verify(latest);
+    let open = priorities();
+    assert_eq!(open[&SearchRef::Claim(direct)], CorrectionPriority::Direct);
+    assert_eq!(
+        open[&SearchRef::Claim(latest)],
+        CorrectionPriority::Predecessor
+    );
+    db.close_claim_judgment(middle, exact);
+    let closed = priorities();
+    assert_eq!(
+        closed[&SearchRef::Claim(latest)],
+        CorrectionPriority::Ordinary
+    );
+    assert_eq!(
+        closed[&SearchRef::Claim(direct)],
+        CorrectionPriority::Ordinary
+    );
 }
 
 #[test]

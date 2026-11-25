@@ -108,6 +108,14 @@ pub struct SubjectVectors {
     pub vectors: Vec<ChunkVector>,
 }
 
+/// Candidate selection for newly stored Vectors in one save call.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SaveVectorsOptions {
+    /// Inclusive minimum for Entity name and description matches, on the
+    /// `(cosine + 1) / 2` scale. Defaults to 0.80 and accepts 0 through 1.
+    pub entity_min_similarity: Option<f64>,
+}
+
 /// What `save_vectors` did with one subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveVectorsOutcome {
@@ -214,7 +222,8 @@ impl Core {
 
     /// Stores the Vectors of whole subjects. A subject is stored only when
     /// it still exists, each chunk index occurs exactly once, and its
-    /// dimensions match the target.
+    /// dimensions match the target. Uses the default Entity similarity floor
+    /// of 0.80 (cosine 0.60). See [`Self::save_vectors_with_options`].
     ///
     /// # Errors
     /// Returns [`crate::Error::VectorTargetMismatch`] if the target is
@@ -226,10 +235,35 @@ impl Core {
         subjects: &[SubjectVectors],
         cancel: &Cancel,
     ) -> Result<Vec<SaveVectorsOutcome>> {
+        self.save_vectors_with_options(target, subjects, SaveVectorsOptions::default(), cancel)
+    }
+
+    /// Stores whole subjects with a caller-selected floor for Entity candidate pairs.
+    ///
+    /// The floor applies to newly saved Entity names and descriptions. Existing
+    /// pairs and already saved Vectors are retained. Claim selection uses its
+    /// usual nearest neighbors regardless of the Entity floor.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::save_vectors`], and [`Error::Invalid`]
+    /// if the Entity similarity floor is outside the inclusive range 0 to 1 or is NaN.
+    pub fn save_vectors_with_options(
+        &self,
+        target: &VectorTarget,
+        subjects: &[SubjectVectors],
+        options: SaveVectorsOptions,
+        cancel: &Cancel,
+    ) -> Result<Vec<SaveVectorsOutcome>> {
         cancel.check()?;
+        let entity_min_similarity = options.entity_min_similarity.unwrap_or(0.80);
+        if !(0.0..=1.0).contains(&entity_min_similarity) {
+            return Err(Invalid::new("entity_min_similarity", InvalidReason::OutOfRange).into());
+        }
         let _save = self.lock_vector_save();
         loop {
-            let prepared = self.read(cancel, |reader| prepare_save(reader, target, subjects))?;
+            let prepared = self.read(cancel, |reader| {
+                prepare_save(reader, target, subjects, entity_min_similarity)
+            })?;
             #[cfg(test)]
             self.run_before_vector_write();
 
@@ -328,9 +362,10 @@ fn prepare_save<'a>(
     reader: &Reader<'_>,
     target: &VectorTarget,
     subjects: &'a [SubjectVectors],
+    entity_min_similarity: f64,
 ) -> Result<Vec<PreparedSave<'a>>> {
     target_registered(reader, target)?;
-    let mut candidates = VectorCandidates::default();
+    let mut candidates = VectorCandidates::new(entity_min_similarity);
     let mut earlier_saves = HashMap::new();
     let mut prepared = Vec::with_capacity(subjects.len());
     for (index, subject) in subjects.iter().enumerate() {

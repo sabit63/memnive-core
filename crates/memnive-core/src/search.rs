@@ -19,6 +19,8 @@ mod rank;
 mod relations;
 
 pub(crate) use candidates::{table as record_table, visible as visible_at};
+#[cfg(any(test, feature = "testing"))]
+pub use rank::CorrectionPriority;
 pub(crate) use relations::{neighbors_sql, require_membership};
 
 #[cfg(test)]
@@ -458,6 +460,8 @@ pub struct SearchExplainHit {
     pub hit: SearchHit,
     /// The fused weighted RRF score.
     pub fused: f64,
+    /// Lexical precedence applied before comparing fused scores.
+    pub correction_priority: CorrectionPriority,
     /// Active channels that contributed to `fused`.
     pub channels: Vec<ChannelContribution>,
 }
