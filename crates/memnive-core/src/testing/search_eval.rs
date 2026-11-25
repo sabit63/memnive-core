@@ -19,9 +19,9 @@ use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId, TopicId};
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::search::{
-    ChannelContribution, QueryVector, SearchConditions, SearchEvalOptions, SearchExplainOutput,
-    SearchHit, SearchInput, SearchRecord, SearchRef, SearchScope, SearchTimeRange, SearchValidity,
-    ValidPeriodMode,
+    ChannelContribution, QueryVector, RecencyAxis, SearchConditions, SearchEvalOptions,
+    SearchExplainOutput, SearchHit, SearchInput, SearchRanking, SearchRecord, SearchRef,
+    SearchScope, SearchTimeRange, SearchValidity, ValidPeriodMode,
 };
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::types::{Period, RecordKind, VectorTarget};
@@ -268,6 +268,8 @@ pub struct QueryInputSpec {
     pub known_at: Option<String>,
     /// Optional `known_since` checkpoint name (Phase 0).
     pub known_since: Option<String>,
+    /// Optional recency axis (`at`, `recorded`, `valid_from`, `expiry`) (Phase 4).
+    pub recency: Option<String>,
     /// Optional soft time proximity instant (Phase 4).
     pub near_time: Option<String>,
     /// Optional result limit (defaults to 20).
@@ -748,6 +750,9 @@ pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), 
         }
         if let Some(cp) = &query.input.known_since {
             require_contains(&checkpoints, cp, "query knownSince checkpoint")?;
+        }
+        if let Some(axis) = &query.input.recency {
+            parse_recency_axis(axis)?;
         }
         if let Some(near) = &query.input.near_time {
             parse_timestamp_ms(near)?;
@@ -1329,26 +1334,6 @@ impl EvalWorkspace {
         options: SearchEvalOptions,
         cancel: &Cancel,
     ) -> Result<QueryEvalResult, String> {
-        if query.input.near_time.is_some() {
-            return Ok(QueryEvalResult {
-                id: query.id.clone(),
-                category: query.category.clone(),
-                target_phase: query.target_phase.clone(),
-                pending_feature: Some("near_time (Phase 4)"),
-                ranked_ids: Vec::new(),
-                verified_ids: Vec::new(),
-                candidates: 0,
-                mrr: None,
-                ndcg5: None,
-                ndcg10: None,
-                recall10: None,
-                pairs_passed: 0,
-                pairs_total: query.assertions.prefer_order.len(),
-                failures: Vec::new(),
-                hits: Vec::new(),
-            });
-        }
-
         let input = self.build_search_input(query)?;
         let output: SearchExplainOutput = self
             .db
@@ -1522,6 +1507,16 @@ impl EvalWorkspace {
         let related_to = spec.related_to.as_ref().map(|id| self.refs[id]);
         let known_since = spec.known_since.as_ref().map(|cp| self.checkpoints[cp]);
         let known_at = spec.known_at.as_ref().map(|cp| self.checkpoints[cp]);
+        let recency = spec
+            .recency
+            .as_deref()
+            .map(parse_recency_axis)
+            .transpose()?;
+        let near_time = spec
+            .near_time
+            .as_deref()
+            .map(parse_timestamp_ms)
+            .transpose()?;
 
         let query_vector = if spec.use_vector {
             if let (Some(cache), Some(target)) = (&self.vector_cache, &self.vector_target) {
@@ -1557,6 +1552,7 @@ impl EvalWorkspace {
                 applies_to,
                 include_unknown: spec.include_unknown,
             },
+            ranking: SearchRanking { recency, near_time },
             known_since,
             known_at,
             limit: spec.limit,
@@ -1852,6 +1848,16 @@ fn parse_decision(text: &str) -> Result<ClaimDecision, String> {
     ClaimDecision::from_stored(text).ok_or_else(|| format!("unknown decision {text:?}"))
 }
 
+fn parse_recency_axis(text: &str) -> Result<RecencyAxis, String> {
+    match text {
+        "at" => Ok(RecencyAxis::At),
+        "recorded" => Ok(RecencyAxis::Recorded),
+        "valid_from" => Ok(RecencyAxis::ValidFrom),
+        "expiry" => Ok(RecencyAxis::Expiry),
+        other => Err(format!("unknown recency axis {other:?}")),
+    }
+}
+
 fn parse_record_kind(text: &str) -> Result<RecordKind, String> {
     match text {
         "memory" => Ok(RecordKind::Memory),
@@ -2034,7 +2040,12 @@ mod tests {
         for result in &results {
             if !matches!(
                 result.target_phase.as_str(),
-                "baseline" | "phase0" | "phase3_correction" | "phase3_overlap" | "phase3_idf"
+                "baseline"
+                    | "phase0"
+                    | "phase3_correction"
+                    | "phase3_overlap"
+                    | "phase3_idf"
+                    | "phase4"
             ) {
                 continue;
             }

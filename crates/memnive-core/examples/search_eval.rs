@@ -204,6 +204,8 @@ fn channel_tag(channel: ExplainChannel) -> &'static str {
         ExplainChannel::Relation => "Rel",
         ExplainChannel::Correction => "Cor",
         ExplainChannel::Overlap => "Ovl",
+        ExplainChannel::Recency => "Rec",
+        ExplainChannel::Proximity => "Prx",
     }
 }
 

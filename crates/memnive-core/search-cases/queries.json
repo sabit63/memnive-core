@@ -773,11 +773,12 @@
       "id": "time-01",
       "category": "recency",
       "targetPhase": "phase4",
-      "description": "Phase 4 向け（新しさ）: 同じ p99 改善プロジェクトで 2026年10月のフェーズ2報告が 2025年4月のフェーズ1報告より上に来る。",
+      "description": "Phase 4 向け（新しさ recency=at）: 同じ p99 改善プロジェクトで 2026年10月のフェーズ2報告が 2025年4月のフェーズ1報告より上に来る。",
       "input": {
         "scopes": ["project"],
         "query": "検索エンジン p99 レイテンシ 改善",
         "useVector": false,
+        "recency": "at",
         "knownAt": "t3_closed"
       },
       "judgments": [
@@ -811,6 +812,85 @@
         "mustInclude": ["c_time_event_may", "c_time_event_jan"],
         "preferOrder": [
           ["c_time_event_may", "c_time_event_jan"]
+        ]
+      }
+    },
+    {
+      "id": "time-03-near-jan",
+      "category": "near_time",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（時間近接 near_time）: 2026年1月12日付近の OAuth2 変更を尋ねたとき、新しさ同点なら後ろになる1月10日の初期導入が5月15日のパッチより1位に来る。",
+      "input": {
+        "scopes": ["project"],
+        "query": "OAuth2",
+        "useVector": false,
+        "nearTime": "2026-01-12T00:00:00Z",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_time_event_jan", "grade": 3 },
+        { "id": "c_time_event_may", "grade": 1 }
+      ],
+      "assertions": {
+        "firstHit": "c_time_event_jan",
+        "mustInclude": ["c_time_event_jan", "c_time_event_may"],
+        "preferOrder": [
+          ["c_time_event_jan", "c_time_event_may"]
+        ]
+      }
+    },
+    {
+      "id": "time-04-valid-from",
+      "category": "recency",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（recency=valid_from）: At(2026-06-10) の下で valid_from が新しい 6月開始（c_ovl_exact・c_ovl_half）が1月開始（c_ovl_year）より上に、無期限（c_ovl_unbounded）は中立で後ろに並ぶ。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "validity": { "at": "2026-06-10T00:00:00Z" },
+        "recency": "valid_from",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_exact", "grade": 3 },
+        { "id": "c_ovl_half", "grade": 3 },
+        { "id": "c_ovl_year", "grade": 2 },
+        { "id": "c_ovl_unbounded", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_exact", "c_ovl_half", "c_ovl_year", "c_ovl_unbounded"],
+        "preferOrder": [
+          ["c_ovl_exact", "c_ovl_year"],
+          ["c_ovl_half", "c_ovl_year"],
+          ["c_ovl_year", "c_ovl_unbounded"]
+        ]
+      }
+    },
+    {
+      "id": "time-05-expiry",
+      "category": "recency",
+      "targetPhase": "phase4",
+      "description": "Phase 4 向け（recency=expiry）: 無期限・有効中の Claim が先、失効が新しい順（7月終了 > 6月終了）、境界不明（c_ovl_unknown）が最後になる。",
+      "input": {
+        "scopes": ["project"],
+        "query": "白樺 メンテナンス 体制",
+        "useVector": false,
+        "recency": "expiry",
+        "knownAt": "t3_closed"
+      },
+      "judgments": [
+        { "id": "c_ovl_unbounded", "grade": 3 },
+        { "id": "c_ovl_exact", "grade": 2 },
+        { "id": "c_ovl_before", "grade": 1 }
+      ],
+      "assertions": {
+        "mustInclude": ["c_ovl_unbounded", "c_ovl_exact", "c_ovl_before", "c_ovl_unknown"],
+        "preferOrder": [
+          ["c_ovl_unbounded", "c_ovl_exact"],
+          ["c_ovl_exact", "c_ovl_before"],
+          ["c_ovl_unbounded", "c_ovl_before"],
+          ["c_ovl_before", "c_ovl_unknown"]
         ]
       }
     }

@@ -1199,20 +1199,22 @@ fn weighted_rrf_sums_largest_contributions_first_and_skips_zero_weights() {
         semantic: None,
         claim_times: None,
         overlap: None,
+        recency: None,
+        proximity: None,
         ranks,
         fused: 0.0,
         unverified: false,
     };
 
-    let mut a = make([Some(3), Some(30), Some(30), None, None]);
-    let mut b = make([Some(10), Some(18), Some(31), None, None]);
+    let mut a = make([Some(3), Some(30), Some(30), None, None, None, None]);
+    let mut b = make([Some(10), Some(18), Some(31), None, None, None, None]);
     a.fuse();
     b.fuse();
     assert_eq!(a.fused.to_bits(), 0.038_095_238_095_238_1_f64.to_bits());
     assert_eq!(a.fused.to_bits(), b.fused.to_bits());
 
-    let mut c = make([Some(5), Some(1), Some(10), Some(2), Some(1)]);
-    c.fuse_with([1.0, 0.0, 2.0, 0.0, 0.5]);
+    let mut c = make([Some(5), Some(1), Some(10), Some(2), Some(1), None, None]);
+    c.fuse_with([1.0, 0.0, 2.0, 0.0, 0.5, 0.0, 0.0]);
     // Active contributions sorted descending: 2.0/70, 1.0/65, 0.5/61.
     let expected: f64 = (2.0 / 70.0) + (1.0 / 65.0) + (0.5 / 61.0);
     assert_eq!(c.fused.to_bits(), expected.to_bits());
@@ -1821,5 +1823,681 @@ fn idf_ties_and_scores_survive_reordering_query_terms() {
     );
     for query in ["lemon apple peach orange", "peach lemon apple orange"] {
         assert_eq!(result, run(&db, &input(scope, query)), "{query}");
+    }
+}
+
+#[test]
+fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutral() {
+    let channel_rank = |entry: &SearchExplainHit, target: ExplainChannel| {
+        entry
+            .channels
+            .iter()
+            .find(|c| c.channel == target)
+            .map(|c| (c.rank, c.raw_score))
+    };
+
+    // Default SearchRanking leaves Recency and Proximity inactive.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let _ = db.memory_with(&TestMemory {
+            occurred_at: Some(100),
+            ..TestMemory::new(scope, "defaultrank")
+        });
+        let out = explain(&db, &input(scope, "defaultrank"));
+        assert!(out.hits[0].channels.iter().all(|c| !matches!(
+            c.channel,
+            ExplainChannel::Recency | ExplainChannel::Proximity
+        )));
+    }
+
+    // RecencyAxis::At uses known_at when validity is None and excludes future `at > known_at`.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let m_old = db.memory_with(&TestMemory {
+            occurred_at: Some(100),
+            ..TestMemory::new(scope, "axisat")
+        });
+        let m_mid = db.memory_with(&TestMemory {
+            occurred_at: Some(300),
+            ..TestMemory::new(scope, "axisat")
+        });
+        let future_at = last_write(&db) + 1_000_000;
+        let m_future = db.memory_with(&TestMemory {
+            occurred_at: Some(future_at),
+            ..TestMemory::new(scope, "axisat")
+        });
+        let mut req = input(scope, "axisat");
+        req.ranking.recency = Some(RecencyAxis::At);
+        let out = explain(&db, &req);
+        let order: Vec<_> = out.hits.iter().map(|h| record(&h.hit)).collect();
+        assert_eq!(
+            order,
+            [
+                SearchRef::Memory(m_mid),
+                SearchRef::Memory(m_old),
+                SearchRef::Memory(m_future),
+            ]
+        );
+        assert_eq!(
+            channel_rank(&out.hits[0], ExplainChannel::Recency)
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            channel_rank(&out.hits[1], ExplainChannel::Recency)
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(channel_rank(&out.hits[2], ExplainChannel::Recency), None);
+    }
+
+    // RecencyAxis::At uses validity At(t) when provided, ignoring Records with at > t.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let ev100 = db.memory_with(&TestMemory {
+            occurred_at: Some(100),
+            ..TestMemory::new(scope, "ev100")
+        });
+        let ev200 = db.memory_with(&TestMemory {
+            occurred_at: Some(200),
+            ..TestMemory::new(scope, "ev200")
+        });
+        let ev300 = db.memory_with(&TestMemory {
+            occurred_at: Some(300),
+            ..TestMemory::new(scope, "ev300")
+        });
+        let c100 = db.claim(scope, "validityat", &[ev100]);
+        let c200 = db.claim(scope, "validityat", &[ev200]);
+        let c300 = db.claim(scope, "validityat", &[ev300]);
+        for c in [c100, c200, c300] {
+            db.claim_time(c, TimeAxis::ValidFrom, &TimeBound::Unbounded);
+            db.claim_time(c, TimeAxis::ValidTo, &TimeBound::Unbounded);
+        }
+        let mut req = input(scope, "validityat");
+        req.conditions.validity = Some(SearchValidity::At(250));
+        req.ranking.recency = Some(RecencyAxis::At);
+        let out = explain(&db, &req);
+        assert_eq!(
+            out.hits.iter().map(|h| record(&h.hit)).collect::<Vec<_>>(),
+            [
+                SearchRef::Claim(c200),
+                SearchRef::Claim(c100),
+                SearchRef::Claim(c300),
+            ]
+        );
+        assert_eq!(
+            channel_rank(&out.hits[0], ExplainChannel::Recency),
+            Some((1, Some(50.0)))
+        );
+        assert_eq!(
+            channel_rank(&out.hits[1], ExplainChannel::Recency),
+            Some((2, Some(150.0)))
+        );
+        assert_eq!(channel_rank(&out.hits[2], ExplainChannel::Recency), None);
+    }
+
+    // RecencyAxis::Recorded ranks by saved_at/known_from relative to known_at even with validity At(t).
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let older_save_newer_at = db.memory_with(&TestMemory {
+            occurred_at: Some(900),
+            ..TestMemory::new(scope, "recaxis")
+        });
+        let newer_save_older_at = db.memory_with(&TestMemory {
+            occurred_at: Some(100),
+            ..TestMemory::new(scope, "recaxis")
+        });
+        let mut req = input(scope, "recaxis");
+        req.conditions.validity = Some(SearchValidity::At(50));
+        req.ranking.recency = Some(RecencyAxis::Recorded);
+        let out = run(&db, &req);
+        assert_eq!(
+            records(&out),
+            [
+                SearchRef::Memory(newer_save_older_at),
+                SearchRef::Memory(older_save_newer_at),
+            ]
+        );
+    }
+
+    // RecencyAxis::ValidFrom keeps Unbounded, Unknown, inverted, future and non-Claims neutral (None).
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let ev_old = db.memory_with(&TestMemory {
+            occurred_at: Some(10),
+            ..TestMemory::new(scope, "ev old")
+        });
+        let ev_mid = db.memory_with(&TestMemory {
+            occurred_at: Some(20),
+            ..TestMemory::new(scope, "ev mid")
+        });
+        let ev_newest = db.memory_with(&TestMemory {
+            occurred_at: Some(999),
+            ..TestMemory::new(scope, "ev newest")
+        });
+        let make_claim = |ev: InputId, from: Option<TimeBound>, to: Option<TimeBound>| {
+            let c = db.claim(scope, "vftoken", &[ev]);
+            if let Some(f) = from {
+                db.claim_time(c, TimeAxis::ValidFrom, &f);
+            }
+            if let Some(t) = to {
+                db.claim_time(c, TimeAxis::ValidTo, &t);
+            }
+            c
+        };
+        let c_newer_vf = make_claim(ev_old, Some(resolved(200)), Some(TimeBound::Unbounded));
+        let c_older_vf = make_claim(ev_mid, Some(resolved(100)), Some(resolved(500)));
+        let c_unbounded = make_claim(
+            ev_newest,
+            Some(TimeBound::Unbounded),
+            Some(TimeBound::Unbounded),
+        );
+        let c_unknown = make_claim(ev_newest, None, Some(resolved(500)));
+        let c_inverted = make_claim(ev_newest, Some(resolved(400)), Some(resolved(200)));
+        let future_vf = last_write(&db) + 1_000_000;
+        let c_future = make_claim(
+            ev_newest,
+            Some(resolved(future_vf)),
+            Some(TimeBound::Unbounded),
+        );
+        let m_axisless = db.memory_with(&TestMemory {
+            occurred_at: Some(999),
+            ..TestMemory::new(scope, "vftoken")
+        });
+        let c_bg_link = db.claim(scope, "unrelated background", &[ev_old]);
+        let t_axisless = db.topic(scope, "vftoken", &[c_bg_link]);
+        let e_axisless = db.entity(scope, "vftoken", None, &[(c_bg_link, false)]);
+
+        let mut req = input(scope, "vftoken");
+        req.scope.kinds = vec![
+            RecordKind::Memory,
+            RecordKind::Claim,
+            RecordKind::Topic,
+            RecordKind::Entity,
+        ];
+        req.ranking.recency = Some(RecencyAxis::ValidFrom);
+        let out = explain(&db, &req);
+        let ids: Vec<_> = out.hits.iter().map(|h| record(&h.hit)).collect();
+        assert_eq!(
+            ids[..2],
+            [SearchRef::Claim(c_newer_vf), SearchRef::Claim(c_older_vf)]
+        );
+        assert_eq!(
+            channel_rank(&out.hits[0], ExplainChannel::Recency)
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            channel_rank(&out.hits[1], ExplainChannel::Recency)
+                .unwrap()
+                .0,
+            2
+        );
+        for entry in &out.hits[2..] {
+            assert_eq!(
+                channel_rank(entry, ExplainChannel::Recency),
+                None,
+                "unexpected Recency on {:?}",
+                record(&entry.hit)
+            );
+        }
+        for neutral in [
+            SearchRef::Claim(c_unbounded),
+            SearchRef::Claim(c_unknown),
+            SearchRef::Claim(c_inverted),
+            SearchRef::Claim(c_future),
+            SearchRef::Memory(m_axisless),
+            SearchRef::Topic(t_axisless),
+            SearchRef::Entity(e_axisless),
+        ] {
+            assert!(ids[2..].contains(&neutral), "missing {neutral:?}");
+        }
+
+        // Period validity sets reference instant to range.to - 1 (inclusive end of half-open Period),
+        // while weight 1.0 Overlap keeps c_older_vf (Ovl#1) ahead of narrower Claims (Rec weighted 0.5).
+        let c_at_300 = make_claim(ev_old, Some(resolved(300)), Some(resolved(400)));
+        let mut period_req = input(scope, "vftoken");
+        period_req.conditions.validity = Some(SearchValidity::Period {
+            range: SearchTimeRange { from: 100, to: 301 },
+            mode: ValidPeriodMode::Overlap,
+        });
+        period_req.conditions.include_unknown = false;
+        period_req.ranking.recency = Some(RecencyAxis::ValidFrom);
+        let period_out = explain(&db, &period_req);
+        let by_id: std::collections::HashMap<_, _> = period_out
+            .hits
+            .iter()
+            .map(|h| (record(&h.hit), h))
+            .collect();
+        assert_eq!(
+            record(&period_out.hits[0].hit),
+            SearchRef::Claim(c_older_vf)
+        );
+        assert_eq!(
+            channel_rank(by_id[&SearchRef::Claim(c_at_300)], ExplainChannel::Recency),
+            Some((1, Some(0.0)))
+        );
+        assert_eq!(
+            channel_rank(
+                by_id[&SearchRef::Claim(c_newer_vf)],
+                ExplainChannel::Recency
+            ),
+            Some((2, Some(100.0)))
+        );
+        assert_eq!(
+            channel_rank(
+                by_id[&SearchRef::Claim(c_older_vf)],
+                ExplainChannel::Recency
+            ),
+            Some((3, Some(200.0)))
+        );
+        assert_eq!(
+            channel_rank(
+                by_id[&SearchRef::Claim(c_unbounded)],
+                ExplainChannel::Recency
+            ),
+            None
+        );
+    }
+
+    // RecencyAxis::Expiry ties active & Unbounded at 0, expires half-open at ref_time, and keeps axisless neutral.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let ev_old = db.memory_with(&TestMemory {
+            occurred_at: Some(10),
+            ..TestMemory::new(scope, "ev old")
+        });
+        let ev_mid = db.memory_with(&TestMemory {
+            occurred_at: Some(20),
+            ..TestMemory::new(scope, "ev mid")
+        });
+        let ev_high = db.memory_with(&TestMemory {
+            occurred_at: Some(900),
+            ..TestMemory::new(scope, "ev high")
+        });
+        let make_claim = |ev: InputId, from: TimeBound, to: TimeBound| {
+            let c = db.claim(scope, "expword", &[ev]);
+            db.claim_time(c, TimeAxis::ValidFrom, &from);
+            db.claim_time(c, TimeAxis::ValidTo, &to);
+            c
+        };
+        let future_end = last_write(&db) + 10_000_000;
+        let c_unbounded = make_claim(ev_old, resolved(100), TimeBound::Unbounded);
+        let c_active = make_claim(ev_mid, resolved(100), resolved(future_end));
+        let c_edge_1000 = make_claim(ev_old, resolved(100), resolved(1000));
+        let c_older_900 = make_claim(ev_mid, resolved(100), resolved(900));
+        let c_unknown = make_claim(ev_high, resolved(100), TimeBound::Unknown);
+        let c_inverted = make_claim(ev_high, resolved(400), resolved(200));
+        let m_mem = db.memory_with(&TestMemory {
+            occurred_at: Some(900),
+            ..TestMemory::new(scope, "expword")
+        });
+
+        let mut req = input(scope, "expword");
+        req.ranking.recency = Some(RecencyAxis::Expiry);
+        let out = explain(&db, &req);
+        let ids: Vec<_> = out.hits.iter().map(|h| record(&h.hit)).collect();
+        // c_active and c_unbounded tie at rank 1 (elapsed = 0); tie_key orders c_active (at=20) before c_unbounded (at=10).
+        assert_eq!(
+            ids[..4],
+            [
+                SearchRef::Claim(c_active),
+                SearchRef::Claim(c_unbounded),
+                SearchRef::Claim(c_edge_1000),
+                SearchRef::Claim(c_older_900),
+            ]
+        );
+        assert_eq!(
+            channel_rank(&out.hits[0], ExplainChannel::Recency),
+            Some((1, Some(0.0)))
+        );
+        assert_eq!(
+            channel_rank(&out.hits[1], ExplainChannel::Recency),
+            Some((1, Some(0.0)))
+        );
+        assert_eq!(
+            channel_rank(&out.hits[2], ExplainChannel::Recency)
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            channel_rank(&out.hits[3], ExplainChannel::Recency)
+                .unwrap()
+                .0,
+            3
+        );
+        for entry in &out.hits[4..] {
+            assert_eq!(channel_rank(entry, ExplainChannel::Recency), None);
+        }
+        for neutral in [
+            SearchRef::Claim(c_unknown),
+            SearchRef::Claim(c_inverted),
+            SearchRef::Memory(m_mem),
+        ] {
+            assert!(ids[4..].contains(&neutral));
+        }
+
+        // Half-open Period [100, 1001) sets ref_time = 1000, so end=1000 expires with elapsed=1 while active/unbounded=0.
+        let c_still_valid_1001 = make_claim(ev_old, resolved(100), resolved(1001));
+        let mut period_req = input(scope, "expword");
+        period_req.conditions.validity = Some(SearchValidity::Period {
+            range: SearchTimeRange {
+                from: 100,
+                to: 1001,
+            },
+            mode: ValidPeriodMode::Overlap,
+        });
+        period_req.conditions.include_unknown = false;
+        period_req.ranking.recency = Some(RecencyAxis::Expiry);
+        let period_out = explain(&db, &period_req);
+        let c_1000_hit = period_out
+            .hits
+            .iter()
+            .find(|h| record(&h.hit) == SearchRef::Claim(c_edge_1000))
+            .expect("c_edge_1000 present");
+        let c_1001_hit = period_out
+            .hits
+            .iter()
+            .find(|h| record(&h.hit) == SearchRef::Claim(c_still_valid_1001))
+            .expect("c_still_valid_1001 present");
+        assert_eq!(
+            channel_rank(c_1001_hit, ExplainChannel::Recency),
+            Some((1, Some(0.0)))
+        );
+        assert_eq!(
+            channel_rank(c_1000_hit, ExplainChannel::Recency),
+            Some((2, Some(1.0)))
+        );
+    }
+}
+
+#[test]
+fn near_time_ranks_validity_occurred_memories_one_sided_bounds_and_extremes() {
+    let proximity = |entry: &SearchExplainHit| {
+        entry
+            .channels
+            .iter()
+            .find(|c| c.channel == ExplainChannel::Proximity)
+            .map(|c| (c.rank, c.raw_score, c.secondary_score))
+    };
+
+    // Unfiltered near_time: validity distance, half-open end vs Memory, one-sided bounds, fallback, Topic/Entity neutral.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let ev_old = db.memory_with(&TestMemory {
+            occurred_at: Some(10),
+            ..TestMemory::new(scope, "ev old")
+        });
+        let ev_new = db.memory_with(&TestMemory {
+            occurred_at: Some(900),
+            ..TestMemory::new(scope, "ev new")
+        });
+        let make_claim =
+            |vf: TimeBound, vt: TimeBound, occurred: Option<(TimeBound, TimeBound)>| {
+                let c = db.claim(scope, "nearquery", &[ev_old]);
+                db.claim_time(c, TimeAxis::ValidFrom, &vf);
+                db.claim_time(c, TimeAxis::ValidTo, &vt);
+                if let Some((of, ot)) = occurred {
+                    db.claim_time(c, TimeAxis::OccurredFrom, &of);
+                    db.claim_time(c, TimeAxis::OccurredTo, &ot);
+                }
+                c
+            };
+
+        // Target will be 200.
+        let c_inside = make_claim(resolved(150), resolved(250), None);
+        let c_at_end_200 = make_claim(resolved(100), resolved(200), None); // target == end -> dist = 1
+        let m_at_199 = db.memory_with(&TestMemory {
+            occurred_at: Some(199),
+            ..TestMemory::new(scope, "nearquery")
+        }); // |199 - 200| = 1 -> ties c_at_end_200 at rank 2
+        let c_one_sided_right = make_claim(resolved(300), TimeBound::Unknown, None); // dist = 100
+        let c_one_sided_left_after = make_claim(TimeBound::Unknown, resolved(100), None); // dist = 101
+        let c_one_sided_unknown_1 = make_claim(resolved(100), TimeBound::Unknown, None); // None
+        let c_one_sided_unknown_2 = make_claim(TimeBound::Unknown, resolved(300), None); // None
+        let c_inverted = make_claim(resolved(300), resolved(100), None); // None
+        let c_occurred_fallback = make_claim(
+            TimeBound::Unknown,
+            TimeBound::Unknown,
+            Some((resolved(205), resolved(210))),
+        ); // fallback dist = 5
+        let c_all_unknown = db.claim(scope, "nearquery", &[ev_new]); // None, high at=900
+        let c_bg_link = db.claim(scope, "unrelated background", &[ev_old]);
+        let topic_neutral = db.topic(scope, "nearquery", &[c_bg_link]);
+        let entity_neutral = db.entity(scope, "nearquery", None, &[(c_bg_link, false)]);
+
+        let mut req = input(scope, "nearquery");
+        req.scope.kinds = vec![
+            RecordKind::Memory,
+            RecordKind::Claim,
+            RecordKind::Topic,
+            RecordKind::Entity,
+        ];
+        req.ranking.near_time = Some(200);
+        let out = explain(&db, &req);
+        assert_eq!(out.candidates, 13);
+
+        let by_id: std::collections::HashMap<_, _> =
+            out.hits.iter().map(|h| (record(&h.hit), h)).collect();
+        assert_eq!(
+            proximity(by_id[&SearchRef::Claim(c_inside)]),
+            Some((1, Some(0.0), None))
+        );
+        assert_eq!(
+            proximity(by_id[&SearchRef::Claim(c_at_end_200)]),
+            Some((2, Some(1.0), None))
+        );
+        assert_eq!(
+            proximity(by_id[&SearchRef::Memory(m_at_199)]),
+            Some((2, Some(1.0), None))
+        );
+        assert_eq!(
+            proximity(by_id[&SearchRef::Claim(c_occurred_fallback)]),
+            Some((3, Some(5.0), None))
+        );
+        assert_eq!(
+            proximity(by_id[&SearchRef::Claim(c_one_sided_right)]),
+            Some((4, Some(100.0), None))
+        );
+        assert_eq!(
+            proximity(by_id[&SearchRef::Claim(c_one_sided_left_after)]),
+            Some((5, Some(101.0), None))
+        );
+        for unranked in [
+            SearchRef::Claim(c_one_sided_unknown_1),
+            SearchRef::Claim(c_one_sided_unknown_2),
+            SearchRef::Claim(c_inverted),
+            SearchRef::Claim(c_all_unknown),
+            SearchRef::Claim(c_bg_link),
+            SearchRef::Topic(topic_neutral),
+            SearchRef::Entity(entity_neutral),
+        ] {
+            assert_eq!(proximity(by_id[&unranked]), None, "unranked {unranked:?}");
+        }
+        // Baseline tie_key would put m_at_199 (at=199) or c_all_unknown (at=900) ahead of c_inside (at=10).
+        assert_eq!(record(&out.hits[0].hit), SearchRef::Claim(c_inside));
+        let c_unknown_pos = out
+            .hits
+            .iter()
+            .position(|h| record(&h.hit) == SearchRef::Claim(c_all_unknown))
+            .unwrap();
+        let c_left_pos = out
+            .hits
+            .iter()
+            .position(|h| record(&h.hit) == SearchRef::Claim(c_one_sided_left_after))
+            .unwrap();
+        assert!(c_left_pos < c_unknown_pos);
+    }
+
+    // Under validity At(t), verified Claims differentiate via `occurred` distance while Memories rank separately.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let ev = db.memory_with(&TestMemory {
+            occurred_at: Some(50),
+            ..TestMemory::new(scope, "ev")
+        });
+        let make_valid = |of: Option<i64>, ot: Option<i64>| {
+            let c = db.claim(scope, "atocc", &[ev]);
+            db.claim_time(c, TimeAxis::ValidFrom, &TimeBound::Unbounded);
+            db.claim_time(c, TimeAxis::ValidTo, &TimeBound::Unbounded);
+            if let (Some(f), Some(t)) = (of, ot) {
+                db.claim_time(c, TimeAxis::OccurredFrom, &resolved(f));
+                db.claim_time(c, TimeAxis::OccurredTo, &resolved(t));
+            }
+            c
+        };
+        let c_no_occ = make_valid(None, None);
+        let c_occ_far = make_valid(Some(100), Some(110));
+        let c_occ_tie_a = make_valid(Some(195), Some(198));
+        let c_occ_tie_b = make_valid(Some(203), Some(210));
+        let c_occ_exact = make_valid(Some(190), Some(210));
+        let m_near = db.memory_with(&TestMemory {
+            occurred_at: Some(199),
+            ..TestMemory::new(scope, "atocc")
+        });
+        let m_far = db.memory_with(&TestMemory {
+            occurred_at: Some(900),
+            ..TestMemory::new(scope, "atocc")
+        });
+
+        let mut req = input(scope, "atocc");
+        req.conditions.validity = Some(SearchValidity::At(200));
+        req.ranking.near_time = Some(200);
+        let with_unknown = explain(&db, &req);
+        assert_eq!(
+            with_unknown
+                .hits
+                .iter()
+                .map(|h| record(&h.hit))
+                .collect::<Vec<_>>(),
+            [
+                SearchRef::Claim(c_occ_exact),
+                SearchRef::Claim(c_occ_tie_b),
+                SearchRef::Claim(c_occ_tie_a),
+                SearchRef::Claim(c_occ_far),
+                SearchRef::Claim(c_no_occ),
+                SearchRef::Memory(m_near),
+                SearchRef::Memory(m_far),
+            ]
+        );
+        assert_eq!(
+            proximity(&with_unknown.hits[0]),
+            Some((1, Some(0.0), Some(0.0)))
+        );
+        assert_eq!(
+            proximity(&with_unknown.hits[1]),
+            Some((2, Some(0.0), Some(3.0)))
+        );
+        assert_eq!(
+            proximity(&with_unknown.hits[2]),
+            Some((2, Some(0.0), Some(3.0)))
+        );
+        assert_eq!(
+            proximity(&with_unknown.hits[3]),
+            Some((3, Some(0.0), Some(91.0)))
+        );
+        assert_eq!(proximity(&with_unknown.hits[4]), Some((4, Some(0.0), None)));
+        assert_eq!(proximity(&with_unknown.hits[5]), Some((1, Some(1.0), None)));
+        assert_eq!(
+            proximity(&with_unknown.hits[6]),
+            Some((2, Some(700.0), None))
+        );
+
+        req.conditions.include_unknown = false;
+        let without_unknown = explain(&db, &req);
+        assert_eq!(
+            without_unknown.hits,
+            with_unknown
+                .hits
+                .into_iter()
+                .filter(|h| !h.hit.unverified)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Determinism at fixed known_at across external/future writes, extreme i64 bounds, and combined channels.
+    {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let other = db.scope("other");
+        let m1 = db.memory_with(&TestMemory {
+            occurred_at: Some(10),
+            ..TestMemory::new(scope, "extperiod")
+        });
+        let m2 = db.memory_with(&TestMemory {
+            occurred_at: Some(0),
+            ..TestMemory::new(scope, "extperiod")
+        });
+        let c_extreme = db.claim(scope, "extperiod", &[m1]);
+        db.claim_time(c_extreme, TimeAxis::ValidFrom, &resolved(i64::MIN));
+        db.claim_time(c_extreme, TimeAxis::ValidTo, &resolved(0));
+        let c_wide = db.claim(scope, "extperiod", &[m2]);
+        db.claim_time(c_wide, TimeAxis::ValidFrom, &resolved(i64::MIN));
+        db.claim_time(c_wide, TimeAxis::ValidTo, &resolved(i64::MAX));
+
+        // Negative near_time including i64::MIN works without overflow and ranks Claim ahead of Memory.
+        let m_unrep = db.memory_with(&TestMemory {
+            occurred_at: Some(50),
+            ..TestMemory::new(scope, "extperiod")
+        });
+        let mut neg_req = input(scope, "extperiod");
+        neg_req.ranking.near_time = Some(i64::MIN);
+        let neg_out = explain(&db, &neg_req);
+        assert_eq!(proximity(&neg_out.hits[0]), Some((1, Some(0.0), None)));
+        let m_unrep_hit = neg_out
+            .hits
+            .iter()
+            .find(|h| record(&h.hit) == SearchRef::Memory(m_unrep))
+            .expect("m_unrep returned");
+        assert_eq!(
+            proximity(m_unrep_hit),
+            Some((2, Some(u128::from(i64::MIN.abs_diff(50)) as f64), None))
+        );
+
+        let mut req = input(scope, "extperiod");
+        req.conditions.validity = Some(SearchValidity::Period {
+            range: SearchTimeRange {
+                from: i64::MIN,
+                to: 100,
+            },
+            mode: ValidPeriodMode::Overlap,
+        });
+        req.conditions.include_unknown = false;
+        req.ranking = SearchRanking {
+            recency: Some(RecencyAxis::Recorded),
+            near_time: Some(i64::MAX),
+        };
+        let initial = explain(&db, &req);
+        let pinned_known_at = initial.known_at;
+        assert!(initial.hits.iter().all(|h| {
+            h.channels
+                .iter()
+                .any(|c| c.channel == ExplainChannel::Overlap)
+                && h.channels
+                    .iter()
+                    .any(|c| c.channel == ExplainChannel::Recency)
+                && h.channels
+                    .iter()
+                    .any(|c| c.channel == ExplainChannel::Proximity)
+        }));
+        // c_wide spans up to i64::MAX (distance = 1 at target = i64::MAX) while c_extreme ends at 0 (distance = i64::MAX + 1).
+        assert_eq!(record(&initial.hits[0].hit), SearchRef::Claim(c_wide));
+
+        let _ = db.memory(other, "extperiod external");
+        let _ = db.memory(scope, "extperiod future");
+        req.known_at = Some(pinned_known_at);
+        assert_eq!(explain(&db, &req), initial);
     }
 }

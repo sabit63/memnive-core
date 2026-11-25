@@ -1,8 +1,8 @@
 # 時間を扱う検索方式と RRF の順位（設計案）
 
 - **作成日**: 2026-11-25
-- **最終更新**: 2026-11-25（Phase 0〜3 を実装・検証済み。Phase 4 は評価結果を踏まえて後続タスクへ切り分けました）
-- **ステータス**: Phase 0〜3 実装済み（Phase 4 `SearchRanking` のみ未着手・別タスク）
+- **最終更新**: 2026-11-25（Phase 0〜4 を実装・検証済み。8.3 `changes_between` のみ増分エクスポート設計に合わせて別タスク）
+- **ステータス**: Phase 0〜4 実装済み（8.3 `changes_between` のみ未着手・別タスク）
 - **関連文書**:
   - [検索構造](../design/search.md)（「並べ方」「知識の条件」「記録時点」）
   - [検索ランキングの評価データと使い方](../evaluation/search-tests.md)（評価データ・`search_eval` の実行とキャッシュ再生成手順）
@@ -374,6 +374,17 @@ RRF は値の差を捨てます。時間の順位では、1 日前と 1 年前�
 | 多段グラフ・PageRank | 今の 1 歩の関係と共通プロフィールで足りないと評価で分かってから考えます。[判断の前提](../design/over-engineering.md#判断の前提共通の線引き)の「実測に基づく最適化」に合わせます |
 
 ## 13. 後からの変更
+
+### 2026-11-25: Phase 4（オプトイン `SearchRanking`：`recency`・`near_time`）を実装・検証しました
+
+Phase 4（`SearchInput::ranking: SearchRanking { recency: Option<RecencyAxis>, near_time: Option<i64> }`）を実装し、評価クエリも `time-03-near-jan`・`time-04-valid-from`・`time-05-expiry` を加えて 40 問へ拡充したうえで、`time-02` を含む全 Phase 4 ケースを有効化・検証しました。
+
+実装時の確定仕様は次の 4 点です。
+
+1. **7 チャネル可変・重み付き RRF（`Recency`・`Proximity` の重みは `0.5`）**: 既存の既定 5 チャネル（`Lexical`・`Semantic`・`Relation`・`Correction`・`Overlap`）の重み `1.0` に対し、オプトインの `Recency`・`Proximity` は重み `0.5` としました。これにより一致の関連性を主役に保ちつつ、同じ関連度帯や同点帯で新しさ・時間近接が効果的に順位を分け、基準時刻外・軸のない記録（`Unbounded` の `valid_from`、`Unknown`、逆順、Topic/Entity）は順位なし（寄与 0 で中立）として優遇を防いでいます（加算は従来どおり寄与の大きい順、`SearchRanking::default()` 時は未動作で既存順位は不変です）。
+2. **`RecencyAxis` 4 軸と基準時刻**: `At`（`validity: At(t)` 時は `t`、それ以外は `known_at`）、`Recorded`（常に `known_at` 基準の `saved_at` / `known_from`）、`ValidFrom`（解決済み `valid_from`、基準時刻は `At(t)` なら `t`、`Period` なら `to.saturating_sub(1)`、`None` なら `known_at`）、`Expiry`（有効中と `Unbounded` が elapsed `0` で同順位 1、終了済みは半開区間 `[start, end)` の最終有効 ms `end - 1` 基準で `(ref_time - end + 1)` ms）を定義しました。
+3. **`near_time` の離散ミリ秒距離と `occurred` 副順位・フォールバック**: 半開区間 `[start, end)` は包含が `0`、`target < start` が `start - target`、`target >= end` が `target - end + 1`（片側 `Unknown` でも範囲外確定なら算出、逆順・判定不能は順位なし）とし、Memory は `|at - target|`（距離 0 は `occurred_distance = Some(0)`）、Claim は `min(valid_dist, occurred_dist)` に加え距離 0 時の第 2 キーとして `occurred_dist` を使うことで、`At(t)` 下での Claim 同士の差異化および `Unknown` 適用期間へのフォールバックを両立しました（Topic・Entity は順位なし、`u128`/`i128` 演算で `i64::MIN`/`MAX` も安全です）。
+4. **評価結果（`search_eval --compare-baseline`）**: 全 40 問（待機 `Pend = 0`）で、合格数は `23/40 → 38/40`、MRR は `0.717 → 0.908 (+0.191)`、NDCG@5 は `0.658 → 0.902 (+0.244)`、Pairs は `18/34 → 34/34`、`phase4` は `2/5 → 5/5`（NDCG@5 `0.719 → 0.921`, Pairs `4/10 → 10/10`）となりました。未達の 2 件は既知の `firstHit`（`corr-07-hybrid-now`・`hyb-03` でいずれも 2 位）です。
 
 ### 2026-11-25: Phase 0〜3 を実装・検証し、確定仕様を反映しました
 

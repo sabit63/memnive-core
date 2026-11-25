@@ -5,9 +5,10 @@ use rusqlite::{Params, Row, named_params};
 
 use super::conditions::Filters;
 use super::hits::ClaimTimes;
-use super::rank::{self, Channel, OverlapScore, SemanticMatch};
+use super::rank::{self, Channel, OverlapScore, ProximityScore, SemanticMatch};
 use super::{
-    DEFAULT_SIMILARITY, QueryVector, RankOptions, SearchInput, SearchOutput, SearchValidity,
+    DEFAULT_SIMILARITY, QueryVector, RankOptions, RecencyAxis, SearchInput, SearchOutput,
+    SearchValidity,
 };
 use crate::db::Reader;
 use crate::error::{Error, Result};
@@ -50,6 +51,8 @@ pub(super) struct Candidate {
     pub(super) semantic: Option<SemanticMatch>,
     pub(super) claim_times: Option<ClaimTimes>,
     pub(super) overlap: Option<OverlapScore>,
+    pub(super) recency: Option<u128>,
+    pub(super) proximity: Option<ProximityScore>,
     pub(super) ranks: [Option<usize>; Channel::COUNT],
     pub(super) fused: f64,
     pub(super) unverified: bool,
@@ -329,6 +332,20 @@ impl Snapshot<'_> {
         } else {
             None
         };
+        let recency_axis = self
+            .options
+            .temporal_ranking
+            .then_some(self.input.ranking.recency)
+            .flatten();
+        let near_time = self
+            .options
+            .temporal_ranking
+            .then_some(self.input.ranking.near_time)
+            .flatten();
+        let needs_claim_times = matches!(
+            recency_axis,
+            Some(RecencyAxis::ValidFrom | RecencyAxis::Expiry)
+        ) || near_time.is_some();
         for (key, scores) in matches {
             self.reader.check()?;
             if !kinds.contains(&key.kind) || !filters.allows_relation(key) {
@@ -351,6 +368,9 @@ impl Snapshot<'_> {
             let Some(is_unverified) = filters.unverified(self, &mut candidate)? else {
                 continue;
             };
+            if key.kind == Claim && needs_claim_times && candidate.claim_times.is_none() {
+                candidate.claim_times = Some(self.claim_times(key.row)?);
+            }
             candidate.unverified = is_unverified;
             candidate.ranks[Channel::Relation.index()] = related.get(&key).copied();
             candidate.ranks[Channel::Correction.index()] = corrected.get(&key).copied();
@@ -359,6 +379,17 @@ impl Snapshot<'_> {
             {
                 candidate.overlap =
                     rank::compute_overlap(range, mode, &times.valid_from, &times.valid_to);
+            }
+            if let Some(axis) = recency_axis {
+                candidate.recency = rank::compute_recency(
+                    axis,
+                    self.known_at,
+                    self.input.conditions.validity,
+                    &candidate,
+                );
+            }
+            if let Some(target) = near_time {
+                candidate.proximity = rank::compute_proximity(target, &candidate);
             }
             if is_unverified {
                 unverified.push(candidate);
@@ -376,6 +407,12 @@ impl Snapshot<'_> {
             }
             if overlap_spec.is_some() {
                 rank::overlap_ranks(self.reader, group)?;
+            }
+            if recency_axis.is_some() {
+                rank::recency_ranks(self.reader, group)?;
+            }
+            if near_time.is_some() {
+                rank::proximity_ranks(self.reader, group)?;
             }
             for candidate in group.iter_mut() {
                 self.reader.check()?;
@@ -428,6 +465,8 @@ impl Snapshot<'_> {
             semantic,
             claim_times: None,
             overlap: None,
+            recency: None,
+            proximity: None,
             ranks: [None; Channel::COUNT],
             fused: 0.0,
             unverified: false,
@@ -616,6 +655,14 @@ fn explain_channels(
                     }
                     super::ValidPeriodMode::Covers => (Some(overlap.tightness()), None),
                 },
+                None => (None, None),
+            },
+            Channel::Recency => (candidate.recency.map(|elapsed| elapsed as f64), None),
+            Channel::Proximity => match candidate.proximity {
+                Some(proximity) => (
+                    Some(proximity.distance as f64),
+                    proximity.occurred_distance.map(|d| d as f64),
+                ),
                 None => (None, None),
             },
         };

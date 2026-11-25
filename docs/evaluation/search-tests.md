@@ -14,7 +14,7 @@
   - [キャッシュの再現性検証（`--verify-vectors`）](#キャッシュの再現性検証--verify-vectors)
   - [引数と環境変数](#引数と環境変数)
 - [指標と出力の見方](#指標と出力の見方)
-- [ベースラインと Phase 0〜3 の比較記録](#ベースラインと-phase-03-の比較記録)
+- [ベースラインと Phase 0〜4 の比較記録](#ベースラインと-phase-04-の比較記録)
 - [評価データの設計と更新手順](#評価データの設計と更新手順)
 
 ---
@@ -26,7 +26,7 @@
 | ファイル | 役割 |
 | --- | --- |
 | [`search-cases/corpus.json`](../../crates/memnive-core/search-cases/corpus.json) | 日英混在の時系列コーパス。2 Scope（`project`・`other`）と 4 つの記録時点チェックポイント（`t1_initial`〜`t4_final`）で、背景ノイズ・希少語・長文・訂正/撤回・閉じた判断・区間重なり・共通プロフィール統合を定義 |
-| [`search-cases/queries.json`](../../crates/memnive-core/search-cases/queries.json) | 評価クエリ 37 問。カテゴリ・対象フェーズ・段階的関連度（grade 1〜3）・構造アサーション（1 位・必須包含/除外・ペア順序・抜粋検証・未確認不変性）を定義 |
+| [`search-cases/queries.json`](../../crates/memnive-core/search-cases/queries.json) | 評価クエリ 40 問。カテゴリ・対象フェーズ・段階的関連度（grade 1〜3）・構造アサーション（1 位・必須包含/除外・ペア順序・抜粋検証・未確認不変性）を定義 |
 | [`search-cases/vectors.json`](../../crates/memnive-core/search-cases/vectors.json) | ローカル Embedding モデルで事前計算した Vector キャッシュ。モデル名・次元数・`min_similarity` と、各テキストの SHA-256 およびリトルエンディアン `f32` の Base64 を保持 |
 | [`src/testing/search_eval.rs`](../../crates/memnive-core/src/testing/search_eval.rs) | 厳格スキーマ検証（`deny_unknown_fields`）、SHA-256 整合検証、`TestDb` 構築、IR 指標計算、`min_similarity` キャリブレーション、オフライン単体テスト |
 | [`examples/search_eval.rs`](../../crates/memnive-core/examples/search_eval.rs) | 評価レポート表示・`HttpEmbedder` による `--embed` 再生成・`--verify-vectors` 再検証を行う CLI |
@@ -39,16 +39,16 @@
 
 ### オフライン評価
 
-同梱の `vectors.json` を使って全 37 問を評価し、カテゴリ別・フェーズ別の集計表を出します。
+同梱の `vectors.json` を使って全 40 問を評価し、カテゴリ別・フェーズ別の集計表を出します。
 
 ```sh
 cargo run --offline -p memnive-core --example search_eval --features testing
 ```
 
-各クエリの上位ヒット・`fused` スコア・有効チャネル順位内訳（`[Lex#1 Sem#2 Ovl#1]` 等）・字句スコア・Vector 類似度・失敗したアサーションの内訳を見るには `--verbose` を付けます。特定のカテゴリだけに絞る場合は `--category` を、旧ベースラインとの比較表を出す場合は `--compare-baseline` を使います。
+各クエリの上位ヒット・`fused` スコア・有効チャネル順位内訳（`[Lex#1 Sem#2 Ovl#1 Rec#1 Prx#1]` 等）・字句スコア・Vector 類似度・失敗したアサーションの内訳を見るには `--verbose` を付けます。特定のカテゴリだけに絞る場合は `--category` を、旧ベースラインとの比較表を出す場合は `--compare-baseline` を使います。
 
 ```sh
-# ベースライン（Phase 3 無効・非同点順位）と現行（Phase 0〜3 既定オン）を比較
+# ベースライン（Phase 3・4 無効・非同点順位）と現行（Phase 0〜4）を比較
 cargo run --offline -p memnive-core --example search_eval --features testing -- --compare-baseline
 
 # 全クエリの詳細を表示
@@ -71,7 +71,7 @@ cargo test --offline -p memnive-core --lib testing::search_eval
 1. `corpus.json`・`queries.json` のスキーマ厳格一致と、全 ID・チェックポイント・時刻文字列の参照整合。
 2. `TestDb` 構築後の SQLite 外部キー整合（`pragma_foreign_key_check == 0`）。
 3. `vectors.json` が存在する場合、全エントリの次元数・有限性・非ゼロノルム、および**各テキストの SHA-256 が `corpus.json`・`queries.json` と完全一致すること**。
-4. ベースライン構成の基準 15 問と既定構成の Phase 0〜3 までの 35 問で、各ケースの条件を確認します。
+4. ベースライン構成の基準 15 問と現行構成の Phase 0〜4 までの全 40 問で、各ケースの条件を確認します。
 5. `hyb-03` と `corr-07-hybrid-now` では、期待する記録が 1 位のときだけ評価に合格します。現在はいずれも 2 位です。回帰テストは、この場合に 1 位条件の失敗が報告されることを検証します。3 位以下への後退や、同じケースのほかの条件の失敗でも回帰テストが落ちます。
 
 ### Vector キャッシュの再生成（`--embed`）
@@ -130,7 +130,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 | 列 | 意味 |
 | --- | --- |
 | `Pass` | 実行したクエリ（`Pend` を除く）のうち、`assertions` をすべて満たした件数 |
-| `Pend` | 未実装の入力項目（現在は Phase 4 の `nearTime` のみ）を使うため待機中の件数 |
+| `Pend` | 未実装の入力項目を使うため待機中の件数（Phase 0〜4 完了時点で 0 件） |
 | `MRR` | 関連度 grade ≥ 1 の正解が最初に現れた順位の逆数（平均）。1.000 が最高 |
 | `NDCG@5` / `NDCG@10` | 段階的関連度（grade 1〜3）を使った上位 5 件・10 件の正規化割引累積利得 |
 | `Rec@10` | 関連度 grade ≥ 1 の正解のうち上位 10 件に入った割合 |
@@ -143,11 +143,11 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 - `phase3_correction`（6 問）: 訂正・撤回先への伝播で改善を測るクエリ。現行実装では 5 問合格し、`corr-07-hybrid-now` が 1 位条件を満たしません。
 - `phase3_overlap`（3 問）: `validity: Period` 時の区間重なり順位（既定オン）で改善を測るクエリ（実装済み・合格）。
 - `phase3_idf`（7 問）: IDF 重み付き被覆率（既定オン）で改善を測るクエリ（実装済み・合格）。
-- `phase4`（2 問）: 新しさ・時間近接（`near_time`）の検討用クエリ（`time-01` は実行、`time-02` は待機）。
+- `phase4`（5 問）: 新しさ（`at`・`valid_from`・`expiry`）・時間近接（`near_time`）の検証クエリ（実装済み・5/5 合格・`Pend=0`）。
 
 ---
 
-## ベースラインと Phase 0〜3 の比較記録
+## ベースラインと Phase 0〜4 の比較記録
 
 2026-11-25 時点（`vectors.json` は `text-embedding-bge-m3`・1024 次元・128 エントリ・`min_similarity = 0.73`、`search_eval --compare-baseline` で実測）の比較結果です。`phase0`（`known_since`）は `SearchInput::known_since` として実装済みのため、`--baseline` でも 4/4 が実行対象になります。
 
@@ -158,8 +158,8 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 | `phase3_correction` | 0/6 → 5/6 | 0.194 → 0.792 (+0.597) | 0.022 → 0.765 (+0.743) | 0/0 → 0/0 |
 | `phase3_idf` | 3/7 → 7/7 | 0.670 → 0.893 (+0.222) | 0.662 → 0.919 (+0.257) | 7/12 → 12/12 |
 | `phase3_overlap` | 0/3 → 3/3 | 1.000 → 1.000 (+0.000) | 0.748 → 1.000 (+0.252) | 3/8 → 8/8 |
-| `phase4` | 1/1 → 1/1 | 1.000 → 1.000 (+0.000) | 1.000 → 1.000 (+0.000) | 1/1 → 1/1 |
-| **OVERALL** | **22/36 → 34/36** | **0.699 → 0.912 (+0.213)** | **0.659 → 0.902 (+0.243)** | **15/25 → 25/25** |
+| `phase4` | 2/5 → 5/5 | 0.900 → 0.900 (+0.000) | 0.719 → 0.921 (+0.202) | 4/10 → 10/10 |
+| **OVERALL** | **23/40 → 38/40** | **0.717 → 0.908 (+0.191)** | **0.658 → 0.902 (+0.244)** | **18/34 → 34/34** |
 
 `firstHit` は返却された先頭の ID を照合します。`corr-07-hybrid-now` の正解 `c_ret_v2` は旧構成の 6 位から 2 位に上がりました。`hyb-03` の正解 `c_hyb_oncall` は両構成とも 2 位でした。
 
@@ -178,7 +178,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 | `t3_closed` | `c_temp_corr_v2 → c_temp_corr_v1` の判断を `closeJudgment` で閉じた状態 | 閉じた判断の非伝播（`corr-05-closed`）、IDF・訂正・区間重なりの基準時点 |
 | `t4_final` | 別 Scope（`other`）への希少語ノイズ 8 件、および `project` Scope への `t3_closed` 以降の未来ノイズ 8 件を追加 | 読取り Scope 外・記録時点後の書込みが `t3_closed` の IDF や順位を汚染しないことの確認、空区間 `(t4_final, t4_final]`（`since-04`） |
 
-### クエリのカテゴリ内訳（`queries.json`・37 問）
+### クエリのカテゴリ内訳（`queries.json`・40 問）
 
 | カテゴリ | 件数 | 主な検証観点 |
 | --- | --- | --- |
@@ -189,7 +189,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 | `known_since` | 4 | 新規記録のみ抽出、既存入口 Entity 経由の新 Claim 取得、新 Topic 経由の旧 Claim 除外、空区間 |
 | `vector_hybrid` | 3 | 字句一致ゼロの日本語言い換え、英語クエリ→日本語 Claim クロスリンガル、字句＋意味＋関係の三経路合算 |
 | `guard` | 3 | 古い普遍的手順が新しい雑談に負けないこと、`include_unknown` 切替えによる確かな候補列の不変性 |
-| `recency` / `near_time` | 2 | Phase 4 の新しさ・時間近接の基準クエリ |
+| `recency` / `near_time` | 5 | Phase 4 の新しさ（`at`・`valid_from`・`expiry`）・時間近接（`near_time` の 5月/1月 切替え）の検証クエリ |
 
 ### ケースを追加・変更するとき
 

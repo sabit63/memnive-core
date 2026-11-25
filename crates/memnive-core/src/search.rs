@@ -167,6 +167,35 @@ impl Default for SearchConditions {
     }
 }
 
+/// Which time axis to prefer more recent records on when ranking results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecencyAxis {
+    /// Utterance time (or saved time) for Memories, newest evidence time for Claims,
+    /// and publication time for Topics and Entities (`SearchHit::at`).
+    At,
+    /// Record time: saved time for Memories and publication time (`known_from`)
+    /// for Claims, Topics and Entities.
+    Recorded,
+    /// Resolved validity start (`valid_from`) for Claims only; `Unbounded`,
+    /// `Unknown`, inverted bounds and non-Claims receive no recency rank.
+    ValidFrom,
+    /// Elapsed time since a Claim's resolved validity end (`valid_to`), with `0`
+    /// while still valid or `Unbounded`; `Unknown`, inverted bounds and non-Claims
+    /// receive no recency rank.
+    Expiry,
+}
+
+/// Optional temporal ranking preferences beyond the default lexical, semantic,
+/// relation, correction and period-overlap ranks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchRanking {
+    /// Prefer more recent records on this axis, relative to the record time or
+    /// the requested validity instant.
+    pub recency: Option<RecencyAxis>,
+    /// Softly prefer records close to this instant in UTC Unix milliseconds without filtering.
+    pub near_time: Option<i64>,
+}
+
 /// The input of `search`. A nonempty query is required.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchInput {
@@ -183,6 +212,8 @@ pub struct SearchInput {
     pub scope: SearchScope,
     /// The knowledge conditions.
     pub conditions: SearchConditions,
+    /// Optional temporal ranking preferences.
+    pub ranking: SearchRanking,
     /// The exclusive lower bound for record time: returns only records that
     /// became visible after this time (up to and including `known_at`).
     pub known_since: Option<i64>,
@@ -309,6 +340,7 @@ pub(super) struct RankOptions {
     pub(super) correction_propagation: bool,
     pub(super) period_overlap: bool,
     pub(super) tied_direct_ranks: bool,
+    pub(super) temporal_ranking: bool,
 }
 
 impl Default for RankOptions {
@@ -318,6 +350,7 @@ impl Default for RankOptions {
             correction_propagation: true,
             period_overlap: true,
             tied_direct_ranks: true,
+            temporal_ranking: true,
         }
     }
 }
@@ -334,6 +367,8 @@ pub struct SearchEvalOptions {
     pub period_overlap: bool,
     /// Assign competition ranks to tied lexical or semantic scores.
     pub tied_direct_ranks: bool,
+    /// Apply opt-in `SearchRanking` preferences (`recency` and `near_time`).
+    pub temporal_ranking: bool,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -344,6 +379,7 @@ impl Default for SearchEvalOptions {
             correction_propagation: true,
             period_overlap: true,
             tied_direct_ranks: true,
+            temporal_ranking: true,
         }
     }
 }
@@ -358,6 +394,7 @@ impl SearchEvalOptions {
             correction_propagation: false,
             period_overlap: false,
             tied_direct_ranks: false,
+            temporal_ranking: false,
         }
     }
 }
@@ -370,6 +407,7 @@ impl From<SearchEvalOptions> for RankOptions {
             correction_propagation: options.correction_propagation,
             period_overlap: options.period_overlap,
             tied_direct_ranks: options.tied_direct_ranks,
+            temporal_ranking: options.temporal_ranking,
         }
     }
 }
@@ -388,6 +426,10 @@ pub enum ExplainChannel {
     Correction,
     /// Validity period overlap or coverage quality.
     Overlap,
+    /// Opt-in recency on the requested time axis.
+    Recency,
+    /// Opt-in proximity to the requested `near_time` instant.
+    Proximity,
 }
 
 /// One active channel's rank, weight and raw score for a hit.
@@ -463,7 +505,7 @@ impl PreparedSearch {
 
 impl Core {
     /// Returns the closest records by combining lexical, semantic, relation,
-    /// correction and period-overlap ranks.
+    /// correction, period-overlap and optional temporal ranking preferences.
     ///
     /// # Errors
     /// Returns an error for invalid input, unknown Scopes, conflicting Vector

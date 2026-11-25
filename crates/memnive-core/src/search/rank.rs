@@ -1,11 +1,11 @@
 use std::cmp::{Ordering, Reverse};
 
-use super::ValidPeriodMode;
 use super::candidates::Candidate;
+use super::{RecencyAxis, SearchTimeRange, SearchValidity, ValidPeriodMode};
 use crate::db::Reader;
 use crate::error::Result;
 use crate::model::TimeBound;
-use crate::search::SearchTimeRange;
+use crate::types::RecordKind;
 
 // The smoothing constant used by search's reciprocal rank fusion.
 pub(super) const RRF_K: f64 = 60.0;
@@ -18,16 +18,20 @@ pub(super) enum Channel {
     Relation = 2,
     Correction = 3,
     Overlap = 4,
+    Recency = 5,
+    Proximity = 6,
 }
 
 impl Channel {
-    pub(super) const COUNT: usize = 5;
+    pub(super) const COUNT: usize = 7;
     pub(super) const ALL: [Self; Self::COUNT] = [
         Self::Lexical,
         Self::Semantic,
         Self::Relation,
         Self::Correction,
         Self::Overlap,
+        Self::Recency,
+        Self::Proximity,
     ];
 
     pub(super) const fn index(self) -> usize {
@@ -35,7 +39,12 @@ impl Channel {
     }
 
     pub(super) const fn weight(self) -> f64 {
-        1.0
+        match self {
+            Self::Lexical | Self::Semantic | Self::Relation | Self::Correction | Self::Overlap => {
+                1.0
+            }
+            Self::Recency | Self::Proximity => 0.5,
+        }
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -46,6 +55,8 @@ impl Channel {
             Self::Relation => super::ExplainChannel::Relation,
             Self::Correction => super::ExplainChannel::Correction,
             Self::Overlap => super::ExplainChannel::Overlap,
+            Self::Recency => super::ExplainChannel::Recency,
+            Self::Proximity => super::ExplainChannel::Proximity,
         }
     }
 }
@@ -127,6 +138,129 @@ pub(super) fn compute_overlap(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProximityScore {
+    pub(super) distance: u128,
+    pub(super) occurred_distance: Option<u128>,
+}
+
+impl ProximityScore {
+    pub(super) fn cmp_closeness(&self, other: &Self) -> Ordering {
+        self.distance.cmp(&other.distance).then_with(|| {
+            match (self.occurred_distance, other.occurred_distance) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            }
+        })
+    }
+}
+
+pub(super) fn compute_recency(
+    axis: RecencyAxis,
+    known_at: i64,
+    validity: Option<SearchValidity>,
+    candidate: &Candidate,
+) -> Option<u128> {
+    let ref_time = match axis {
+        RecencyAxis::Recorded => known_at,
+        RecencyAxis::At => match validity {
+            Some(SearchValidity::At(at)) => at,
+            _ => known_at,
+        },
+        RecencyAxis::ValidFrom | RecencyAxis::Expiry => match validity {
+            Some(SearchValidity::At(at)) => at,
+            Some(SearchValidity::Period { range, .. }) => range.to.saturating_sub(1),
+            None => known_at,
+        },
+    };
+    match axis {
+        RecencyAxis::At => elapsed_since(ref_time, candidate.at),
+        RecencyAxis::Recorded => elapsed_since(ref_time, candidate.known_from),
+        RecencyAxis::ValidFrom => {
+            let times = candidate.claim_times.as_ref()?;
+            let (start, end) = (times.valid_from.resolved_at(), times.valid_to.resolved_at());
+            if start.zip(end).is_some_and(|(s, e)| s >= e) {
+                return None;
+            }
+            elapsed_since(ref_time, start?)
+        }
+        RecencyAxis::Expiry => {
+            let times = candidate.claim_times.as_ref()?;
+            let (start, end) = (times.valid_from.resolved_at(), times.valid_to.resolved_at());
+            if start.zip(end).is_some_and(|(s, e)| s >= e) {
+                return None;
+            }
+            match end {
+                Some(end) if end > ref_time => Some(0),
+                Some(end) => Some((i128::from(ref_time) - i128::from(end) + 1) as u128),
+                None if times.valid_to == TimeBound::Unbounded => Some(0),
+                None => None,
+            }
+        }
+    }
+}
+
+fn elapsed_since(reference: i64, timestamp: i64) -> Option<u128> {
+    (timestamp <= reference).then(|| (i128::from(reference) - i128::from(timestamp)) as u128)
+}
+
+pub(super) fn compute_proximity(target: i64, candidate: &Candidate) -> Option<ProximityScore> {
+    match candidate.key.kind {
+        RecordKind::Memory => {
+            let distance = u128::from(candidate.at.abs_diff(target));
+            Some(ProximityScore {
+                distance,
+                occurred_distance: (distance == 0).then_some(0),
+            })
+        }
+        RecordKind::Claim => {
+            let times = candidate.claim_times.as_ref()?;
+            let valid_dist = interval_distance(target, &times.valid_from, &times.valid_to);
+            let occurred_dist = times
+                .occurred
+                .as_ref()
+                .and_then(|(from, to)| interval_distance(target, from, to));
+            let distance = match (valid_dist, occurred_dist) {
+                (Some(v), Some(o)) => v.min(o),
+                (Some(v), None) => v,
+                (None, Some(o)) => o,
+                (None, None) => return None,
+            };
+            let occurred_distance = (distance == 0).then_some(occurred_dist).flatten();
+            Some(ProximityScore {
+                distance,
+                occurred_distance,
+            })
+        }
+        RecordKind::Topic | RecordKind::Entity => None,
+    }
+}
+
+fn interval_distance(target: i64, from: &TimeBound, to: &TimeBound) -> Option<u128> {
+    let (start, end) = (from.resolved_at(), to.resolved_at());
+    if start.zip(end).is_some_and(|(s, e)| s >= e) {
+        return None;
+    }
+    if let Some(s) = start
+        && target < s
+    {
+        return Some((i128::from(s) - i128::from(target)) as u128);
+    }
+    if let Some(e) = end
+        && target >= e
+    {
+        return Some((i128::from(target) - i128::from(e) + 1) as u128);
+    }
+    if (start.is_none() && *from != TimeBound::Unbounded)
+        || (end.is_none() && *to != TimeBound::Unbounded)
+    {
+        return None;
+    }
+    Some(0)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SemanticMatch {
     pub(super) score: f64,
@@ -146,7 +280,11 @@ pub(super) fn direct_ranks(
                 .semantic
                 .filter(|hit| hit.score >= minimum)
                 .map(|hit| hit.score),
-            Channel::Relation | Channel::Correction | Channel::Overlap => None,
+            Channel::Relation
+            | Channel::Correction
+            | Channel::Overlap
+            | Channel::Recency
+            | Channel::Proximity => None,
         };
         candidates.sort_unstable_by(|a, b| {
             compare_score(score(b), score(a)).then_with(|| a.tie_key().cmp(&b.tie_key()))
@@ -235,6 +373,26 @@ pub(super) fn overlap_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) -
         Channel::Overlap,
         |candidate| candidate.overlap,
         |a, b| b.cmp_quality(a),
+    )
+}
+
+pub(super) fn recency_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
+    assign_dense_ranks(
+        reader,
+        candidates,
+        Channel::Recency,
+        |candidate| candidate.recency,
+        Ord::cmp,
+    )
+}
+
+pub(super) fn proximity_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
+    assign_dense_ranks(
+        reader,
+        candidates,
+        Channel::Proximity,
+        |candidate| candidate.proximity,
+        ProximityScore::cmp_closeness,
     )
 }
 
