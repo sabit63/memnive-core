@@ -52,7 +52,11 @@ impl fmt::Display for SqliteError {
     }
 }
 
-impl std::error::Error for SqliteError {}
+impl std::error::Error for SqliteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.0)
+    }
+}
 
 impl SqliteError {
     pub(crate) fn code(&self) -> Option<rusqlite::ErrorCode> {
@@ -182,5 +186,25 @@ impl Error {
             self,
             Self::Sqlite(error) if error.code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+
+    use super::Error;
+
+    #[test]
+    fn sqlite_error_exposes_the_conversion_cause() {
+        let cause = io::Error::new(io::ErrorKind::InvalidData, "invalid stored value");
+        let error = Error::from(rusqlite::Error::ToSqlConversionFailure(Box::new(cause)));
+
+        let cause = error
+            .source()
+            .and_then(std::error::Error::source)
+            .and_then(|cause| cause.downcast_ref::<io::Error>());
+        assert_eq!(cause.map(io::Error::kind), Some(io::ErrorKind::InvalidData));
     }
 }

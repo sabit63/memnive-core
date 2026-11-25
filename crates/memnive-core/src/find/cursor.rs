@@ -18,6 +18,22 @@ pub(crate) struct PageKey {
 }
 
 impl PageKey {
+    pub(crate) fn validate_for_cursor(
+        self,
+        known_at: i64,
+        requested_at: Option<i64>,
+    ) -> Result<RecordKind> {
+        let kind = self.kind()?;
+        if known_at < 0
+            || self.row_id <= 0
+            || self.at < 0
+            || requested_at.is_some_and(|requested| known_at > requested)
+        {
+            return Err(Error::InvalidCursor);
+        }
+        Ok(kind)
+    }
+
     pub(crate) fn kind(self) -> Result<RecordKind> {
         match self.kind {
             0 => Ok(RecordKind::Memory),
@@ -49,15 +65,11 @@ impl Cursor {
     pub(super) fn decode(encoded: &str) -> Result<Self> {
         let json = encoded.strip_prefix(PREFIX).ok_or(Error::InvalidCursor)?;
         let cursor: Self = serde_json::from_str(json).map_err(|_| Error::InvalidCursor)?;
-        let kind = cursor.last.kind()?;
-        if cursor.known_at < 0
-            || cursor.memory_max < 0
-            || cursor.last.row_id <= 0
-            || cursor.last.at < 0
+        let kind = cursor
+            .last
+            .validate_for_cursor(cursor.known_at, cursor.requested_at)?;
+        if cursor.memory_max < 0
             || (kind == RecordKind::Memory && cursor.last.row_id > cursor.memory_max)
-            || cursor
-                .requested_at
-                .is_some_and(|requested| cursor.known_at > requested)
         {
             return Err(Error::InvalidCursor);
         }
