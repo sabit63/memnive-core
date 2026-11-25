@@ -433,7 +433,8 @@ pub struct QueryEvalResult {
     pub category: String,
     /// Target phase.
     pub target_phase: String,
-    /// Whether this query uses a feature not yet wired into `SearchInput` (e.g. `known_since`).
+    /// Input feature this query still waits for. Always `None` now that
+    /// Phases 0-4 are wired into `SearchInput`.
     pub pending_feature: Option<&'static str>,
     /// Returned symbolic record IDs in rank order.
     pub ranked_ids: Vec<String>,
@@ -515,6 +516,16 @@ pub struct VectorVerifyReport {
 const fn default_true() -> bool {
     true
 }
+
+const TARGET_PHASES: [&str; 7] = [
+    "baseline",
+    "phase0",
+    "phase3_correction",
+    "phase3_overlap",
+    "phase3_idf",
+    "phase4",
+    "correction_ranking",
+];
 
 /// Loads `corpus.json` and `queries.json` from `dir` and validates all cross-references.
 ///
@@ -714,6 +725,12 @@ pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), 
         if !query_ids.insert(query.id.clone()) {
             return Err(format!("duplicate query id {:?}", query.id));
         }
+        if !TARGET_PHASES.contains(&query.target_phase.as_str()) {
+            return Err(format!(
+                "query {:?} has unknown targetPhase {:?}",
+                query.id, query.target_phase
+            ));
+        }
         for scope in &query.input.scopes {
             require_contains(&scope_ids, scope, "query scope")?;
         }
@@ -885,6 +902,7 @@ pub fn validate_vector_cache(
         ));
     }
     let items = collect_embed_items(corpus, queries);
+    validate_embed_items_max_chars(&items, cache.max_chars)?;
     for item in &items {
         let Some(entry) = cache.entries.get(&item.key) else {
             return Err(format!(
@@ -918,6 +936,19 @@ pub fn validate_vector_cache(
     Ok(())
 }
 
+fn validate_embed_items_max_chars(items: &[EmbedItem], max_chars: u32) -> Result<(), String> {
+    for item in items.iter().filter(|item| !item.key.starts_with("query:")) {
+        let chars = crate::text::scalar_len(&item.text);
+        if chars > max_chars as usize {
+            return Err(format!(
+                "text {:?} has {chars} characters and does not fit in one chunk of maxChars {max_chars}",
+                item.key
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Generates a fresh [`VectorCacheFile`] using `embedder` for every text in `corpus` and `queries`.
 ///
 /// Identical texts are deduplicated before calling [`Embedder::embed`].
@@ -935,6 +966,7 @@ pub fn generate_vector_cache(
 ) -> Result<VectorCacheFile, String> {
     let target = embedder.target();
     let items = collect_embed_items(corpus, queries);
+    validate_embed_items_max_chars(&items, target.max_chars)?;
 
     let mut unique_texts = Vec::<String>::new();
     let mut text_to_index = HashMap::<String, usize>::new();
@@ -1277,7 +1309,7 @@ impl EvalWorkspace {
     }
 
     /// Evaluates every query in `queries.json` (optionally filtered by category)
-    /// using the default Phase 0-3 ranking behavior.
+    /// using the default ranking behavior (Phases 0-4).
     ///
     /// # Errors
     /// Returns an error if a search invocation itself returns an unexpected [`crate::Error`].
@@ -1308,6 +1340,30 @@ impl EvalWorkspace {
             let result = self.evaluate_one(query, options, &cancel)?;
             outputs_by_id.insert(query.id.clone(), result.verified_ids.clone());
             results.push(result);
+        }
+
+        // A category filter must not skip the query that a cross-query
+        // assertion compares against; it is evaluated but not reported.
+        let referenced_ids = self
+            .queries
+            .queries
+            .iter()
+            .filter(|query| category_filter.is_none_or(|cat| query.category == cat))
+            .filter_map(|query| query.assertions.verified_prefix_matches.as_ref())
+            .filter(|other_id| !outputs_by_id.contains_key(*other_id))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for other_id in referenced_ids {
+            let other = self
+                .queries
+                .queries
+                .iter()
+                .find(|query| query.id == other_id)
+                .ok_or_else(|| {
+                    format!("verifiedPrefixMatches references unknown query {other_id:?}")
+                })?;
+            let result = self.evaluate_one(other, options, &cancel)?;
+            outputs_by_id.insert(other_id, result.verified_ids);
         }
 
         // Second pass for cross-query assertions (e.g. `verifiedPrefixMatches`).
@@ -2090,18 +2146,6 @@ mod tests {
         assert!(!results.is_empty());
 
         for result in &results {
-            if !matches!(
-                result.target_phase.as_str(),
-                "baseline"
-                    | "phase0"
-                    | "phase3_correction"
-                    | "phase3_overlap"
-                    | "phase3_idf"
-                    | "phase4"
-                    | "correction_ranking"
-            ) {
-                continue;
-            }
             if workspace.vector_cache.is_none()
                 && matches!(
                     result.id.as_str(),
@@ -2118,5 +2162,60 @@ mod tests {
             );
             assert_no_query_regression(result);
         }
+    }
+
+    #[test]
+    fn bundled_queries_reject_unknown_target_phase() {
+        let (corpus, mut queries) = load_specs(&cases_dir()).unwrap();
+        queries.queries[0].target_phase = "phase_4".to_owned();
+
+        let error = validate_specs(&corpus, &queries).unwrap_err();
+        assert!(error.contains("targetPhase"), "{error}");
+    }
+
+    #[test]
+    fn category_filtered_evaluation_checks_cross_category_prefixes() {
+        let (corpus, mut queries) = load_specs(&cases_dir()).unwrap();
+        let query = queries
+            .queries
+            .iter_mut()
+            .find(|query| query.id == "guard-02-no-unknown")
+            .unwrap();
+        query.assertions.verified_prefix_matches = Some("idf-01".to_owned());
+        let workspace = EvalWorkspace::build(corpus, queries, None).unwrap();
+        let category = workspace
+            .queries
+            .queries
+            .iter()
+            .find(|query| query.id == "guard-02-no-unknown")
+            .unwrap()
+            .category
+            .clone();
+
+        let results = workspace.evaluate_all(Some(&category)).unwrap();
+        let result = results
+            .iter()
+            .find(|result| result.id == "guard-02-no-unknown")
+            .unwrap();
+        assert!(
+            result
+                .failures
+                .iter()
+                .any(|failure| failure.contains("verified prefix mismatch")),
+            "{:?}",
+            result.failures
+        );
+    }
+
+    #[test]
+    fn vector_cache_rejects_text_over_max_chars() {
+        let (corpus, queries) = load_specs(&cases_dir()).unwrap();
+        let Some(mut cache) = load_vector_cache(&cases_dir(), &corpus, &queries).unwrap() else {
+            return;
+        };
+        cache.max_chars = 1;
+
+        let error = validate_vector_cache(&cache, &corpus, &queries).unwrap_err();
+        assert!(error.contains("maxChars"), "{error}");
     }
 }

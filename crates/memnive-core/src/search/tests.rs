@@ -1738,6 +1738,47 @@ fn full_match_follows_an_open_chain_even_after_two_partial_entries() {
 }
 
 #[test]
+fn a_successor_matching_every_term_keeps_the_correction_priority() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = [db.memory(scope, "evidence")];
+    let old = db.claim(scope, "retention policy thirty", &evidence);
+    let successor = db.claim(scope, "retention policy ninety", &evidence);
+    db.claim_judgment(successor, old, ClaimDecision::Corrects);
+    // Plain RRF puts this partial match first: lexical 2nd, semantic 1st and
+    // relation 1st outweigh the successor's lexical 1st and correction 1st.
+    let partial = db.claim(scope, "retention archive", &evidence);
+    let target = target();
+    db.vector(&target, VectorSubjectId::Claim(partial), &[1.0, 0.0]);
+    let _ = db.topic(scope, "retention", &[partial]);
+    for claim in [successor, partial] {
+        db.claim_time(claim, TimeAxis::ValidFrom, &TimeBound::Unbounded);
+        db.claim_time(claim, TimeAxis::ValidTo, &TimeBound::Unbounded);
+    }
+
+    let mut req = input(scope, "retention policy");
+    req.scope.kinds = vec![RecordKind::Claim];
+    req.scope.include_changed_claims = false;
+    req.conditions.validity = Some(SearchValidity::At(0));
+    req.query_vector = Some(vector(target));
+    let hits = explain(&db, &req).hits;
+    let ranked: Vec<_> = hits
+        .iter()
+        .map(|h| (record(&h.hit), h.correction_priority))
+        .collect();
+    // Matching every term must not rank the successor below where a
+    // successor without any match (a `Predecessor`) would be placed.
+    assert_eq!(
+        ranked,
+        [
+            (SearchRef::Claim(successor), CorrectionPriority::Direct),
+            (SearchRef::Claim(partial), CorrectionPriority::Ordinary),
+        ]
+    );
+    assert!(hits[1].fused > hits[0].fused);
+}
+
+#[test]
 fn correction_ranks_use_the_best_other_entry_in_a_cycle() {
     let db = TestDb::new();
     let scope = db.global_scope();
