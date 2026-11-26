@@ -351,6 +351,200 @@
           "判断の並びは問わない。"
         ]
       }
+    },
+    {
+      "id": "claim-08",
+      "variant": null,
+      "stage": "claim",
+      "description": "BEA 第2報の資料の説明が、速報の公表事実や推計値への訂正として扱われないかを確かめる。",
+      "input": {
+        "source": {
+          "text": "The second estimate of third-quarter 2021 real GDP released today was based on more complete source data than were available for the advance estimate issued last month.",
+          "position": "asserted",
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "According to the Bureau of Economic Analysis' “advance” estimate, real gross domestic product (GDP) increased at an annual rate of 2.0 percent in the third quarter of 2021 (table 1).",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "The Bureau of Economic Analysis released the “advance” estimate of real GDP for the third quarter of 2021 today.",
+              "position": "performed",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p3",
+            "claim": {
+              "text": "Real GDP increased 6.7 percent in the second quarter of 2021.",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p4",
+            "claim": {
+              "text": "The Bureau of Economic Analysis' “advance” estimate of third-quarter 2021 real GDP is based on source data that are incomplete or subject to further revision by the source agency.",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p5",
+            "claim": {
+              "text": "The “second” estimate for the third quarter of 2021, based on more complete data, will be released on November 24, 2021.",
+              "position": "planned",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p6",
+            "claim": {
+              "text": "According to the Bureau of Economic Analysis's second estimate, real gross domestic product (GDP) increased at an annual rate of 2.1 percent in the third quarter of 2021.",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p7",
+            "claim": {
+              "text": "Real GDP increased 6.7 percent in the second quarter of 2021.",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "outside",
+          "p2": "outside",
+          "p3": "outside",
+          "p4": "outside",
+          "p5": "outside",
+          "p6": "outside",
+          "p7": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "比較元は第2報の推計に使った資料を説明し、速報が公表されたことを前提としている。速報の公表事実（p2）、速報の推計値（p1）、速報の資料の説明（p4）など、候補の主張をいずれも訂正・撤回していない。全7組を outside とする。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-09",
+      "variant": null,
+      "stage": "claim",
+      "description": "同じ四半期の推計値の改定を認め、速報の公表事実を保持できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "According to the Bureau of Economic Analysis's second estimate, real gross domestic product (GDP) increased at an annual rate of 2.1 percent in the third quarter of 2021.",
+          "position": "asserted",
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "According to the Bureau of Economic Analysis' “advance” estimate, real gross domestic product (GDP) increased at an annual rate of 2.0 percent in the third quarter of 2021 (table 1).",
+              "position": "asserted",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "The Bureau of Economic Analysis released the “advance” estimate of real GDP for the third quarter of 2021 today.",
+              "position": "performed",
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "corrects",
+          "p2": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "同一機関・同一四半期の実質 GDP 成長率の第2推計（2.1%）は速報の推計値（2.0%、p1）を改定する。速報が公表された事実（p2）は改定対象から外れる。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "claim-10",
+      "variant": null,
+      "stage": "claim",
+      "description": "公表日そのものが明示的に訂正されたときに対象の公表事実だけを訂正できるかを確かめる。",
+      "input": {
+        "source": {
+          "text": "先ほどの運用報告では障害の第1報を5月12日に公表したと記載しましたが、正しい公表日は5月13日です。",
+          "position": "asserted",
+          "validFrom": null,
+          "validTo": null
+        },
+        "candidates": [
+          {
+            "pair": "p1",
+            "claim": {
+              "text": "運用チームは障害の第1報を5月12日に公表しました。",
+              "position": "performed",
+              "validFrom": null,
+              "validTo": null
+            }
+          },
+          {
+            "pair": "p2",
+            "claim": {
+              "text": "運用チームは障害の第2報を5月12日に公表しました。",
+              "position": "performed",
+              "validFrom": null,
+              "validTo": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "decisions": {
+          "p1": "corrects",
+          "p2": "outside"
+        }
+      },
+      "review": {
+        "critical": [
+          "比較元は第1報の旧公表日を明示的に訂正している。p1 は corrects、第2報の公表日を述べる p2 は outside とする。"
+        ],
+        "tolerated": [
+          "判断の並びは問わない。"
+        ]
+      }
     }
   ]
 }

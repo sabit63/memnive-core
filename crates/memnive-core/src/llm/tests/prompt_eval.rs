@@ -2333,13 +2333,13 @@ mod tests {
             }
         }
         assert_eq!(defaults.max_calls, 200);
-        let everything = settings(&output, &[]).unwrap();
+        let everything = settings(&output, &[(MAX_CALLS, "205")]).unwrap();
         let evaluation = Evaluation::prepare(&everything, &cases).unwrap();
-        assert_eq!(evaluation.selected.len(), 104);
+        assert_eq!(evaluation.selected.len(), 107);
         let pending = evaluation
             .pending(|model, stage| Some(model.input_limit_bytes(stage)))
             .unwrap();
-        assert_eq!(pending.jobs.len(), 199);
+        assert_eq!(pending.jobs.len(), 205);
 
         let settings = settings(
             &output,
