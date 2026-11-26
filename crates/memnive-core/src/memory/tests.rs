@@ -69,17 +69,19 @@ fn save_commits_the_verbatim_body_attributes_and_fts_row() {
     assert_eq!(memory.attributes.occurred_at, Some(0));
     assert_eq!(memory.attributes.source_tag, input.source_tag);
     assert_eq!(memory.attributes.saved_time_zone, system_time_zone());
-    let (write_time, conversation) = db
+    let (write_time, owner, conversation) = db
         .read(&cancel, |reader| {
-            let conversation = reader.query_row(
-                "SELECT conversation_id FROM memory_input WHERE input_id = ?",
-                [id],
-                |row| row.get::<_, Option<ConversationId>>(0),
-            )?;
-            Ok((known_at(reader, None)?, conversation))
+            let (owner, conversation): (Option<String>, Option<ConversationId>) = reader
+                .query_row(
+                    "SELECT owner, conversation_id FROM memory_input WHERE input_id = ?",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+            Ok((known_at(reader, None)?, owner, conversation))
         })
         .unwrap();
     assert_eq!(memory.attributes.saved_at, write_time);
+    assert_eq!(owner, input.speaker);
     assert_eq!(conversation, input.conversation_id);
     assert_eq!(
         db.query_i64(
