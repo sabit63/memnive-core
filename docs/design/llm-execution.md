@@ -67,6 +67,14 @@ sequenceDiagram
 
 ### 呼出しの流れ
 
+標準の道は `Core::run_llm_step` です。呼び出し側が段階（`LlmWorkQuery`）・Scope・生成（`&dyn Generator`）・送ってよいかを確かめる関数（`admit`）・方針（`LlmPolicy`：`Invalid` が何回続いたら諦めるか、`plan` を待つ長さ）を渡すと、`core` が次の 1〜5 を 1 単位の仕事について回し、結果（`LlmStep`）を返します。`admit` は選んだ仕事の Scope を受け取り、やり直しも含めて生成を呼ぶたびに直前と、上限に収まらない入力や `Invalid` が続いた応答に印を付ける前に呼ばれます。`false` なら呼ばず印も付けずに `NotAdmitted` で終わります（何も送らず書かず、仕事は残ります）。
+
+- **戻り値**: 仕事がない（`Idle`。Vector 待ちの Scope を含みます）、`plan` の待ちが残っている（`NotYet`）、1 単位を回した（`Ran`）のどれかです。`Ran` は、保存した（`Saved`・`Published`）、データが変わった（`Stale`。次の回で取り直します）、印を付けた（`Marked`：入力が上限に収まらない、`Invalid` が続いた）、通信に失敗した（`ApiFailed`。印は付けません）、`admit` が拒んだ（`NotAdmitted`）のどれかと、生成を呼んだ回数、最後の呼出しが応答を返したか（`responded`）を持ちます。
+- **`core` が決めること**: 入力の上限は渡された生成から読み、使用量の記録の ID・時刻・時間は `core` が作り、Provider とモデルの ID は生成から取ります。応答が返った後は、取消しの旗が立っても使用量と保存を書きます（呼んだ費用を記録から落とさないためです）。生成を呼ぶ前と、生成が取消しで戻ったときは何も記録しません。
+- **呼び出し側が決めること**: いつ呼ぶか、どの Scope を渡すか、どの生成を渡すか、`ApiFailed` の後にどれだけ待つかです。
+
+1〜5 の部品の操作は公開のまま残り、テスト・ベンチマーク・バッチのための低い層です。
+
 1. **未処理の一覧を取ります（`list_llm_work`）。** 段階（`LlmWorkQuery`）・Scope の一覧・件数（1〜100）を受け取り、未処理の対象を `LlmWork`（Scope・対象の鍵）の一覧で返します。失敗の印の付いた対象は返しません。`plan` だけは最初の未処理の Memory の保存時刻（`first_pending_saved_at`）も返します。抽出を始める時機（待つ長さ）は呼び出し側が決めます。
    - **判定の段階の前提**: `entity`・`claim` では Vector の接続先も渡します（`LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)`）。判定の対象がある Scope で、公開した Claim・Entity の名前・Entity の説明のどれかに、その接続先の Vector も失敗の印もないとき、Scope は Vector 待ちです。待ちの Scope からは対象を返さず、`waiting_for_vectors` で知らせます。名前の候補だけで先に判断すると、後から Vector が候補の組を足したときに判断がやり直しになり、Entity の所属が後から変わるためです。確認と一覧は同じ読取りで行います。
    - **対象のない Scope**: 判定の対象がない Scope は Vector を調べず、待ちにも入りません。何もしていないときの一覧で Claim・Entity を毎回すべて調べないためです。Vector の保存がどれだけ残っているかは、読むだけの `count_missing_vectors` で分かります。

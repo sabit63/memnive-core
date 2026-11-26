@@ -89,6 +89,8 @@ impl Core {
     /// Records one LLM call. For a known Scope, a resend with the same call
     /// ID records nothing and succeeds.
     ///
+    /// [`Self::run_llm_step`] records usage as part of processing one unit.
+    ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
     /// - [`crate::Error::Invalid`] for a negative start time or invalid

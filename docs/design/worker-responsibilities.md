@@ -62,20 +62,20 @@
 
 ## LLMの実行
 
-Worker は、未処理の一覧から保存と使用量の記録までをつなぎます（[LLM呼出しの流れ](llm-execution.md#呼出しの流れ)）。
+Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼ぶかを決め、戻り値を見て次の動きを決めます。1 単位の仕事の一覧・準備・呼出し・使用量の記録・保存・失敗の印は `core` が回します（[LLM呼出しの流れ](llm-execution.md#呼出しの流れ)）。部品の操作（`list_llm_work`・`prepare_llm_input`・`save_llm_response`・`mark_llm_failed`・`record_llm_usage`）は、テスト・ベンチマーク・バッチのための低い層です。
 
-- **時機**: `plan` の一覧が返す最初の未処理の Memory の保存時刻を見て、待つ長さ（今は 24 時間）や、待たずに始めるかを決めます。ほかの段階も、いつ一覧を取るかを決めます。
-- **呼出し**: `prepare_llm_input` にその段階の `Generator::input_limit_bytes` の値を渡し、`core` が返した段階ごとの指示文・Markdown・応答 Schema を生成の部品に渡し、応答の文字列と生成の識別子（`Reply` の `text` と `generator_id`）をそのまま `save_llm_response` に渡します。`Stale` なら準備し直します。
-- **失敗の扱い**: 何回で諦めるかは Worker が決め、`Invalid` が続くときや入力が上限に収まらないときは `mark_llm_failed` で札の対象に失敗の印を付けます。
+- **時機**: 段階ごとに、いつ `run_llm_step` を呼ぶかを決めます。`plan` を待つ長さ（今は 24 時間）は `LlmPolicy::plan_min_age_ms` で渡し、待ちが残っていれば `NotYet` の `ready_at` まで呼ばずに待ちます。
+- **生成を渡す**: 呼ぶたびに `&dyn Generator` を渡します。普段は `core` の検証済みの組（`HttpGenerator::new`）です。Provider が止まっていないか、設定が変わっていないか、その Scope に送ってよいかの確かめは、`admit` の関数で渡します。`core` は選んだ仕事の Scope を渡して、`Invalid` のやり直しも含めて生成を呼ぶたびに直前と、上限に収まらない入力や `Invalid` が続いた応答に印を付ける前にこれを呼び、`false` なら呼ばず印も付けずに `NotAdmitted` を返します。予備の生成に切り替えるときは、渡す生成を替えます。
+- **戻り値の扱い**: `Saved`・`Published` は進んだものとして数えます。`Stale` は次の回で一覧を取り直します。`NotAdmitted` は `admit` が拒んだので、許可や設定が戻るまで待ちます。`Marked` は、なぜ諦めたか（`InputTooLarge`・`InvalidResponse`）を Worker の記録に残して利用者に知らせます。`ApiFailed` は通信の失敗や混雑のような一時的な失敗で、印は付かないので、時間を置いて試し直し、認証の失敗なら設定が変わるまで止めます。Provider が応答を返したかは `responded` で見ます（最後の呼出しが応答を返したか）。結果だけでは決めません。たとえば通信の失敗の間に Scope が消えると、結果は `Stale` でも `responded` は `false` です。
+- **方針**: `Invalid` が何回続いたら諦めるかは `LlmPolicy::max_invalid` で渡します（今は 3 回）。
   - **印が付く対象**: 同一性判断（`entity`）では比較元の Entity です。訂正・撤回の調査（`claim`）では札の入力に入れた組（入力が上限に収まらない札では入れようとした先頭の組）に付き、残りの組や後から足された組があれば調査元は一覧に残ります。
-  - **上限を広げる場合の順番**: `claim` で印の付いた組は `clear_llm_failures` まで準備に入らないため、上限を大きくして試し直すときは印を付ける前に準備し直します。
-  - **戻り値の扱い**: `true` が返った印は保存と同じく進んだものとして数え、一覧を取り直します。`false` が返ったら札が今のデータと合わないので準備し直します（`entity` では準備の後に比較元の組が足されたときも `false` です）。
-  - **記録と一時的失敗**: なぜ諦めたかは Worker が自分の記録に残します。通信の失敗や混雑のような一時的な失敗には印を付けず、時間を置いて試し直します。印を外すときは `clear_llm_failures` を使います。
+  - **上限を広げる場合**: `claim` で印の付いた組は `clear_llm_failures` まで準備に入りません。上限の大きい生成で試し直すときは `clear_llm_failures` で印を外します。
+  - **失敗の一覧の表示**: `core` が印を付けてから Worker が `Marked` を受け取るまでの間に「再試行」で印を外すと、Worker の失敗の一覧に古い失敗が残ることがあります。表示が古くなるだけで、次の回で解消します。
 - **Vector の前提**: LLM の段階を動かすときは、Embedding の接続先を必ず設定します。Vector がないと、同一性判断の候補が名前の一致だけになって表記で結果が振れ、訂正・撤回の候補はできないためです（[構成と検索対象](search.md#構成と検索対象)）。
   - **接続先の設定がないとき**: `entity`・`claim` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たないので、接続先を渡さないと判定の段階は一覧できません。設定を知っているのは Worker です。
-  - **接続先を渡す**: `entity`・`claim` の段階の一覧と準備には、Vector の操作と同じ接続先を `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` で渡します。その Scope の Claim・Entity の Vector が揃っているかは `core` が一覧と準備のたびに確かめ、揃っていない Scope は一覧では対象を返さず `waiting_for_vectors` で返し、準備では `None` を返します（[呼出しの流れ](llm-execution.md#呼出しの流れ)）。Worker はこの確認を自分で行いません。準備が `None` を返したら一覧を取り直します。
-  - **待ちの表示**: `waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。状態の照会には `missing_vector_chunks` を使いません（区切れない記録に失敗の印を書き、接続先を登録することがあるためです）。
-- **使用量**: LLM を呼ぶたびに、成功も失敗も、呼出しごとの ID を付けて `record_llm_usage` で記録します。Provider が返した Token 数とかかった時間はそのまま渡し、SQLite に収まるように丸めません（`core` が受け止めます）。取消しで戻った呼出しは記録しません。
+  - **接続先を渡す**: `entity`・`claim` の段階の一覧と準備には、Vector の操作と同じ接続先を `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` で渡します。その Scope の Claim・Entity の Vector が揃っているかは `core` が一覧と準備のたびに確かめ、揃っていない Scope は一覧では対象を返さず `waiting_for_vectors` で返し、準備では `None` を返します（[呼出しの流れ](llm-execution.md#呼出しの流れ)）。Worker はこの確認を自分で行いません。準備の時点で待ちになっていれば、`run_llm_step` は `Stale` を返します。
+  - **待ちの表示**: 状態の表示は `list_llm_work` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。状態の照会には `missing_vector_chunks` を使いません（区切れない記録に失敗の印を書き、接続先を登録することがあるためです）。
+- **使用量**: `run_llm_step` が呼出しごとに記録します（呼出しの ID・時刻・時間は `core` が作り、Provider とモデルの ID は `Generator::provider_id`・`model_id` から取ります）。Worker が独自の `Generator` を実装するときは、この 2 つの ID を返します。部品の操作で自分で呼ぶときだけ、Worker が `record_llm_usage` で記録します。
 
 ## 生成の接続先
 

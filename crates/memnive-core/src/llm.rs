@@ -1,10 +1,11 @@
 //! The LLM stages: what is left to do, the input for a call, and the saving
 //! of a response.
 //!
-//! The caller calls the LLM. The core decides from its data what is not yet
-//! processed and returns the instructions, Markdown, response schema and preparation
-//! ticket for a call. It validates and stores the response the ticket belongs to.
-//! There is no job table: nothing is leased, counted or scheduled.
+//! [`Core::run_llm_step`] processes one unit of work with the caller's generator.
+//! Listing, preparation, saving, failure marking and usage recording form the
+//! lower layer for tests, benchmarks and batching. The core decides from its
+//! data what is not yet processed. There is no job table: nothing is leased,
+//! counted or scheduled.
 
 mod claim;
 mod contents;
@@ -15,6 +16,7 @@ mod origin;
 mod outdated;
 mod plan;
 mod prompt;
+mod step;
 mod target;
 mod ticket;
 mod validity;
@@ -23,6 +25,7 @@ mod validity;
 mod tests;
 
 pub use outdated::AcceptedGenerators;
+pub use step::{LlmMarkReason, LlmPolicy, LlmStep, LlmStepOutcome, LlmStepReport};
 pub use ticket::Ticket;
 
 #[cfg(any(test, feature = "testing"))]
@@ -208,6 +211,8 @@ impl Core {
     ///
     /// Checks Vector readiness only for Scopes with judgment work. Reports all
     /// Scopes whose work is waiting for Vectors, even if the work reaches `limit`.
+    ///
+    /// Use [`Self::run_llm_step`] to process one unit end to end.
     ///
     /// # Errors
     /// Returns [`crate::Error::Invalid`] if the limit is outside 1–100 or a

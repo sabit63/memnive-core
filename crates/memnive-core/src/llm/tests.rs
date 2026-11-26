@@ -4,6 +4,7 @@ mod markdown;
 mod origins;
 mod prompt_cases;
 mod prompt_eval;
+mod step;
 
 use super::entity::judge::fixtures::{GENERATOR, built, entity, row, target, total_limit};
 use super::extraction::Publication;

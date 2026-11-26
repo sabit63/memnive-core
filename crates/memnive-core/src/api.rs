@@ -1,9 +1,8 @@
 //! Calls to Embedding and generation LLM APIs.
 //!
-//! These parts only call an API; they never touch the database. The caller
-//! connects listing, preparation, the call, saving and usage recording with
-//! the operations of [`crate::Core`], and can use its own implementation of
-//! [`Generator`] or [`Embedder`] in place of the HTTP ones.
+//! These parts call APIs without accessing the database. Pass a [`Generator`]
+//! to [`crate::Core::run_llm_step`] to process LLM work. Callers may provide
+//! their own [`Generator`] or [`Embedder`].
 //!
 //! Calls block the calling thread. Make them outside an async runtime; a
 //! caller on tokio uses `spawn_blocking`, as for every other operation.
@@ -30,6 +29,12 @@ pub use self::generation::{GenerationModel, HttpGenerator};
 
 /// Calls a generation LLM with the request `Core::prepare_llm_input` built.
 pub trait Generator: Send + Sync {
+    /// The Provider identifier recorded with LLM usage (1 to 256 scalars).
+    fn provider_id(&self) -> &str;
+
+    /// The model identifier recorded with LLM usage (1 to 256 scalars).
+    fn model_id(&self) -> &str;
+
     /// The stage's byte limit to pass to [`crate::Core::prepare_llm_input`].
     /// It covers instructions, input and response schema together in UTF-8 bytes.
     fn input_limit_bytes(&self, stage: Stage) -> u32;

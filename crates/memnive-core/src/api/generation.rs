@@ -348,6 +348,14 @@ impl HttpGenerator {
 }
 
 impl Generator for HttpGenerator {
+    fn provider_id(&self) -> &str {
+        self.model.provider_id()
+    }
+
+    fn model_id(&self) -> &str {
+        self.model.model_id()
+    }
+
     fn input_limit_bytes(&self, stage: Stage) -> u32 {
         self.model.input_limit_bytes(stage)
     }
@@ -712,8 +720,8 @@ mod tests {
             let generator = HttpGenerator::new(model, ApiKey::new(TEST_API_KEY).unwrap());
             assert_eq!(generator.url.as_str(), url);
             assert_eq!(generator.model(), model);
-            assert_eq!(generator.model().provider_id(), provider_id);
-            assert_eq!(generator.model().model_id(), model_id);
+            assert_eq!(generator.provider_id(), provider_id);
+            assert_eq!(generator.model_id(), model_id);
             assert_eq!(model.default_api_key_env(), api_key_env);
             for ((stage, limit), effort) in [
                 (Stage::Plan, plan_limit),

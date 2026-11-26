@@ -1741,6 +1741,14 @@ mod tests {
     where
         F: Fn(usize, &LlmRequest) -> Result<Reply, ApiError> + Send + Sync,
     {
+        fn provider_id(&self) -> &str {
+            "fake-provider"
+        }
+
+        fn model_id(&self) -> &str {
+            "fake-model"
+        }
+
         fn input_limit_bytes(&self, _: Stage) -> u32 {
             self.input_limit_bytes
         }
