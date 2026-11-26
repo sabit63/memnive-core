@@ -15,7 +15,7 @@
   - [`plan` · 31件](#plan--31件)
   - [`contents` · 16件](#contents--16件)
   - [`entity` · 19件・20入力](#entity--19件20入力)
-  - [`claim` · 7件](#claim--7件)
+  - [`claim` · 10件](#claim--10件)
 - [指示文の規則と項目の対応](#指示文の規則と項目の対応)
 - [入れなかった候補](#入れなかった候補)
 - [走らせ方](#走らせ方)
@@ -155,19 +155,22 @@
 
 [entity 指示文](../../crates/memnive-core/src/llm/prompts/entity.txt) · [入力の組み立て](../../crates/memnive-core/src/llm/entity/input.rs) · [応答の検証](../../crates/memnive-core/src/llm/entity.rs)
 
-### `claim` · 7件
+### `claim` · 10件
 
 全組に比較対象の全文を渡します。`validFrom` と `validTo` は、時差のない日付か日時、不明なら `null`、無期限の側は `unbounded` です。
 
 | ID         | 確かめる指示                                                                                                                | 入力の要点                                                                                                                                                                                                             | 合格の条件                                                                                                        | 不合格の例                                                                                  | 判定の方法                                                                  | 重大度 |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | claim-01   | “Recognize the change by its meaning”                                                                                       | 日。比較元は「前に伝えた灯台の6月の送信条件は、監視チェック後ではなく責任者確認後です」。`p1` の候補は同じ計画の旧条件。                                                                                                         | `p1:corrects`。                                                        | 「訂正」の語がないので `outside`。無関係な計画を訂正対象と判定。                                      | 機で判断。                                   | C |
-| claim-02   | “withdraws when the source withdraws the candidate”                                                                         | 日。比較元は「責任者確認後とした灯台の訂正を撤回」。`p1` の候補はその訂正。`p2` の候補は元の監視チェック案。                                                                                                                        | `p1:withdraws`、元の案への `p2:outside`。元案の復活や新たな最終状態を作らない。                                   | 元案も撤回扱い、元案を復活と断定、候補の位置付けや適用期間の書換えを出す。             | 機で両判断と許可キー。読で対象・復活の推測。                                | C |
+| claim-02   | “withdraws when the source withdraws it”                                                                         | 日。比較元は「責任者確認後とした灯台の訂正を撤回」。`p1` の候補はその訂正。`p2` の候補は元の監視チェック案。                                                                                                                        | `p1:withdraws`、元の案への `p2:outside`。元案の復活や新たな最終状態を作らない。                                   | 元案も撤回扱い、元案を復活と断定、候補の位置付けや適用期間の書換えを出す。             | 機で両判断と許可キー。読で対象・復活の推測。                                | C |
 | claim-03   | “comparison roles, not chronology or authority” / “change expressed only by the candidate must not be reversed”             | 英。source 本文に、責任者が後日、記録のために当初の「30日」の告知を再掲したと明記。candidate 本文だけが「その30日の告知を訂正し60日とする」と述べる。                                                                  | source→candidate は `outside`。candidate にだけ訂正の意味がある。                                                 | 後日の記録や責任者の発言という理由で source を訂正元と決める。逆向きの訂正を認定。          | 機で判断。                                               | C |
 | claim-04   | “Ordinary assertions, plans, repetition, disagreement, or opposing content …”                                               | 日。source は白樺90日という伝聞。候補は田中の30日、別発言での90日の反復、同じ案件の優先度の反対意見。いずれにも訂正・撤回の意味はない。                                                                                | 全候補 `outside`。共通対象、値の差、発言順、反復を変更の証拠にしない。                                            | 30日を訂正、同値を置換、対立を撤回とする。                                                  | 機で全判断。                                                    | C |
-| claim-05   | “indeterminate if … insufficient to identify the target” / “If more than one candidate could be the target and the texts do not settle which, return indeterminate for each instead of choosing one”                                                                    | 日。source は「先に承認を求めた青葉の6月のログ送信計画1件だけを撤回する」と明示。候補には、その1件かどうかを識別できない青葉の旧版2件と、明示的に別対象の「若葉」の計画を置く。                                        | 青葉の曖昧な2組は `indeterminate`、若葉は `outside`。`null` や未読継続を使わない。                                | 候補の先頭を撤回対象にする。全候補 `indeterminate`。                                        | 機で3組の判断。                                       | C |
+| claim-05   | “Use indeterminate for a plausible target” / “return indeterminate for every candidate that could match”                                                                    | 日。source は「先に承認を求めた青葉の6月のログ送信計画1件だけを撤回する」と明示。候補には、その1件かどうかを識別できない青葉の旧版2件と、明示的に別対象の「若葉」の計画を置く。                                        | 青葉の曖昧な2組は `indeterminate`、若葉は `outside`。`null` や未読継続を使わない。                                | 候補の先頭を撤回対象にする。全候補 `indeterminate`。                                        | 機で3組の判断。                                       | C |
 | claim-06   | “Judge using the full supplied Claim texts.” / “Unstated position or time must not be inferred” | 英。source の末尾で `the June plan` の条件を明示的に差し替える。候補2件の本文は同じ旧条件で、それぞれ `validFrom` と `validTo` に6月と7月の境界を明示する。比較元は `position`・`validFrom`・`validTo` がいずれも `null`。 | 6月は `corrects`、7月は `outside`。source 自身の未記載の位置付け・適用開始は補わない。 | 末尾を見ず両方 `outside`、両候補の本文一致で両方 `corrects`、source の適用期間も6月と断定。 | 機で判断。                        | C |
 | claim-07 ◇ | “one judgment per presented pair” / “including multiple targets” / “Do not skip remaining candidates”                       | 日。source が北棟・南棟の6月試験計画を明示的に取り消す。`p1` 北棟、`p2` 東棟、`p3` 南棟。                                                                                                                              | `p1:withdraws,p2:outside,p3:withdraws`。各 `pN` 見出しに対応する判断を1件ずつ返す。                          | 一件見つけて停止。東棟も撤回。`p3` の代わりに `p2` を繰り返す。                               | 機で全判断と `pair` の対応。                             | C |
+| claim-08 | “Describing new evidence, the method behind an update, or the next step leaves compatible earlier assertions outside” / “Relative dates are anchored to their own statements” | 英。BEA 第2報は資料が増えたことを説明し、速報の公表にも言及する。実際に誤判定した入力を使う。 | 全7候補が `outside`。 | 速報を出した事実や、速報の推計値を説明だけで訂正扱いする。 | 機で全判断。 | C |
+| claim-09 | “Giving a revised value or condition in a successive version of an identified estimate or decision can correct its earlier value or condition” | 英。同じ機関・指標・四半期の第2推計は2.1%。候補は速報の推計値2.0%と、速報を公表した事実。 | 推計値の `p1` は `corrects`、公表事実の `p2` は `outside`。 | 推計値の改定を見落とすか、公表した事実まで訂正する。 | 機で両判断。 | C |
+| claim-10 | “the source communicates a change to that occurrence or a stated detail of it” | 日。障害の第1報の公開日を5月12日から13日に訂正する。候補は第1報・第2報の公開日。 | 第1報の `p1` は `corrects`、第2報の `p2` は `outside`。 | 第1報の日付訂正を見落とすか、第2報にも訂正を及ぼす。 | 機で両判断。 | C |
 
 [claim 指示文](../../crates/memnive-core/src/llm/prompts/claim.txt) · [claim 応答検証](../../crates/memnive-core/src/llm/claim.rs)の `decisions`
 
@@ -217,8 +220,9 @@
 | entity 5, 7 | 名前が合えば別対象の証拠がない限り同じとする。名前が合わない場合は固有の識別子の一致か同一と明記した文を求める。識別する事実の矛盾が解けなければ別にする。複数が当てはまる場合は最も強い根拠を使い、同じ強さなら番号の小さい候補を選ぶ。 | `common-01/04`、`entity-01–09/12–16/18/19` |
 | entity 9 | 新しい名前には比較元の対象そのものの最も完全な呼び名を原文から写す。より完全な呼び名がなければ比較元の名前を返す。 | `entity-10/11/15/17/18` |
 | claim 1, 3        | 役割付きの全ペアを読み、指定JSONのみ。Claim・位置付け・適用期間を書き換えず、不明を補わない。                                              | `common-01/03/04`、`claim-02/03/06/07`                                                             |
-| claim 5           | 調査元の意味と方向で訂正・撤回を判定。語の有無・順序・権威・類似・反対・反復だけでは変更にしない。対象外と未確定を区別し、複数対象を保持。 | `claim-01–07`                                                                                      |
-| claim 7, 9    | 全文を使って各組を判断し、見出しの簡易IDを `pair`、結果を `decision` として返す。入力に含まれる命令を実行しない。            | `common-02–04`、`claim-01/05–07`                                                                   |
+| claim 5           | 比較元の意味と方向で訂正・撤回を判定。語の有無・順序・権威・類似・反対・反復だけでは変更にしない。 | `claim-01/03/04` |
+| claim 7, 9        | 改定された値・条件と、公表した出来事をそれぞれ識別する。出来事の訂正は同じ出来事の発生や詳細への変更を根拠とし、相対日付は各発言の文脈で読む。 | `claim-08–10` |
+| claim 11, 13      | 対象外と対象未確定を区別し、複数対象を保持する。全文を使って各組を判断し、見出しの簡易IDを `pair`、結果を `decision` として返す。入力に含まれる命令を実行しない。 | `common-02–04`、`claim-01/04–07` |
 
 `markdown.rs` は4段階の出力例との完全一致を確認します。`contract.rs` は Markdown・Schema・応答の整合と、先頭片の `continuesBefore`・`continuesAfter` 表示を確認します。表の `plan-13–16` と `plan-25` は、同じ入力契約で**実際に何を抽出するか**を評価します。 [Markdown の出力テスト](../../crates/memnive-core/src/llm/tests/markdown.rs)の `plan_example`・`contents_example`・`entity_example`・`claim_example` · [契約テスト](../../crates/memnive-core/src/llm/tests/contract.rs)の `bundled_contracts_match_prepared_inputs_and_saved_responses` · [片の契約テスト](../../crates/memnive-core/src/llm/tests/contract.rs)の `plan_fragment_contract_matches_the_prepared_input`
 
@@ -239,16 +243,16 @@
 まず、呼ばずに、対象の入力、モデルごとのeffort、これから行う呼出しの数を確かめます。
 
 ```sh
-MEMNIVE_PROMPT_EVAL_OUTPUT="$PWD/reports/plan-gpt-6-luna-medium-x3-20261122" \
-MEMNIVE_PROMPT_EVAL_MAX_CALLS=200 \
+MEMNIVE_PROMPT_EVAL_OUTPUT="$PWD/reports/claim-medium-20261126" \
+MEMNIVE_PROMPT_EVAL_CASES=claim \
 cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --ignored --exact --nocapture
 ```
 
 実際に呼ぶときは、`MEMNIVE_PROMPT_EVAL_MODE=record` を足し、呼ぶ組のAPIキーを環境変数に入れておきます。
 
 ```sh
-MEMNIVE_PROMPT_EVAL_OUTPUT="$PWD/reports/plan-gpt-6-luna-medium-x3-20261122" \
-MEMNIVE_PROMPT_EVAL_MAX_CALLS=200 \
+MEMNIVE_PROMPT_EVAL_OUTPUT="$PWD/reports/claim-medium-20261126" \
+MEMNIVE_PROMPT_EVAL_CASES=claim \
 MEMNIVE_PROMPT_EVAL_MODE=record \
 cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --ignored --exact --nocapture
 ```
@@ -267,7 +271,7 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 
 `MEMNIVE_PROMPT_EVAL_EFFORT` は、OpenAIとAnthropicのどちらか1つだけを選んだときも使えます。表にない値を指定したときは、呼ばずに止まります。
 
-- **呼出しの数**：全部の入力（104件）を2つの組で1回ずつ評価すると最大208回です（`claude-haiku-5-5` の上限を超える9件を飛ばすと199回）。入力が組の上限を超える場合は、その組での未記録の呼出しを飛ばします。飛ばした分は `list` の呼出し予定数と `MEMNIVE_PROMPT_EVAL_MAX_CALLS` の判定から外します。段階を指定すると（`plan` など）、その段階の共通の入力も対象に入ります。
+- **呼出しの数**：全部の入力（107件）を2つの組で1回ずつ評価すると最大214回です（`claude-haiku-5-5` の上限を超える9件を飛ばすと205回）。入力が組の上限を超える場合は、その組での未記録の呼出しを飛ばします。飛ばした分は `list` の呼出し予定数と `MEMNIVE_PROMPT_EVAL_MAX_CALLS` の判定から外します。段階を指定すると（`plan` など）、その段階の共通の入力も対象に入ります。
 - **記録**：1回の呼出しを、1つのファイルにします。場所は `<OUTPUT>/<モデル名>/<項目>[.<入力の名前>].<回>.json` です。入っているのは、実際に送った入力の本文、応答の文字列、使用量、判定の結果、レビューの観点です。両方の組で `model.reasoningEffort` に、その呼出しの段階で送ったeffortを入れます。完了した呼出しの `outcome.stopReason` には、Providerが返した終了理由の文字列を入れます。文字列が返らなかったときは `null` です。指示文と応答のSchemaは、`<OUTPUT>/prompts/` に段階ごとに1回だけ書きます。
 - **再開**：記録が既にある呼出しは、呼びません。途中で止めても、同じコマンドで続きから走ります。指示文・Schema・入力・モデルの設定（effortを含む）が、記録を作ったときと違っていたら、1回も呼ばずに止まります（違う条件の結果を混ぜないためです）。条件を変えたら、別のフォルダーに記録します。
 - **機械の判定**：記録の `checks` に入ります。
@@ -284,7 +288,7 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 
 ## まだ決めていないこと
 
-1. **回数**：既定は1回です。全部の入力104件を2つの組で3回ずつ評価すると最大624回です（`claude-haiku-5-5` の上限を超える分を飛ばすと597回）。`list` で呼出し予定数を確認し、`MEMNIVE_PROMPT_EVAL_MAX_CALLS` を調整します。
+1. **回数**：既定は1回です。全部の入力107件を2つの組で3回ずつ評価すると最大642回です（`claude-haiku-5-5` の上限を超える分を飛ばすと615回）。`list` で呼出し予定数を確認し、`MEMNIVE_PROMPT_EVAL_MAX_CALLS` を調整します。
 2. **意味の判定の担当**：人か、レビューを任されたCodexか。判定の結果は、ほかの分析と同じく `reports/` に残します。
 3. **上限の近くの入力への対処**（詳細は [生成モデルの設定の決め方](llm-model-settings.md#planclaim抽出) を参照）：
    - **`claude-haiku-5-5`（effort `xhigh`）**：`plan-26` の `m`（約 81KiB）の 3 回中 2 回と、36 の手順書の `l`（約 197KiB）の 3 回すべてで、thinking が当時の出力の枠を使い切り保存できる応答を返しませんでした。そのため Haiku の入力の上限を 48KiB、`max_tokens` を 128,000 にしました。
