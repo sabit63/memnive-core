@@ -390,7 +390,7 @@ pub(super) const HASH_INITIAL_RANGE_SQL: &str = concat!(
 macro_rules! chunk_rows {
     ($group:literal) => {
         concat!(
-            "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.speaker, m.body,
+            "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.owner, m.body,
                     m.occurred_at, m.saved_time_zone, coalesce(m.occurred_at, m.saved_at) AS at
              FROM memory_input m
              WHERE ",

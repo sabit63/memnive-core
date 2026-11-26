@@ -16,7 +16,7 @@ use rusqlite::{OptionalExtension, Row, params};
 /// page would sort all the Scope's remaining rows. An index on `scope_id`
 /// alone would serve this order, but other reads of `memory_input` would
 /// then pick it over the time-ordered indexes.
-const EXPORT_MEMORIES_SQL: &str = "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, \
+const EXPORT_MEMORIES_SQL: &str = "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, \
      source_tag, body, conversation_id, row_id FROM memory_input NOT INDEXED \
      WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?";
 
@@ -159,7 +159,7 @@ impl Core {
             require_scope(reader, scope_id)?;
             Ok(reader
                 .prepare_cached(
-                    "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, \
+                    "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, \
                      source_tag, body FROM memory_input WHERE scope_id = ? AND input_id = ?",
                 )?
                 .query_row(params![scope_id, input_id], |row| {
@@ -310,7 +310,7 @@ fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveMa
     let id = InputId::random();
     writer
         .prepare_cached(
-            "INSERT INTO memory_input(input_id, scope_id, speaker, body, occurred_at, \
+            "INSERT INTO memory_input(input_id, scope_id, owner, body, occurred_at, \
              saved_at, saved_time_zone, source_tag, conversation_id, dedupe_key, content_hash) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?

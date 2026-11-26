@@ -28,7 +28,7 @@ impl Snapshot<'_> {
         let record = match candidate.key.kind {
             Memory => {
                 let (attributes, body): (_, String) = self.reader.prepare_cached(
-                    "SELECT input_id, speaker, occurred_at, saved_at, saved_time_zone, source_tag, body
+                    "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, source_tag, body
                      FROM memory_input WHERE row_id = ?",
                 )?.query_row([row_id], |row| {
                     Ok((MemoryAttributes {

@@ -195,7 +195,7 @@ impl PageKey {
         let (scope_id, record, text): (_, _, String) = match kind {
             RecordKind::Memory => reader
                 .prepare_cached(
-                    "SELECT scope_id, input_id, speaker, occurred_at, saved_at, saved_time_zone,
+                    "SELECT scope_id, input_id, owner, occurred_at, saved_at, saved_time_zone,
                         source_tag, body FROM memory_input WHERE row_id = ?",
                 )?
                 .query_row(id, |row| {

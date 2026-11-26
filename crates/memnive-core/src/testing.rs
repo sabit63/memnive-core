@@ -296,7 +296,7 @@ impl TestDb {
         let input_id = InputId::random();
         self.put(|w| {
             w.execute(
-                "INSERT INTO memory_input(input_id, scope_id, speaker, body, occurred_at, \
+                "INSERT INTO memory_input(input_id, scope_id, owner, body, occurred_at, \
                  saved_at, saved_time_zone, source_tag, conversation_id) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
