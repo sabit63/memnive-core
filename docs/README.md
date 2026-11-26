@@ -70,7 +70,6 @@ flowchart LR
 | --- | --- | --- |
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
-| [時間を扱う検索方式と RRF の順位（設計案）](proposals/temporal-search-ranking.md) | Phase 0〜4 実装済み（残タスク整理済み） | Phase 0〜4 の要約と不採用理由（現行仕様は [検索構造](design/search.md)）。残タスクは `changes_between`（先送り）と、`firstHit` 未達で残る `hyb-03` の継続検証。訂正順位と Entity 候補の下限は実装済み |
 
 ## 判断記録
 
