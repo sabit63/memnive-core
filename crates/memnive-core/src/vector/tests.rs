@@ -2,7 +2,7 @@ use rusqlite::params;
 use std::sync::Barrier;
 
 use crate::testing::{TestClaim, TestDb, TestMemory, entity_peers};
-use crate::{ConversationId, SaveInput};
+use crate::{ConversationId, LlmWorkQuery, SaveInput};
 
 use super::math::encode;
 use super::{
@@ -73,9 +73,10 @@ fn missing_memory_loads_text_after_selecting_ordered_row_ids() {
     let accesses = db
         .read(&Cancel::new(), |reader| {
             let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-            let details = statement.query_map(params![target.id, scope_json, 10_i64], |row| {
-                row.get::<_, String>(3)
-            })?;
+            let details = statement
+                .query_map(params![target.id, scope_json, 10_i64, i64::MIN], |row| {
+                    row.get::<_, String>(3)
+                })?;
             Ok(details
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
@@ -159,7 +160,6 @@ fn missing_and_save_agree_on_lossless_scalar_ranges_and_save_never_rewrites() {
                     text: last.to_owned(),
                 },
             ],
-            unsplittable: false,
         }];
         assert_eq!(format!("{first}{last}"), text);
         for _ in 0..2 {
@@ -385,7 +385,279 @@ fn save_rejects_each_invalid_subject_without_partial_rows_and_keeps_input_order(
 }
 
 #[test]
-fn a_chunk_that_cannot_fit_is_reported_without_saving_the_subject() {
+fn listing_marks_unsplittable_subjects_and_fills_the_page() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let indivisible = subjects(&db, scope, ["a\u{301}"; 4]);
+    let first = subjects(&db, scope, ["x"; 4]);
+    let second = subjects(&db, scope, ["y"; 4]);
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    let cancel = Cancel::new();
+
+    assert_eq!(db.count("vector_target"), 0);
+    for _ in 0..2 {
+        for ((indivisible, first), second) in indivisible.into_iter().zip(first).zip(second) {
+            let listed = db
+                .missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel)
+                .unwrap();
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|item| (item.subject, item.chunks.len()))
+                    .collect::<Vec<_>>(),
+                [(first, 1), (second, 1)]
+            );
+            assert_eq!(pending(&db, &target, first, &[scope], 2), [first, second]);
+        }
+        assert_eq!(db.count("vector_target"), 1);
+        assert_eq!(db.clear_vector_failures(target.id, &cancel).unwrap(), 4);
+    }
+}
+
+#[test]
+fn listing_continues_after_a_page_of_unsplittable_subjects() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    for _ in 0..3 {
+        let _ = db.memory(scope, "a\u{301}");
+    }
+    let fits = VectorSubjectId::Memory(db.memory(scope, "x"));
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+
+    assert_eq!(pending(&db, &target, fits, &[scope], 2), [fits]);
+    assert_eq!(
+        db.clear_vector_failures(target.id, &Cancel::new()).unwrap(),
+        3
+    );
+}
+
+#[test]
+fn listing_rechecks_a_subject_forgotten_before_marking_it() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let removed = db.memory(scope, "a\u{301}");
+    let fits = VectorSubjectId::Memory(db.memory(scope, "x"));
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    db.before_vector_write(move |core| {
+        assert_eq!(
+            core.forget(scope, &[removed], &Cancel::new()).unwrap(),
+            [removed]
+        );
+    });
+
+    assert_eq!(pending(&db, &target, fits, &[scope], 1), [fits]);
+    assert_eq!(db.count("vector_target"), 0);
+}
+
+#[test]
+fn listing_refills_the_page_if_a_collected_subject_is_forgotten() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "a\u{301}");
+    let removed = db.memory(scope, "x");
+    let first = VectorSubjectId::Memory(db.memory(scope, "y"));
+    let second = VectorSubjectId::Memory(db.memory(scope, "z"));
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    db.before_vector_write(move |core| {
+        assert_eq!(
+            core.forget(scope, &[removed], &Cancel::new()).unwrap(),
+            [removed]
+        );
+    });
+
+    assert_eq!(pending(&db, &target, first, &[scope], 2), [first, second]);
+    assert_eq!(
+        db.clear_vector_failures(target.id, &Cancel::new()).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn listing_keeps_failure_marks_committed_before_cancellation() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "a\u{301}");
+    let _ = db.memory(scope, "b\u{301}");
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    let cancel = Cancel::new();
+    let cancel_second = cancel.clone();
+    db.before_vector_write(move |core| {
+        core.before_vector_write(move |_| cancel_second.cancel());
+    });
+
+    assert!(matches!(
+        db.missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 1, &cancel),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(
+        db.clear_vector_failures(target.id, &Cancel::new()).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn counting_missing_vectors_reads_only_and_stops_at_the_limit() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let other = db.scope("q");
+    let _ = db.memory(scope, "a\u{301}");
+    let saved = VectorSubjectId::Memory(db.memory(scope, "x"));
+    let failed = VectorSubjectId::Memory(db.memory(scope, "y"));
+    let _ = db.memory(scope, "z");
+    let _ = db.memory(other, "w");
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    let cancel = Cancel::new();
+    let count = |limit| {
+        db.count_missing_vectors(&target, VectorSubject::Memory, &[scope], limit, &cancel)
+            .unwrap()
+    };
+
+    assert_eq!(
+        count(100),
+        4,
+        "an unmarked unsplittable subject still counts"
+    );
+    assert_eq!(count(2), 2);
+    assert_eq!(db.count("vector_target"), 0);
+    assert_eq!(db.count("vector_failure"), 0);
+    assert_eq!(
+        db.count_missing_vectors(&target, VectorSubject::Memory, &[], 100, &cancel)
+            .unwrap(),
+        0
+    );
+
+    db.vector(&target, saved, &[1.0, 0.0]);
+    db.mark_vector_failed(&target, failed, &cancel).unwrap();
+    assert_eq!(count(100), 2);
+    assert_eq!(db.count("vector_failure"), 1);
+
+    assert!(matches!(
+        db.count_missing_vectors(&target, VectorSubject::Memory, &[scope], 0, &cancel),
+        Err(Error::Invalid(Invalid {
+            field: "limit",
+            reason: InvalidReason::OutOfRange
+        }))
+    ));
+    let other_shape = VectorTarget {
+        dimensions: 3,
+        ..target
+    };
+    assert!(matches!(
+        db.count_missing_vectors(&other_shape, VectorSubject::Memory, &[scope], 100, &cancel),
+        Err(Error::VectorTargetMismatch)
+    ));
+}
+
+#[test]
+fn listing_does_not_register_again_a_target_its_own_mark_registered_and_was_deleted() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "a\u{301}");
+    let _ = db.memory(scope, "b\u{301}");
+    let fits = VectorSubjectId::Memory(db.memory(scope, "x"));
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    // The first page's mark registers the target; it is deleted before the
+    // next page is read.
+    db.after_vector_mark(move |core| {
+        core.delete_vectors(target.id, &Cancel::new()).unwrap();
+    });
+
+    assert_eq!(pending(&db, &target, fits, &[scope], 1), [fits]);
+    assert_eq!(db.count("vector_target"), 0);
+    assert_eq!(db.count("vector_failure"), 0);
+}
+
+#[test]
+fn listing_does_not_register_a_target_deleted_before_marking() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "a\u{301}");
+    let fits = VectorSubjectId::Memory(db.memory(scope, "x"));
+    let registered = VectorSubjectId::Memory(db.memory(scope, "y"));
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    db.vector(&target, registered, &[1.0, 0.0]);
+    db.before_vector_write(move |core| {
+        core.delete_vectors(target.id, &Cancel::new()).unwrap();
+    });
+
+    // The deletion also removes the Vector of `registered`, but the page was
+    // read before it.
+    assert_eq!(pending(&db, &target, fits, &[scope], 1), [fits]);
+    assert_eq!(db.count("vector_target"), 0);
+    assert_eq!(db.count("vector_failure"), 0);
+
+    let reshaped = VectorTarget {
+        dimensions: 3,
+        ..target
+    };
+    db.mark_vector_failed(&reshaped, fits, &Cancel::new())
+        .unwrap();
+    assert_eq!(db.count("vector_target"), 1);
+}
+
+#[test]
+fn listing_the_only_unsplittable_subject_unblocks_judgment_work() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let claim = db.claim(scope, "x", &[db.memory(scope, "evidence")]);
+    let peer = db.entity(scope, "x", None, &[(claim, true)]);
+    let source = db.entity(scope, "a\u{301}", None, &[(claim, true)]);
+    db.entity_pair(scope, peer, source);
+    let target = VectorTarget {
+        max_chars: 1,
+        ..target(1)
+    };
+    db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    db.vector(&target, VectorSubjectId::EntityName(peer), &[1.0, 0.0]);
+
+    let cancel = Cancel::new();
+    let query = LlmWorkQuery::Entity(target);
+    let waiting = db.list_llm_work(query, &[scope], 1, &cancel).unwrap();
+    assert!(waiting.work.is_empty());
+    assert_eq!(waiting.waiting_for_vectors, [scope]);
+
+    assert!(
+        pending(
+            &db,
+            &target,
+            VectorSubjectId::EntityName(source),
+            &[scope],
+            1
+        )
+        .is_empty()
+    );
+
+    let ready = db.list_llm_work(query, &[scope], 1, &cancel).unwrap();
+    assert_eq!(ready.work.len(), 1);
+    assert!(ready.waiting_for_vectors.is_empty());
+}
+
+#[test]
+fn save_marks_a_chunk_that_cannot_fit_without_storing_its_vectors() {
     let db = TestDb::new();
     let scope = db.scope("p");
     let indivisible = subjects(&db, scope, ["a\u{301}"; 4]);
@@ -397,18 +669,6 @@ fn a_chunk_that_cannot_fit_is_reported_without_saving_the_subject() {
     let cancel = Cancel::new();
 
     for (indivisible, fits) in indivisible.into_iter().zip(fits) {
-        // The list goes on: the subject comes back marked, with no chunks,
-        // next to the one that can be split.
-        let listed = db
-            .missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel)
-            .unwrap();
-        assert_eq!(
-            listed
-                .iter()
-                .map(|missing| (missing.subject, missing.unsplittable, missing.chunks.len()))
-                .collect::<Vec<_>>(),
-            [(indivisible, true, 0), (fits, false, 1)]
-        );
         let batch = [
             input(indivisible, &[&[1.0, 0.0]]),
             input(fits, &[&[1.0, 0.0]]),
@@ -420,15 +680,12 @@ fn a_chunk_that_cannot_fit_is_reported_without_saving_the_subject() {
                 SaveVectorsOutcome::Saved,
             ]
         );
-        // Marked as failed, it leaves the list.
-        db.mark_vector_failed(&target, indivisible, &cancel)
-            .unwrap();
-        assert!(
-            db.missing_vector_chunks(&target, indivisible.subject(), &[scope], 2, &cancel)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            stored_chunks(&db, target.id, indivisible.subject()).len(),
+            1
         );
     }
+    assert_eq!(db.clear_vector_failures(target.id, &cancel).unwrap(), 4);
 }
 
 #[test]

@@ -85,7 +85,7 @@ pub enum Error {
     SchemaMismatch,
     /// The linked SQLite lacks a required capability.
     SqliteUnsupported(&'static str),
-    /// The cancel flag was raised; nothing was written.
+    /// The cancel flag stopped the operation. Committed writes remain.
     Cancelled,
     /// A Scope ID that the database does not know.
     UnknownScope,

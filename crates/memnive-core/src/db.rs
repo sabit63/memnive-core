@@ -42,6 +42,8 @@ pub struct Core {
     sweeper: sweeper::Sweeper,
     #[cfg(test)]
     before_vector_write: Mutex<Option<BeforeVectorWrite>>,
+    #[cfg(test)]
+    after_vector_mark: Mutex<Option<BeforeVectorWrite>>,
 }
 
 struct Database {
@@ -327,12 +329,31 @@ impl Core {
         }
     }
 
+    /// Runs once after `missing_vector_chunks` commits a page of failure marks.
+    #[cfg(test)]
+    pub(crate) fn after_vector_mark(&self, hook: impl FnOnce(&Self) + Send + 'static) {
+        *lock(&self.after_vector_mark) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_after_vector_mark(&self) {
+        let hook = lock(&self.after_vector_mark).take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
     pub(crate) fn read<T>(
         &self,
         cancel: &Cancel,
         read: impl FnMut(&Reader<'_>) -> Result<T>,
     ) -> Result<T> {
         self.db.read(cancel, read)
+    }
+
+    /// The foreground deletion counter for results assembled across transactions.
+    pub(crate) fn settled_delete_seq(&self) -> u64 {
+        self.db.settled_delete_seq()
     }
 
     pub(crate) fn write<T>(

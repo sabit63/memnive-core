@@ -113,16 +113,30 @@ impl SubjectStorage {
         // Limiting row IDs before loading text keeps the temporary sort small.
         // The Memory subquery can read candidates from memory_input_by_time.
         format!(
-            "SELECT s.{id}, s.{text} FROM {table} AS s \
+            "SELECT s.{id}, s.{text}, s.row_id FROM {table} AS s \
              WHERE s.row_id IN ( \
                  SELECT s.row_id FROM {table} AS s \
                  WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
+                   AND s.row_id >= ?4 \
                    AND {missing} \
                  ORDER BY s.row_id LIMIT ?3 \
              ) \
              ORDER BY s.row_id",
             id = self.id,
             text = self.text,
+            table = self.table,
+            missing = self.missing_predicate_sql(),
+        )
+    }
+
+    pub(super) fn count_missing_sql(&self) -> String {
+        format!(
+            "SELECT count(*) FROM ( \
+                 SELECT 1 FROM {table} AS s \
+                 WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
+                   AND {missing} \
+                 LIMIT ?3 \
+             )",
             table = self.table,
             missing = self.missing_predicate_sql(),
         )
@@ -146,10 +160,15 @@ impl SubjectStorage {
 
     pub(super) fn subject_text_sql(&self) -> String {
         let has_vector = self.exists_sql(self.vectors, "s.row_id");
-        self.subject_lookup_sql(&format!(
-            "CASE WHEN NOT {has_vector} THEN s.{} END",
-            self.text
-        ))
+        self.subject_lookup_sql(
+            &format!("CASE WHEN NOT {has_vector} THEN s.{} END", self.text),
+            self.eligible,
+        )
+    }
+
+    pub(super) fn missing_subject_sql(&self) -> String {
+        // The text is not loaded: the caller already split it on a reader.
+        self.subject_lookup_sql("NULL", &self.missing_predicate_sql())
     }
 
     pub(super) fn subject_status(
@@ -160,21 +179,20 @@ impl SubjectStorage {
     ) -> Result<Option<(i64, bool)>> {
         let has_vector = self.exists_sql(self.vectors, "s.row_id");
         Ok(db
-            .prepare_cached(&self.subject_lookup_sql(&has_vector))?
+            .prepare_cached(&self.subject_lookup_sql(&has_vector, self.eligible))?
             .query_row(params![target, subject.as_slice()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?)
     }
 
-    fn subject_lookup_sql(&self, value: &str) -> String {
+    fn subject_lookup_sql(&self, value: &str, predicate: &str) -> String {
         format!(
             "SELECT s.row_id, {value} \
              FROM {table} AS s JOIN scope ON scope.scope_id = s.scope_id \
-             WHERE s.{id} = ?2 AND scope.name IS NOT NULL AND {eligible}",
+             WHERE s.{id} = ?2 AND scope.name IS NOT NULL AND {predicate}",
             table = self.table,
             id = self.id,
-            eligible = self.eligible,
         )
     }
 
@@ -204,15 +222,29 @@ impl SubjectStorage {
         )
     }
 
-    pub(super) fn mark_failure_sql(&self) -> String {
+    pub(super) fn mark_failure(
+        &self,
+        writer: &Writer<'_>,
+        target: &VectorTarget,
+        row_id: i64,
+        registered: &mut bool,
+    ) -> Result<()> {
+        if !*registered {
+            register_target(writer, target)?;
+            *registered = true;
+        }
         let (field_column, field_value) = self.field_columns();
-        format!(
+        let sql = format!(
             "INSERT INTO {table}(target_id, {foreign_key}{field_column}) \
              VALUES (?, ?{field_value}) \
              ON CONFLICT(target_id, {foreign_key}{field_column}) DO NOTHING",
             table = self.failures,
             foreign_key = self.foreign_key,
-        )
+        );
+        writer
+            .prepare_cached(&sql)?
+            .execute(params![target.id, row_id])?;
+        Ok(())
     }
 }
 

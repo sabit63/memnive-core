@@ -19,7 +19,7 @@ use memnive_core::{
     Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LlmCallResult, LlmInputRequest,
     LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, SaveInput, SaveLlmOutcome,
     SaveVectorsOutcome, ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage,
-    SubjectVectors, VectorSubject, VectorTarget,
+    SubjectVectors, VectorRejection, VectorSubject, VectorTarget,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -384,11 +384,6 @@ fn embed_missing(
             }
             let mut subjects = Vec::new();
             for item in missing {
-                if item.unsplittable {
-                    core.mark_vector_failed(target, item.subject, cancel)
-                        .unwrap();
-                    continue;
-                }
                 let texts: Vec<&str> = item
                     .chunks
                     .iter()
@@ -411,12 +406,18 @@ fn embed_missing(
             let outcomes = core.save_vectors(target, &subjects, cancel).unwrap();
             for (item, outcome) in subjects.iter().zip(outcomes) {
                 println!("vectors {subject:?}: {outcome:?}");
-                // A rejected subject would stay missing; mark it so the loop ends.
-                if matches!(outcome, SaveVectorsOutcome::Rejected(_)) {
-                    core.mark_vector_failed(target, item.subject, cancel)
-                        .unwrap();
-                } else {
-                    saved += 1;
+                match outcome {
+                    SaveVectorsOutcome::Saved | SaveVectorsOutcome::AlreadySaved => saved += 1,
+                    SaveVectorsOutcome::Rejected(
+                        VectorRejection::ChunkMismatch
+                        | VectorRejection::DimensionMismatch
+                        | VectorRejection::NotComparable,
+                    ) => core
+                        .mark_vector_failed(target, item.subject, cancel)
+                        .unwrap(),
+                    SaveVectorsOutcome::Rejected(
+                        VectorRejection::SubjectMissing | VectorRejection::ChunkDoesNotFit,
+                    ) => {}
                 }
             }
         }

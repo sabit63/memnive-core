@@ -10,8 +10,8 @@ pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// A flag another thread raises to stop an operation.
 ///
-/// A cancelled operation leaves nothing written. A flag raised after the
-/// operation started its `COMMIT` has no effect.
+/// Cancellation rolls back the current write transaction if it has yet to
+/// start its `COMMIT`. Committed writes remain.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 

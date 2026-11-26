@@ -69,13 +69,13 @@ sequenceDiagram
 
 1. **未処理の一覧を取ります（`list_llm_work`）。** 段階（`LlmWorkQuery`）・Scope の一覧・件数（1〜100）を受け取り、未処理の対象を `LlmWork`（Scope・対象の鍵）の一覧で返します。失敗の印の付いた対象は返しません。`plan` だけは最初の未処理の Memory の保存時刻（`first_pending_saved_at`）も返します。抽出を始める時機（待つ長さ）は呼び出し側が決めます。
    - **判定の段階の前提**: `entity`・`claim` では Vector の接続先も渡します（`LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)`）。判定の対象がある Scope で、公開した Claim・Entity の名前・Entity の説明のどれかに、その接続先の Vector も失敗の印もないとき、Scope は Vector 待ちです。待ちの Scope からは対象を返さず、`waiting_for_vectors` で知らせます。名前の候補だけで先に判断すると、後から Vector が候補の組を足したときに判断がやり直しになり、Entity の所属が後から変わるためです。確認と一覧は同じ読取りで行います。
-   - **対象のない Scope**: 判定の対象がない Scope は Vector を調べず、待ちにも入りません。何もしていないときの一覧で Claim・Entity を毎回すべて調べないためです。Vector の保存がどれだけ残っているかは `missing_vector_chunks` で分かります。
+   - **対象のない Scope**: 判定の対象がない Scope は Vector を調べず、待ちにも入りません。何もしていないときの一覧で Claim・Entity を毎回すべて調べないためです。Vector の保存がどれだけ残っているかは、読むだけの `count_missing_vectors` で分かります。
    - **件数との関係**: 待ちの Scope は件数に数えません。件数に達した後の Scope も、対象があるかを調べ、あれば待ちかどうかを返します。`plan`・`contents` の `waiting_for_vectors` は常に空です。
    - **接続先のエラー**: 次元か最大の字数が 0 なら `Invalid`、登録と違う値なら `VectorTargetMismatch` です。未登録の接続先は、Vector がまだ 1 つもないものとして扱います。
 2. **入力を準備します（`prepare_llm_input`）。** 段階（一覧と同じ `LlmWorkQuery`）・Scope・対象の鍵・入力の上限（`Generator::input_limit_bytes` がその段階について返す値）を受け取り、準備の札（`Ticket`）と要求（`LlmRequest`：`stage`・`instructions`・`input`・`response_schema`・準備に使った入力の上限 `input_limit_bytes`）を返します。準備は読むだけで何も書きません。対象がもうない（忘却された、もう処理された、鍵が壊れている）ときは `None` を返します。入力が上限に収まらないときは札だけを返し、要求は `None` です。
    - **判定の段階の前提**: `entity`・`claim` では、一覧と同じ確認を準備でも行い、Scope が Vector 待ちなら `None` を返します。呼び出し側は一覧を取り直します。一覧の後に `contents` が同じ名前の Entity を公開すると、取得済みの比較元に名前の組が足されます。準備はその時点の候補を読むので、確かめないと Vector のない Entity が入力に入ります。その Entity は比較元としての組をまだ持たず判断待ちにならないので、比較元はそれを待たずに判定され、後でその Entity が別のプロフィールへ移ると所属がずれます。準備から保存までの間に足された組は、その札の判定に入らず未判定のまま残り、Scope の Vector が揃った後の一覧でもう一度判定されます（`entity` の札は記録した比較だけを確かめるので、足された組では `Stale` になりません）。
 3. **LLM を呼びます（`Generator::generate`）。** 呼び出し側が要求を渡します。応答（`Reply`）は本文と、その呼出しに使った設定の識別子（`generator_id`）を持ちます。
-4. **使用量を記録します（`record_llm_usage`）。** 成功も失敗も記録します。渡すのは、呼び出し側が呼出しごとに付ける ID（`call_id`）・段階・Scope・対象の鍵・Provider・モデル・開始時刻・かかった時間・Token 数・結果で、失敗のときは結果に理由（1〜64 字、呼び出し側が決めます）を付けます。同じ `call_id` の再送は記録せずに成功を返します。取消しで戻った呼出しは呼び出し側が記録しません。
+4. **使用量を記録します（`record_llm_usage`）。** 成功も失敗も記録します。渡すのは、呼び出し側が呼出しごとに付ける ID（`call_id`）・段階・Scope・対象の鍵・Provider・モデル・開始時刻・かかった時間・Token 数・結果で、失敗のときは結果に理由（1〜64 字、呼び出し側が決めます）を付けます。同じ `call_id` の再送は記録せずに成功を返します。Provider が返した Token 数やかかった時間は、そのまま渡します（SQLite の整数に収まらない Token 数は `core` が不明として記録し、時間は上限に丸めます）。取消しで戻った呼出しは呼び出し側が記録しません。
 5. **応答を保存します（`save_llm_response`）。** 札と応答の文字列・生成の識別子（`Reply` の `text` と `generator_id`）をそのまま渡します。`core` は札から入力を作り直して指紋を比べ、応答を検証して保存します。`plan`・`contents` ではその会話の抽出の記録も足します（[プロンプト・生成を変えたとき](#プロンプト生成を変えたとき)）。
 
 一覧の順は段階ごとに違います。件数を絞って呼ぶときは、この順で先頭から返ります。

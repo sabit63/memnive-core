@@ -96,7 +96,7 @@ fn usage_records_the_call_once_and_keeps_unreported_counts_null() {
 }
 
 #[test]
-fn usage_validates_text_times_and_sqlite_integer_ranges() {
+fn usage_validates_text_and_start_time() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let cancel = Cancel::new();
@@ -144,59 +144,14 @@ fn usage_validates_text_times_and_sqlite_integer_ranges() {
             );
         }
     }
-    let overflow = Some(u64::MAX);
-    for (field, invalid) in [
-        (
-            "started_at",
-            LlmUsageRecord {
-                started_at: -1,
-                ..base.clone()
-            },
-        ),
-        (
-            "duration_ms",
-            LlmUsageRecord {
-                duration_ms: u64::MAX,
-                ..base.clone()
-            },
-        ),
-        (
-            "input_tokens",
-            LlmUsageRecord {
-                input_tokens: overflow,
-                ..base.clone()
-            },
-        ),
-        (
-            "output_tokens",
-            LlmUsageRecord {
-                output_tokens: overflow,
-                ..base.clone()
-            },
-        ),
-        (
-            "cached_input_tokens",
-            LlmUsageRecord {
-                cached_input_tokens: overflow,
-                ..base.clone()
-            },
-        ),
-        (
-            "reasoning_output_tokens",
-            LlmUsageRecord {
-                reasoning_output_tokens: overflow,
-                ..base.clone()
-            },
-        ),
-    ] {
-        assert!(
-            matches!(
-                db.record_llm_usage(&invalid, &cancel),
-                Err(Error::Invalid(got)) if got == Invalid::new(field, InvalidReason::OutOfRange)
-            ),
-            "{field}"
-        );
-    }
+    let negative_start = LlmUsageRecord {
+        started_at: -1,
+        ..base.clone()
+    };
+    assert!(matches!(
+        db.record_llm_usage(&negative_start, &cancel),
+        Err(Error::Invalid(got)) if got == Invalid::new("started_at", InvalidReason::OutOfRange)
+    ));
     assert!(matches!(
         db.record_llm_usage(&record(ScopeId::random(), 0), &cancel),
         Err(Error::UnknownScope)
@@ -217,6 +172,35 @@ fn usage_validates_text_times_and_sqlite_integer_ranges() {
     )
     .unwrap();
     assert_eq!(db.count("llm_usage"), 1);
+}
+
+#[test]
+fn usage_saves_oversized_tokens_as_null_and_saturates_duration() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let call = LlmUsageRecord {
+        duration_ms: u64::MAX,
+        input_tokens: Some(u64::MAX),
+        output_tokens: Some(u64::MAX),
+        cached_input_tokens: Some(u64::MAX),
+        reasoning_output_tokens: Some(u64::MAX),
+        ..record(scope, 0)
+    };
+    db.record_llm_usage(&call, &cancel).unwrap();
+
+    let duration = db
+        .read(&cancel, |reader| {
+            Ok(reader.query_row(
+                "SELECT duration_ms FROM llm_usage WHERE call_id = ? \
+                 AND input_tokens IS NULL AND output_tokens IS NULL \
+                 AND cached_input_tokens IS NULL AND reasoning_output_tokens IS NULL",
+                [call.call_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(duration, i64::MAX);
 }
 
 #[test]

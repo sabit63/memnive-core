@@ -48,17 +48,17 @@ pub struct LlmUsageRecord {
     pub model_id: String,
     /// When the call started, in UTC Unix milliseconds.
     pub started_at: i64,
-    /// How long the call took, in milliseconds.
+    /// How long the call took, in milliseconds. Saturates at `i64::MAX`.
     pub duration_ms: u64,
     /// How the call ended.
     pub result: LlmCallResult,
-    /// Input tokens, if the Provider reported them.
+    /// Reported input tokens. Counts above `i64::MAX` are stored as `NULL`.
     pub input_tokens: Option<u64>,
-    /// Output tokens, if the Provider reported them.
+    /// Reported output tokens. Counts above `i64::MAX` are stored as `NULL`.
     pub output_tokens: Option<u64>,
-    /// Cached input tokens, if the Provider reported them.
+    /// Reported cached input tokens. Counts above `i64::MAX` are stored as `NULL`.
     pub cached_input_tokens: Option<u64>,
-    /// Reasoning output tokens, if the Provider reported them.
+    /// Reported reasoning output tokens. Counts above `i64::MAX` are stored as `NULL`.
     pub reasoning_output_tokens: Option<u64>,
 }
 
@@ -91,7 +91,8 @@ impl Core {
     ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
-    /// - [`crate::Error::Invalid`] for a field out of range.
+    /// - [`crate::Error::Invalid`] for a negative start time or invalid
+    ///   Provider ID, model ID or failure reason.
     pub fn record_llm_usage(&self, record: &LlmUsageRecord, cancel: &Cancel) -> Result<()> {
         self.write(cancel, |writer| {
             require_scope(writer, record.scope_id)?;
@@ -114,12 +115,7 @@ impl Core {
             if record.started_at < 0 {
                 return Err(Invalid::new("started_at", InvalidReason::OutOfRange).into());
             }
-            let duration = sqlite_integer("duration_ms", record.duration_ms)?;
-            let input_tokens = sqlite_tokens("input_tokens", record.input_tokens)?;
-            let output_tokens = sqlite_tokens("output_tokens", record.output_tokens)?;
-            let cached_tokens = sqlite_tokens("cached_input_tokens", record.cached_input_tokens)?;
-            let reasoning_tokens =
-                sqlite_tokens("reasoning_output_tokens", record.reasoning_output_tokens)?;
+            let duration = i64::try_from(record.duration_ms).unwrap_or(i64::MAX);
 
             writer
                 .prepare_cached(
@@ -139,10 +135,10 @@ impl Core {
                     duration,
                     record.result.as_str(),
                     reason,
-                    input_tokens,
-                    output_tokens,
-                    cached_tokens,
-                    reasoning_tokens,
+                    sqlite_tokens(record.input_tokens),
+                    sqlite_tokens(record.output_tokens),
+                    sqlite_tokens(record.cached_input_tokens),
+                    sqlite_tokens(record.reasoning_output_tokens),
                 ])?;
             Ok(())
         })
@@ -227,12 +223,8 @@ impl Core {
     }
 }
 
-fn sqlite_integer(field: &'static str, value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Invalid::new(field, InvalidReason::OutOfRange).into())
-}
-
-fn sqlite_tokens(field: &'static str, value: Option<u64>) -> Result<Option<i64>> {
-    value.map(|value| sqlite_integer(field, value)).transpose()
+fn sqlite_tokens(value: Option<u64>) -> Option<i64> {
+    value.and_then(|value| i64::try_from(value).ok())
 }
 
 #[cfg(test)]

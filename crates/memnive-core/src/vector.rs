@@ -89,12 +89,8 @@ pub struct VectorChunk {
 pub struct MissingVectors {
     /// The subject.
     pub subject: VectorSubjectId,
-    /// Every chunk, in order. Empty when the subject cannot be split.
+    /// Every chunk, in order. Always non-empty.
     pub chunks: Vec<VectorChunk>,
-    /// Whether a single grapheme of the text exceeds the target's chunk
-    /// size, so the subject has no chunks. Mark it as failed to take it off
-    /// the list.
-    pub unsplittable: bool,
 }
 
 /// The Vector for one numbered chunk of a subject.
@@ -130,7 +126,7 @@ pub enum SaveVectorsOutcome {
     Saved,
     /// The subject already has Vectors for the target; nothing changed.
     AlreadySaved,
-    /// Nothing was stored for the subject.
+    /// The subject's Vectors were rejected.
     Rejected(VectorRejection),
 }
 
@@ -170,23 +166,24 @@ pub(crate) fn judgment_vectors_ready(
 }
 
 impl Core {
-    /// Lists subjects that have no Vectors for the target and no failure
-    /// mark, each with all of its chunks. A subject that cannot be split is
-    /// returned with `unsplittable` set and no chunks.
+    /// Counts subjects that have no Vectors for the target and no failure
+    /// mark, up to `limit`. Reads only: it never marks or registers anything.
+    /// Subjects that cannot be split count until
+    /// [`Self::missing_vector_chunks`] marks them.
     ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
     /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
     ///   with other parameters.
     /// - [`crate::Error::Invalid`] for an out-of-range limit or target.
-    pub fn missing_vector_chunks(
+    pub fn count_missing_vectors(
         &self,
         target: &VectorTarget,
         subject: VectorSubject,
         scope_ids: &[ScopeId],
         limit: u32,
         cancel: &Cancel,
-    ) -> Result<Vec<MissingVectors>> {
+    ) -> Result<u32> {
         self.read(cancel, |reader| {
             let mut scopes = Vec::with_capacity(scope_ids.len());
             for &scope in scope_ids {
@@ -199,58 +196,144 @@ impl Core {
                 return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
             }
             if scopes.is_empty() {
-                return Ok(Vec::new());
+                return Ok(0);
+            }
+            let scope_json = serde_json::Value::Array(scopes).to_string();
+            Ok(reader
+                .prepare_cached(&SubjectStorage::for_subject(subject).count_missing_sql())?
+                .query_row(params![target.id, scope_json, limit], |row| row.get(0))?)
+        })
+    }
+
+    /// Lists subjects that have no Vectors for the target and no failure
+    /// mark, each with all of its chunks, for a worker that embeds them.
+    /// Marks subjects that cannot be split as failed, registering the target
+    /// if needed, unless the target was deleted during the call. Committed
+    /// marks remain if the call is later cancelled. Use
+    /// [`Self::count_missing_vectors`] for a read-only count.
+    ///
+    /// # Errors
+    /// - [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
+    ///   with other parameters.
+    /// - [`crate::Error::Invalid`] for an out-of-range limit or target.
+    /// - [`crate::Error::Cancelled`] if cancelled while listing or marking subjects.
+    /// - [`crate::Error::Sqlite`] if the read or failure-mark write fails.
+    pub fn missing_vector_chunks(
+        &self,
+        target: &VectorTarget,
+        subject: VectorSubject,
+        scope_ids: &[ScopeId],
+        limit: u32,
+        cancel: &Cancel,
+    ) -> Result<Vec<MissingVectors>> {
+        let sql = SubjectStorage::for_subject(subject).missing_sql();
+        let mut missing = Vec::new();
+        let mut first_row_id = i64::MIN;
+        let mut delete_seq = self.settled_delete_seq();
+        // Once this call has seen the target registered, by a read or by its
+        // own mark, finding it unregistered means `delete_vectors` removed it;
+        // marks must not register it again.
+        let mut seen_registered = false;
+        loop {
+            let remaining = limit - missing.len() as u32;
+            let (page, unsplittable, last_row_id, registered) = self.read(cancel, |reader| {
+                let mut scopes = Vec::with_capacity(scope_ids.len());
+                for &scope in scope_ids {
+                    reader.check()?;
+                    require_scope(reader, scope)?;
+                    scopes.push(serde_json::Value::String(scope.to_string()));
+                }
+                let registered = target_registered(reader, target)?;
+                if !LIMIT_RANGE.contains(&limit) {
+                    return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
+                }
+                if scopes.is_empty() {
+                    return Ok((Vec::new(), Vec::new(), first_row_id, registered));
+                }
+
+                let mut statement = reader.prepare_cached(&sql)?;
+                let scope_json = serde_json::Value::Array(scopes).to_string();
+                let mut rows =
+                    statement.query(params![target.id, scope_json, remaining, first_row_id])?;
+                let mut page = Vec::new();
+                let mut unsplittable = Vec::new();
+                let mut last_row_id = first_row_id;
+                while let Some(row) = rows.next()? {
+                    reader.check()?;
+                    let subject = match subject {
+                        VectorSubject::Memory => VectorSubjectId::Memory(row.get(0)?),
+                        VectorSubject::Claim => VectorSubjectId::Claim(row.get(0)?),
+                        VectorSubject::EntityName => VectorSubjectId::EntityName(row.get(0)?),
+                        VectorSubject::EntityDescription => {
+                            VectorSubjectId::EntityDescription(row.get(0)?)
+                        }
+                    };
+                    let body: String = row.get(1)?;
+                    last_row_id = row.get(2)?;
+                    let Some(pieces) = split_body(&body, target, || reader.check())? else {
+                        unsplittable.push(subject);
+                        continue;
+                    };
+                    let mut chunks = Vec::with_capacity(pieces.len());
+                    for span in chunk_spans(&pieces) {
+                        reader.check()?;
+                        let (piece, span) = span?;
+                        chunks.push(VectorChunk {
+                            index: span.index,
+                            start_char: span.start,
+                            end_char: span.end,
+                            text: piece.to_owned(),
+                        });
+                    }
+                    page.push(MissingVectors { subject, chunks });
+                }
+                Ok((page, unsplittable, last_row_id, registered))
+            })?;
+            seen_registered |= registered;
+            missing.extend(page);
+            if !unsplittable.is_empty() {
+                #[cfg(test)]
+                self.run_before_vector_write();
+                let registered = self.write(cancel, |writer| {
+                    let mut registered = target_registered(writer, target)?;
+                    if seen_registered && !registered {
+                        return Ok(false);
+                    }
+                    for subject in unsplittable {
+                        writer.check()?;
+                        mark_unsplittable(writer, target, subject, &mut registered)?;
+                    }
+                    Ok(registered)
+                })?;
+                seen_registered |= registered;
+                #[cfg(test)]
+                self.run_after_vector_mark();
+
+                // The collected subjects still count as missing in the database.
+                if let Some(next_row_id) = last_row_id.checked_add(1) {
+                    first_row_id = next_row_id;
+                    continue;
+                }
             }
 
-            let storage = SubjectStorage::for_subject(subject);
-            let mut statement = reader.prepare_cached(&storage.missing_sql())?;
-            let scope_json = serde_json::Value::Array(scopes).to_string();
-            let mut rows = statement.query(params![target.id, scope_json, limit])?;
-            let mut missing = Vec::new();
-            while let Some(row) = rows.next()? {
-                reader.check()?;
-                let subject = match subject {
-                    VectorSubject::Memory => VectorSubjectId::Memory(row.get(0)?),
-                    VectorSubject::Claim => VectorSubjectId::Claim(row.get(0)?),
-                    VectorSubject::EntityName => VectorSubjectId::EntityName(row.get(0)?),
-                    VectorSubject::EntityDescription => {
-                        VectorSubjectId::EntityDescription(row.get(0)?)
-                    }
-                };
-                let body: String = row.get(1)?;
-                let Some(pieces) = split_body(&body, target, || reader.check())? else {
-                    missing.push(MissingVectors {
-                        subject,
-                        chunks: Vec::new(),
-                        unsplittable: true,
-                    });
-                    continue;
-                };
-                let mut chunks = Vec::with_capacity(pieces.len());
-                for span in chunk_spans(&pieces) {
-                    reader.check()?;
-                    let (piece, span) = span?;
-                    chunks.push(VectorChunk {
-                        index: span.index,
-                        start_char: span.start,
-                        end_char: span.end,
-                        text: piece.to_owned(),
-                    });
-                }
-                missing.push(MissingVectors {
-                    subject,
-                    chunks,
-                    unsplittable: false,
-                });
+            let current_delete_seq = self.settled_delete_seq();
+            if delete_seq == current_delete_seq {
+                return Ok(missing);
             }
-            Ok(missing)
-        })
+            // Earlier pages may contain text removed by a foreground write.
+            missing.clear();
+            first_row_id = i64::MIN;
+            delete_seq = current_delete_seq;
+        }
     }
 
     /// Stores the Vectors of whole subjects. A subject is stored only when
     /// it still exists, each chunk index occurs exactly once, and its
     /// dimensions match the target. Uses the default Entity similarity floor
     /// of 0.80 (cosine 0.60). See [`Self::save_vectors_with_options`].
+    /// Marks subjects rejected with [`VectorRejection::ChunkDoesNotFit`] if
+    /// they are still missing Vectors and cannot be split.
     ///
     /// # Errors
     /// Returns [`crate::Error::VectorTargetMismatch`] if the target is
@@ -270,6 +353,7 @@ impl Core {
     /// The floor applies to newly saved Entity names and descriptions. Existing
     /// pairs and already saved Vectors are retained. Claim selection uses its
     /// usual nearest neighbors regardless of the Entity floor.
+    /// Records the same failure marks as [`Self::save_vectors`].
     ///
     /// # Errors
     /// Returns the same errors as [`Self::save_vectors`], and [`Error::Invalid`]
@@ -316,7 +400,7 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<()> {
         self.write(cancel, |writer| {
-            let registered = target_registered(writer, target)?;
+            let mut registered = target_registered(writer, target)?;
             let storage = SubjectStorage::for_subject(subject.subject());
             let Some(row_id) = writer
                 .prepare_cached(&storage.subject_row_sql())?
@@ -325,13 +409,7 @@ impl Core {
             else {
                 return Ok(());
             };
-            if !registered {
-                register_target(writer, target)?;
-            }
-            writer
-                .prepare_cached(&storage.mark_failure_sql())?
-                .execute(params![target.id, row_id])?;
-            Ok(())
+            storage.mark_failure(writer, target, row_id, &mut registered)
         })
     }
 
@@ -363,6 +441,28 @@ impl Core {
             Ok(deleted)
         })
     }
+}
+
+/// Marks a subject a reader found unsplittable, if it is still eligible and
+/// has neither a Vector nor a mark. Published text never changes, so the
+/// split is not repeated while holding the writer.
+fn mark_unsplittable(
+    writer: &Writer<'_>,
+    target: &VectorTarget,
+    subject: VectorSubjectId,
+    registered: &mut bool,
+) -> Result<()> {
+    let storage = SubjectStorage::for_subject(subject.subject());
+    let row_id = writer
+        .prepare_cached(&storage.missing_subject_sql())?
+        .query_row(params![target.id, subject.as_bytes().as_slice()], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()?;
+    if let Some(row_id) = row_id {
+        storage.mark_failure(writer, target, row_id, registered)?;
+    }
+    Ok(())
 }
 
 enum PreparedSave<'a> {
@@ -509,6 +609,10 @@ fn write_prepared(
     for (subject, prepared) in subjects.iter().zip(prepared) {
         writer.check()?;
         let outcome = match prepared {
+            PreparedSave::Rejected(reason @ VectorRejection::ChunkDoesNotFit) => {
+                mark_unsplittable(writer, target, subject.subject, &mut registered)?;
+                SaveVectorsOutcome::Rejected(reason)
+            }
             PreparedSave::Rejected(reason) => SaveVectorsOutcome::Rejected(reason),
             PreparedSave::AlreadySaved => SaveVectorsOutcome::AlreadySaved,
             PreparedSave::Repeat(earlier) => match outcomes[earlier] {
