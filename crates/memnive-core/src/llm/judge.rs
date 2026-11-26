@@ -85,7 +85,8 @@ pub(in crate::llm) mod fixtures {
     use super::{LlmWork, ScopeId, Stage};
     use crate::VectorTarget;
     use crate::llm::{
-        Built, LlmInputRequest, PreparedLlmInput, SaveLlmOutcome, Ticket, prompt, rebuild,
+        Built, LlmInputRequest, LlmWorkQuery, PreparedLlmInput, SaveLlmOutcome, Ticket, prompt,
+        rebuild,
     };
     use crate::testing::TestDb;
     use crate::{Cancel, ClaimId, EntityId, GeneratorId, InputId, TargetId};
@@ -94,7 +95,7 @@ pub(in crate::llm) mod fixtures {
     pub(in crate::llm) const LIMIT: u32 = 65_536;
     pub(in crate::llm) const GENERATOR: GeneratorId = GeneratorId::from_bytes([0; 32]);
 
-    pub(in crate::llm) fn target(seed: u8) -> VectorTarget {
+    pub(in crate::llm) const fn target(seed: u8) -> VectorTarget {
         VectorTarget {
             id: TargetId::from_bytes([seed; 32]),
             dimensions: 2,
@@ -125,17 +126,23 @@ pub(in crate::llm) mod fixtures {
         .unwrap()
     }
 
-    pub(in crate::llm) fn list(db: &TestDb, stage: Stage, scope: ScopeId) -> Vec<LlmWork> {
-        db.list_llm_work(stage, &[scope], 100, &Cancel::new())
-            .unwrap()
+    pub(in crate::llm) fn list(db: &TestDb, query: LlmWorkQuery, scope: ScopeId) -> Vec<LlmWork> {
+        let listed = db
+            .list_llm_work(query, &[scope], 100, &Cancel::new())
+            .unwrap();
+        assert!(
+            listed.waiting_for_vectors.is_empty(),
+            "{query:?} in {scope}"
+        );
+        listed.work
     }
 
-    pub(in crate::llm) fn request(stage: Stage, work: &LlmWork) -> LlmInputRequest {
+    pub(in crate::llm) fn request(query: LlmWorkQuery, work: &LlmWork) -> LlmInputRequest {
         LlmInputRequest {
-            stage,
+            query,
             scope_id: work.scope_id,
             target_key: work.target_key,
-            input_limit_bytes: total_limit(stage, LIMIT),
+            input_limit_bytes: total_limit(query.stage(), LIMIT),
         }
     }
 

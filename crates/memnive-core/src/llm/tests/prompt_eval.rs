@@ -1414,6 +1414,7 @@ mod tests {
             &[unknown_claim, wrong_target],
             Published,
         );
+        db.mark_judgment_vectors_failed(&target(1), scope);
         compare_with_save(
             &db,
             scope,

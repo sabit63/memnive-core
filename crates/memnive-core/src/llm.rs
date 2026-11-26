@@ -37,7 +37,8 @@ use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::{Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{GeneratorId, ScopeId, TargetKey};
-use crate::types::{LIMIT_RANGE, Stage};
+use crate::types::{LIMIT_RANGE, Stage, VectorTarget};
+use crate::vector;
 
 use rusqlite::{Connection, params};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
@@ -46,7 +47,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
-/// One unit of work that is not yet processed.
+/// One pending unit of work in [`LlmWorkList::work`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmWork {
     /// The Scope of the work.
@@ -59,14 +60,52 @@ pub struct LlmWork {
     pub first_pending_saved_at: Option<i64>,
 }
 
+/// Which work to list or prepare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LlmWorkQuery {
+    /// Claim extraction.
+    Plan,
+    /// Topic and Entity creation.
+    Contents,
+    /// Entity identity judgment, only in Scopes ready for the target.
+    Entity(VectorTarget),
+    /// Correction and withdrawal review, only in Scopes ready for the target.
+    Claim(VectorTarget),
+}
+
+impl LlmWorkQuery {
+    /// The stage of the work.
+    #[must_use]
+    pub const fn stage(&self) -> Stage {
+        match self {
+            Self::Plan => Stage::Plan,
+            Self::Contents => Stage::Contents,
+            Self::Entity(_) => Stage::Entity,
+            Self::Claim(_) => Stage::Claim,
+        }
+    }
+}
+
+/// What [`Core::list_llm_work`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmWorkList {
+    /// The work, at most `limit` units.
+    pub work: Vec<LlmWork>,
+    /// Given Scopes whose judgment work was held back because a published
+    /// Claim, Entity name or Entity description has neither a Vector nor a
+    /// failure mark for the target. Sorted and without duplicates. Always
+    /// empty for `Plan` and `Contents`.
+    pub waiting_for_vectors: Vec<ScopeId>,
+}
+
 /// What `prepare_llm_input` is asked to build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmInputRequest {
-    /// The stage of the work.
-    pub stage: Stage,
+    /// The query used to list the work.
+    pub query: LlmWorkQuery,
     /// The Scope of the work.
     pub scope_id: ScopeId,
-    /// The unit of work, as returned by `list_llm_work`.
+    /// The key from [`LlmWork::target_key`].
     pub target_key: TargetKey,
     /// The total UTF-8 byte limit for instructions, input and response schema.
     pub input_limit_bytes: u32,
@@ -167,16 +206,22 @@ impl Core {
     /// Lists pending units of work, excluding failed work. A Claim source is
     /// listed while it has at least one pending pair without a failure mark.
     ///
+    /// Checks Vector readiness only for Scopes with judgment work. Reports all
+    /// Scopes whose work is waiting for Vectors, even if the work reaches `limit`.
+    ///
     /// # Errors
-    /// Returns [`crate::Error::Invalid`] if the limit is outside 1–100.
+    /// Returns [`crate::Error::Invalid`] if the limit is outside 1–100 or a
+    /// Vector target has zero dimensions or chunk size.
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// Returns [`crate::Error::VectorTargetMismatch`] if the target is registered
+    /// with different parameters.
     pub fn list_llm_work(
         &self,
-        stage: Stage,
+        query: LlmWorkQuery,
         scope_ids: &[ScopeId],
         limit: u32,
         cancel: &Cancel,
-    ) -> Result<Vec<LlmWork>> {
+    ) -> Result<LlmWorkList> {
         if !LIMIT_RANGE.contains(&limit) {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
         }
@@ -188,20 +233,59 @@ impl Core {
                 reader.check()?;
                 require_scope(reader, scope)?;
             }
-            match stage {
-                Stage::Plan | Stage::Contents => extraction::list(reader, stage, &scopes, limit),
-                Stage::Entity => entity::list(reader, &scopes, limit),
-                Stage::Claim => claim::list(reader, &scopes, limit),
+            let mut listed = LlmWorkList {
+                work: Vec::new(),
+                waiting_for_vectors: Vec::new(),
+            };
+            match query {
+                LlmWorkQuery::Plan | LlmWorkQuery::Contents => {
+                    listed.work = extraction::list(reader, query.stage(), &scopes, limit)?;
+                }
+                LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) => {
+                    vector::target_registered(reader, &target)?;
+                    let list = if matches!(query, LlmWorkQuery::Entity(_)) {
+                        entity::list
+                    } else {
+                        claim::list
+                    };
+                    for &scope in &scopes {
+                        let remaining = limit - listed.work.len() as u32;
+                        let probe = list(reader, &[scope], 1)?;
+                        if probe.is_empty() {
+                            continue;
+                        }
+                        if !vector::judgment_vectors_ready(reader, target.id, scope)? {
+                            listed.waiting_for_vectors.push(scope);
+                            continue;
+                        }
+                        if remaining == 0 {
+                            continue;
+                        }
+                        let work = if remaining == 1 {
+                            probe
+                        } else {
+                            list(reader, &[scope], remaining)?
+                        };
+                        listed.work.extend(work);
+                    }
+                }
             }
+            Ok(listed)
         })
     }
 
     /// Builds the input of one LLM call and its ticket. Returns `None` when
-    /// the target no longer exists for the requested stage or the key is malformed.
+    /// the work no longer exists for the requested stage or the key is malformed.
     /// For Claim work, it also returns `None` when no unfailed pending pair remains.
+    ///
+    /// Entity and Claim work return `None` while the Scope waits for Vectors.
+    /// Use [`Self::list_llm_work`] to list the work again.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// Returns [`crate::Error::Invalid`] if the Vector target has zero dimensions
+    /// or chunk size, or [`crate::Error::VectorTargetMismatch`] if it is registered
+    /// with different parameters.
     pub fn prepare_llm_input(
         &self,
         request: &LlmInputRequest,
@@ -209,8 +293,14 @@ impl Core {
     ) -> Result<Option<PreparedLlmInput>> {
         self.read(cancel, |reader| {
             require_scope(reader, request.scope_id)?;
+            if let LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) = request.query {
+                vector::target_registered(reader, &target)?;
+                if !vector::judgment_vectors_ready(reader, target.id, request.scope_id)? {
+                    return Ok(None);
+                }
+            }
             let mut ticket = Ticket {
-                stage: request.stage,
+                stage: request.query.stage(),
                 scope_id: request.scope_id,
                 target_key: request.target_key,
                 input_limit_bytes: request.input_limit_bytes,

@@ -11,8 +11,8 @@
 
 use memnive_core::testing::TestDb;
 use memnive_core::{
-    Cancel, ChunkVector, EntityId, InputId, KnowledgeRef, LlmInputRequest, RecordKind,
-    SaveLlmOutcome, ScopeId, SearchInput, SearchScope, Stage, SubjectVectors, TargetId,
+    Cancel, ChunkVector, EntityId, InputId, KnowledgeRef, LlmInputRequest, LlmWorkQuery,
+    RecordKind, SaveLlmOutcome, ScopeId, SearchInput, SearchScope, SubjectVectors, TargetId,
     VectorSubject, VectorTarget,
 };
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ struct Totals {
     save: Duration,
     publish: Duration,
     vectors: Duration,
+    readiness_fixture: Duration,
     calls: usize,
     input_bytes: usize,
     largest_input: usize,
@@ -102,22 +103,24 @@ fn save_vectors(db: &TestDb, scope: ScopeId, target: &VectorTarget, totals: &mut
 }
 
 /// Judges pending Entities until none is listed. Returns how many it judged.
-fn judge(db: &TestDb, scope: ScopeId, totals: &mut Totals) -> usize {
+fn judge(db: &TestDb, scope: ScopeId, target: &VectorTarget, totals: &mut Totals) -> usize {
     let cancel = Cancel::new();
+    let query = LlmWorkQuery::Entity(*target);
     let mut judged = 0;
     loop {
-        let (work, time) = timed(|| {
-            db.list_llm_work(Stage::Entity, &[scope], 10, &cancel)
+        let (listed, time) = timed(|| {
+            db.list_llm_work(query, &[scope], 10, &cancel)
                 .expect("list the work")
         });
         totals.list += time;
         totals.slowest_list = totals.slowest_list.max(time);
-        if work.is_empty() {
+        assert!(listed.waiting_for_vectors.is_empty(), "the Scope is ready");
+        if listed.work.is_empty() {
             return judged;
         }
-        for unit in work {
+        for unit in listed.work {
             let request = LlmInputRequest {
-                stage: Stage::Entity,
+                query,
                 scope_id: scope,
                 target_key: unit.target_key,
                 input_limit_bytes: INPUT_LIMIT,
@@ -179,7 +182,9 @@ fn main() {
                 if with_vectors {
                     save_vectors(&db, scope, &target, &mut totals);
                 }
-                judged += judge(&db, scope, &mut totals);
+                let (_, time) = timed(|| db.mark_judgment_vectors_failed(&target, scope));
+                totals.readiness_fixture += time;
+                judged += judge(&db, scope, &target, &mut totals);
             }
         }
         "bulk" => {
@@ -189,7 +194,9 @@ fn main() {
             if with_vectors {
                 save_vectors(&db, scope, &target, &mut totals);
             }
-            judged += judge(&db, scope, &mut totals);
+            let (_, time) = timed(|| db.mark_judgment_vectors_failed(&target, scope));
+            totals.readiness_fixture += time;
+            judged += judge(&db, scope, &target, &mut totals);
         }
         other => panic!("unknown mode {other}"),
     });
@@ -205,6 +212,10 @@ fn main() {
     println!("whole run:                {:>10.1} ms", ms(whole));
     println!("  publish (Entity):       {:>10.1} ms", ms(totals.publish));
     println!("  save_vectors:           {:>10.1} ms", ms(totals.vectors));
+    println!(
+        "  fixture: mark missing judgment Vectors: {:>10.1} ms",
+        ms(totals.readiness_fixture)
+    );
     println!(
         "  list_llm_work:          {:>10.1} ms   slowest {:.3} ms",
         ms(totals.list),

@@ -2,9 +2,9 @@
 
 use memnive_core::{
     AliasKind, CallId, Cancel, ChunkVector, Core, Error, FindInput, GeneratorId, InputId,
-    LlmCallResult, LlmUsageRecord, Period, SaveInput, SaveManyOutcome, SaveVectorsOutcome,
-    ScopeAlias, ScopeId, ScopeKind, Stage, SubjectVectors, TargetId, TargetKey, VectorSubject,
-    VectorSubjectId, VectorTarget,
+    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, SaveInput, SaveManyOutcome,
+    SaveVectorsOutcome, ScopeAlias, ScopeId, ScopeKind, Stage, SubjectVectors, TargetId, TargetKey,
+    VectorSubject, VectorSubjectId, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -368,7 +368,7 @@ fn scope_deletion_finishes_after_the_database_is_reopened() {
 
 #[test]
 fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
-    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome, Stage};
+    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome};
 
     let db = Fixture::new("rebuild");
     let cancel = Cancel::new();
@@ -388,12 +388,13 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
 
     let prepare = || {
         let work = core
-            .list_llm_work(Stage::Plan, &[scope], 10, &cancel)
-            .unwrap();
+            .list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel)
+            .unwrap()
+            .work;
         assert_eq!(work.len(), 1, "the conversation waits for extraction");
         core.prepare_llm_input(
             &LlmInputRequest {
-                stage: Stage::Plan,
+                query: LlmWorkQuery::Plan,
                 scope_id: scope,
                 target_key: work[0].target_key,
                 input_limit_bytes: 65_536,
@@ -413,8 +414,9 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
         SaveLlmOutcome::Published
     );
     assert!(
-        core.list_llm_work(Stage::Plan, &[scope], 10, &cancel)
+        core.list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel)
             .unwrap()
+            .work
             .is_empty()
     );
 
@@ -445,7 +447,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
 
 #[test]
 fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
-    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome, Stage};
+    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome};
 
     let db = Fixture::new("reset");
     let cancel = Cancel::new();
@@ -461,11 +463,15 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     core.save(&in_conversation("The first thing said."), &cancel)
         .unwrap();
 
-    let request = |stage| {
-        let work = core.list_llm_work(stage, &[scope], 10, &cancel).unwrap();
+    let request = || {
+        let query = LlmWorkQuery::Plan;
+        let work = core
+            .list_llm_work(query, &[scope], 10, &cancel)
+            .unwrap()
+            .work;
         assert_eq!(work.len(), 1);
         LlmInputRequest {
-            stage,
+            query,
             scope_id: scope,
             target_key: work[0].target_key,
             input_limit_bytes: 65_536,
@@ -475,7 +481,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
 
     // A ticket is prepared and its response is held back.
     let early = core
-        .prepare_llm_input(&request(Stage::Plan), &cancel)
+        .prepare_llm_input(&request(), &cancel)
         .unwrap()
         .unwrap();
 
@@ -499,7 +505,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     // work as failed; the other stores a good response. The mark goes with
     // the success, so the conversation is listed again when it grows.
     let fresh = core
-        .prepare_llm_input(&request(Stage::Plan), &cancel)
+        .prepare_llm_input(&request(), &cancel)
         .unwrap()
         .unwrap();
     assert!(core.mark_llm_failed(&fresh.ticket, &cancel).unwrap());
@@ -514,8 +520,9 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     )
     .unwrap();
     assert_eq!(
-        core.list_llm_work(Stage::Plan, &[scope], 10, &cancel)
+        core.list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel)
             .unwrap()
+            .work
             .len(),
         1,
         "the old failure mark does not hide the new work"

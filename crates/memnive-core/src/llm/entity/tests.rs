@@ -2,13 +2,15 @@ use super::judge::fixtures::{entity, list, row, save, target, total_limit};
 use crate::api::GenerationModel;
 use crate::testing::TestDb;
 use crate::{
-    Cancel, ClaimDecision, EntityId, Knowledge, KnowledgeRef, LlmInputRequest, PreparedLlmInput,
-    SaveLlmOutcome::*, ScopeId, Stage, TargetKey, VectorSubjectId,
+    Cancel, ClaimDecision, EntityId, Knowledge, KnowledgeRef, LlmInputRequest, LlmWorkQuery,
+    PreparedLlmInput, SaveLlmOutcome::*, ScopeId, Stage, TargetKey, VectorSubjectId, VectorTarget,
 };
 use rusqlite::named_params;
 use serde_json::json;
 
 const EXISTING: &str = r#"{"profileId":"p1","name":null}"#;
+const VECTOR_TARGET: VectorTarget = target(1);
+const ENTITY_QUERY: LlmWorkQuery = LlmWorkQuery::Entity(VECTOR_TARGET);
 
 fn key(db: &TestDb, entity: EntityId) -> TargetKey {
     TargetKey::of_entity_source(row(db, "entity", "entity_id", entity.as_bytes()))
@@ -16,7 +18,7 @@ fn key(db: &TestDb, entity: EntityId) -> TargetKey {
 
 fn work(db: &TestDb, scope: ScopeId, entity: EntityId) -> LlmInputRequest {
     LlmInputRequest {
-        stage: Stage::Entity,
+        query: ENTITY_QUERY,
         scope_id: scope,
         target_key: key(db, entity),
         input_limit_bytes: total_limit(Stage::Entity, 65_536),
@@ -61,9 +63,10 @@ fn listing_reconsiders_stale_marks_on_both_sides_of_the_current_mark() {
     let scope = db.scope("project");
     entity(&db, scope, "Shared", None);
     let (_, _, source) = entity(&db, scope, "Shared", None);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
     assert_eq!(save(&db, &ready.ticket, &new_name("Shared")), Published);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 
     for mark in [[0u8; 32], [0xff; 32]] {
         db.write(&Cancel::new(), |writer| {
@@ -74,7 +77,7 @@ fn listing_reconsiders_stale_marks_on_both_sides_of_the_current_mark() {
             Ok(())
         })
         .unwrap();
-        let listed = list(&db, Stage::Entity, scope);
+        let listed = list(&db, ENTITY_QUERY, scope);
         assert_eq!(listed.len(), 1, "{mark:?}");
         assert_eq!(listed[0].target_key, key(&db, source), "{mark:?}");
     }
@@ -88,24 +91,26 @@ fn reopening_prioritizes_uncompared_entities_and_stales_even_unchanged_inputs() 
     let (_, _, anchor) = entity(&db, scope, "Anchor", None);
     let (_, _, compared) = entity(&db, scope, "Compared", None);
     db.entity_pair(scope, anchor, compared);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, compared);
     assert_eq!(save(&db, &ready.ticket, EXISTING), Published);
     let joined = profile(&db, scope, compared, i64::MAX);
     assert_eq!(joined.members, [anchor, compared]);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 
     let (_, _, other_anchor) = entity(&db, scope, "Other anchor", None);
     let (_, _, uncompared) = entity(&db, scope, "Uncompared", None);
     db.entity_pair(scope, other_anchor, uncompared);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let before = prepare(&db, scope, uncompared);
     assert_eq!(
-        list(&db, Stage::Entity, scope)[0].target_key,
+        list(&db, ENTITY_QUERY, scope)[0].target_key,
         key(&db, uncompared)
     );
 
     db.reopen_llm_judgments(Stage::Entity, scope, &cancel)
         .unwrap();
-    let keys = list(&db, Stage::Entity, scope)
+    let keys = list(&db, ENTITY_QUERY, scope)
         .into_iter()
         .map(|work| work.target_key)
         .collect::<Vec<_>>();
@@ -121,7 +126,7 @@ fn reopening_prioritizes_uncompared_entities_and_stales_even_unchanged_inputs() 
     let ready = prepare(&db, scope, compared);
     assert_eq!(save(&db, &ready.ticket, &new_name("Compared")), Published);
     assert_eq!(profile(&db, scope, compared, i64::MAX).members, [compared]);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 }
 
 #[test]
@@ -132,6 +137,7 @@ fn listing_counts_a_source_with_uncompared_and_stale_pairs_once() {
     let (_, _, second) = entity(&db, scope, "Second", None);
     let (_, _, source) = entity(&db, scope, "Source", None);
     db.entity_pair(scope, first, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
     assert_eq!(save(&db, &ready.ticket, &new_name("Source")), Published);
     db.write(&Cancel::new(), |writer| {
@@ -144,7 +150,7 @@ fn listing_counts_a_source_with_uncompared_and_stale_pairs_once() {
     .unwrap();
     db.entity_pair(scope, second, source);
 
-    let listed = list(&db, Stage::Entity, scope);
+    let listed = list(&db, ENTITY_QUERY, scope);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].target_key, key(&db, source));
 }
@@ -161,10 +167,13 @@ fn listing_orders_uncompared_sources_by_row_and_limits_within_scope() {
     let (_, _, newer) = entity(&db, scope, "Newer", None);
     db.entity_pair(scope, anchor, newer);
     db.entity_pair(scope, anchor, older);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, foreign);
 
     let keys = |scope, limit| {
-        db.list_llm_work(Stage::Entity, &[scope], limit, &Cancel::new())
+        db.list_llm_work(ENTITY_QUERY, &[scope], limit, &Cancel::new())
             .unwrap()
+            .work
             .into_iter()
             .map(|item| item.target_key)
             .collect::<Vec<_>>()
@@ -220,7 +229,8 @@ fn deleting_a_scope_erases_its_pending_pairs() {
     let scope = db.scope("project");
     entity(&db, scope, "Shared", None);
     entity(&db, scope, "Shared", None);
-    assert_eq!(list(&db, Stage::Entity, scope).len(), 1);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    assert_eq!(list(&db, ENTITY_QUERY, scope).len(), 1);
 
     db.delete_scope(scope, &Cancel::new()).unwrap();
     db.wait_for_scope_deletions();
@@ -234,11 +244,12 @@ fn clearing_a_scope_moves_its_pairs_with_the_entities() {
     let scope = db.scope("project");
     entity(&db, scope, "Shared", None);
     entity(&db, scope, "Shared", None);
-    assert_eq!(list(&db, Stage::Entity, scope).len(), 1);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    assert_eq!(list(&db, ENTITY_QUERY, scope).len(), 1);
 
     let cancel = Cancel::new();
     db.clear_scope(scope, &cancel).unwrap();
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
     assert_eq!(
         db.query_i64(
             "SELECT count(*) FROM entity_candidate AS c
@@ -258,6 +269,7 @@ fn publication_creates_a_singleton_without_work() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let (_, _, only) = entity(&db, scope, "Beacon", Some("Original description"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let view = profile(&db, scope, only, i64::MAX);
     assert_eq!(view.name.as_deref(), Some("Beacon"));
     assert_eq!(view.description.as_deref(), Some("Original description"));
@@ -267,7 +279,7 @@ fn publication_creates_a_singleton_without_work() {
         db.query_i64("SELECT count(*) FROM knowledge_text WHERE kind = 'profile_name'"),
         1
     );
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 }
 
 #[test]
@@ -276,8 +288,9 @@ fn normalized_names_list_work_and_a_selection_moves_only_the_source() {
     let scope = db.scope("project");
     let (_, _, first) = entity(&db, scope, "Signal Lamp", Some("Original"));
     let (_, _, source) = entity(&db, scope, "SIGNAL\u{2003}LAMP", Some("Later"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let earlier = db.query_i64("SELECT last_write_at FROM core_state");
-    let listed = list(&db, Stage::Entity, scope);
+    let listed = list(&db, ENTITY_QUERY, scope);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].target_key, key(&db, source));
     let prepared = prepare(&db, scope, source);
@@ -297,7 +310,7 @@ fn normalized_names_list_work_and_a_selection_moves_only_the_source() {
         2
     );
     assert_eq!(pending_pairs(&db), 0);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
     assert_eq!(save(&db, &prepared.ticket, EXISTING), Stale);
 }
 
@@ -307,6 +320,7 @@ fn new_profile_requires_a_verbatim_source_name_and_both_fields() {
     let scope = db.scope("project");
     entity(&db, scope, "Beacon", Some("Candidate-only"));
     let (_, _, source) = entity(&db, scope, "Beacon", Some("Eastern Beacon Workshop"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
     for response in [
         json!({"profileId":null}),
@@ -347,6 +361,7 @@ fn new_profile_name_can_copy_a_claim_with_markdown_fence_lines() {
     let name = format!("Beacon\n{}\n{}\nAnnex", "`".repeat(40), "~".repeat(40));
     let claim = db.claim(scope, &format!("The full name is {name}."), &[memory]);
     let source = db.entity(scope, "Beacon", None, &[(claim, true)]);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
     assert!(markdown(&ready).contains(&name));
     assert_eq!(save(&db, &ready.ticket, &new_name(&name)), Published);
@@ -367,9 +382,10 @@ fn listing_waits_for_older_sources_but_failed_sources_can_be_prepared() {
     db.entity_pair(scope, a, b);
     db.entity_pair(scope, b, c);
     db.entity_pair(scope, a, d);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let cancel = Cancel::new();
     let keys = || {
-        list(&db, Stage::Entity, scope)
+        list(&db, ENTITY_QUERY, scope)
             .into_iter()
             .map(|item| item.target_key)
             .collect::<Vec<_>>()
@@ -383,8 +399,9 @@ fn listing_waits_for_older_sources_but_failed_sources_can_be_prepared() {
     let first = prepare(&db, scope, b);
     assert!(db.mark_llm_failed(&first.ticket, &cancel).unwrap());
     let ready = db
-        .list_llm_work(Stage::Entity, &[scope], 1, &cancel)
-        .unwrap();
+        .list_llm_work(ENTITY_QUERY, &[scope], 1, &cancel)
+        .unwrap()
+        .work;
     assert_eq!(ready[0].target_key, key(&db, c));
     assert_eq!(keys(), [key(&db, c), key(&db, d)]);
 
@@ -408,15 +425,16 @@ fn untested_pair_in_the_same_profile_becomes_pending_after_separation() {
     let (_, _, c) = entity(&db, scope, "C", None);
     db.join_profile(c, b);
     db.entity_pair(scope, b, c);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     assert_eq!(pending_pairs(&db), 1);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
     assert!(
         db.prepare_llm_input(&work(&db, scope, c), &Cancel::new())
             .unwrap()
             .is_none()
     );
     db.join_profile(c, a);
-    assert_eq!(list(&db, Stage::Entity, scope)[0].target_key, key(&db, c));
+    assert_eq!(list(&db, ENTITY_QUERY, scope)[0].target_key, key(&db, c));
     assert!(markdown(&prepare(&db, scope, c)).contains("- name: `B`"));
 }
 
@@ -428,9 +446,10 @@ fn prompt_change_reconsiders_current_membership_and_hands_over_the_name() {
     let (_, _, other) = entity(&db, scope, "Other", None);
     let (_, _, source) = entity(&db, scope, "Creator", Some("Creator Full Name"));
     db.entity_pair(scope, oldest, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let prepared = prepare(&db, scope, source);
     assert_eq!(save(&db, &prepared.ticket, &new_name("Creator")), Published);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
     db.join_profile(oldest, source);
     db.join_profile(other, source);
     let before = db.query_i64("SELECT last_write_at FROM core_state");
@@ -471,7 +490,7 @@ fn prompt_change_reconsiders_current_membership_and_hands_over_the_name() {
         profile(&db, scope, other, before).members,
         [oldest, other, source]
     );
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
     let (stored, current) = db
         .read(&Cancel::new(), |reader| {
             let stored =
@@ -494,6 +513,7 @@ fn a_new_name_with_current_profile_absent_keeps_shared_membership() {
     let (_, _, e) = entity(&db, scope, "Source", Some("Source Full Name"));
     db.join_profile(e, a);
     db.entity_pair(scope, b, e);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let prepared = prepare(&db, scope, e);
     let before = db.query_i64("SELECT last_write_at FROM core_state");
     assert_eq!(
@@ -520,6 +540,7 @@ fn tickets_detect_source_membership_match_and_name_version_changes() {
         let (_, _, b) = entity(&db, scope, "Second", None);
         let (_, _, e) = entity(&db, scope, "Source", None);
         db.entity_pair(scope, a, e);
+        db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
         let prepared = prepare(&db, scope, e);
         match change {
             "source moves" => db.join_profile(e, b),
@@ -552,6 +573,7 @@ fn tickets_allow_other_members_to_join_and_new_pairs_do_not_shift_ids() {
     let (_, _, source) = entity(&db, scope, "Source", None);
     db.entity_pair(scope, shown, source);
     db.entity_pair(scope, shown, joiner);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let first = prepare(&db, scope, joiner);
     let second = prepare(&db, scope, source);
     assert_eq!(save(&db, &first.ticket, EXISTING), Published);
@@ -607,6 +629,7 @@ fn context_prioritizes_targets_and_excludes_corrected_or_withdrawn_text() {
             (source_omitted, false),
         ],
     );
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
     let text = markdown(&ready);
     let at = |part| text.find(part).expect(part);
@@ -660,6 +683,7 @@ fn mandatory_evidence_precedes_any_and_unshown_profiles_resume_in_order() {
     );
     db.entity_pair(scope, first, source);
     db.entity_pair(scope, second, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     let cancel = Cancel::new();
     request.input_limit_bytes = total_limit(Stage::Entity, 67_000);
@@ -705,6 +729,7 @@ fn matched_members_of_every_profile_take_priority_over_other_members() {
     for member in [a, b, match_again] {
         db.entity_pair(scope, member, source);
     }
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = total_limit(Stage::Entity, 57_344);
     let result = db
@@ -730,6 +755,7 @@ fn a_new_profile_name_creates_pairs_and_reopens_the_later_source() {
     db.entity_pair(scope, by_name, alternative);
     // Give the later source a candidate that is outside rename's profile.
     db.entity_pair(scope, base, by_name);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let cancel = Cancel::new();
     let failed = prepare(&db, scope, by_name);
     assert!(db.mark_llm_failed(&failed.ticket, &cancel).unwrap());
@@ -756,6 +782,7 @@ fn a_new_profile_name_creates_pairs_and_reopens_the_later_source() {
         Published
     );
     let (_, _, new_source) = entity(&db, scope, "Full Beacon", None);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let prepared = prepare(&db, scope, new_source);
     let text = markdown(&prepared);
     assert!(text.contains("- name: `Old`"), "{text}");
@@ -797,6 +824,7 @@ fn vector_only_tickets_survive_deletion_of_embeddings() {
     for entity in [a, b] {
         db.vector(&v, VectorSubjectId::EntityName(entity), &[1.0, 0.0]);
     }
+    db.mark_judgment_vectors_failed(&v, scope);
     let ready = prepare(&db, scope, b);
     assert_eq!(db.delete_vectors(v.id, &Cancel::new()).unwrap(), 2);
     assert_eq!(save(&db, &ready.ticket, EXISTING), Published);
@@ -879,6 +907,7 @@ fn deleted_pair_makes_ticket_stale_even_if_both_entities_remain() {
     let scope = db.scope("project");
     entity(&db, scope, "Shared", None);
     let (_, _, source) = entity(&db, scope, "Shared", None);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
     db.write(&Cancel::new(), |writer| {
         assert_eq!(writer.execute("DELETE FROM entity_candidate", [])?, 1);
@@ -902,6 +931,7 @@ fn late_entity_pair_prevents_failure_marking_even_if_not_pending() {
         if same_profile {
             db.join_profile(late, source);
         }
+        db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
         let mut request = work(&db, scope, source);
         if !fits {
             request.input_limit_bytes = total_limit(Stage::Entity, 0);
@@ -925,7 +955,7 @@ fn late_entity_pair_prevents_failure_marking_even_if_not_pending() {
         );
         assert_eq!(db.count("llm_failure"), 0);
         assert_eq!(
-            list(&db, Stage::Entity, scope)[0].target_key,
+            list(&db, ENTITY_QUERY, scope)[0].target_key,
             request.target_key
         );
     }
@@ -940,17 +970,18 @@ fn oversized_source_returns_a_ticket_for_failure_marking() {
     let claim = db.claim(scope, &"c".repeat(2_048), &[memory]);
     let source = db.entity(scope, "Source", None, &[(claim, true)]);
     db.entity_pair(scope, candidate, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = total_limit(Stage::Entity, 1_024);
     let cancel = Cancel::new();
     assert_eq!(
-        list(&db, Stage::Entity, scope)[0].target_key,
+        list(&db, ENTITY_QUERY, scope)[0].target_key,
         request.target_key
     );
     let prepared = db.prepare_llm_input(&request, &cancel).unwrap().unwrap();
     assert!(prepared.request.is_none());
     assert!(db.mark_llm_failed(&prepared.ticket, &cancel).unwrap());
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 
     let before = db.query_i64("SELECT last_write_at FROM core_state");
     assert_eq!(save(&db, &prepared.ticket, EXISTING), Invalid);
@@ -974,6 +1005,7 @@ fn oversized_ticket_becomes_stale_after_candidate_is_forgotten() {
     let claim = db.claim(scope, &"c".repeat(2_048), &[memory]);
     let source = db.entity(scope, "Source", None, &[(claim, true)]);
     db.entity_pair(scope, candidate, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = total_limit(Stage::Entity, 1_024);
     let prepared = db
@@ -1004,6 +1036,7 @@ fn oversized_ticket_becomes_stale_after_same_comparison_is_saved() {
     let claim = db.claim(scope, &"c".repeat(2_048), &[memory]);
     let source = db.entity(scope, "Source", None, &[(claim, true)]);
     db.entity_pair(scope, candidate, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut small = work(&db, scope, source);
     small.input_limit_bytes = total_limit(Stage::Entity, 1_024);
     let old = db
@@ -1033,6 +1066,7 @@ fn oversized_ticket_becomes_stale_when_candidate_joins_source_profile() {
     let claim = db.claim(scope, &"c".repeat(2_048), &[memory]);
     let source = db.entity(scope, "Source", None, &[(claim, true)]);
     db.entity_pair(scope, candidate, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = total_limit(Stage::Entity, 1_024);
     let prepared = db
@@ -1060,6 +1094,7 @@ fn saving_the_current_name_does_not_advance_last_write_at() {
     let (_, _, candidate) = entity(&db, scope, "Candidate", None);
     let (_, _, source) = entity(&db, scope, "Source", None);
     db.entity_pair(scope, candidate, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let prepared = prepare(&db, scope, source);
     let before = db.query_i64("SELECT last_write_at FROM core_state");
 
@@ -1077,6 +1112,7 @@ fn an_oversized_candidate_is_skipped_and_remains_pending_after_save() {
     let (_, _, source) = entity(&db, scope, "Source", None);
     db.entity_pair(scope, oversized, source);
     db.entity_pair(scope, fits, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = total_limit(Stage::Entity, 1_024);
     let prepared = db
@@ -1103,6 +1139,7 @@ fn no_candidate_fits_returns_a_ticket_without_a_request() {
     let scope = db.scope("project");
     entity(&db, scope, "Beacon", Some(&"d".repeat(2_048)));
     let (_, _, source) = entity(&db, scope, "Beacon", None);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = total_limit(Stage::Entity, 1_024);
     let prepared = db
@@ -1120,6 +1157,7 @@ fn ordinary_entity_input_fits_the_haiku_model_limit() {
     let scope = db.scope("project");
     entity(&db, scope, "Beacon", Some("First observation"));
     let (_, _, source) = entity(&db, scope, "Beacon", Some("Later observation"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let mut request = work(&db, scope, source);
     request.input_limit_bytes = GenerationModel::ClaudeHaiku55.input_limit_bytes(Stage::Entity);
     let prepared = db
@@ -1145,6 +1183,7 @@ fn tickets_expire_after_restore_when_row_ids_are_reused() {
 
     entity(&db, scope, "Mercury", Some("First planet"));
     let (_, _, mercury_second) = entity(&db, scope, "Mercury", Some("Smallest planet"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let normal = prepare(&db, scope, mercury_second);
     assert!(normal.request.is_some());
     let mut small = work(&db, scope, mercury_second);
@@ -1158,6 +1197,7 @@ fn tickets_expire_after_restore_when_row_ids_are_reused() {
 
     let (_, _, paris_fr) = entity(&db, scope, "Paris", Some("Capital of France"));
     let (_, _, paris_tx) = entity(&db, scope, "Paris", Some("City in Texas"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     for ticket in [&normal.ticket, &oversized.ticket] {
         assert_eq!(save(&db, ticket, EXISTING), Stale);
         assert!(!db.mark_llm_failed(ticket, &cancel).unwrap());
@@ -1165,13 +1205,13 @@ fn tickets_expire_after_restore_when_row_ids_are_reused() {
     assert_eq!(profile(&db, scope, paris_fr, i64::MAX).members, [paris_fr]);
     assert_eq!(profile(&db, scope, paris_tx, i64::MAX).members, [paris_tx]);
     assert_eq!(db.count("llm_failure"), 0);
-    let listed = list(&db, Stage::Entity, scope);
+    let listed = list(&db, ENTITY_QUERY, scope);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].target_key, key(&db, paris_tx));
 
     let fresh = prepare(&db, scope, paris_tx);
     assert_eq!(save(&db, &fresh.ticket, &new_name("Paris")), Published);
-    assert!(list(&db, Stage::Entity, scope).is_empty());
+    assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 }
 
 #[test]
@@ -1180,6 +1220,7 @@ fn tickets_survive_reopen_without_restore() {
     let scope = db.scope("project");
     let (_, _, first) = entity(&db, scope, "Mercury", Some("First planet"));
     let (_, _, second) = entity(&db, scope, "Mercury", Some("Smallest planet"));
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let prepared = prepare(&db, scope, second);
 
     db.reopen();
@@ -1205,6 +1246,7 @@ fn forgetting_or_moving_a_shown_extra_member_invalidates_the_ticket() {
         let (_, _, e3) = entity(db, scope, "Beacon", Some("Matched member"));
         db.join_profile(e3, e1);
         let (_, _, e4) = entity(db, scope, "Beacon", Some("Source entity"));
+        db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
 
         let full = prepare(db, scope, e4);
         let full_text = markdown(&full);
@@ -1250,7 +1292,7 @@ fn forgetting_or_moving_a_shown_extra_member_invalidates_the_ticket() {
             assert!(!db.mark_llm_failed(stale, &cancel).unwrap());
         }
         assert_eq!(db.count("llm_failure"), 0);
-        let listed = list(&db, Stage::Entity, scope);
+        let listed = list(&db, ENTITY_QUERY, scope);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].target_key, key(&db, e4));
 

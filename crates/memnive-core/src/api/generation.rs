@@ -558,7 +558,7 @@ mod tests {
     use super::super::test_server::{Canned, TestServer};
     use super::*;
     use crate::testing::TestDb;
-    use crate::{LlmInputRequest, TargetKey};
+    use crate::{LlmInputRequest, LlmWorkQuery, TargetKey};
 
     const TEST_GENERATOR: GeneratorId = GeneratorId::from_bytes([0; 32]);
     const TEST_API_KEY: &str = "test-credential";
@@ -1186,10 +1186,11 @@ mod tests {
         let db = TestDb::new();
         let scope_id = db.scope("project");
         let input_id = db.memory(scope_id, "Example Memory");
-        let stage = Stage::Plan;
+        let query = LlmWorkQuery::Plan;
+        let stage = query.stage();
         let cancel = Cancel::new();
         let input = LlmInputRequest {
-            stage,
+            query,
             scope_id,
             target_key: TargetKey::of_group(input_id.into()),
             input_limit_bytes: generator.input_limit_bytes(stage),

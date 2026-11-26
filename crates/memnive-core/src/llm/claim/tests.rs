@@ -7,11 +7,17 @@ use crate::llm::{Built, PreparedLlmInput, SaveLlmOutcome::*};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::time::bounds::timestamp;
 use crate::{
-    Cancel, ChunkVector, ClaimId, Position, SaveVectorsOutcome, ScopeId, Stage, SubjectVectors,
-    TargetKey, TimeAxis, TimeBound, VectorRejection, VectorSubjectId, VectorTarget,
+    Cancel, ChunkVector, ClaimId, LlmWorkQuery, Position, SaveVectorsOutcome, ScopeId, Stage,
+    SubjectVectors, TargetKey, TimeAxis, TimeBound, VectorRejection, VectorSubjectId, VectorTarget,
 };
 use rusqlite::{named_params, params};
 use serde_json::{Value, json};
+
+const VECTOR_TARGET: VectorTarget = VectorTarget {
+    max_chars: 16 * 1024,
+    ..target(1)
+};
+const CLAIM_QUERY: LlmWorkQuery = LlmWorkQuery::Claim(VECTOR_TARGET);
 
 fn claim_row(db: &TestDb, id: ClaimId) -> i64 {
     row(db, "claim", "claim_id", id.as_bytes())
@@ -27,12 +33,8 @@ fn source_key(db: &TestDb, id: ClaimId) -> TargetKey {
 }
 
 fn embed(db: &TestDb, claims: &[ClaimId]) {
-    let target = VectorTarget {
-        max_chars: 16 * 1024,
-        ..target(1)
-    };
     for &claim in claims {
-        db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+        db.vector(&VECTOR_TARGET, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
     }
 }
 
@@ -98,12 +100,16 @@ fn listing_requires_vectors_and_pending_candidates_but_ignores_pending_entity_wo
         plain_claim(&db, other, "Foreign B"),
     ];
 
-    assert_eq!(list(&db, Stage::Entity, scope).len(), 1);
-    assert!(list(&db, Stage::Claim, scope).is_empty());
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    assert_eq!(
+        list(&db, LlmWorkQuery::Entity(VECTOR_TARGET), scope).len(),
+        1
+    );
+    assert!(list(&db, CLAIM_QUERY, scope).is_empty());
     // Reverse Vector arrival order while preserving source row order.
     embed(&db, &[third, second, first]);
     embed(&db, &foreign);
-    let work = list(&db, Stage::Claim, scope);
+    let work = list(&db, CLAIM_QUERY, scope);
     assert_eq!(
         work.iter().map(|item| item.target_key).collect::<Vec<_>>(),
         [source_key(&db, second), source_key(&db, third)]
@@ -111,31 +117,38 @@ fn listing_requires_vectors_and_pending_candidates_but_ignores_pending_entity_wo
     assert!(work.iter().all(|item| item.scope_id == scope));
     let cancel = Cancel::new();
     assert_eq!(
-        db.list_llm_work(Stage::Claim, &[scope], 1, &cancel)
-            .unwrap(),
+        db.list_llm_work(CLAIM_QUERY, &[scope], 1, &cancel)
+            .unwrap()
+            .work,
         work[..1]
     );
 
-    let request = request(Stage::Claim, &work[1]);
+    let request = request(CLAIM_QUERY, &work[1]);
     let prepared = prepare(&db, &request);
     assert_eq!(input(&db, &prepared).candidates.len(), 2);
     let response = response(outside(&input(&db, &prepared)));
     assert_eq!(save(&db, &prepared.ticket, &response), Published);
     assert_eq!(db.count("llm_failure"), 0);
-    assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work[..1]);
     assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
     age_judgments(&db);
-    assert_eq!(list(&db, Stage::Claim, scope), work);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work);
     let pending = prepare(&db, &request);
     assert!(db.mark_llm_failed(&pending.ticket, &cancel).unwrap());
-    assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work[..1]);
     assert_eq!(
         db.clear_llm_failures(Stage::Claim, scope, &cancel).unwrap(),
         2
     );
 
-    db.delete_vectors(target(1).id, &cancel).unwrap();
-    assert_eq!(list(&db, Stage::Claim, scope), work);
+    db.delete_vectors(VECTOR_TARGET.id, &cancel).unwrap();
+    let waiting = db
+        .list_llm_work(CLAIM_QUERY, &[scope], 100, &cancel)
+        .unwrap();
+    assert!(waiting.work.is_empty());
+    assert_eq!(waiting.waiting_for_vectors, [scope]);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work);
 }
 
 #[test]
@@ -145,10 +158,10 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
     let candidate = plain_claim(&db, scope, "Candidate");
     let judged = plain_claim(&db, scope, "Judged source");
     embed(&db, &[candidate, judged]);
-    let work = list(&db, Stage::Claim, scope);
+    let work = list(&db, CLAIM_QUERY, scope);
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].target_key, source_key(&db, judged));
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     let corrects = response(json!([{"pair":"p1","decision":"corrects"}]));
     let cancel = Cancel::new();
     let generator = crate::GeneratorId::from_bytes([5; 32]);
@@ -157,7 +170,7 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
             .unwrap(),
         Published
     );
-    assert!(list(&db, Stage::Claim, scope).is_empty());
+    assert!(list(&db, CLAIM_QUERY, scope).is_empty());
     let source = claim_row(&db, judged);
     let prompt = crate::llm::prompt::for_stage(Stage::Claim).fingerprint();
     assert_eq!(db.count("llm_origin"), 0);
@@ -202,23 +215,23 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
 
     let unjudged = plain_claim(&db, scope, "Unjudged source");
     embed(&db, &[unjudged]);
-    let pending = list(&db, Stage::Claim, scope);
+    let pending = list(&db, CLAIM_QUERY, scope);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].target_key, source_key(&db, unjudged));
 
     db.reopen_llm_judgments(Stage::Claim, scope, &cancel)
         .unwrap();
     assert_eq!(
-        list(&db, Stage::Claim, scope),
+        list(&db, CLAIM_QUERY, scope),
         [pending[0].clone(), work[0].clone()]
     );
     assert_eq!(stored_mark(), original_mark);
     assert_eq!(history(), original_history);
 
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     let outside = response(outside(&input(&db, &ready)));
     assert_eq!(save(&db, &ready.ticket, &outside), Published);
-    assert_eq!(list(&db, Stage::Claim, scope), pending);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), pending);
     assert_eq!(stored_mark(), expected_mark(1));
     let judgments = history();
     let [old, new] = judgments.as_slice() else {
@@ -233,10 +246,10 @@ fn reopening_lists_judged_sources_after_unjudged_sources_and_preserves_history()
     db.reopen_llm_judgments(Stage::Claim, scope, &cancel)
         .unwrap();
     assert_eq!(
-        list(&db, Stage::Claim, scope),
+        list(&db, CLAIM_QUERY, scope),
         [pending[0].clone(), work[0].clone()]
     );
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     assert_eq!(save(&db, &ready.ticket, &corrects), Published);
     assert_eq!(stored_mark(), expected_mark(2));
 }
@@ -249,8 +262,8 @@ fn reopening_stales_claim_tickets_and_preserves_failure_marks() {
     let candidate = plain_claim(&db, scope, "Candidate");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[candidate, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let request = request(Stage::Claim, &work[0]);
+    let work = list(&db, CLAIM_QUERY, scope);
+    let request = request(CLAIM_QUERY, &work[0]);
     let before = prepare(&db, &request);
 
     db.reopen_llm_judgments(Stage::Claim, scope, &cancel)
@@ -260,20 +273,20 @@ fn reopening_stales_claim_tickets_and_preserves_failure_marks() {
     let response = response(outside(&input(&db, &after)));
     assert_eq!(save(&db, &before.ticket, &response), Stale);
     assert!(!db.mark_llm_failed(&before.ticket, &cancel).unwrap());
-    assert_eq!(list(&db, Stage::Claim, scope), work);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work);
 
     assert!(db.mark_llm_failed(&after.ticket, &cancel).unwrap());
     assert_eq!(candidate_marks(&db, source), [Some(super::FAILED)]);
     db.reopen_llm_judgments(Stage::Claim, scope, &cancel)
         .unwrap();
-    assert!(list(&db, Stage::Claim, scope).is_empty());
+    assert!(list(&db, CLAIM_QUERY, scope).is_empty());
     assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
     assert_eq!(candidate_marks(&db, source), [Some(super::FAILED)]);
     assert_eq!(
         db.clear_llm_failures(Stage::Claim, scope, &cancel).unwrap(),
         1
     );
-    assert_eq!(list(&db, Stage::Claim, scope), work);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work);
     assert_eq!(candidate_marks(&db, source), [None]);
     assert_eq!(prepare(&db, &request).request, before.request);
 }
@@ -287,8 +300,9 @@ fn clearing_failures_after_a_prompt_change_counts_pairs_and_legacy_rows() {
     let second = plain_claim(&db, scope, "Previously judged candidate");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[first, source]);
-    let work = list(&db, Stage::Claim, scope).pop().unwrap();
-    let request = request(Stage::Claim, &work);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    let work = list(&db, CLAIM_QUERY, scope).pop().unwrap();
+    let request = request(CLAIM_QUERY, &work);
     let ticket = prepare(&db, &request).ticket;
     assert!(db.mark_llm_failed(&ticket, &cancel).unwrap());
 
@@ -312,7 +326,7 @@ fn clearing_failures_after_a_prompt_change_counts_pairs_and_legacy_rows() {
     .unwrap();
     insert_legacy_failure(&db, scope, work.target_key);
 
-    assert!(list(&db, Stage::Claim, scope).contains(&work));
+    assert!(list(&db, CLAIM_QUERY, scope).contains(&work));
     let pending = input(&db, &prepare(&db, &request));
     assert_eq!(pending.candidates.len(), 1);
     assert_eq!(
@@ -347,9 +361,10 @@ fn failure_marks_the_packed_pairs_and_late_vectors_add_pending_pairs() {
     let late = plain_claim(&db, scope, "Late");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[first, second, third, source]);
-    let work = list(&db, Stage::Claim, scope).pop().unwrap();
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    let work = list(&db, CLAIM_QUERY, scope).pop().unwrap();
     assert_eq!(work.target_key, source_key(&db, source));
-    let mut request = request(Stage::Claim, &work);
+    let mut request = request(CLAIM_QUERY, &work);
     let mut prefix = input(&db, &prepare(&db, &request));
     assert_eq!(prefix.candidates.len(), 3);
     prefix.candidates.truncate(2);
@@ -358,7 +373,7 @@ fn failure_marks_the_packed_pairs_and_late_vectors_add_pending_pairs() {
     let ready = prepare(&db, &request);
     assert_eq!(input(&db, &ready), prefix);
     assert!(db.mark_llm_failed(&ready.ticket, &cancel).unwrap());
-    assert!(list(&db, Stage::Claim, scope).contains(&work));
+    assert!(list(&db, CLAIM_QUERY, scope).contains(&work));
     let failed = Some([0xff; 32]);
     assert_eq!(candidate_marks(&db, source), [failed, failed, None]);
     let remaining = input(&db, &prepare(&db, &request));
@@ -367,7 +382,7 @@ fn failure_marks_the_packed_pairs_and_late_vectors_add_pending_pairs() {
 
     // Saving an older Claim's Vector adds a pair whose source is the newer Claim.
     embed(&db, &[late]);
-    assert!(list(&db, Stage::Claim, scope).contains(&work));
+    assert!(list(&db, CLAIM_QUERY, scope).contains(&work));
     assert_eq!(candidate_marks(&db, source), [failed, failed, None, None]);
     let next = prepare(&db, &request);
     let remaining = input(&db, &next);
@@ -377,7 +392,7 @@ fn failure_marks_the_packed_pairs_and_late_vectors_add_pending_pairs() {
     assert!(db.mark_llm_failed(&next.ticket, &cancel).unwrap());
     assert_eq!(candidate_marks(&db, source), [failed; 4]);
     assert_eq!(db.count("llm_failure"), 0);
-    assert!(!list(&db, Stage::Claim, scope).contains(&work));
+    assert!(!list(&db, CLAIM_QUERY, scope).contains(&work));
     assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
 }
 
@@ -391,9 +406,10 @@ fn a_pair_added_after_the_cut_does_not_stale_the_failure_ticket() {
     let late = plain_claim(&db, scope, "Late");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[first, second, source]);
-    let work = list(&db, Stage::Claim, scope).pop().unwrap();
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    let work = list(&db, CLAIM_QUERY, scope).pop().unwrap();
     assert_eq!(work.target_key, source_key(&db, source));
-    let full_request = request(Stage::Claim, &work);
+    let full_request = request(CLAIM_QUERY, &work);
     let mut prefix = input(&db, &prepare(&db, &full_request));
     assert_eq!(prefix.candidates.len(), 2);
     prefix.candidates.truncate(1);
@@ -411,7 +427,7 @@ fn a_pair_added_after_the_cut_does_not_stale_the_failure_ticket() {
         candidate_marks(&db, source),
         [Some(super::FAILED), None, None]
     );
-    assert!(list(&db, Stage::Claim, scope).contains(&work));
+    assert!(list(&db, CLAIM_QUERY, scope).contains(&work));
     let remaining = input(&db, &prepare(&db, &full_request));
     assert_eq!(
         remaining
@@ -433,8 +449,9 @@ fn a_pair_added_before_the_packed_pairs_stales_the_failure_ticket() {
     let second = plain_claim(&db, scope, "Second");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[first, second, source]);
-    let work = list(&db, Stage::Claim, scope).pop().unwrap();
-    let mut request = request(Stage::Claim, &work);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    let work = list(&db, CLAIM_QUERY, scope).pop().unwrap();
+    let mut request = request(CLAIM_QUERY, &work);
     let mut prefix = input(&db, &prepare(&db, &request));
     prefix.candidates.truncate(1);
     request.input_limit_bytes =
@@ -459,12 +476,13 @@ fn a_legacy_claim_source_failure_is_ignored_until_save_removes_it() {
     let second = plain_claim(&db, scope, "Second candidate");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[first, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let request = request(Stage::Claim, &work[0]);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    let work = list(&db, CLAIM_QUERY, scope);
+    let request = request(CLAIM_QUERY, &work[0]);
     let before = prepare(&db, &request);
     insert_legacy_failure(&db, scope, request.target_key);
 
-    assert_eq!(list(&db, Stage::Claim, scope), work);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work);
     assert_eq!(prepare(&db, &request), before);
     embed(&db, &[second]);
     assert_eq!(db.count("llm_failure"), 1);
@@ -488,12 +506,12 @@ fn clearing_a_scope_moves_its_candidate_pairs_with_the_claims() {
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[candidate, source]);
     let cancel = Cancel::new();
-    let work = list(&db, Stage::Claim, scope);
+    let work = list(&db, CLAIM_QUERY, scope);
     assert_eq!(work.len(), 1);
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     assert!(db.mark_llm_failed(&ready.ticket, &cancel).unwrap());
     db.clear_scope(scope, &cancel).unwrap();
-    assert!(list(&db, Stage::Claim, scope).is_empty());
+    assert!(list(&db, CLAIM_QUERY, scope).is_empty());
     assert_eq!(candidate_marks(&db, source), [Some(super::FAILED)]);
     assert_eq!(
         db.query_i64(
@@ -518,8 +536,8 @@ fn forgetting_a_claim_removes_its_failed_pairs() {
     let candidate = db.claim(scope, "Candidate", &[evidence]);
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[candidate, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let work = list(&db, CLAIM_QUERY, scope);
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     assert!(db.mark_llm_failed(&ready.ticket, &cancel).unwrap());
     assert_eq!(candidate_marks(&db, source), [Some(super::FAILED)]);
 
@@ -577,8 +595,7 @@ fn preparation_and_listing_only_use_pairs_of_published_claims() {
     });
     let source = plain_claim(&db, scope, "Source");
     let cancel = Cancel::new();
-    let target = target(1);
-    db.vector(&target, VectorSubjectId::Claim(candidate), &[1.0, 0.0]);
+    embed(&db, &[candidate]);
     let draft_vector = SubjectVectors {
         subject: VectorSubjectId::Claim(draft),
         vectors: vec![ChunkVector {
@@ -587,18 +604,20 @@ fn preparation_and_listing_only_use_pairs_of_published_claims() {
         }],
     };
     assert_eq!(
-        db.save_vectors(&target, &[draft_vector], &cancel).unwrap(),
+        db.save_vectors(&VECTOR_TARGET, &[draft_vector], &cancel)
+            .unwrap(),
         [SaveVectorsOutcome::Rejected(
             VectorRejection::SubjectMissing
         )]
     );
-    assert!(list(&db, Stage::Claim, scope).is_empty());
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    assert!(list(&db, CLAIM_QUERY, scope).is_empty());
 
-    db.vector(&target, VectorSubjectId::Claim(source), &[1.0, 0.0]);
-    let work = list(&db, Stage::Claim, scope);
+    embed(&db, &[source]);
+    let work = list(&db, CLAIM_QUERY, scope);
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].target_key, source_key(&db, source));
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     let input = input(&db, &ready);
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].claim.text, "Candidate");
@@ -613,8 +632,8 @@ fn preparation_packs_a_row_ordered_prefix_and_the_rest_moves_to_the_next_call() 
     let new = plain_claim(&db, scope, "Third");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[mid, source, new, old]);
-    let work = list(&db, Stage::Claim, scope);
-    let mut request = request(Stage::Claim, work.last().unwrap());
+    let work = list(&db, CLAIM_QUERY, scope);
+    let mut request = request(CLAIM_QUERY, work.last().unwrap());
     let all = prepare(&db, &request);
     let all_input = input(&db, &all);
     assert_eq!(all_input.source.text, "Source");
@@ -668,7 +687,7 @@ fn preparation_packs_a_row_ordered_prefix_and_the_rest_moves_to_the_next_call() 
         Published
     );
     assert_eq!(db.count("claim_judgment"), 3);
-    assert_eq!(list(&db, Stage::Claim, scope), work[..work.len() - 1]);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work[..work.len() - 1]);
     assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
 }
 
@@ -682,8 +701,8 @@ fn an_oversized_first_candidate_returns_only_a_ticket_even_if_the_next_fits() {
     let second = plain_claim(&db, scope, "Short candidate");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[first, second, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let mut request = request(Stage::Claim, work.last().unwrap());
+    let work = list(&db, CLAIM_QUERY, scope);
+    let mut request = request(CLAIM_QUERY, work.last().unwrap());
     assert_eq!(request.target_key, source_key(&db, source));
 
     let mut long_only = input(&db, &prepare(&db, &request));
@@ -702,7 +721,7 @@ fn an_oversized_first_candidate_returns_only_a_ticket_even_if_the_next_fits() {
     assert!(ready.request.is_none());
     assert!(db.mark_llm_failed(&ready.ticket, &cancel).unwrap());
     assert_eq!(candidate_marks(&db, source), [Some(super::FAILED), None]);
-    assert!(list(&db, Stage::Claim, scope).contains(work.last().unwrap()));
+    assert!(list(&db, CLAIM_QUERY, scope).contains(work.last().unwrap()));
     assert_eq!(input(&db, &prepare(&db, &request)), short_only);
     assert!(!db.mark_llm_failed(&ready.ticket, &cancel).unwrap());
 }
@@ -720,8 +739,8 @@ fn the_first_of_saving_or_marking_the_same_pairs_wins() {
             let source = plain_claim(&db, scope, "Source");
             claims.push(source);
             embed(&db, &claims);
-            let work = list(&db, Stage::Claim, scope).pop().unwrap();
-            let request = request(Stage::Claim, &work);
+            let work = list(&db, CLAIM_QUERY, scope).pop().unwrap();
+            let request = request(CLAIM_QUERY, &work);
             let to_save = prepare(&db, &request);
             let to_mark = prepare(&db, &request);
             assert_eq!(to_save, to_mark);
@@ -744,7 +763,7 @@ fn the_first_of_saving_or_marking_the_same_pairs_wins() {
                 assert_eq!(candidate_marks(&db, source), saved);
                 assert_eq!(db.count("claim_judgment"), i64::try_from(pairs).unwrap());
             }
-            assert!(!list(&db, Stage::Claim, scope).contains(&work));
+            assert!(!list(&db, CLAIM_QUERY, scope).contains(&work));
             assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
         }
     }
@@ -757,10 +776,10 @@ fn an_indeterminate_claim_judgment_is_published_and_stored() {
     let candidate = plain_claim(&db, scope, "Candidate");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[candidate, source]);
-    let work = list(&db, Stage::Claim, scope);
+    let work = list(&db, CLAIM_QUERY, scope);
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].target_key, source_key(&db, source));
-    let ready = prepare(&db, &request(Stage::Claim, &work[0]));
+    let ready = prepare(&db, &request(CLAIM_QUERY, &work[0]));
     let response = response(json!([{"pair":"p1","decision":"indeterminate"}]));
     assert_eq!(save(&db, &ready.ticket, &response), Published);
 
@@ -826,8 +845,8 @@ fn full_claims_keep_their_text_position_and_validity_boundaries() {
         },
     );
     embed(&db, &[candidate, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let request = request(Stage::Claim, &work[0]);
+    let work = list(&db, CLAIM_QUERY, scope);
+    let request = request(CLAIM_QUERY, &work[0]);
     let ready = prepare(&db, &request);
     assert_eq!(prepare(&db, &request), ready);
     assert_eq!(db.count("claim_judgment"), 0);
@@ -875,9 +894,9 @@ fn all_judgments_are_validated_before_saving_and_rejudgment_closes_history() {
     let b = plain_claim(&db, scope, "B");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[a, b, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let first = prepare(&db, &request(Stage::Claim, &work[1]));
-    let competing = prepare(&db, &request(Stage::Claim, &work[1]));
+    let work = list(&db, CLAIM_QUERY, scope);
+    let first = prepare(&db, &request(CLAIM_QUERY, &work[1]));
+    let competing = prepare(&db, &request(CLAIM_QUERY, &work[1]));
     let valid = outside(&input(&db, &first));
     let [one, two] = valid.as_slice() else {
         panic!("expected two judgments")
@@ -919,10 +938,10 @@ fn all_judgments_are_validated_before_saving_and_rejudgment_closes_history() {
     assert_eq!(save(&db, &first.ticket, &response([two, one])), Published);
     assert_eq!(db.count("claim_judgment"), 2);
     assert_eq!(save(&db, &competing.ticket, &response(valid)), Stale);
-    assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work[..1]);
     age_judgments(&db);
-    assert_eq!(list(&db, Stage::Claim, scope), work);
-    let next = prepare(&db, &request(Stage::Claim, &work[1]));
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work);
+    let next = prepare(&db, &request(CLAIM_QUERY, &work[1]));
     let mut replacements = outside(&input(&db, &next));
     replacements[0]["decision"] = json!("corrects");
     replacements[1]["decision"] = json!("withdraws");
@@ -955,7 +974,7 @@ fn all_judgments_are_validated_before_saving_and_rejudgment_closes_history() {
         assert_eq!((old.0.as_str(), old.2), ("outside", Some(new.1)));
         assert_eq!((new.0.as_str(), new.2), (expected, None));
     }
-    assert_eq!(list(&db, Stage::Claim, scope), work[..1]);
+    assert_eq!(list(&db, CLAIM_QUERY, scope), work[..1]);
 }
 
 #[test]
@@ -967,8 +986,8 @@ fn deleting_a_candidate_stales_the_batch_even_while_the_source_has_work() {
     let kept = plain_claim(&db, scope, "Candidate 2");
     let source = plain_claim(&db, scope, "Source");
     embed(&db, &[deleted, kept, source]);
-    let work = list(&db, Stage::Claim, scope);
-    let request = request(Stage::Claim, &work[1]);
+    let work = list(&db, CLAIM_QUERY, scope);
+    let request = request(CLAIM_QUERY, &work[1]);
     let before = prepare(&db, &request);
     assert_eq!(input(&db, &before).candidates.len(), 2);
     let response = response(outside(&input(&db, &before)));
@@ -996,8 +1015,8 @@ fn oversized_markdown_fences_count_toward_the_input_limit() {
     let old = plain_claim(&db, scope, &text);
     let new = plain_claim(&db, scope, &text);
     embed(&db, &[old, new]);
-    let work = list(&db, Stage::Claim, scope);
-    let mut request = request(Stage::Claim, &work[0]);
+    let work = list(&db, CLAIM_QUERY, scope);
+    let mut request = request(CLAIM_QUERY, &work[0]);
     let oversized = prepare(&db, &request);
     assert!(oversized.request.is_none());
 
@@ -1019,8 +1038,9 @@ fn scope_id_order_and_limit_apply_across_the_selected_scopes() {
         source_key(&db, new)
     });
     let list = |limit| {
-        db.list_llm_work(Stage::Claim, &[scopes[1], scopes[0]], limit, &Cancel::new())
+        db.list_llm_work(CLAIM_QUERY, &[scopes[1], scopes[0]], limit, &Cancel::new())
             .unwrap()
+            .work
             .into_iter()
             .map(|item| item.target_key)
             .collect::<Vec<_>>()

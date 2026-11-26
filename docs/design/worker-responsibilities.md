@@ -72,8 +72,9 @@ Worker は、未処理の一覧から保存と使用量の記録までをつな�
   - **戻り値の扱い**: `true` が返った印は保存と同じく進んだものとして数え、一覧を取り直します。`false` が返ったら札が今のデータと合わないので準備し直します（`entity` では準備の後に比較元の組が足されたときも `false` です）。
   - **記録と一時的失敗**: なぜ諦めたかは Worker が自分の記録に残します。通信の失敗や混雑のような一時的な失敗には印を付けず、時間を置いて試し直します。印を外すときは `clear_llm_failures` を使います。
 - **Vector の前提**: LLM の段階を動かすときは、Embedding の接続先を必ず設定します。Vector がないと、同一性判断の候補が名前の一致だけになって表記で結果が振れ、訂正・撤回の候補はできないためです（[構成と検索対象](search.md#構成と検索対象)）。
-  - **接続先の設定がないとき**: `entity`・`claim` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たず、「Vector がまだない」と「これからも保存しない」を区別できないので、警告もエラーも返しません。`claim` の段階の一覧が空なのは、近い Claim がないという正常な場合もあります。設定を知っているのは Worker です。
-  - **順番**: 公開した Claim・Entity の Vector を保存してから、`entity`・`claim` の段階の一覧を取ります（[Vectorの実行](#vectorの実行)）。
+  - **接続先の設定がないとき**: `entity`・`claim` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たないので、接続先を渡さないと判定の段階は一覧できません。設定を知っているのは Worker です。
+  - **接続先を渡す**: `entity`・`claim` の段階の一覧と準備には、Vector の操作と同じ接続先を `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` で渡します。その Scope の Claim・Entity の Vector が揃っているかは `core` が一覧と準備のたびに確かめ、揃っていない Scope は一覧では対象を返さず `waiting_for_vectors` で返し、準備では `None` を返します（[呼出しの流れ](llm-execution.md#呼出しの流れ)）。Worker はこの確認を自分で行いません。準備が `None` を返したら一覧を取り直します。
+  - **待ちの表示**: `waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `missing_vector_chunks` の件数で示します。
 - **使用量**: LLM を呼ぶたびに、成功も失敗も、呼出しごとの ID を付けて `record_llm_usage` で記録します。取消しで戻った呼出しは記録しません。
 
 ## 生成の接続先
@@ -109,9 +110,8 @@ Worker は、未処理の一覧から保存と使用量の記録までをつな�
 ## Vectorの実行
 
 - 使う接続先を決め、Embedding の部品が返す接続先を Vector の操作のたびに渡します。`core` は「今の接続先」を持ちません。LLM の段階を動かすときは、接続先を必ず設定します（[LLMの実行](#llmの実行)）。
-- 公開した Claim・Entity の Vector を保存してから、`entity`・`claim` の段階の一覧を取ります。その Scope の Claim・Entity の名前・Entity の説明について、`missing_vector_chunks` が何も返さなくなるまで保存を進めます（失敗の印を付けた記録は返らないので、待つ対象から外れます）。名前の候補だけで先に同一性を判断すると、Vector が新しい候補の組を足したときに判断がやり直しになり、所属が後から変わることがあるためです。
-  - 同じ Scope では、この確認から一覧を取るまでの間に `contents` の応答を保存しません。間に公開された Entity が、名前の候補だけで一覧に出ることがあるためです。
-- Embedding が一時的に失敗している間は、`entity`・`claim` の段階を待たせます。通信の失敗や混雑のような一時的な失敗には印を付けません。Embedding が 1 つの記録を何度試しても拒むとき（片がモデルの入力の上限を超えるなど）は、その記録に `mark_vector_failed` で印を付けて先へ進めます。1 つの記録のために、その Scope の `entity`・`claim` を止め続けないためです。
+- 公開した Claim・Entity の Vector の保存を進めます。その Scope の Claim・Entity の名前・Entity の説明がすべて Vector か失敗の印を持つまで、`entity`・`claim` の段階の一覧はその Scope を待ちとして返します（[LLMの実行](#llmの実行)）。
+- Embedding が一時的に失敗している間は、Vector が揃わないので `entity`・`claim` の段階は待ちのままです。通信の失敗や混雑のような一時的な失敗には印を付けません。Embedding が 1 つの記録を何度試しても拒むとき（片がモデルの入力の上限を超えるなど）は、その記録に `mark_vector_failed` で印を付けて先へ進めます。1 つの記録のために、その Scope の `entity`・`claim` を止め続けないためです。
 - Entity の名前・説明を保存する Core API は、接続先に応じた `SaveVectorsOptions::entity_min_similarity` を受け取れます。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
 - `missing_vector_chunks` で Vector のない記録を取り、Embedding を呼んで、1 つの記録のすべての片の Vector を `save_vectors` で渡します。失敗を記録に結び付けたいときは、1 つの記録ずつ Embedding に渡します。
 - 区切れない記録と保存を拒まれた記録には、`mark_vector_failed` で失敗の印を付けます。なぜ諦めたかは Worker が自分の記録に残します。

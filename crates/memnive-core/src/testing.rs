@@ -14,8 +14,10 @@ use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::time::system_now_ms;
-use crate::types::VectorTarget;
-use crate::vector::{ChunkVector, SaveVectorsOutcome, SubjectVectors, VectorSubjectId};
+use crate::types::{LIMIT_RANGE, VectorTarget};
+use crate::vector::{
+    ChunkVector, JUDGMENT_VECTOR_SUBJECTS, SaveVectorsOutcome, SubjectVectors, VectorSubjectId,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -701,6 +703,30 @@ impl TestDb {
             [SaveVectorsOutcome::Saved],
             "save the Vector fixture for {subject:?}",
         );
+    }
+
+    /// Marks missing judgment Vectors as failed so the Scope is ready for the target.
+    ///
+    /// # Panics
+    /// Panics if listing missing Vectors or marking a failure fails.
+    #[track_caller]
+    pub fn mark_judgment_vectors_failed(&self, target: &VectorTarget, scope_id: ScopeId) {
+        let cancel = Cancel::new();
+        let limit = *LIMIT_RANGE.end();
+        for subject in JUDGMENT_VECTOR_SUBJECTS {
+            loop {
+                let missing = self
+                    .missing_vector_chunks(target, subject, &[scope_id], limit, &cancel)
+                    .expect("list missing judgment Vectors");
+                if missing.is_empty() {
+                    break;
+                }
+                for item in missing {
+                    self.mark_vector_failed(target, item.subject, &cancel)
+                        .expect("mark the judgment Vector as failed");
+                }
+            }
+        }
     }
 
     /// The `row_id` of a Memory, for assertions on tables keyed by it.

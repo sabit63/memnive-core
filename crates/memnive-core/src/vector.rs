@@ -30,6 +30,13 @@ use self::storage::{
     write_candidate_pairs,
 };
 
+/// The subjects that must be ready before judgment work is listed.
+pub(crate) const JUDGMENT_VECTOR_SUBJECTS: [VectorSubject; 3] = [
+    VectorSubject::Claim,
+    VectorSubject::EntityName,
+    VectorSubject::EntityDescription,
+];
+
 /// The record a Vector is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VectorSubjectId {
@@ -140,6 +147,26 @@ pub enum VectorRejection {
     DimensionMismatch,
     /// A Vector holds a value that is not finite, or its norm is zero.
     NotComparable,
+}
+
+/// Whether every eligible judgment subject in the Scope has a Vector or a
+/// failure mark for the validated target.
+pub(crate) fn judgment_vectors_ready(
+    reader: &Reader<'_>,
+    target_id: TargetId,
+    scope_id: ScopeId,
+) -> Result<bool> {
+    for subject in JUDGMENT_VECTOR_SUBJECTS {
+        reader.check()?;
+        let storage = SubjectStorage::for_subject(subject);
+        let missing: bool = reader
+            .prepare_cached(&storage.has_missing_sql())?
+            .query_row(params![target_id, scope_id], |row| row.get(0))?;
+        if missing {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Core {

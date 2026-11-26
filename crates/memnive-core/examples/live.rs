@@ -17,9 +17,9 @@
 use memnive_core::{
     ApiKey, CallId, Cancel, ChunkVector, ConversationId, Core, Embedder, GenerationModel,
     Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LlmCallResult, LlmInputRequest,
-    LlmUsageRecord, Period, QueryVector, RecordKind, SaveInput, SaveLlmOutcome, SaveVectorsOutcome,
-    ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage, SubjectVectors,
-    VectorSubject, VectorTarget,
+    LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, SaveInput, SaveLlmOutcome,
+    SaveVectorsOutcome, ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage,
+    SubjectVectors, VectorSubject, VectorTarget,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -162,11 +162,23 @@ fn main() {
     println!("saved 5 Memories in 2 conversations");
 
     let target = embedder.target();
-    run_stage(&core, &generator, Stage::Plan, scope, &cancel);
-    run_stage(&core, &generator, Stage::Contents, scope, &cancel);
+    run_stage(&core, &generator, LlmWorkQuery::Plan, scope, &cancel);
+    run_stage(&core, &generator, LlmWorkQuery::Contents, scope, &cancel);
     embed_missing(&core, &embedder, &target, scope, &cancel);
-    run_stage(&core, &generator, Stage::Entity, scope, &cancel);
-    run_stage(&core, &generator, Stage::Claim, scope, &cancel);
+    run_stage(
+        &core,
+        &generator,
+        LlmWorkQuery::Entity(target),
+        scope,
+        &cancel,
+    );
+    run_stage(
+        &core,
+        &generator,
+        LlmWorkQuery::Claim(target),
+        scope,
+        &cancel,
+    );
 
     let query = "打ち合わせはいつ、どこで？";
     let vector = embedder
@@ -253,24 +265,29 @@ fn main() {
 fn run_stage(
     core: &Core,
     generator: &HttpGenerator,
-    stage: Stage,
+    query: LlmWorkQuery,
     scope: ScopeId,
     cancel: &Cancel,
 ) {
+    let stage = query.stage();
     let mut calls = 0;
     'stage: loop {
-        let work = core.list_llm_work(stage, &[scope], 100, cancel).unwrap();
-        if work.is_empty() {
+        let listed = core.list_llm_work(query, &[scope], 100, cancel).unwrap();
+        if !listed.waiting_for_vectors.is_empty() {
+            println!("{stage:?}: waiting for Vectors");
+            break;
+        }
+        if listed.work.is_empty() {
             break;
         }
         let mut progressed = false;
-        for item in work {
+        for item in listed.work {
             if calls == MAX_CALLS_PER_STAGE {
                 println!("{stage:?}: stopped after {calls} calls");
                 break 'stage;
             }
             let request = LlmInputRequest {
-                stage,
+                query,
                 scope_id: item.scope_id,
                 target_key: item.target_key,
                 input_limit_bytes: generator.input_limit_bytes(stage),

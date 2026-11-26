@@ -98,6 +98,15 @@ impl SubjectStorage {
         )
     }
 
+    fn missing_predicate_sql(&self) -> String {
+        format!(
+            "{eligible} AND NOT {has_vector} AND NOT {has_failure}",
+            eligible = self.eligible,
+            has_vector = self.exists_sql(self.vectors, "s.row_id"),
+            has_failure = self.exists_sql(self.failures, "s.row_id"),
+        )
+    }
+
     pub(super) fn missing_sql(&self) -> String {
         // One bound JSON array keeps the Scope list independent of SQLite's
         // parameter count limit. unhex converts the UUIDs back to BLOBs.
@@ -108,16 +117,22 @@ impl SubjectStorage {
              WHERE s.row_id IN ( \
                  SELECT s.row_id FROM {table} AS s \
                  WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
-                   AND {eligible} AND NOT {has_vector} AND NOT {has_failure} \
+                   AND {missing} \
                  ORDER BY s.row_id LIMIT ?3 \
              ) \
              ORDER BY s.row_id",
             id = self.id,
             text = self.text,
             table = self.table,
-            eligible = self.eligible,
-            has_vector = self.exists_sql(self.vectors, "s.row_id"),
-            has_failure = self.exists_sql(self.failures, "s.row_id"),
+            missing = self.missing_predicate_sql(),
+        )
+    }
+
+    pub(super) fn has_missing_sql(&self) -> String {
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} AS s WHERE s.scope_id = ?2 AND {missing})",
+            table = self.table,
+            missing = self.missing_predicate_sql(),
         )
     }
 

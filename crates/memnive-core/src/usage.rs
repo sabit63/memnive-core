@@ -40,7 +40,7 @@ pub struct LlmUsageRecord {
     pub stage: Stage,
     /// The Scope of the work.
     pub scope_id: ScopeId,
-    /// The unit of work, as returned by `list_llm_work`.
+    /// The key from [`crate::LlmWork::target_key`].
     pub target_key: TargetKey,
     /// The Provider (1 to 256 scalars).
     pub provider_id: String,

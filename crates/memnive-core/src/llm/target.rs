@@ -1,9 +1,9 @@
 //! The keys of units of LLM work.
 //!
-//! A key names one unit of work inside a Scope and a stage. The same key is
-//! returned by `list_llm_work` and recorded with LLM usage. It also identifies
-//! failure marks for extraction and Entity work. The first byte says what
-//! the key names. Any unused bytes are filled with zeros.
+//! A key names one unit of work inside a Scope and a stage. It appears in
+//! [`crate::LlmWork`] and is recorded with LLM usage. It also identifies failure
+//! marks for extraction and Entity work. The first byte says what the key names.
+//! Any unused bytes are filled with zeros.
 
 use crate::ids::{GroupId, TargetKey};
 

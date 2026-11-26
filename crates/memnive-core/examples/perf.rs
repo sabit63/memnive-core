@@ -15,9 +15,9 @@ use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
     AcceptedGenerators, CallId, Cancel, ChunkVector, ClaimId, ConversationId, EntityId, FindInput,
     FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef, LlmCallResult, LlmInputRequest,
-    LlmUsageRecord, Period, QueryVector, RecordKind, RelatedInput, SaveInput, SaveLlmOutcome,
-    SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef, Stage, SubjectVectors,
-    TargetId, TargetKey, VectorSubject, VectorTarget,
+    LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, RelatedInput, SaveInput,
+    SaveLlmOutcome, SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef, Stage,
+    SubjectVectors, TargetId, TargetKey, VectorSubject, VectorTarget,
 };
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -603,13 +603,16 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
 fn llm(db: &TestDb, data: &Data) {
     let cancel = Cancel::new();
     let scope = data.scope;
-    let list = |stage, limit| {
-        db.list_llm_work(stage, &[scope], limit, &cancel)
-            .expect("list the work")
+    let list = |query, limit| {
+        let listed = db
+            .list_llm_work(query, &[scope], limit, &cancel)
+            .expect("list the work");
+        assert!(listed.waiting_for_vectors.is_empty(), "the Scope is ready");
+        listed.work
     };
-    let request = |stage, work: &memnive_core::LlmWork| {
+    let request = |query: LlmWorkQuery, work: &memnive_core::LlmWork| {
         // Keep the previous 64 KiB Markdown budget for the measured calls.
-        let overhead = match stage {
+        let overhead = match query.stage() {
             Stage::Entity => {
                 include_str!("../src/llm/prompts/entity.txt").len()
                     + include_str!("../src/llm/prompts/entity.schema.json").len()
@@ -621,18 +624,19 @@ fn llm(db: &TestDb, data: &Data) {
             Stage::Plan | Stage::Contents => unreachable!("only judgment stages are prepared"),
         };
         LlmInputRequest {
-            stage,
+            query,
             scope_id: scope,
             target_key: work.target_key,
             input_limit_bytes: 65_536 + u32::try_from(overhead).expect("prompt size"),
         }
     };
 
-    for stage in [Stage::Plan, Stage::Contents] {
+    for query in [LlmWorkQuery::Plan, LlmWorkQuery::Contents] {
+        let stage = query.stage();
         let work = measure(
             &format!("list_llm_work: {stage:?} (nothing pending)"),
             3,
-            || list(stage, 10),
+            || list(query, 10),
         );
         println!("    listed: {}", work.len());
     }
@@ -645,11 +649,12 @@ fn llm(db: &TestDb, data: &Data) {
             .and_then(|name| name.strip_suffix('`'))
             .expect("the source has a name")
     }
-    let work = measure("list_llm_work: Entity, 10", 3, || list(Stage::Entity, 10));
+    let entity_query = LlmWorkQuery::Entity(data.target);
+    let work = measure("list_llm_work: Entity, 10", 3, || list(entity_query, 10));
     println!("    listed: {}", work.len());
     if let Some(first) = work.first() {
         let prepared = measure("prepare_llm_input: Entity", 3, || {
-            db.prepare_llm_input(&request(Stage::Entity, first), &cancel)
+            db.prepare_llm_input(&request(entity_query, first), &cancel)
                 .expect("prepare")
         });
         if let Some(prepared) = prepared {
@@ -662,9 +667,9 @@ fn llm(db: &TestDb, data: &Data) {
             println!("    outcome: {outcome:?}");
         }
     }
-    if let Some(second) = list(Stage::Entity, 10).first()
+    if let Some(second) = list(entity_query, 10).first()
         && let Some(prepared) = db
-            .prepare_llm_input(&request(Stage::Entity, second), &cancel)
+            .prepare_llm_input(&request(entity_query, second), &cancel)
             .expect("prepare")
     {
         let response = serde_json::json!({"profileId":"p1","name":null}).to_string();
@@ -674,11 +679,12 @@ fn llm(db: &TestDb, data: &Data) {
         println!("    outcome: {outcome:?}");
     }
 
-    let work = measure("list_llm_work: Claim, 10", 3, || list(Stage::Claim, 10));
+    let claim_query = LlmWorkQuery::Claim(data.target);
+    let work = measure("list_llm_work: Claim, 10", 3, || list(claim_query, 10));
     println!("    listed: {}", work.len());
     if let Some(work) = work.last() {
         let prepared = measure("prepare_llm_input: Claim", 3, || {
-            db.prepare_llm_input(&request(Stage::Claim, work), &cancel)
+            db.prepare_llm_input(&request(claim_query, work), &cancel)
                 .expect("prepare")
                 .expect("Claim work is pending")
         });
@@ -759,6 +765,44 @@ fn related_in_a_large_profile(members: usize) {
     assert_eq!(topics.hits.len(), 1, "the Topic of {topic:?}");
 }
 
+fn empty_judgment_queue() {
+    const CLAIMS: usize = 20_000;
+    const ENTITIES: usize = 4_000;
+    let db = TestDb::new();
+    let scope = db.scope("empty judgment queue");
+    let evidence = db.memory(scope, "Evidence for the benchmark Claims.");
+    for index in 0..CLAIMS {
+        let claim = db.claim(scope, "Published Claim", &[evidence]);
+        if index < ENTITIES {
+            let _ = db.entity(
+                scope,
+                &format!("Entity {index:04}"),
+                Some("Published description"),
+                &[(claim, true)],
+            );
+        }
+    }
+    let target = VectorTarget {
+        id: TargetId::from_bytes([7; 32]),
+        dimensions: 2,
+        max_chars: 2_000,
+    };
+    db.mark_judgment_vectors_failed(&target, scope);
+
+    let cancel = Cancel::new();
+    for query in [LlmWorkQuery::Entity(target), LlmWorkQuery::Claim(target)] {
+        let label = format!(
+            "list_llm_work: {:?}, empty ({CLAIMS} Claims, {ENTITIES} Entities)",
+            query.stage()
+        );
+        let listed = measure(&label, 5, || {
+            db.list_llm_work(query, &[scope], 100, &cancel)
+                .expect("list the judgment queue")
+        });
+        assert!(listed.work.is_empty() && listed.waiting_for_vectors.is_empty());
+    }
+}
+
 fn claim_failure_with_many_pairs() {
     const PAIRS: usize = 2_000;
     // About 20 candidates of the fixture's size fit in this Markdown budget.
@@ -788,9 +832,17 @@ fn claim_failure_with_many_pairs() {
     db.reopen();
 
     let cancel = Cancel::new();
+    let target = VectorTarget {
+        id: TargetId::from_bytes([7; 32]),
+        dimensions: 2,
+        max_chars: 2_000,
+    };
+    db.mark_judgment_vectors_failed(&target, scope);
+    let query = LlmWorkQuery::Claim(target);
     let work = db
-        .list_llm_work(Stage::Claim, &[scope], 2, &cancel)
-        .expect("list the Claim source");
+        .list_llm_work(query, &[scope], 2, &cancel)
+        .expect("list the Claim source")
+        .work;
     let [work] = work.as_slice() else {
         panic!("expected one Claim source, got {work:?}");
     };
@@ -798,7 +850,7 @@ fn claim_failure_with_many_pairs() {
         + include_str!("../src/llm/prompts/claim.txt").len()
         + include_str!("../src/llm/prompts/claim.schema.json").len();
     let request = LlmInputRequest {
-        stage: Stage::Claim,
+        query,
         scope_id: scope,
         target_key: work.target_key,
         input_limit_bytes: u32::try_from(total_bytes).expect("input limit fits"),
@@ -826,8 +878,9 @@ fn claim_failure_with_many_pairs() {
     report("mark_llm_failed: Claim, 2,000 pending pairs", time);
 
     assert_eq!(
-        db.list_llm_work(Stage::Claim, &[scope], 2, &cancel)
+        db.list_llm_work(query, &[scope], 2, &cancel)
             .expect("list the remaining Claim work")
+            .work
             .as_slice(),
         std::slice::from_ref(work),
     );
@@ -870,14 +923,15 @@ fn outdated_conversations(db: &TestDb) {
                 .all(|outcome| matches!(outcome, SaveManyOutcome::Saved(_)))
         );
         let work = db
-            .list_llm_work(Stage::Plan, &[scope], LIMIT, &cancel)
-            .expect("list plan work");
+            .list_llm_work(LlmWorkQuery::Plan, &[scope], LIMIT, &cancel)
+            .expect("list plan work")
+            .work;
         assert_eq!(work.len(), inputs.len());
         for work in work {
             let prepared = db
                 .prepare_llm_input(
                     &LlmInputRequest {
-                        stage: Stage::Plan,
+                        query: LlmWorkQuery::Plan,
                         scope_id: scope,
                         target_key: work.target_key,
                         input_limit_bytes: 128 * 1024,
@@ -1065,6 +1119,7 @@ fn main() {
     related_in_a_large_profile(count / 10);
     related_in_a_large_profile(count / 2);
     llm(&db, &data);
+    empty_judgment_queue();
     claim_failure_with_many_pairs();
     writes(&db, &mut random, &data);
     outdated_conversations(&db);

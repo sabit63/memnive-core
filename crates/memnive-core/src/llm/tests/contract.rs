@@ -1,4 +1,4 @@
-use super::{Invalid, Published, Saved, claim, list, model_value, prepare, save};
+use super::{Invalid, Published, Saved, claim, list, model_value, prepare, save, work_query};
 use crate::llm::entity::judge::fixtures::target;
 use crate::llm::prompt;
 use crate::testing::TestDb;
@@ -156,7 +156,7 @@ fn assert_stage_contract(
     let prepared = db
         .prepare_llm_input(
             &LlmInputRequest {
-                stage,
+                query: work_query(stage),
                 scope_id: scope,
                 target_key: work[0].target_key,
                 input_limit_bytes: 65_536,
@@ -257,6 +257,7 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         }),
         Published,
     );
+    db.mark_judgment_vectors_failed(&target(1), scope);
     assert_stage_contract(
         &db,
         scope,

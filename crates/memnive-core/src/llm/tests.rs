@@ -5,11 +5,12 @@ mod origins;
 mod prompt_cases;
 mod prompt_eval;
 
-use super::entity::judge::fixtures::{GENERATOR, built, total_limit};
+use super::entity::judge::fixtures::{GENERATOR, built, entity, row, target, total_limit};
 use super::extraction::Publication;
 use super::plan::{PlanFragment, PlanInput};
 use super::{
-    Built, LlmInputRequest, LlmRequest, LlmWork, PreparedLlmInput, SaveLlmOutcome,
+    Built, LlmInputRequest, LlmRequest, LlmWork, LlmWorkList, LlmWorkQuery, PreparedLlmInput,
+    SaveLlmOutcome,
     SaveLlmOutcome::{Invalid, Published, Saved, Stale},
     Ticket,
 };
@@ -18,7 +19,7 @@ use crate::testing::{TestDb, TestMemory};
 use crate::time::bounds::timestamp;
 use crate::{
     Cancel, ClaimId, Error, Invalid as InvalidInput, InvalidReason, Stage, TimeAxis, TimeBound,
-    VectorSubjectId,
+    VectorSubject, VectorSubjectId, VectorTarget,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -29,8 +30,6 @@ const EMPTY_CONTENTS: &str = r#"{"topics":[],"entities":[]}"#;
 
 #[test]
 fn reopening_judgments_is_local_to_the_scope_and_stage() {
-    use super::entity::judge::fixtures::{entity, target};
-
     let db = TestDb::new();
     let cancel = Cancel::new();
     let local = db.scope("local");
@@ -49,6 +48,7 @@ fn reopening_judgments_is_local_to_the_scope_and_stage() {
         for claim in [first, second] {
             db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
         }
+        db.mark_judgment_vectors_failed(&target(1), scope);
         for (stage, response) in stages {
             let work = list(&db, stage, &[scope], 100);
             assert_eq!(work.len(), 1);
@@ -119,14 +119,30 @@ fn memory(
     })
 }
 
+fn work_query(stage: Stage) -> LlmWorkQuery {
+    match stage {
+        Stage::Plan => LlmWorkQuery::Plan,
+        Stage::Contents => LlmWorkQuery::Contents,
+        Stage::Entity => LlmWorkQuery::Entity(target(1)),
+        Stage::Claim => LlmWorkQuery::Claim(target(1)),
+    }
+}
+
 fn list(db: &TestDb, stage: Stage, scopes: &[ScopeId], limit: u32) -> Vec<LlmWork> {
-    db.list_llm_work(stage, scopes, limit, &Cancel::new())
-        .unwrap()
+    let query = work_query(stage);
+    let listed = db
+        .list_llm_work(query, scopes, limit, &Cancel::new())
+        .unwrap();
+    assert!(
+        listed.waiting_for_vectors.is_empty(),
+        "{query:?} in {scopes:?}"
+    );
+    listed.work
 }
 
 fn request(stage: Stage, scope_id: ScopeId, target_key: TargetKey, limit: u32) -> LlmInputRequest {
     LlmInputRequest {
-        stage,
+        query: work_query(stage),
         scope_id,
         target_key,
         input_limit_bytes: total_limit(stage, limit),
@@ -388,12 +404,12 @@ fn list_is_scope_qualified_ordered_limited_and_uses_standalone_groups() {
     assert_eq!(alpha[0].first_pending_saved_at, Some(saved_at));
     assert!(list(&db, Stage::Contents, &[a, b], 100).is_empty());
     assert!(matches!(
-        db.list_llm_work(Stage::Plan, &[a], 0, &Cancel::new()),
+        db.list_llm_work(LlmWorkQuery::Plan, &[a], 0, &Cancel::new()),
         Err(Error::Invalid(_)),
     ));
     assert!(matches!(
         db.list_llm_work(
-            Stage::Plan,
+            LlmWorkQuery::Plan,
             &[ScopeId::from_bytes([0; 16])],
             100,
             &Cancel::new()
@@ -407,21 +423,25 @@ fn listing_rejects_a_limit_over_one_hundred_for_every_stage() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let cancel = Cancel::new();
-    for stage in Stage::ALL {
+    let target = target(1);
+    for query in [
+        LlmWorkQuery::Plan,
+        LlmWorkQuery::Contents,
+        LlmWorkQuery::Entity(target),
+        LlmWorkQuery::Claim(target),
+    ] {
         assert!(
             matches!(
-                db.list_llm_work(stage, &[scope], 101, &cancel),
+                db.list_llm_work(query, &[scope], 101, &cancel),
                 Err(Error::Invalid(_))
             ),
-            "{stage:?}"
+            "{query:?}"
         );
     }
 }
 
 #[test]
 fn listing_with_no_scopes_returns_no_work_for_every_stage() {
-    use super::entity::judge::fixtures::{entity, target};
-
     let db = TestDb::new();
     let scope = db.scope("scope");
     let draft = db.memory(scope, "Draft Memory");
@@ -445,9 +465,385 @@ fn listing_with_no_scopes_returns_no_work_for_every_stage() {
     for claim in [older, newer] {
         db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
     }
+    db.mark_judgment_vectors_failed(&target(1), scope);
     for stage in Stage::ALL {
         assert!(!list(&db, stage, &[scope], 100).is_empty(), "{stage:?}");
         assert!(list(&db, stage, &[], 100).is_empty(), "{stage:?}");
+    }
+}
+
+fn judgment_queries(target: VectorTarget) -> [LlmWorkQuery; 2] {
+    [LlmWorkQuery::Entity(target), LlmWorkQuery::Claim(target)]
+}
+
+fn judgment_subjects(db: &TestDb, scope: ScopeId, target: &VectorTarget) -> [VectorSubjectId; 5] {
+    let (_, first_claim, first_entity) = entity(db, scope, "Beacon", None);
+    let (_, second_claim, second_entity) = entity(db, scope, "Beacon", Some("A service"));
+    let first_claim = VectorSubjectId::Claim(first_claim);
+    let second_claim = VectorSubjectId::Claim(second_claim);
+    for claim in [first_claim, second_claim] {
+        db.vector(target, claim, &[1.0, 0.0]);
+    }
+    [
+        first_claim,
+        second_claim,
+        VectorSubjectId::EntityName(first_entity),
+        VectorSubjectId::EntityName(second_entity),
+        VectorSubjectId::EntityDescription(second_entity),
+    ]
+}
+
+#[test]
+fn judgment_readiness_blocks_entity_prepare_after_a_name_match_is_published() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let target = target(1);
+    let memory = db.memory(scope, "many independent claims");
+    let key = TargetKey::of_group(memory.into());
+    let planned = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let text = "large claim ".repeat(92);
+    assert_eq!(
+        save(
+            &db,
+            &planned.ticket,
+            extracted(&[claim("c1", &text, &["m1"]), claim("c2", &text, &["m1"])])
+        ),
+        Saved
+    );
+    let first = prepare(&db, Stage::Contents, scope, key, 1400);
+    assert_eq!(
+        save(&db, &first.ticket, organized("c1", "Draft section")),
+        Saved
+    );
+
+    // The unpublished Entity has a lower row ID than the source.
+    let (_, _, anchor) = entity(&db, scope, "Anchor", None);
+    let (_, _, source) = entity(&db, scope, "Example", None);
+    db.entity_pair(scope, anchor, source);
+    db.mark_judgment_vectors_failed(&target, scope);
+    let listed = list(&db, Stage::Entity, &[scope], 10);
+    assert_eq!(listed.len(), 1);
+    let request = request(Stage::Entity, scope, listed[0].target_key, LIMIT);
+    let before = db.prepare_llm_input(&request, &cancel).unwrap().unwrap();
+    assert!(!before.request.unwrap().input.contains("Summary"));
+
+    let last = prepare(&db, Stage::Contents, scope, key, 1400);
+    assert_eq!(save(&db, &last.ticket, EMPTY_CONTENTS), Published);
+    assert!(
+        db.prepare_llm_input(&request, &cancel).unwrap().is_none(),
+        "the late Entity needs Vectors before it can enter the input"
+    );
+
+    db.mark_judgment_vectors_failed(&target, scope);
+    let ready = db.prepare_llm_input(&request, &cancel).unwrap().unwrap();
+    assert!(ready.request.unwrap().input.contains("Summary"));
+}
+
+#[test]
+fn judgment_readiness_blocks_claim_prepare_when_new_vectors_are_missing() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let target = target(1);
+    judgment_subjects(&db, scope, &target);
+    db.mark_judgment_vectors_failed(&target, scope);
+    let listed = list(&db, Stage::Claim, &[scope], 10);
+    assert_eq!(listed.len(), 1);
+    let request = request(Stage::Claim, scope, listed[0].target_key, LIMIT);
+    assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_some());
+
+    let memory = db.memory(scope, "evidence");
+    let _ = db.claim(scope, "New Claim", &[memory]);
+    assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_none());
+
+    db.mark_judgment_vectors_failed(&target, scope);
+    assert!(db.prepare_llm_input(&request, &cancel).unwrap().is_some());
+}
+
+#[test]
+fn judgment_readiness_reports_waiting_only_for_scopes_with_work() {
+    let db = TestDb::new();
+    let idle = db.scope("idle");
+    let busy = db.scope("busy");
+    let cancel = Cancel::new();
+    let target = target(1);
+    entity(&db, idle, "Only Entity", Some("Its description"));
+    judgment_subjects(&db, busy, &target);
+
+    for query in judgment_queries(target) {
+        let listed = db.list_llm_work(query, &[idle, busy], 10, &cancel).unwrap();
+        assert!(listed.work.is_empty(), "{query:?}");
+        assert_eq!(listed.waiting_for_vectors, [busy], "{query:?}");
+    }
+}
+
+#[test]
+fn judgment_listing_waits_for_each_subject_kind_until_its_vector_is_saved() {
+    let cancel = Cancel::new();
+    let primary = target(1);
+    let other = target(2);
+    for kind in [
+        VectorSubject::Claim,
+        VectorSubject::EntityName,
+        VectorSubject::EntityDescription,
+    ] {
+        let db = TestDb::new();
+        let scope = db.scope("scope");
+        // Judgment pairs already exist through name matching and the other target.
+        let subjects = judgment_subjects(&db, scope, &other);
+        let missing = subjects
+            .iter()
+            .copied()
+            .find(|id| id.subject() == kind)
+            .unwrap();
+        for subject in subjects {
+            if subject.subject() != VectorSubject::Claim {
+                db.vector(&other, subject, &[1.0, 0.0]);
+            }
+            if subject != missing {
+                db.vector(&primary, subject, &[1.0, 0.0]);
+            }
+        }
+        let expected = judgment_queries(other).map(|query| {
+            let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+            assert_eq!(listed.work.len(), 1, "{query:?}");
+            assert!(listed.waiting_for_vectors.is_empty(), "{query:?}");
+            listed
+        });
+
+        for query in judgment_queries(primary) {
+            let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+            assert!(listed.work.is_empty(), "{kind:?} for {query:?}");
+            assert_eq!(
+                listed.waiting_for_vectors,
+                [scope],
+                "{kind:?} for {query:?}"
+            );
+        }
+
+        db.vector(&primary, missing, &[1.0, 0.0]);
+        for (query, expected) in judgment_queries(primary).into_iter().zip(expected) {
+            let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+            assert_eq!(listed, expected, "{kind:?} for {query:?}");
+        }
+    }
+}
+
+#[test]
+fn judgment_listing_accepts_vector_failure_marks_for_its_target() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let primary = target(1);
+    let other = target(2);
+    judgment_subjects(&db, scope, &primary);
+    db.mark_judgment_vectors_failed(&other, scope);
+    for query in judgment_queries(primary) {
+        let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+        assert!(listed.work.is_empty(), "{query:?}");
+        assert_eq!(listed.waiting_for_vectors, [scope], "{query:?}");
+    }
+
+    db.mark_judgment_vectors_failed(&primary, scope);
+    for query in judgment_queries(primary)
+        .into_iter()
+        .chain(judgment_queries(other))
+    {
+        let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+        assert_eq!(listed.work.len(), 1, "{query:?}");
+        assert!(listed.waiting_for_vectors.is_empty(), "{query:?}");
+    }
+    assert_eq!(db.count("entity_vector"), 0);
+    assert_eq!(db.count("entity_candidate"), 1);
+    assert_eq!(db.count("claim_candidate"), 1);
+}
+
+#[test]
+fn judgment_listing_ignores_missing_memory_vectors_and_unpublished_knowledge() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let target = target(1);
+    judgment_subjects(&db, scope, &target);
+    db.mark_judgment_vectors_failed(&target, scope);
+
+    let id = db.memory(scope, "many independent claims");
+    let key = TargetKey::of_group(id.into());
+    let planned = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let text = "large claim ".repeat(92);
+    assert_eq!(
+        save(
+            &db,
+            &planned.ticket,
+            extracted(&[claim("c1", &text, &["m1"]), claim("c2", &text, &["m1"])])
+        ),
+        Saved
+    );
+    let first = prepare(&db, Stage::Contents, scope, key, 1400);
+    assert_eq!(
+        save(&db, &first.ticket, organized("c1", "First section")),
+        Saved
+    );
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM entity WHERE known_from IS NULL AND description IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(db.count("memory_vector"), 0);
+
+    for query in judgment_queries(target) {
+        let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+        assert_eq!(listed.work.len(), 1, "{query:?}");
+        assert!(listed.waiting_for_vectors.is_empty(), "{query:?}");
+    }
+}
+
+#[test]
+fn judgment_listing_reports_all_waiting_scopes_even_at_the_limit() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let target = target(1);
+    let mut scopes = ["a", "b", "c", "d"].map(|name| db.scope(name));
+    scopes.sort_unstable_by_key(|scope| *scope.as_bytes());
+    let [before, first, second, after] = scopes;
+    for scope in scopes {
+        judgment_subjects(&db, scope, &target);
+    }
+    for scope in [first, second] {
+        db.mark_judgment_vectors_failed(&target, scope);
+    }
+    let requested = [after, second, before, first, after, first];
+
+    for query in judgment_queries(target) {
+        let full = db.list_llm_work(query, &requested, 10, &cancel).unwrap();
+        let work_scopes: Vec<_> = full.work.iter().map(|work| work.scope_id).collect();
+        assert_eq!(work_scopes, [first, second], "{query:?}");
+        assert_eq!(full.waiting_for_vectors, [before, after], "{query:?}");
+
+        let limited = db.list_llm_work(query, &requested, 1, &cancel).unwrap();
+        assert_eq!(limited.work, full.work[..1], "{query:?}");
+        assert_eq!(
+            limited.waiting_for_vectors, full.waiting_for_vectors,
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn extraction_listing_does_not_wait_for_vectors() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let pending = db.memory(scope, "Ready for Plan");
+    let draft = db.memory(scope, "Ready for Contents");
+    let draft_key = TargetKey::of_group(draft.into());
+    let target = target(1);
+    judgment_subjects(&db, scope, &target);
+    let plan = prepare(&db, Stage::Plan, scope, draft_key, LIMIT);
+    assert_eq!(
+        save(
+            &db,
+            &plan.ticket,
+            extracted(&[claim("c1", "Draft Claim", &["m1"])])
+        ),
+        Saved
+    );
+    let waiting = db
+        .list_llm_work(LlmWorkQuery::Claim(target), &[scope], 10, &cancel)
+        .unwrap();
+    assert_eq!(waiting.waiting_for_vectors, [scope]);
+
+    for (query, key) in [
+        (LlmWorkQuery::Plan, TargetKey::of_group(pending.into())),
+        (LlmWorkQuery::Contents, draft_key),
+    ] {
+        let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+        assert!(
+            listed.work.iter().any(|work| work.target_key == key),
+            "{query:?}"
+        );
+        assert!(listed.waiting_for_vectors.is_empty(), "{query:?}");
+    }
+}
+
+#[test]
+fn judgment_queries_validate_the_target_even_without_work() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let target = target(1);
+    for query in judgment_queries(target) {
+        let listed = db.list_llm_work(query, &[scope], 10, &cancel).unwrap();
+        assert_eq!(
+            listed,
+            LlmWorkList {
+                work: Vec::new(),
+                waiting_for_vectors: Vec::new()
+            }
+        );
+    }
+    assert_eq!(db.count("vector_target"), 0);
+
+    let memory = db.memory(scope, "evidence");
+    db.mark_vector_failed(&target, VectorSubjectId::Memory(memory), &cancel)
+        .unwrap();
+    let errors = |query: LlmWorkQuery| {
+        let request = LlmInputRequest {
+            query,
+            scope_id: scope,
+            target_key: TargetKey::of_group(memory.into()),
+            input_limit_bytes: LIMIT,
+        };
+        [
+            db.list_llm_work(query, &[scope], 10, &cancel).unwrap_err(),
+            db.prepare_llm_input(&request, &cancel).unwrap_err(),
+        ]
+    };
+    for mismatch in [
+        VectorTarget {
+            dimensions: target.dimensions + 1,
+            ..target
+        },
+        VectorTarget {
+            max_chars: target.max_chars + 1,
+            ..target
+        },
+    ] {
+        for query in judgment_queries(mismatch) {
+            for error in errors(query) {
+                assert!(matches!(error, Error::VectorTargetMismatch), "{query:?}");
+            }
+        }
+    }
+    for (invalid, field) in [
+        (
+            VectorTarget {
+                dimensions: 0,
+                ..target
+            },
+            "dimensions",
+        ),
+        (
+            VectorTarget {
+                max_chars: 0,
+                ..target
+            },
+            "max_chars",
+        ),
+    ] {
+        for query in judgment_queries(invalid) {
+            for error in errors(query) {
+                assert!(
+                    matches!(
+                        error,
+                        Error::Invalid(InvalidInput { field: actual, reason: InvalidReason::OutOfRange }) if actual == field
+                    ),
+                    "{query:?}"
+                );
+            }
+        }
     }
 }
 
@@ -637,6 +1033,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     assert_eq!(entity.profile.name.as_deref(), Some(entity.name.as_str()));
     assert_eq!(entity.profile.description, entity.description);
     assert_eq!(entity.profile.members, [entity_id]);
+    db.mark_judgment_vectors_failed(&target(1), scope);
     assert!(list(&db, Stage::Entity, &[scope], 100).is_empty());
     let topic_id = db
         .read(&Cancel::new(), |reader| {
@@ -1110,8 +1507,6 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
 
 #[test]
 fn name_candidates_order_entities_by_publication_not_row() {
-    use super::entity::judge::fixtures::{entity, row};
-
     let db = TestDb::new();
     let scope = db.scope("scope");
     let id = db.memory(scope, "two sections");
@@ -1831,6 +2226,7 @@ fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
         &[(erased_claim, true), (kept_claim, false)],
     );
     let _ = db.entity(scope, "  EXAMPLE ", None, &[(other_claim, true)]);
+    db.mark_judgment_vectors_failed(&target(1), scope);
     let work = list(&db, Stage::Entity, &[scope], 10);
     assert_eq!(work.len(), 1);
     let cancel = Cancel::new();
@@ -1848,6 +2244,7 @@ fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
         save(&db, &contents.ticket, organized("c1", "Rebuilt topic")),
         Published
     );
+    db.mark_judgment_vectors_failed(&target(1), scope);
     let next = list(&db, Stage::Entity, &[scope], 10);
     assert_eq!(next.len(), 1);
     assert_ne!(next, work);
@@ -1860,8 +2257,6 @@ fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
 
 #[test]
 fn rebuilding_an_older_conversation_keeps_the_later_claim_as_the_source() {
-    use super::entity::judge::fixtures::target;
-
     let db = TestDb::new();
     let scope = db.scope("project");
     let earlier = ConversationId::from_bytes([1; 16]);
@@ -2088,7 +2483,7 @@ fn assert_exact_markdown(
     let bytes = u32::try_from(overhead + body.len()).unwrap();
     let with_limit = |input_limit_bytes| {
         let request = LlmInputRequest {
-            stage,
+            query: work_query(stage),
             scope_id: scope,
             target_key: key,
             input_limit_bytes,
@@ -2165,12 +2560,11 @@ fn plan_and_contents_accept_markdown_that_fits_when_json_does_not() {
 
 #[test]
 fn all_judgment_stages_return_the_measured_markdown() {
-    use super::entity::judge::fixtures::{entity, target};
-
     let db = TestDb::new();
     let scope = db.scope("scope");
     let (_, older, _) = entity(&db, scope, "Beacon", Some("A service"));
     let (_, newer, _) = entity(&db, scope, "Beacon", None);
+    db.mark_judgment_vectors_failed(&target(1), scope);
     let work = list(&db, Stage::Entity, &[scope], 1);
     let at_limit = prepare(&db, Stage::Entity, scope, work[0].target_key, LIMIT);
     let input = at_limit.request.unwrap().input;

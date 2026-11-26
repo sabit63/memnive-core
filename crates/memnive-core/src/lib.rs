@@ -58,8 +58,8 @@ pub use api::{
 pub use find::*;
 pub use knowledge::*;
 pub use llm::{
-    AcceptedGenerators, LlmInputRequest, LlmRequest, LlmWork, PreparedLlmInput, SaveLlmOutcome,
-    Ticket,
+    AcceptedGenerators, LlmInputRequest, LlmRequest, LlmWork, LlmWorkList, LlmWorkQuery,
+    PreparedLlmInput, SaveLlmOutcome, Ticket,
 };
 pub use memory::*;
 pub use related::*;
