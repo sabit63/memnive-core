@@ -7,7 +7,7 @@ const SEGMENTATION_LOOKAHEAD: usize = 256;
 /// Why a text could not be split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitError {
-    /// No nonempty boundary fits the budget.
+    /// Not even one scalar fits the budget.
     DoesNotFit,
 }
 
@@ -15,8 +15,12 @@ pub(crate) enum SplitError {
 /// Concatenating the returned slices reproduces the original text.
 /// Once `fits` rejects a prefix, it must also reject every longer prefix of the same text.
 ///
+/// Boundaries are tried in order: blank lines, sentences, words, graphemes and
+/// last Unicode scalars. Scalars are used only when the grapheme at the start
+/// of a piece does not fit by itself, so only that grapheme is broken.
+///
 /// # Errors
-/// Returns [`SplitError::DoesNotFit`] if no nonempty boundary fits the budget.
+/// Returns [`SplitError::DoesNotFit`] if not even one scalar fits the budget.
 pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>, SplitError> {
     let mut remaining = text;
     let mut result = Vec::new();
@@ -47,7 +51,9 @@ pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>
                 end = last_end(unicode::grapheme_segments(window), limit);
             }
         }
-        let end = end.filter(|end| *end > 0).ok_or(SplitError::DoesNotFit)?;
+        // A grapheme longer than the budget is cut at the longest fitting
+        // scalar prefix; `limit` is a nonzero character boundary.
+        let end = end.filter(|end| *end > 0).unwrap_or(limit);
         result.push(&remaining[..end]);
         remaining = &remaining[end..];
     }
@@ -137,7 +143,10 @@ mod tests {
             split("a\u{301}b", |s| s.len() <= 3).unwrap(),
             vec!["a\u{301}", "b"]
         );
-        assert!(split("👩‍👩‍👧‍👦", |s| s.len() < 10).is_err());
+        assert_eq!(
+            split("👩‍👩‍👧‍👦", |s| s.len() < 10).unwrap(),
+            ["👩\u{200d}", "👩\u{200d}", "👧\u{200d}", "👦"]
+        );
         assert_eq!(
             split("one two three", |s| s.len() <= 8).unwrap(),
             vec!["one two ", "three"]
@@ -193,5 +202,39 @@ mod tests {
 
         assert_eq!(pieces[0], prefix);
         assert_eq!(pieces.concat(), text);
+    }
+
+    #[test]
+    fn an_oversized_grapheme_is_cut_at_scalars_and_only_it_is_broken() {
+        // The family emoji is one grapheme of seven scalars.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let text = format!("ab {family} cd ef");
+        let pieces = split(&text, |s| scalar_len(s) <= 3).unwrap();
+
+        assert_eq!(
+            pieces,
+            // The rest of a broken grapheme is segmented again on its own.
+            [
+                "ab ",
+                "👨\u{200d}👩",
+                "\u{200d}",
+                "👧\u{200d}👦",
+                " cd",
+                " ef"
+            ]
+        );
+        assert_eq!(pieces.concat(), text);
+
+        let zalgo = format!("z{}", "\u{301}".repeat(500));
+        let pieces = split(&zalgo, |s| scalar_len(s) <= 100).unwrap();
+        assert_eq!(pieces.concat(), zalgo);
+        assert_eq!(pieces.len(), 6);
+        assert!(pieces.iter().all(|s| scalar_len(s) <= 100));
+    }
+
+    #[test]
+    fn a_budget_without_room_for_one_scalar_does_not_fit() {
+        assert_eq!(split("abc", |_| false), Err(SplitError::DoesNotFit));
+        assert_eq!(split("日本", |s| s.len() < 3), Err(SplitError::DoesNotFit));
     }
 }

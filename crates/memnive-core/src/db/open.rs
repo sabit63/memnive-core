@@ -278,8 +278,6 @@ impl Core {
             sweeper,
             #[cfg(test)]
             before_vector_write: Mutex::new(None),
-            #[cfg(test)]
-            after_vector_mark: Mutex::new(None),
         })
     }
 }

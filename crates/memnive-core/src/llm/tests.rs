@@ -1390,25 +1390,34 @@ fn oversized_memory_without_a_conversation_resumes_where_the_last_piece_ended() 
 }
 
 #[test]
-fn plan_returns_only_a_ticket_when_even_the_first_grapheme_exceeds_the_limit() {
+fn plan_cuts_a_grapheme_wider_than_the_limit_at_scalars() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let grapheme = "a".to_owned() + &"\u{0301}".repeat(70);
     let id = db.memory(scope, &grapheme.repeat(2));
     let key = TargetKey::of_group(id.into());
     let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
-    let mut first = plan(&db, &full);
-    first.memories[0].text = grapheme;
-    first.memories[0].fragment = Some(PlanFragment {
-        continues_before: false,
-        continues_after: true,
-    });
-    let first = first.markdown();
-    let limit = u32::try_from(first.len()).unwrap();
-    let exact = prepare(&db, Stage::Plan, scope, key, limit);
-    assert_eq!(exact.request.unwrap().input, first);
+    let first_piece = |text: &str| {
+        let mut first = plan(&db, &full);
+        first.memories[0].text = text.to_owned();
+        first.memories[0].fragment = Some(PlanFragment {
+            continues_before: false,
+            continues_after: true,
+        });
+        first.markdown()
+    };
+    let limit = |input: &str| u32::try_from(input.len()).unwrap();
+    let whole = first_piece(&grapheme);
+    let exact = prepare(&db, Stage::Plan, scope, key, limit(&whole));
+    assert_eq!(exact.request.unwrap().input, whole);
 
-    let too_small = prepare(&db, Stage::Plan, scope, key, limit - 1);
+    // One byte less drops the grapheme's last two-byte mark from the piece.
+    let cut = first_piece(&grapheme[..grapheme.len() - 2]);
+    let smaller = prepare(&db, Stage::Plan, scope, key, limit(&whole) - 1);
+    assert_eq!(smaller.request.unwrap().input, cut);
+
+    // Without room for one scalar only the ticket is returned.
+    let too_small = prepare(&db, Stage::Plan, scope, key, limit(&first_piece("a")) - 1);
     assert!(too_small.request.is_none());
     assert_eq!(too_small.ticket.stage(), Stage::Plan);
     assert_eq!(too_small.ticket.target_key(), key);

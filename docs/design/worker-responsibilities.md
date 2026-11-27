@@ -74,7 +74,7 @@ Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼�
 - **Vector の前提**: LLM の段階を動かすときは、Embedding の接続先を必ず設定します。Vector がないと、同一性判断の候補が名前の一致だけになって表記で結果が振れ、訂正・撤回の候補はできないためです（[構成と検索対象](search.md#構成と検索対象)）。
   - **接続先の設定がないとき**: `entity`・`claim` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たないので、接続先を渡さないと判定の段階は一覧できません。設定を知っているのは Worker です。
   - **接続先を渡す**: `entity`・`claim` の段階の一覧と準備には、Vector の操作と同じ接続先を `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` で渡します。その Scope の Claim・Entity の Vector が揃っているかは `core` が一覧と準備のたびに確かめ、揃っていない Scope は一覧では対象を返さず `waiting_for_vectors` で返し、準備では `None` を返します（[呼出しの流れ](llm-execution.md#呼出しの流れ)）。Worker はこの確認を自分で行いません。準備の時点で待ちになっていれば、`run_llm_step` は `Stale` を返します。
-  - **待ちの表示**: 状態の表示は `list_llm_work` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。状態の照会には `missing_vector_chunks` を使いません（区切れない記録に失敗の印を書き、接続先を登録することがあるためです）。
+  - **待ちの表示**: 状態の表示は `list_llm_work` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。件数を出すだけなら `missing_vector_chunks` は使いません（本文を読み込んで区切るためです）。
 - **使用量**: `run_llm_step` が呼出しごとに記録します（呼出しの ID・時刻・時間は `core` が作り、Provider とモデルの ID は `Generator::provider_id`・`model_id` から取ります）。Worker が独自の `Generator` を実装するときは、この 2 つの ID を返します。部品の操作で自分で呼ぶときだけ、Worker が `record_llm_usage` で記録します。
 
 ## 生成の接続先
@@ -114,7 +114,7 @@ Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼�
 - Embedding が一時的に失敗している間は、Vector が揃わないので `entity`・`claim` の段階は待ちのままです。通信の失敗や混雑のような一時的な失敗には印を付けません。Embedding が 1 つの記録を何度試しても拒むとき（片がモデルの入力の上限を超えるなど）は、その記録に `mark_vector_failed` で印を付けて先へ進めます。1 つの記録のために、その Scope の `entity`・`claim` を止め続けないためです。
 - Entity の名前・説明を保存する Core API は、接続先に応じた `SaveVectorsOptions::entity_min_similarity` を受け取れます。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
 - `missing_vector_chunks` で Vector のない記録を取り、Embedding を呼んで、1 つの記録のすべての片の Vector を `save_vectors` で渡します。失敗を記録に結び付けたいときは、1 つの記録ずつ Embedding に渡します。
-- 区切れない記録は `core` が失敗の印を付けて一覧から外すので、Worker は印を付けません（`missing_vector_chunks` は区切れない記録を返さず、`save_vectors` が `ChunkDoesNotFit` で拒んだ記録にも `core` が印を付けます）。
+- `core` はどの本文も区切れるので、区切れないことを理由にした印はありません。
 - `save_vectors` がほかの理由で拒んだ記録に印を付けるかは Worker が決めます。`NotComparable`（Embedding がその本文に比べられない値を返した）は記録ごとの失敗なので印を付けて先へ進めます。`DimensionMismatch`（次元が接続先と違う）は接続先の設定の誤りなので、記録に印を付けずに Vector の実行を止めて利用者に知らせます。`ChunkMismatch`（片の番号が合わない）は Worker の不具合なので、印を付けずに記録に残します。なぜ諦めたかは Worker が自分の記録に残します。
 - 接続先を変えたときに、前の接続先の Vector をいつ `delete_vectors` で消すかを決めます。
 - Embedding のモデルを替えて接続先を変えたときは、意味の下限も新しいモデルで決め直します。cosine の値の帯はモデルによって違うので、前の下限をそのまま使うと意味の候補が多すぎるかほとんどなくなります。検索語と出てほしい記録・出てほしくない記録の組で似ている度合いを測って下限を選び、両方の値が重なって分けられないときは見逃しと関係の薄い候補のどちらを減らすかを決めて選びます。

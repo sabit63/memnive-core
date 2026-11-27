@@ -113,11 +113,10 @@ impl SubjectStorage {
         // Limiting row IDs before loading text keeps the temporary sort small.
         // The Memory subquery can read candidates from memory_input_by_time.
         format!(
-            "SELECT s.{id}, s.{text}, s.row_id FROM {table} AS s \
+            "SELECT s.{id}, s.{text} FROM {table} AS s \
              WHERE s.row_id IN ( \
                  SELECT s.row_id FROM {table} AS s \
                  WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
-                   AND s.row_id >= ?4 \
                    AND {missing} \
                  ORDER BY s.row_id LIMIT ?3 \
              ) \
@@ -160,15 +159,10 @@ impl SubjectStorage {
 
     pub(super) fn subject_text_sql(&self) -> String {
         let has_vector = self.exists_sql(self.vectors, "s.row_id");
-        self.subject_lookup_sql(
-            &format!("CASE WHEN NOT {has_vector} THEN s.{} END", self.text),
-            self.eligible,
-        )
-    }
-
-    pub(super) fn missing_subject_sql(&self) -> String {
-        // The text is not loaded: the caller already split it on a reader.
-        self.subject_lookup_sql("NULL", &self.missing_predicate_sql())
+        self.subject_lookup_sql(&format!(
+            "CASE WHEN NOT {has_vector} THEN s.{} END",
+            self.text
+        ))
     }
 
     pub(super) fn subject_status(
@@ -179,20 +173,21 @@ impl SubjectStorage {
     ) -> Result<Option<(i64, bool)>> {
         let has_vector = self.exists_sql(self.vectors, "s.row_id");
         Ok(db
-            .prepare_cached(&self.subject_lookup_sql(&has_vector, self.eligible))?
+            .prepare_cached(&self.subject_lookup_sql(&has_vector))?
             .query_row(params![target, subject.as_slice()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?)
     }
 
-    fn subject_lookup_sql(&self, value: &str, predicate: &str) -> String {
+    fn subject_lookup_sql(&self, value: &str) -> String {
         format!(
             "SELECT s.row_id, {value} \
              FROM {table} AS s JOIN scope ON scope.scope_id = s.scope_id \
-             WHERE s.{id} = ?2 AND scope.name IS NOT NULL AND {predicate}",
+             WHERE s.{id} = ?2 AND scope.name IS NOT NULL AND {eligible}",
             table = self.table,
             id = self.id,
+            eligible = self.eligible,
         )
     }
 

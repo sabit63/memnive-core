@@ -706,7 +706,6 @@ impl TestDb {
     }
 
     /// Marks missing judgment Vectors as failed so the Scope is ready for the target.
-    /// Listing marks unsplittable subjects automatically.
     ///
     /// # Panics
     /// Panics if listing missing Vectors or marking a failure fails.

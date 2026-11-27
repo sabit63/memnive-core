@@ -415,9 +415,7 @@ fn embed_missing(
                     ) => core
                         .mark_vector_failed(target, item.subject, cancel)
                         .unwrap(),
-                    SaveVectorsOutcome::Rejected(
-                        VectorRejection::SubjectMissing | VectorRejection::ChunkDoesNotFit,
-                    ) => {}
+                    SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing) => {}
                 }
             }
         }
