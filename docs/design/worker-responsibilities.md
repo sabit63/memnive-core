@@ -115,7 +115,7 @@ Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼�
 - Entity の名前・説明を保存する Core API は、接続先に応じた `SaveVectorsOptions::entity_min_similarity` を受け取れます。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
 - `missing_vector_chunks` で Vector のない記録を取り、Embedding を呼んで、1 つの記録のすべての片の Vector を `save_vectors` で渡します。失敗を記録に結び付けたいときは、1 つの記録ずつ Embedding に渡します。
 - `core` はどの本文も区切れるので、区切れないことを理由にした印はありません。
-- `save_vectors` がほかの理由で拒んだ記録に印を付けるかは Worker が決めます。`NotComparable`（Embedding がその本文に比べられない値を返した）は記録ごとの失敗なので印を付けて先へ進めます。`DimensionMismatch`（次元が接続先と違う）は接続先の設定の誤りなので、記録に印を付けずに Vector の実行を止めて利用者に知らせます。`ChunkMismatch`（片の番号が合わない）は Worker の不具合なので、印を付けずに記録に残します。なぜ諦めたかは Worker が自分の記録に残します。
+- `save_vectors` が拒んだ記録に印を付けるかは Worker が決めます。`NotComparable`（Embedding がその本文に比べられない値を返した）は記録ごとの失敗なので、印を付けて先へ進めます。`ChunkMismatch`（片の番号が合わない）は Worker の不具合ですが、印を付けずに残すと次の一覧で同じ記録を取り、Embedding を呼び直して同じ理由で拒まれ続けるので、印を付けて記録に残します。`DimensionMismatch`（次元が接続先と違う）は記録ではなく接続先の失敗なので、記録に印を付けず、`HttpEmbedder` が長さの違う応答を返したとき（`InvalidResponse`）と同じように待つ長さを延ばして試し直し、状態に出します。接続先の設定を直すと、待たずに試し直します。なぜ諦めたかは Worker が自分の記録に残します。
 - 接続先を変えたときに、前の接続先の Vector をいつ `delete_vectors` で消すかを決めます。
 - Embedding のモデルを替えて接続先を変えたときは、意味の下限も新しいモデルで決め直します。cosine の値の帯はモデルによって違うので、前の下限をそのまま使うと意味の候補が多すぎるかほとんどなくなります。検索語と出てほしい記録・出てほしくない記録の組で似ている度合いを測って下限を選び、両方の値が重なって分けられないときは見逃しと関係の薄い候補のどちらを減らすかを決めて選びます。
 
