@@ -1,3 +1,7 @@
+mod claim_vectors;
+mod entity_evidence;
+mod extraction;
+
 use super::{claim, extracted, memory};
 use crate::testing::TestDb;
 use crate::*;

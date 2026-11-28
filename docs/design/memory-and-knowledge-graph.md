@@ -229,7 +229,7 @@ Vector は、Memory の本文・Claim の本文・Entity の名前・Entity の�
 
 ### 候補の組と固定する理由
 
-Claim と Entity の Vector を保存するときに、同じ Scope・同じ接続先・同じ項目の Vector を持つ公開済みの記録と比べ、近い記録と候補の組にします。近さは片どうしの cosine の一番高い値で、同点は相手の行番号の小さい方を先にします。同じ `save_vectors` の中で先に保存した記録も比べる相手に入ります。
+Claim と Entity の Vector を保存するときに、同じ Scope・同じ接続先・同じ項目の Vector を持つ公開済みの記録と比べ、近い記録と候補の組にします。近さは片どうしの cosine の一番高い値です。Claim の同点時は、`missing_vector_chunks` が Claim を返す順と同じく、公開時刻、元の抽出チャンク番号、Claim 行番号の昇順で選びます。Entity の同点時は相手の行番号の小さい方を先にします。同じ `save_vectors` の中で先に保存した記録も比べる相手に入ります。
 
 | 対象 | 1 回の保存で足す組 |
 | --- | --- |

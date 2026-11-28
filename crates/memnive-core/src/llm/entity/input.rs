@@ -21,7 +21,7 @@ const CLAIMS: &str = "
           WHERE j.candidate_claim_row_id = c.row_id AND j.known_to IS NULL
             AND j.decision IN (?3, ?4)
       )
-    ORDER BY ec.is_target DESC, ec.claim_row_id";
+    ORDER BY ec.is_target DESC, c.chunk_index, c.row_id";
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
