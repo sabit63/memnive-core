@@ -21,6 +21,7 @@ pub(super) fn delete_memory(w: &Writer<'_>, memory: i64) -> Result<()> {
 }
 
 pub(super) fn delete_claim(w: &Writer<'_>, claim: i64) -> Result<()> {
+    crate::llm::request::invalidate_reference(w, "claim", claim)?;
     w.check()?;
     unindex_knowledge(w, KnowledgeText::Claim, claim)?;
     delete_rows(
@@ -61,6 +62,7 @@ pub(super) fn delete_entity(w: &Writer<'_>, entity: i64) -> Result<()> {
 
 // Scope purging removes names and memberships in earlier batches.
 pub(super) fn delete_entity_row(w: &Writer<'_>, entity: i64) -> Result<()> {
+    crate::llm::request::invalidate_reference(w, "entity", entity)?;
     w.check()?;
     unindex_knowledge(w, KnowledgeText::EntityName, entity)?;
     unindex_knowledge(w, KnowledgeText::EntityDescription, entity)?;

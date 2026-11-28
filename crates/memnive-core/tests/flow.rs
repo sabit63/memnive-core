@@ -280,6 +280,7 @@ fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
         .unwrap();
     core.record_llm_usage(
         &LlmUsageRecord {
+            batch: false,
             call_id: CallId::from_bytes([9; 16]),
             stage: Stage::Plan,
             scope_id: scope,
@@ -368,7 +369,7 @@ fn scope_deletion_finishes_after_the_database_is_reopened() {
 
 #[test]
 fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
-    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome};
+    use memnive_core::{CompleteLlmOutcome, ConversationId, GroupId, LeaseLlmRequests};
 
     let db = Fixture::new("rebuild");
     let cancel = Cancel::new();
@@ -387,67 +388,63 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     .unwrap();
 
     let prepare = || {
-        let work = core
-            .list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel)
-            .unwrap()
-            .work;
-        assert_eq!(work.len(), 1, "the conversation waits for extraction");
-        core.prepare_llm_input(
-            &LlmInputRequest {
+        core.lease_llm_requests(
+            &LeaseLlmRequests {
                 query: LlmWorkQuery::Plan,
-                scope_id: scope,
-                target_key: work[0].target_key,
-                input_limit_bytes: 65_536,
+                scope_ids: &[scope],
+                batch: false,
+                limit: 1,
+                ttl_ms: 60000,
+                input_limit_bytes: 65536,
+                generator_id: GENERATOR,
+                plan_ready_before: None,
+                contents_kind: Default::default(),
             },
             &cancel,
         )
         .unwrap()
-        .unwrap()
+        .requests
+        .pop()
     };
     let no_claims = r#"{"claims":[]}"#;
 
     // The first round: no Claims, so the conversation is published at once.
-    let first = prepare();
+    let first = prepare().unwrap();
     assert_eq!(
-        core.save_llm_response(&first.ticket, no_claims, GENERATOR, &cancel)
+        core.complete_llm_request(first.request_id, no_claims, GENERATOR, Some(1), &cancel)
             .unwrap(),
-        SaveLlmOutcome::Published
+        CompleteLlmOutcome::Published
     );
-    assert!(
-        core.list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel)
-            .unwrap()
-            .work
-            .is_empty()
-    );
+    assert!(prepare().is_none());
 
     // After the rebuild the conversation waits again, but the old ticket and
     // its response no longer fit: the rebuild left a draft with a new ID.
     core.rebuild_conversation(scope, GroupId::from(conversation), &cancel)
         .unwrap();
     assert_eq!(
-        core.save_llm_response(&first.ticket, no_claims, GENERATOR, &cancel)
+        core.complete_llm_request(first.request_id, no_claims, GENERATOR, Some(1), &cancel)
             .unwrap(),
-        SaveLlmOutcome::Stale
+        CompleteLlmOutcome::Stale
     );
 
     // A ticket prepared after the rebuild works, once.
-    let second = prepare();
-    assert_ne!(second.ticket, first.ticket);
+    let second = prepare().unwrap();
+    assert_ne!(second.request_id, first.request_id);
     assert_eq!(
-        core.save_llm_response(&second.ticket, no_claims, GENERATOR, &cancel)
+        core.complete_llm_request(second.request_id, no_claims, GENERATOR, Some(1), &cancel)
             .unwrap(),
-        SaveLlmOutcome::Published
+        CompleteLlmOutcome::Published
     );
     assert_eq!(
-        core.save_llm_response(&second.ticket, no_claims, GENERATOR, &cancel)
+        core.complete_llm_request(second.request_id, no_claims, GENERATOR, Some(1), &cancel)
             .unwrap(),
-        SaveLlmOutcome::Stale
+        CompleteLlmOutcome::Stale
     );
 }
 
 #[test]
 fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
-    use memnive_core::{ConversationId, GroupId, LlmInputRequest, SaveLlmOutcome};
+    use memnive_core::{CompleteLlmOutcome, ConversationId, GroupId, LeaseLlmRequests};
 
     let db = Fixture::new("reset");
     let cancel = Cancel::new();
@@ -463,27 +460,29 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     core.save(&in_conversation("The first thing said."), &cancel)
         .unwrap();
 
-    let request = || {
-        let query = LlmWorkQuery::Plan;
-        let work = core
-            .list_llm_work(query, &[scope], 10, &cancel)
-            .unwrap()
-            .work;
-        assert_eq!(work.len(), 1);
-        LlmInputRequest {
-            query,
-            scope_id: scope,
-            target_key: work[0].target_key,
-            input_limit_bytes: 65_536,
-        }
+    let prepare = || {
+        core.lease_llm_requests(
+            &LeaseLlmRequests {
+                query: LlmWorkQuery::Plan,
+                scope_ids: &[scope],
+                batch: false,
+                limit: 1,
+                ttl_ms: 60000,
+                input_limit_bytes: 65536,
+                generator_id: GENERATOR,
+                plan_ready_before: None,
+                contents_kind: Default::default(),
+            },
+            &cancel,
+        )
+        .unwrap()
+        .requests
+        .pop()
     };
     let no_claims = r#"{"claims":[]}"#;
 
     // A ticket is prepared and its response is held back.
-    let early = core
-        .prepare_llm_input(&request(), &cancel)
-        .unwrap()
-        .unwrap();
+    let early = prepare().unwrap();
 
     // The conversation is rebuilt, grows by one Memory, and loses it again.
     // The forget throws the draft of the rebuild away; a new one takes its
@@ -495,24 +494,38 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         .unwrap();
     assert_eq!(core.forget(scope, &[later], &cancel).unwrap(), [later]);
     assert_eq!(
-        core.save_llm_response(&early.ticket, no_claims, GENERATOR, &cancel)
+        core.complete_llm_request(early.request_id, no_claims, GENERATOR, Some(1), &cancel)
             .unwrap(),
-        SaveLlmOutcome::Stale
+        CompleteLlmOutcome::Stale
     );
-    assert!(!core.mark_llm_failed(&early.ticket, &cancel).unwrap());
+    assert!(
+        core.fail_llm_request(early.request_id, Some(1), &cancel)
+            .unwrap()
+            == memnive_core::FailLlmOutcome::Stale
+    );
 
     // Two callers hold the same fresh ticket. One gives up and marks the
     // work as failed; the other stores a good response. The mark goes with
     // the success, so the conversation is listed again when it grows.
-    let fresh = core
-        .prepare_llm_input(&request(), &cancel)
-        .unwrap()
-        .unwrap();
-    assert!(core.mark_llm_failed(&fresh.ticket, &cancel).unwrap());
+    let fresh = prepare().unwrap();
+    assert!(prepare().is_none());
     assert_eq!(
-        core.save_llm_response(&fresh.ticket, no_claims, GENERATOR, &cancel)
+        core.fail_llm_request(fresh.request_id, Some(1), &cancel)
             .unwrap(),
-        SaveLlmOutcome::Published
+        memnive_core::FailLlmOutcome::MarkedFailed
+    );
+    assert_eq!(
+        core.complete_llm_request(fresh.request_id, no_claims, GENERATOR, Some(1), &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Stale
+    );
+    core.clear_llm_failures(Stage::Plan, scope, &cancel)
+        .unwrap();
+    let fresh = prepare().unwrap();
+    assert_eq!(
+        core.complete_llm_request(fresh.request_id, no_claims, GENERATOR, Some(1), &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Published
     );
     core.save(
         &in_conversation("A new turn after the extraction."),
@@ -520,10 +533,9 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     )
     .unwrap();
     assert_eq!(
-        core.list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel)
+        core.llm_work_status(LlmWorkQuery::Plan, &[scope], &cancel)
             .unwrap()
-            .work
-            .len(),
+            .pending_unleased,
         1,
         "the old failure mark does not hide the new work"
     );

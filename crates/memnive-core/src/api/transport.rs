@@ -1,4 +1,4 @@
-//! One JSON POST with a timeout, a response size limit and the cancel flag.
+//! Shared, cancellable HTTP transport with bounded JSON and streaming JSONL responses.
 //!
 //! Every HTTP implementation shares one client and one small runtime that
 //! live for the process. A call blocks the calling thread; dropping the
@@ -144,31 +144,9 @@ async fn send(
     for &(name, value) in headers {
         request = request.header(name, value);
     }
-    let key = match auth {
-        Auth::None => None,
-        Auth::Bearer(key) => Some((AUTHORIZATION.as_str(), key.bearer())),
-        Auth::XApiKey(key) => Some(("x-api-key", key.0.clone())),
-    };
-    if let Some((name, key)) = key {
-        let mut value = HeaderValue::from_str(&key).map_err(|_| ApiErrorKind::Connection)?;
-        value.set_sensitive(true);
-        request = request.header(name, value);
-    }
+    let request = authorize(request, auth)?;
     let mut response = request.send().await.map_err(|_| ApiErrorKind::Connection)?;
-    let status = response.status();
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        return Err(ApiErrorKind::Authentication);
-    }
-    if !status.is_success() {
-        return Err(ApiErrorKind::HttpStatus(status.as_u16()));
-    }
-    if compressed(&response)
-        || response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-    {
-        return Err(ApiErrorKind::InvalidResponse);
-    }
+    validate(&response, limit)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -184,6 +162,152 @@ async fn send(
         return Err(ApiErrorKind::InvalidResponse);
     }
     Ok(bytes)
+}
+
+fn authorize(
+    mut request: reqwest::RequestBuilder,
+    auth: Auth<'_>,
+) -> Result<reqwest::RequestBuilder, ApiErrorKind> {
+    let key = match auth {
+        Auth::None => None,
+        Auth::Bearer(key) => Some((AUTHORIZATION.as_str(), key.bearer())),
+        Auth::XApiKey(key) => Some(("x-api-key", key.0.clone())),
+    };
+    if let Some((name, key)) = key {
+        let mut value = HeaderValue::from_str(&key).map_err(|_| ApiErrorKind::Connection)?;
+        value.set_sensitive(true);
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn validate(response: &reqwest::Response, limit: usize) -> Result<(), ApiErrorKind> {
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(ApiErrorKind::Authentication);
+    }
+    if !status.is_success() {
+        return Err(ApiErrorKind::HttpStatus(status.as_u16()));
+    }
+    if compressed(response)
+        || response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+    {
+        return Err(ApiErrorKind::InvalidResponse);
+    }
+    Ok(())
+}
+
+pub(super) fn client() -> Result<&'static Client, ApiErrorKind> {
+    Ok(&transport().ok_or(ApiErrorKind::Connection)?.client)
+}
+
+fn receive<T>(
+    cancel: &Cancel,
+    timeout: Duration,
+    future: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, ApiErrorKind> {
+    transport()
+        .ok_or(ApiErrorKind::Connection)?
+        .runtime
+        .block_on(async {
+            tokio::select! {
+                biased;
+                () = raised(cancel) => Err(ApiErrorKind::Cancelled),
+                () = tokio::time::sleep(timeout) => Err(ApiErrorKind::Timeout),
+                result = future => result.map_err(|_| ApiErrorKind::Connection),
+            }
+        })
+}
+
+/// A bounded response reader. The runtime is entered only while receiving bytes.
+pub(super) struct Body {
+    response: reqwest::Response,
+    deadline: std::time::Instant,
+    remaining: usize,
+}
+
+impl Body {
+    pub(super) fn open(
+        request: reqwest::RequestBuilder,
+        auth: Auth<'_>,
+        cancel: &Cancel,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Self, ApiErrorKind> {
+        let deadline = std::time::Instant::now() + timeout;
+        let response = receive(cancel, timeout, authorize(request, auth)?.send())?;
+        validate(&response, limit)?;
+        Ok(Self {
+            response,
+            deadline,
+            remaining: limit,
+        })
+    }
+
+    fn chunk(&mut self, cancel: &Cancel) -> Result<Option<impl AsRef<[u8]> + use<>>, ApiErrorKind> {
+        let timeout = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_secs(60));
+        if timeout.is_zero() {
+            return Err(ApiErrorKind::Timeout);
+        }
+        let chunk = receive(cancel, timeout, self.response.chunk())?;
+        if let Some(bytes) = &chunk {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or(ApiErrorKind::InvalidResponse)?;
+        }
+        Ok(chunk)
+    }
+
+    pub(super) fn bytes(mut self, cancel: &Cancel) -> Result<Vec<u8>, ApiErrorKind> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk(cancel)? {
+            bytes.extend_from_slice(chunk.as_ref());
+        }
+        Ok(bytes)
+    }
+
+    /// Returns false when the sink stopped reading before EOF.
+    pub(super) fn lines(
+        mut self,
+        cancel: &Cancel,
+        mut sink: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, ApiErrorKind>,
+    ) -> Result<bool, ApiErrorKind> {
+        let mut line = Vec::new();
+        while let Some(chunk) = self.chunk(cancel)? {
+            for part in chunk.as_ref().split_inclusive(|b| *b == b'\n') {
+                if line.len() + part.len() > 16 * 1024 * 1024 + 1 {
+                    return Err(ApiErrorKind::InvalidResponse);
+                }
+                line.extend_from_slice(part);
+                if line.last() == Some(&b'\n') {
+                    if cancel.is_cancelled() {
+                        return Err(ApiErrorKind::Cancelled);
+                    }
+                    if sink(&line)?.is_break() {
+                        return Ok(false);
+                    }
+                    line.clear();
+                }
+            }
+        }
+        if line.is_empty() {
+            return Ok(true);
+        }
+        if line.len() > 16 * 1024 * 1024 {
+            return Err(ApiErrorKind::InvalidResponse);
+        }
+        if cancel.is_cancelled() {
+            return Err(ApiErrorKind::Cancelled);
+        }
+        // A complete final JSON value may omit the optional trailing newline.
+        Ok(sink(&line)?.is_continue())
+    }
 }
 
 /// Whether the response names a content coding other than `identity`.

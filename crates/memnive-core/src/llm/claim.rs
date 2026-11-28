@@ -55,7 +55,7 @@ fn pending_claims_sql() -> &'static str {
 pub(super) struct Prepared {
     pub(super) input: ClaimInput,
     source: i64,
-    candidate_rows: Vec<i64>,
+    pub(super) candidate_rows: Vec<i64>,
     mark: [u8; 32],
 }
 

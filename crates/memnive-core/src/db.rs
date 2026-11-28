@@ -177,6 +177,12 @@ impl Deref for Writer<'_> {
 }
 
 impl Writer<'_> {
+    pub(crate) fn reader(&self) -> Reader<'_> {
+        Reader {
+            db: self.db,
+            cancel: self.cancel,
+        }
+    }
     /// The time of this write in UTC Unix milliseconds.
     ///
     /// Every record written by one transaction carries the same time. It is

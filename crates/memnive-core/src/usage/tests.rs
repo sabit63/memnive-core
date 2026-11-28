@@ -6,6 +6,7 @@ use crate::{
 
 fn record(scope_id: ScopeId, started_at: i64) -> LlmUsageRecord {
     LlmUsageRecord {
+        batch: false,
         call_id: CallId::random(),
         stage: Stage::Plan,
         scope_id,
@@ -266,6 +267,7 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
         )
         .unwrap();
     let grouped = LlmUsageSummary {
+        batch: false,
         stage: Stage::Plan,
         model_id: "model".into(),
         completed: true,
@@ -277,6 +279,7 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
         reasoning_output_tokens: 5,
     };
     let single = LlmUsageSummary {
+        batch: false,
         stage: Stage::Plan,
         model_id: "model".into(),
         completed: true,
@@ -428,4 +431,36 @@ fn usage_totals_preserve_unsigned_precision_and_saturate() {
     assert_eq!(summary[0].calls, 3);
     assert_eq!(summary[0].duration_ms, u64::MAX);
     assert_eq!(summary[0].output_tokens, u64::MAX);
+}
+
+#[test]
+fn batch_and_sequential_usage_have_separate_totals_after_replay() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let seq = record(scope, 1);
+    let batch = LlmUsageRecord {
+        batch: true,
+        ..record(scope, 1)
+    };
+    for r in [&seq, &batch, &batch] {
+        db.record_llm_usage(r, &cancel).unwrap();
+    }
+    let groups = db
+        .llm_usage(
+            scope,
+            Period {
+                from: None,
+                to: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| (g.batch, g.calls, g.input_tokens))
+            .collect::<Vec<_>>(),
+        [(false, 1, 10), (true, 1, 10)]
+    );
 }

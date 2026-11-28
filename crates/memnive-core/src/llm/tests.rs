@@ -1,5 +1,7 @@
 mod contract;
 mod entity_threshold;
+mod helpers;
+mod leases;
 mod markdown;
 mod origins;
 mod prompt_cases;
@@ -272,14 +274,6 @@ fn group_memories_are_read_by_the_conversation_and_input_id_indexes() {
     ];
     let mut expected = vec!["SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"];
     expected.extend(by_group);
-    assert_eq!(
-        access_paths(
-            &db,
-            super::plan::HASH_INITIAL_RANGE_SQL,
-            params![scope, group, 1_i64]
-        ),
-        expected
-    );
     assert_eq!(
         access_paths(
             &db,
@@ -925,7 +919,11 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
         Some("2026-11-01T03:00:10.125")
     );
     assert_eq!(prepared, prepare(&db, Stage::Plan, scope, key, LIMIT));
-    assert_eq!(db.count("extraction_draft"), 0);
+    assert_eq!(db.count("extraction_draft"), 1);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+        0
+    );
     assert_eq!(db.count("claim"), 0);
 
     let mut timed = claim("c9", "Grapefruit deployment", &["m2", "m1"]);
@@ -938,7 +936,10 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     let output = extracted(&[timed, claim("c5", "Other finding", &["m2"])]);
     assert_eq!(save(&db, &prepared.ticket, &output), Saved);
     assert_eq!(save(&db, &prepared.ticket, &output), Stale);
-    assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 1);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+        1
+    );
     assert_eq!(
         db.query_i64(
             "SELECT count(*) FROM claim WHERE known_from IS NULL AND section_row_id IS NULL"
@@ -1080,7 +1081,10 @@ fn bounded_round_leaves_later_rows_for_the_next_round_even_with_earlier_utteranc
     let other = db.memory(other_scope, "database high water mark");
     let key = TargetKey::of_group(conversation.into());
     let initial = prepare(&db, Stage::Plan, scope, key, LIMIT);
-    assert_eq!(initial.ticket.max_input_row_id, db.memory_row(other));
+    assert_eq!(
+        db.query_i64("SELECT max_input_row_id FROM extraction_draft"),
+        db.memory_row(other).unwrap()
+    );
     let late = memory(&db, scope, conversation, "arrived later", Some(10));
     assert_eq!(
         save(
@@ -1103,7 +1107,10 @@ fn bounded_round_leaves_later_rows_for_the_next_round_even_with_earlier_utteranc
     let old_topic = db.query_i64("SELECT row_id FROM topic");
     let old_entity = db.query_i64("SELECT row_id FROM entity");
     let next = prepare(&db, Stage::Plan, scope, key, LIMIT);
-    assert_eq!(next.ticket.max_input_row_id, db.memory_row(late));
+    assert_eq!(
+        db.query_i64("SELECT max_input_row_id FROM extraction_draft"),
+        db.memory_row(late).unwrap()
+    );
     assert_eq!(plan(&db, &next).memories[0].text, "arrived later");
     assert_eq!(plan(&db, &next).memories.len(), 1);
     assert_eq!(
@@ -1162,18 +1169,21 @@ fn packs_two_whole_memories_then_reads_the_third_once() {
     assert_eq!(save(&db, &initial.ticket, &response), Saved);
     assert_eq!(save(&db, &initial.ticket, &response), Stale);
     assert_eq!(
-        db.query_i64("SELECT read_input_row_id FROM extraction_draft"),
+        db.query_i64("SELECT input_row_id FROM extraction_chunk_memory JOIN extraction_chunk USING(chunk_row_id) WHERE status='done' ORDER BY chunk_index DESC,position DESC LIMIT 1"),
         db.memory_row(second).unwrap()
     );
-    assert_eq!(db.query_i64("SELECT read_char FROM extraction_draft"), 50);
+    assert_eq!(db.query_i64("SELECT end_char FROM extraction_chunk_memory JOIN extraction_chunk USING(chunk_row_id) WHERE status='done' ORDER BY chunk_index DESC,position DESC LIMIT 1"), 50);
     assert_eq!(
-        db.query_i64("SELECT read_complete FROM extraction_draft"),
+        db.query_i64("SELECT phase='contents' FROM extraction_draft"),
         0
     );
     assert_eq!(list(&db, Stage::Plan, &[scope], 100).len(), 1);
 
     let next = prepare(&db, Stage::Plan, scope, key, limit);
-    assert!(next.ticket.max_input_row_id.is_none());
+    assert_eq!(
+        next.ticket.chunk,
+        Some(db.query_i64("SELECT chunk_row_id FROM extraction_chunk WHERE chunk_index=1"))
+    );
     assert_eq!(next, prepare(&db, Stage::Plan, scope, key, limit));
     let input = plan(&db, &next);
     assert_eq!(input.memories.len(), 1);
@@ -1182,7 +1192,10 @@ fn packs_two_whole_memories_then_reads_the_third_once() {
     let response = extracted(&[claim("c1", "third claim", &["m1"])]);
     assert_eq!(save(&db, &next.ticket, &response), Saved);
     assert_eq!(save(&db, &next.ticket, &response), Stale);
-    assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 2);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+        2
+    );
     assert_eq!(
         db.query_i64("SELECT count(*) FROM claim WHERE known_from IS NULL"),
         3
@@ -1221,12 +1234,12 @@ fn rejects_carryover_field_without_invalidating_a_nonfinal_ticket() {
     for carryover in [json!([]), json!(["m1"])] {
         let response = json!({"claims":claims,"carryoverMemoryIds":carryover});
         assert_eq!(save(&db, &initial.ticket, response.to_string()), Invalid);
-        for table in [
-            "extraction_draft",
-            "claim",
-            "claim_evidence",
-            "extraction_done",
-        ] {
+        assert_eq!(db.count("extraction_draft"), 1);
+        assert_eq!(
+            db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+            0
+        );
+        for table in ["claim", "claim_evidence", "extraction_done"] {
             assert_eq!(db.count(table), 0, "{table}");
         }
     }
@@ -1318,15 +1331,15 @@ fn oversized_memory_resumes_without_losing_text_and_publishes_all_evidence() {
         }
         assert_eq!(save(&db, &prepared.ticket, extracted(&claims)), Saved);
         assert_eq!(
-            db.query_i64("SELECT read_input_row_id FROM extraction_draft"),
+            db.query_i64("SELECT input_row_id FROM extraction_chunk_memory JOIN extraction_chunk USING(chunk_row_id) WHERE status='done' ORDER BY chunk_index DESC,position DESC LIMIT 1"),
             read_position.0
         );
         assert_eq!(
-            db.query_i64("SELECT read_char FROM extraction_draft"),
+            db.query_i64("SELECT end_char FROM extraction_chunk_memory JOIN extraction_chunk USING(chunk_row_id) WHERE status='done' ORDER BY chunk_index DESC,position DESC LIMIT 1"),
             read_position.1
         );
         assert_eq!(
-            db.query_i64("SELECT read_complete FROM extraction_draft"),
+            db.query_i64("SELECT phase='contents' FROM extraction_draft"),
             i64::from(last)
         );
     }
@@ -1397,8 +1410,9 @@ fn plan_cuts_a_grapheme_wider_than_the_limit_at_scalars() {
     let id = db.memory(scope, &grapheme.repeat(2));
     let key = TargetKey::of_group(id.into());
     let full = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    let baseline = plan(&db, &full);
     let first_piece = |text: &str| {
-        let mut first = plan(&db, &full);
+        let mut first = baseline.clone();
         first.memories[0].text = text.to_owned();
         first.memories[0].fragment = Some(PlanFragment {
             continues_before: false,
@@ -1419,10 +1433,14 @@ fn plan_cuts_a_grapheme_wider_than_the_limit_at_scalars() {
     // Without room for one scalar only the ticket is returned.
     let too_small = prepare(&db, Stage::Plan, scope, key, limit(&first_piece("a")) - 1);
     assert!(too_small.request.is_none());
-    assert_eq!(too_small.ticket.stage(), Stage::Plan);
-    assert_eq!(too_small.ticket.target_key(), key);
+    assert_eq!(too_small.ticket.stage, Stage::Plan);
+    assert_eq!(too_small.ticket.target_key, key);
     assert_eq!(save(&db, &too_small.ticket, EMPTY_PLAN), Invalid);
-    assert_eq!(db.count("extraction_draft"), 0);
+    assert_eq!(db.count("extraction_draft"), 1);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+        0
+    );
     assert_eq!(db.count("extraction_done"), 0);
 }
 
@@ -1475,9 +1493,12 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
     assert_eq!(db.count("llm_origin"), 2);
     assert_eq!(db.count("extraction_origin"), 2);
     assert_eq!(save(&db, &first.ticket, EMPTY_CONTENTS), Stale);
-    assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 2);
     assert_eq!(
-        db.query_i64("SELECT organized_claim_row_id FROM extraction_draft"),
+        db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+        2
+    );
+    assert_eq!(
+        db.query_i64("SELECT claim_row_id FROM extraction_chunk_claim JOIN extraction_chunk USING(chunk_row_id) WHERE status='done' ORDER BY chunk_index DESC,position DESC LIMIT 1"),
         db.query_i64("SELECT min(row_id) FROM claim")
     );
     assert_eq!(
@@ -1715,7 +1736,11 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
             Invalid,
             "{response}"
         );
-        assert_eq!(db.count("extraction_draft"), 0);
+        assert_eq!(db.count("extraction_draft"), 1);
+        assert_eq!(
+            db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+            0
+        );
         assert_eq!(db.count("claim"), 0);
         assert_eq!(db.count("extraction_done"), 0);
     }
@@ -1750,7 +1775,11 @@ fn plan_rejects_time_bases_in_the_input_but_outside_the_claim_evidence() {
             Invalid,
             "{response}"
         );
-        assert_eq!(db.count("extraction_draft"), 0);
+        assert_eq!(db.count("extraction_draft"), 1);
+        assert_eq!(
+            db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+            0
+        );
         assert_eq!(db.count("claim"), 0);
         assert_eq!(db.count("extraction_done"), 0);
     }
@@ -1931,7 +1960,10 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         assert_eq!(db.count("section"), 0);
         assert_eq!(db.count("topic"), 0);
         assert_eq!(db.count("entity"), 0);
-        assert_eq!(db.query_i64("SELECT revision FROM extraction_draft"), 1);
+        assert_eq!(
+            db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+            1
+        );
     }
     assert_eq!(
         save(&db, &prepared.ticket, organized("c1", &"😀".repeat(512))),
@@ -2071,7 +2103,7 @@ fn a_section_rebuild_returns_no_partial_input_and_its_ticket_tracks_the_second_c
 }
 
 #[test]
-fn contents_lists_ready_drafts_then_rebuilds_within_each_scope_and_truncates_the_result() {
+fn contents_prioritizes_all_section_repairs_before_drafts_and_respects_limit() {
     let db = TestDb::new();
     let mut scopes = [db.scope("a"), db.scope("b")];
     scopes.sort_unstable_by_key(|scope| *scope.as_bytes());
@@ -2114,7 +2146,7 @@ fn contents_lists_ready_drafts_then_rebuilds_within_each_scope_and_truncates_the
             .collect::<Vec<_>>()
     });
 
-    let expected = [earlier, later].concat();
+    let expected = [&earlier[2..], &later[2..], &earlier[..2], &later[..2]].concat();
     let scopes = [scopes[1], scopes[0]];
     assert_eq!(list(&db, Stage::Contents, &scopes, 100), expected);
     assert_eq!(list(&db, Stage::Contents, &scopes, 3), expected[..3]);
@@ -2370,7 +2402,7 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
         ),
         Saved
     );
-    let contents = prepare(&db, Stage::Contents, a, other_alpha.ticket.target_key(), 1);
+    let contents = prepare(&db, Stage::Contents, a, other_alpha.ticket.target_key, 1);
     assert!(db.mark_llm_failed(&contents.ticket, &cancel).unwrap());
     assert!(list(&db, Stage::Plan, &[a, b], 100).is_empty());
     assert!(list(&db, Stage::Contents, &[a, b], 100).is_empty());
@@ -2385,7 +2417,7 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
     );
     assert_eq!(
         list(&db, Stage::Contents, &[a], 100)[0].target_key,
-        other_alpha.ticket.target_key()
+        other_alpha.ticket.target_key
     );
     assert_eq!(db.count("llm_failure"), 1);
 }
@@ -2467,7 +2499,11 @@ fn relative_boundary_without_utterance_stays_unresolved() {
             ),
             Invalid
         );
-        assert_eq!(db.count("extraction_draft"), 0);
+        assert_eq!(db.count("extraction_draft"), 1);
+        assert_eq!(
+            db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+            0
+        );
         assert_eq!(db.count("claim"), 0);
     }
     result["validTime"]["to"] = json!({"kind":"relative","basisMemoryId":"m1","offsetDays":-1.0});
@@ -2483,7 +2519,22 @@ fn assert_exact_markdown(
     key: TargetKey,
     expected: &str,
 ) -> PreparedLlmInput {
-    let all = prepare(db, stage, scope, key, LIMIT);
+    let probe = |input_limit_bytes| {
+        db.write(&Cancel::new(), |w| {
+            w.execute_batch("SAVEPOINT probe_limit")?;
+            let spec = LlmInputRequest {
+                query: work_query(stage),
+                scope_id: scope,
+                target_key: key,
+                input_limit_bytes,
+            };
+            let result = helpers::prepare_work(w, &spec)?.expect("pending work");
+            w.execute_batch("ROLLBACK TO probe_limit; RELEASE probe_limit")?;
+            Ok(result)
+        })
+        .unwrap()
+    };
+    let all = probe(total_limit(stage, LIMIT));
     let request = all.request.as_ref().unwrap();
     assert_eq!(request.input_limit_bytes, total_limit(stage, LIMIT));
     let body = &request.input;
@@ -2502,14 +2553,17 @@ fn assert_exact_markdown(
             .unwrap()
             .unwrap()
     };
-    let too_small = with_limit(bytes - 1);
+    let too_small = probe(bytes - 1);
     // An oversized Plan Memory may fit after splitting.
     if let Some(request) = &too_small.request {
         assert_eq!(stage, Stage::Plan);
-        let input = plan(db, &too_small);
-        assert!(input.memories[0].fragment.as_ref().unwrap().continues_after);
+        assert!(request.input.contains("- continuesAfter: true"));
         assert!(overhead + request.input.len() < bytes as usize);
     }
+    let no_body = probe(u32::try_from(overhead - 1).unwrap());
+    assert!(no_body.request.is_none(), "{stage:?}");
+    assert_eq!(no_body.ticket.stage, stage);
+    assert_eq!(no_body.ticket.target_key, key);
     let exact = with_limit(bytes);
     assert_eq!(
         exact.request,
@@ -2520,10 +2574,6 @@ fn assert_exact_markdown(
         "{stage:?}"
     );
     assert_eq!(exact, with_limit(bytes), "{stage:?}");
-    let no_body = with_limit(u32::try_from(overhead - 1).unwrap());
-    assert!(no_body.request.is_none(), "{stage:?}");
-    assert_eq!(no_body.ticket.stage(), stage);
-    assert_eq!(no_body.ticket.target_key(), key);
     exact
 }
 
@@ -2715,7 +2765,7 @@ fn plan_rejects_a_relative_boundary_outside_the_utc_range() {
     let scope = db.scope("time boundaries");
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
     let days = NaiveDate::MIN.signed_duration_since(epoch).num_days();
-    for zone in ["+09:00", "Asia/Tokyo"] {
+    for (index, zone) in ["+09:00", "Asia/Tokyo"].into_iter().enumerate() {
         let id = db.memory_with(&TestMemory {
             occurred_at: Some(0),
             saved_time_zone: zone,
@@ -2740,7 +2790,11 @@ fn plan_rejects_a_relative_boundary_outside_the_utc_range() {
             Invalid,
             "{zone}"
         );
-        assert_eq!(db.count("extraction_draft"), 0);
+        assert_eq!(db.count("extraction_draft"), index as i64 + 1);
+        assert_eq!(
+            db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
+            0
+        );
         assert_eq!(db.count("claim"), 0);
         assert_eq!(db.count("claim_time"), 0);
     }

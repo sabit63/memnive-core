@@ -4,7 +4,7 @@
 
 - **関連文書**: `core` の操作の中身は [Memoryと知識グラフのアーキテクチャ](memory-and-knowledge-graph.md)・[検索構造](search.md)・[知識グラフ構築時のLLM呼出し](llm-execution.md)・[EmbeddingとLLMのAPIの部品](api-clients.md) を参照してください。
 
-`core` は DB の唯一の持ち主で、Worker は `core` の操作だけを使い、SQLite に触れません。`core` は Job も接続ごとの状態も持たないため、いつ何を実行するか、誰に何を許すか、結果をどの形で返すかは Worker が決めます。
+`core` は DB の唯一の持ち主で、Worker は `core` の操作だけを使い、SQLite に触れません。Core は処理中の LLM リースと送信状態を記録します。実行時機、権限、結果の表示は Worker が決めます。
 
 ## 責務の一覧
 
@@ -62,7 +62,7 @@
 
 ## LLMの実行
 
-Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼ぶかを決め、戻り値を見て次の動きを決めます。1 単位の仕事の一覧・準備・呼出し・使用量の記録・保存・失敗の印は `core` が回します（[LLM呼出しの流れ](llm-execution.md#呼出しの流れ)）。部品の操作（`list_llm_work`・`prepare_llm_input`・`save_llm_response`・`mark_llm_failed`・`record_llm_usage`）は、テスト・ベンチマーク・バッチのための低い層です。
+Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収には同じリースを使います。
 
 - **時機**: 段階ごとに、いつ `run_llm_step` を呼ぶかを決めます。`plan` を待つ長さ（今は 24 時間）は `LlmPolicy::plan_min_age_ms` で渡し、待ちが残っていれば `NotYet` の `ready_at` まで呼ばずに待ちます。
 - **生成を渡す**: 呼ぶたびに `&dyn Generator` を渡します。普段は `core` の検証済みの組（`HttpGenerator::new`）です。Provider が止まっていないか、設定が変わっていないか、その Scope に送ってよいかの確かめは、`admit` の関数で渡します。`core` は選んだ仕事の Scope を渡して、`Invalid` のやり直しも含めて生成を呼ぶたびに直前と、上限に収まらない入力や `Invalid` が続いた応答に印を付ける前にこれを呼び、`false` なら呼ばず印も付けずに `NotAdmitted` を返します。予備の生成に切り替えるときは、渡す生成を替えます。
@@ -73,9 +73,17 @@ Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼�
   - **失敗の一覧の表示**: `core` が印を付けてから Worker が `Marked` を受け取るまでの間に「再試行」で印を外すと、Worker の失敗の一覧に古い失敗が残ることがあります。表示が古くなるだけで、次の回で解消します。
 - **Vector の前提**: LLM の段階を動かすときは、Embedding の接続先を必ず設定します。Vector がないと、同一性判断の候補が名前の一致だけになって表記で結果が振れ、訂正・撤回の候補はできないためです（[構成と検索対象](search.md#構成と検索対象)）。
   - **接続先の設定がないとき**: `entity`・`claim` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たないので、接続先を渡さないと判定の段階は一覧できません。設定を知っているのは Worker です。
-  - **接続先を渡す**: `entity`・`claim` の段階の一覧と準備には、Vector の操作と同じ接続先を `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` で渡します。その Scope の Claim・Entity の Vector が揃っているかは `core` が一覧と準備のたびに確かめ、揃っていない Scope は一覧では対象を返さず `waiting_for_vectors` で返し、準備では `None` を返します（[呼出しの流れ](llm-execution.md#呼出しの流れ)）。Worker はこの確認を自分で行いません。準備の時点で待ちになっていれば、`run_llm_step` は `Stale` を返します。
-  - **待ちの表示**: 状態の表示は `list_llm_work` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。件数を出すだけなら `missing_vector_chunks` は使いません（本文を読み込んで区切るためです）。
+  - `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` に Vector の接続先を渡します。未処理の対象があり Vector が揃わない Scope は `waiting_for_vectors` に入ります。
+  - **待ちの表示**: 状態の表示は `llm_work_status` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。件数を出すだけなら `missing_vector_chunks` は使いません（本文を読み込んで区切るためです）。
 - **使用量**: `run_llm_step` が呼出しごとに記録します（呼出しの ID・時刻・時間は `core` が作り、Provider とモデルの ID は `Generator::provider_id`・`model_id` から取ります）。Worker が独自の `Generator` を実装するときは、この 2 つの ID を返します。部品の操作で自分で呼ぶときだけ、Worker が `record_llm_usage` で記録します。
+
+### バッチの送信と再開
+
+1. 起動時と復元後は `release_unbatched_llm_requests` で未送信リースを解放し、`list_llm_batches` の状態から再開します。OpenAI のバッチリースは処理 24 時間と結果保持 72 時間を合わせて少なくとも 96 時間に設定します。
+2. `plan` と通常の `contents` をバッチ用に借り、`item_wire_bytes` と `check` でまとめます。`begin_llm_batch` が返した有効項目だけを送信します。未使用項目は解放します。
+3. 成功時は控えを `record_llm_batch_submitted` に保存します。送信結果不明時は終了時刻を記録し（送信中のクラッシュで時刻が空なら再起動時刻を記録）、既知の控えを除外して `recover` を繰り返します。送信されていないことが確定したら `finish_llm_batch` で解放します。
+4. `poll` で終了したら取消し・失敗時も `results` を読みます。項目ごとに使用量を記録し、応答を保存するかリースを解放します。失効済み項目も使用量の対象です。Scope 消去後の `UnknownScope` は読み飛ばします。途中停止なら後で先頭から再開します。
+5. 回収完了・結果期限切れでは `mark_llm_batch_deleting`、Provider の `delete`、`finish_llm_batch` の順に進めます。全体を取り消す場合は先に取消し要求を DB に記録し、`cancel_batch` を呼びます。
 
 ## 生成の接続先
 
@@ -103,7 +111,7 @@ Worker は、いつ・どの Scope で・どの生成で `run_llm_step` を呼�
 
 | 起きたこと | 会話の状態 | 再開のしかた |
 | --- | --- | --- |
-| 作り直しの直後に Worker が止まった | 前の知識は消え、空の途中の状態があり、`plan` の一覧に出ます | いつもの LLM の実行で続けます。`rebuild_conversation` は送り直しません（途中まで作った知識をまた消すため）。`rebuild_outdated_conversation` は途中の会話が古い記録を持たないので、送り直しても何もしません |
+| 作り直しの直後に Worker が止まった | 前の知識は消え、残った Memory は `plan` で借りられます | いつもの LLM の実行で続けます。`rebuild_conversation` は送り直しません（途中まで作った知識をまた消すため）。`rebuild_outdated_conversation` は途中の会話が古い記録を持たないので、送り直しても何もしません |
 | 作り直した会話の `plan`・`contents` に失敗の印を付けた | 知識のないまま残り、`plan`・`contents` の一覧にも古い会話の一覧にも出ません | 諦めた理由を記録に残して利用者に知らせ、`clear_llm_failures` で戻すか、入力の上限を大きくして試し直します |
 | 予備の生成で作り直した | 予備の生成の記録を持ちます | 受け入れる生成に予備の生成を入れていれば、一覧に出ません |
 

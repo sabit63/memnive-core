@@ -39,8 +39,8 @@ pub use cancel::Cancel;
 pub use db::Core;
 pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
 pub use ids::{
-    CallId, ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, InvalidId, ScopeId,
-    TargetId, TargetKey, TopicId,
+    CallId, ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, InvalidId, RequestId,
+    ScopeId, SubmissionId, TargetId, TargetKey, TopicId,
 };
 // The fixture builders in `testing` take these; no operation does.
 #[cfg(any(test, feature = "testing"))]
@@ -52,16 +52,21 @@ pub use types::{
 };
 
 pub use api::{
-    ApiError, ApiErrorKind, ApiKey, Embedder, GenerationModel, Generator, HttpEmbedder,
-    HttpEndpoint, HttpGenerator, Reply, TokenUsage,
+    ApiError, ApiErrorKind, ApiKey, BatchEnd, BatchGenerator, BatchItem, BatchItemEnd,
+    BatchItemError, BatchReceipt, BatchRefusal, BatchReply, BatchResult, BatchResults, BatchState,
+    Embedder, GenerationModel, Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, Recovery,
+    RecoveryQuery, Reply, SubmitError, TokenUsage,
 };
 pub use find::*;
 pub use knowledge::*;
 pub use llm::{
-    AcceptedGenerators, LlmInputRequest, LlmMarkReason, LlmPolicy, LlmRequest, LlmStep,
-    LlmStepOutcome, LlmStepReport, LlmWork, LlmWorkList, LlmWorkQuery, PreparedLlmInput,
-    SaveLlmOutcome, Ticket,
+    AcceptedGenerators, ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind,
+    FailLlmOutcome, INPUT_FORMAT_REVISION, LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests,
+    LlmBatchItemView, LlmBatchState, LlmBatchView, LlmMarkReason, LlmPolicy, LlmRequest,
+    LlmRequestStatus, LlmStep, LlmStepOutcome, LlmStepReport, LlmWorkQuery, LlmWorkStatus,
 };
+#[cfg(test)]
+pub(crate) use llm::{LlmInputRequest, PreparedLlmInput, SaveLlmOutcome};
 pub use memory::*;
 pub use related::*;
 pub use scope::*;

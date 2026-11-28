@@ -15,9 +15,9 @@
 //! selects `claude-haiku-5-5` and requires `ANTHROPIC_API_KEY`.
 
 use memnive_core::{
-    ApiKey, CallId, Cancel, ChunkVector, ConversationId, Core, Embedder, GenerationModel,
-    Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LlmCallResult, LlmInputRequest,
-    LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, SaveInput, SaveLlmOutcome,
+    ApiErrorKind, ApiKey, Cancel, ChunkVector, CompleteLlmOutcome, ConversationId, Core, Embedder,
+    GenerationModel, Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LeaseLlmRequests,
+    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, SaveInput,
     SaveVectorsOutcome, ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage,
     SubjectVectors, VectorRejection, VectorSubject, VectorTarget,
 };
@@ -271,91 +271,99 @@ fn run_stage(
 ) {
     let stage = query.stage();
     let mut calls = 0;
-    'stage: loop {
-        let listed = core.list_llm_work(query, &[scope], 100, cancel).unwrap();
-        if !listed.waiting_for_vectors.is_empty() {
-            println!("{stage:?}: waiting for Vectors");
-            break;
-        }
-        if listed.work.is_empty() {
-            break;
-        }
-        let mut progressed = false;
-        for item in listed.work {
-            if calls == MAX_CALLS_PER_STAGE {
-                println!("{stage:?}: stopped after {calls} calls");
-                break 'stage;
-            }
-            let request = LlmInputRequest {
-                query,
-                scope_id: item.scope_id,
-                target_key: item.target_key,
-                input_limit_bytes: generator.input_limit_bytes(stage),
-            };
-            let Some(prepared) = core.prepare_llm_input(&request, cancel).unwrap() else {
-                continue;
-            };
-            let Some(llm_request) = prepared.request else {
-                println!("{stage:?}: input does not fit; marking failed");
-                progressed |= core.mark_llm_failed(&prepared.ticket, cancel).unwrap();
-                continue;
-            };
-            calls += 1;
-            let started_at = now_ms();
-            let started = Instant::now();
-            let result = generator.generate(&llm_request, cancel);
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap();
-            let (usage, call_result) = match &result {
-                Ok(reply) => (reply.usage, LlmCallResult::Completed),
-                Err(error) => (
-                    error.usage,
-                    LlmCallResult::Failed {
-                        reason: format!("{:?}", error.kind),
-                    },
-                ),
-            };
-            core.record_llm_usage(
-                &LlmUsageRecord {
-                    call_id: CallId::from_bytes(*uuid::Uuid::new_v4().as_bytes()),
-                    stage: llm_request.stage,
-                    scope_id: item.scope_id,
-                    target_key: item.target_key,
-                    provider_id: generator.model().provider_id().to_owned(),
-                    model_id: generator.model().model_id().to_owned(),
-                    started_at,
-                    duration_ms,
-                    result: call_result,
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cached_input_tokens: usage.cached_input_tokens,
-                    reasoning_output_tokens: usage.reasoning_output_tokens,
+    while calls < MAX_CALLS_PER_STAGE {
+        let leased = core
+            .lease_llm_requests(
+                &LeaseLlmRequests {
+                    query,
+                    scope_ids: &[scope],
+                    batch: false,
+                    limit: 1,
+                    ttl_ms: 1_800_000,
+                    plan_ready_before: None,
+                    contents_kind: Default::default(),
+                    input_limit_bytes: generator.input_limit_bytes(stage),
+                    generator_id: generator.generator_id(stage),
                 },
                 cancel,
             )
             .unwrap();
-            let reply = match result {
-                Ok(reply) => reply,
-                Err(error) => {
-                    println!("{stage:?}: call failed: {error}");
-                    continue;
-                }
-            };
-            let outcome = core
-                .save_llm_response(&prepared.ticket, &reply.text, reply.generator_id, cancel)
-                .unwrap();
-            println!(
-                "{stage:?}: {outcome:?} ({} ms, in {:?} out {:?})",
-                duration_ms, usage.input_tokens, usage.output_tokens
-            );
-            if outcome == SaveLlmOutcome::Invalid {
-                let shown: String = reply.text.chars().take(2_000).collect();
-                println!("{stage:?}: invalid response:\n{shown}");
-                core.mark_llm_failed(&prepared.ticket, cancel).unwrap();
+        let Some(item) = leased.requests.into_iter().next() else {
+            if !leased.waiting_for_vectors.is_empty() {
+                println!("{stage:?}: waiting for Vectors");
             }
-            progressed = true;
-        }
-        if !progressed {
             break;
+        };
+        let Some(llm_request) = item.request else {
+            println!("{stage:?}: input does not fit; marking failed");
+            core.fail_llm_request(item.request_id, Some(1), cancel)
+                .unwrap();
+            continue;
+        };
+        calls += 1;
+        let started_at = now_ms();
+        let started = Instant::now();
+        let result = generator.generate(&llm_request, cancel);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap();
+        let finish = Cancel::new();
+        let (usage, call_result) = match &result {
+            Ok(reply) => (reply.usage, LlmCallResult::Completed),
+            Err(error) if error.kind == ApiErrorKind::Cancelled => {
+                core.cancel_llm_request(item.request_id, &finish).unwrap();
+                break;
+            }
+            Err(error) => (
+                error.usage,
+                LlmCallResult::Failed {
+                    reason: format!("{:?}", error.kind),
+                },
+            ),
+        };
+        core.record_llm_usage(
+            &LlmUsageRecord {
+                batch: false,
+                call_id: item.call_id,
+                stage: llm_request.stage,
+                scope_id: item.scope_id,
+                target_key: item.target_key,
+                provider_id: generator.model().provider_id().to_owned(),
+                model_id: generator.model().model_id().to_owned(),
+                started_at,
+                duration_ms,
+                result: call_result,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
+                reasoning_output_tokens: usage.reasoning_output_tokens,
+            },
+            &finish,
+        )
+        .unwrap();
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                println!("{stage:?}: call failed: {error}");
+                core.fail_llm_request(item.request_id, None, &finish)
+                    .unwrap();
+                break;
+            }
+        };
+        let outcome = core
+            .complete_llm_request(
+                item.request_id,
+                &reply.text,
+                reply.generator_id,
+                Some(1),
+                &finish,
+            )
+            .unwrap();
+        println!(
+            "{stage:?}: {outcome:?} ({} ms, in {:?} out {:?})",
+            duration_ms, usage.input_tokens, usage.output_tokens
+        );
+        if outcome == CompleteLlmOutcome::MarkedFailed {
+            let shown: String = reply.text.chars().take(2_000).collect();
+            println!("{stage:?}: invalid response:\n{shown}");
         }
     }
 }

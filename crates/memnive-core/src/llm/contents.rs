@@ -1,6 +1,6 @@
 //! Organizes one group of new Claims or rebuilds a section from its surviving Claims.
 
-use super::extraction::{Draft, Publication, publish_group, publish_topics_and_entities};
+use super::extraction::{Publication, publish_topics_and_entities};
 use super::{
     Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket, input_hasher, markdown, nullable,
     origin, prompt, short_id,
@@ -93,12 +93,18 @@ pub(super) struct Prepared {
     pub(super) input: ContentsInput,
     claims: Vec<i64>,
     context: Context,
-    has_more: bool,
 }
 
 enum Context {
-    Draft { group: GroupId, draft: Draft },
-    Section { row: i64, group: GroupId },
+    Draft {
+        group: GroupId,
+        chunk: i64,
+        max_row: i64,
+    },
+    Section {
+        row: i64,
+        group: GroupId,
+    },
 }
 
 // `INDEXED BY` keeps this lookup on the Section. Otherwise SQLite can read
@@ -112,9 +118,25 @@ pub(super) const SECTION_CLAIMS_SQL: &str =
 impl Context {
     fn load(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Self>> {
         if let Some(group) = ticket.target_key.group() {
-            return Ok(Draft::load(db, ticket.scope_id, group)?
-                .filter(|draft| draft.read_complete)
-                .map(|draft| Self::Draft { group, draft }));
+            let Some(chunk) = ticket.chunk else {
+                return Ok(None);
+            };
+            return Ok(db
+                .query_row(
+                    "SELECT d.max_input_row_id FROM extraction_chunk c
+                 JOIN extraction_draft d USING(scope_id,group_id)
+                 WHERE c.chunk_row_id=? AND c.stage='contents' AND c.status='pending'
+                   AND d.scope_id=? AND d.group_id=?",
+                    params![chunk, ticket.scope_id, group],
+                    |row| {
+                        Ok(Self::Draft {
+                            group,
+                            chunk,
+                            max_row: row.get(0)?,
+                        })
+                    },
+                )
+                .optional()?);
         }
         let Some(row) = ticket.target_key.section().filter(|row| *row > 0) else {
             return Ok(None);
@@ -139,24 +161,15 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let scope = ticket.scope_id;
     let mut number = 0;
     let (sql, group, row) = match &context {
-        Context::Draft { group, draft } => {
-            draft.hash(&mut hasher);
-            if let Some(last) = draft.organized_row {
-                number = db.query_row(
-                    "SELECT count(*) FROM claim WHERE scope_id = ? AND group_id = ?
-                     AND known_from IS NULL AND row_id <= ?",
-                    params![scope, group, last],
-                    |r| r.get::<_, i64>(0),
-                )?;
-            }
-            (
-                "SELECT row_id, claim_id, text, position FROM claim
-                 WHERE scope_id = ?1 AND group_id = ?2 AND row_id > ?3
-                   AND known_from IS NULL AND section_row_id IS NULL ORDER BY row_id",
-                Some(*group),
-                draft.organized_row.unwrap_or(0),
-            )
-        }
+        Context::Draft { group, chunk, .. } => (
+            "SELECT c.row_id, c.claim_id, c.text, c.position, i.short_id_number
+                    FROM extraction_chunk_claim i
+                    JOIN claim c ON c.row_id=i.claim_row_id
+                    WHERE i.chunk_row_id=?3 AND c.scope_id=?1 AND c.group_id=?2
+                    ORDER BY i.position",
+            Some(*group),
+            *chunk,
+        ),
         Context::Section { row, .. } => {
             // The remaining Claims below carry the rebuild fingerprint.
             (SECTION_CLAIMS_SQL, None, *row)
@@ -172,7 +185,11 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let mut has_more = false;
     while let Some(row) = rows.next()? {
         db.check()?;
-        number += 1;
+        number = if ticket.chunk.is_some() {
+            row.get(4)?
+        } else {
+            number + 1
+        };
         let row_id = row.get(0)?;
         let id: ClaimId = row.get(1)?;
         let text: String = row.get(2)?;
@@ -206,20 +223,18 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         }
     }
 
-    let rendered =
-        if !input.claims.is_empty() && (!has_more || matches!(context, Context::Draft { .. })) {
-            Some(Rendered {
-                input: Prepared {
-                    input,
-                    claims: claim_rows,
-                    context,
-                    has_more,
-                },
-                markdown,
-            })
-        } else {
-            None
-        };
+    let rendered = if !input.claims.is_empty() && !has_more {
+        Some(Rendered {
+            input: Prepared {
+                input,
+                claims: claim_rows,
+                context,
+            },
+            markdown,
+        })
+    } else {
+        None
+    };
     hasher
         .int(i64::from(rendered.is_some()))
         .int(i64::from(has_more));
@@ -227,7 +242,6 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
         input: rendered,
         oversized_input: None,
         fingerprint: hasher.finish(),
-        max_input_row_id: None,
     }))
 }
 
@@ -266,7 +280,7 @@ fn hash_claim(
 pub(super) fn save(
     writer: &Writer<'_>,
     ticket: &Ticket,
-    prepared: Prepared,
+    prepared: &Prepared,
     response: &str,
     generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
@@ -280,7 +294,11 @@ pub(super) fn save(
     };
     origin::record_extraction(writer, scope, group, ticket.stage, generator)?;
     match prepared.context {
-        Context::Draft { group, draft } => {
+        Context::Draft {
+            group,
+            chunk,
+            max_row,
+        } => {
             let section = writer.query_row(
                 "INSERT INTO section(scope_id, group_id) VALUES (?, ?) RETURNING row_id",
                 params![scope, group],
@@ -299,16 +317,7 @@ pub(super) fn save(
                 }
             }
             response.store(writer, scope, section)?;
-            writer.execute(
-                "UPDATE extraction_draft SET revision = revision + 1, organized_claim_row_id = ?3
-                 WHERE scope_id = ?1 AND group_id = ?2",
-                params![scope, group, prepared.claims.last()],
-            )?;
-            if prepared.has_more {
-                Ok(SaveLlmOutcome::Saved)
-            } else {
-                publish_group(writer, scope, group, draft.max_row)
-            }
+            super::chunks::finish(writer, ticket, group, chunk, max_row)
         }
         Context::Section { row, .. } => {
             response.store(writer, scope, row)?;
@@ -509,4 +518,62 @@ impl Accepted {
         }
         Ok(())
     }
+}
+
+pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<()> {
+    let db = ReadView::Writer(w);
+    let mut q = w.prepare_cached(
+        "SELECT row_id, text, position
+            FROM claim
+            WHERE scope_id=? AND group_id=? AND known_from IS NULL
+            ORDER BY chunk_index, row_id",
+    )?;
+    let mut rows = q.query(params![t.scope_id, group])?;
+    let heading = ContentsInput { claims: Vec::new() }.markdown().len();
+    let mut size = heading;
+    let mut index = 0;
+    let mut number = 0;
+    let mut position = 0;
+    let mut chunk = None;
+    while let Some(row) = rows.next()? {
+        w.check()?;
+        number += 1;
+        let claim_row: i64 = row.get(0)?;
+        let claim = ContentsClaim {
+            id: format!("c{number}"),
+            text: row.get(1)?,
+            position: row
+                .get::<_, Option<String>>(2)?
+                .as_deref()
+                .map(|p| Position::from_stored(p).ok_or(Error::Corrupt("Claim position")))
+                .transpose()?,
+            validity: validity::load(
+                &db,
+                t.scope_id,
+                claim_row,
+                &mut FieldHasher::new("contents-sizing"),
+            )?,
+        };
+        let mut item = String::new();
+        claim.write_markdown(&mut item);
+        if chunk.is_none() || size + item.len() > t.markdown_limit() {
+            chunk = Some(super::chunks::insert(
+                w,
+                t,
+                group,
+                index,
+                heading + item.len() > t.markdown_limit(),
+            )?);
+            index += 1;
+            position = 0;
+            size = heading;
+        }
+        w.execute(
+            "INSERT INTO extraction_chunk_claim VALUES (?,?,?,?)",
+            params![chunk, position, claim_row, number],
+        )?;
+        size += item.len();
+        position += 1;
+    }
+    Ok(())
 }

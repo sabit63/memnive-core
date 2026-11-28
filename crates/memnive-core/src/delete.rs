@@ -11,6 +11,7 @@ use crate::types::Stage;
 use rusqlite::{OptionalExtension, Params, params};
 
 mod forget;
+pub(crate) use forget::discard_extraction;
 mod records;
 pub(crate) mod scopes;
 
@@ -120,7 +121,6 @@ pub(crate) fn rebuild_group(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId
             "DELETE FROM extraction_origin WHERE scope_id = ? AND group_id = ?",
         ],
     )?;
-    start_over(w, scope_id, group_id)?;
     Ok(topics)
 }
 
@@ -130,44 +130,8 @@ const UNMARK_GROUP_SQL: &str = concat!(
     ")"
 );
 
-// From the rows themselves rather than `row_id IN`: the IN list would hold
-// every row ID of the group before the first one is checked.
-const GROUP_HAS_WORK_SQL: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM (",
-    group_memory_rows!(),
-    ") AS g WHERE NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = g.row_id))"
-);
-
-/// Leaves an empty draft with a new random ID for a group whose extraction
-/// starts over: after a rebuild, or after a forget discarded its draft.
-///
-/// A first `plan` ticket carries no draft ID, so a ticket prepared before
-/// the rebuild would otherwise match the group again once its knowledge and
-/// marks are gone, and its old response would be published. With a draft in
-/// place that ticket is stale. The draft also fixes what the next round
-/// reads: Memories saved after the rebuild wait for the round after it.
-///
-/// A group with nothing left to extract gets no draft. The draft would stay
-/// with a range that holds no work, and a Memory saved later, outside that
-/// range, could never be read. The old ticket matches nothing either way:
-/// its own range holds no unextracted Memory any more.
-fn start_over(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
-    let has_work: bool = w
-        .prepare_cached(GROUP_HAS_WORK_SQL)?
-        .query_row(params![scope_id, group_id], |row| row.get(0))?;
-    if !has_work {
-        return Ok(());
-    }
-    w.prepare_cached(
-        "INSERT INTO extraction_draft(scope_id, group_id, draft_id, revision,
-             max_input_row_id, read_complete)
-         SELECT ?, ?, ?, 1, max(row_id), 0 FROM memory_input",
-    )?
-    .execute(params![scope_id, group_id, GroupId::random()])?;
-    Ok(())
-}
-
 fn delete_draft(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
+    crate::llm::request::invalidate_target(w, scope_id, TargetKey::of_group(group_id))?;
     delete_rows(
         w,
         params![scope_id, group_id],
@@ -189,6 +153,7 @@ fn clear_group_failures(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) ->
 }
 
 fn clear_section_failure(w: &Writer<'_>, scope_id: ScopeId, section: i64) -> Result<()> {
+    crate::llm::request::invalidate_target(w, scope_id, TargetKey::of_section(section))?;
     delete_rows(
         w,
         params![

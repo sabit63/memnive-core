@@ -2,11 +2,16 @@
 //! of a response.
 //!
 //! [`Core::run_llm_step`] processes one unit of work with the caller's generator.
-//! Listing, preparation, saving, failure marking and usage recording form the
-//! lower layer for tests, benchmarks and batching. The core decides from its
-//! data what is not yet processed. There is no job table: nothing is leased,
-//! counted or scheduled.
+//! Sequential and batch workers reserve the same durable requests. Pending work
+//! is derived from the data, while leases protect individual inputs and batch
+//! receipts allow recovery after a restart.
 
+pub(crate) mod request;
+pub use request::INPUT_FORMAT_REVISION;
+mod batch;
+mod chunks;
+mod request_types;
+pub use request_types::*;
 mod claim;
 mod contents;
 mod entity;
@@ -26,7 +31,7 @@ mod tests;
 
 pub use outdated::AcceptedGenerators;
 pub use step::{LlmMarkReason, LlmPolicy, LlmStep, LlmStepOutcome, LlmStepReport};
-pub use ticket::Ticket;
+pub(crate) use ticket::Ticket;
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use entity::write_name_candidates;
@@ -55,8 +60,7 @@ use std::ops::Deref;
 pub struct LlmWork {
     /// The Scope of the work.
     pub scope_id: ScopeId,
-    /// The unit of work; pass it to `prepare_llm_input` and
-    /// `record_llm_usage` as it is.
+    /// The target shared by preparation, failure marking and usage records.
     pub target_key: TargetKey,
     /// For `plan`: when the first unprocessed Memory was saved, in UTC Unix
     /// milliseconds. The caller decides how long to wait before it starts.
@@ -89,7 +93,7 @@ impl LlmWorkQuery {
     }
 }
 
-/// What [`Core::list_llm_work`] returns.
+/// Eligible targets and scopes still waiting on vectors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmWorkList {
     /// The work, at most `limit` units.
@@ -101,9 +105,10 @@ pub struct LlmWorkList {
     pub waiting_for_vectors: Vec<ScopeId>,
 }
 
-/// What `prepare_llm_input` is asked to build.
+/// A target for stage-specific prompt and response fixtures.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LlmInputRequest {
+#[cfg(test)]
+pub(crate) struct LlmInputRequest {
     /// The query used to list the work.
     pub query: LlmWorkQuery,
     /// The Scope of the work.
@@ -151,7 +156,7 @@ enum LlmTimeBoundary {
     },
 }
 
-/// What `prepare_llm_input` returns.
+/// Validation data and optional model input for one reserved unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedLlmInput {
     /// The ticket to pass back with the response or a failure mark.
@@ -181,7 +186,7 @@ impl PreparedLlmInput {
 pub struct LlmRequest {
     /// The stage of this request. Generators use it for stage-specific settings such as effort.
     pub stage: Stage,
-    /// The byte limit used to prepare the input, from [`LlmInputRequest::input_limit_bytes`].
+    /// The byte limit used to prepare the input, from [`LeaseLlmRequests::input_limit_bytes`].
     pub input_limit_bytes: u32,
     /// Instructions for this stage.
     pub instructions: &'static str,
@@ -191,7 +196,7 @@ pub struct LlmRequest {
     pub response_schema: &'static str,
 }
 
-/// What `save_llm_response` did.
+/// Result of validating and applying a stage response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveLlmOutcome {
     /// Stored; more calls are needed before the unit is published.
@@ -206,230 +211,6 @@ pub enum SaveLlmOutcome {
 }
 
 impl Core {
-    /// Lists pending units of work, excluding failed work. A Claim source is
-    /// listed while it has at least one pending pair without a failure mark.
-    ///
-    /// Checks Vector readiness only for Scopes with judgment work. Reports all
-    /// Scopes whose work is waiting for Vectors, even if the work reaches `limit`.
-    ///
-    /// Use [`Self::run_llm_step`] to process one unit end to end.
-    ///
-    /// # Errors
-    /// Returns [`crate::Error::Invalid`] if the limit is outside 1–100 or a
-    /// Vector target has zero dimensions or chunk size.
-    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
-    /// Returns [`crate::Error::VectorTargetMismatch`] if the target is registered
-    /// with different parameters.
-    pub fn list_llm_work(
-        &self,
-        query: LlmWorkQuery,
-        scope_ids: &[ScopeId],
-        limit: u32,
-        cancel: &Cancel,
-    ) -> Result<LlmWorkList> {
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
-        let mut scopes = scope_ids.to_vec();
-        scopes.sort_unstable_by_key(|scope| *scope.as_bytes());
-        scopes.dedup();
-        self.read(cancel, |reader| {
-            for &scope in &scopes {
-                reader.check()?;
-                require_scope(reader, scope)?;
-            }
-            let mut listed = LlmWorkList {
-                work: Vec::new(),
-                waiting_for_vectors: Vec::new(),
-            };
-            match query {
-                LlmWorkQuery::Plan | LlmWorkQuery::Contents => {
-                    listed.work = extraction::list(reader, query.stage(), &scopes, limit)?;
-                }
-                LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) => {
-                    vector::target_registered(reader, &target)?;
-                    let list = if matches!(query, LlmWorkQuery::Entity(_)) {
-                        entity::list
-                    } else {
-                        claim::list
-                    };
-                    for &scope in &scopes {
-                        let remaining = limit - listed.work.len() as u32;
-                        let probe = list(reader, &[scope], 1)?;
-                        if probe.is_empty() {
-                            continue;
-                        }
-                        if !vector::judgment_vectors_ready(reader, target.id, scope)? {
-                            listed.waiting_for_vectors.push(scope);
-                            continue;
-                        }
-                        if remaining == 0 {
-                            continue;
-                        }
-                        let work = if remaining == 1 {
-                            probe
-                        } else {
-                            list(reader, &[scope], remaining)?
-                        };
-                        listed.work.extend(work);
-                    }
-                }
-            }
-            Ok(listed)
-        })
-    }
-
-    /// Builds the input of one LLM call and its ticket. Returns `None` when
-    /// the work no longer exists for the requested stage or the key is malformed.
-    /// For Claim work, it also returns `None` when no unfailed pending pair remains.
-    ///
-    /// Entity and Claim work return `None` while the Scope waits for Vectors.
-    /// Use [`Self::list_llm_work`] to list the work again.
-    ///
-    /// # Errors
-    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
-    /// Returns [`crate::Error::Invalid`] if the Vector target has zero dimensions
-    /// or chunk size, or [`crate::Error::VectorTargetMismatch`] if it is registered
-    /// with different parameters.
-    pub fn prepare_llm_input(
-        &self,
-        request: &LlmInputRequest,
-        cancel: &Cancel,
-    ) -> Result<Option<PreparedLlmInput>> {
-        self.read(cancel, |reader| {
-            require_scope(reader, request.scope_id)?;
-            if let LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) = request.query {
-                vector::target_registered(reader, &target)?;
-                if !vector::judgment_vectors_ready(reader, target.id, request.scope_id)? {
-                    return Ok(None);
-                }
-            }
-            let mut ticket = Ticket {
-                stage: request.query.stage(),
-                scope_id: request.scope_id,
-                target_key: request.target_key,
-                input_limit_bytes: request.input_limit_bytes,
-                input_fingerprint: [0; 32],
-                max_input_row_id: None,
-                entity_comparison: None,
-            };
-            let db = ReadView::Reader(reader);
-            if ticket.stage == Stage::Entity {
-                return entity::prepare(&db, ticket);
-            }
-            let Some(rebuilt) = rebuild(&db, &ticket)? else {
-                return Ok(None);
-            };
-            ticket.input_fingerprint = rebuilt.fingerprint;
-            ticket.max_input_row_id = rebuilt.max_input_row_id;
-            Ok(Some(PreparedLlmInput::new(
-                ticket,
-                rebuilt.input.map(|built| built.markdown),
-            )))
-        })
-    }
-
-    /// Validates a response against the input its ticket describes and
-    /// stores it.
-    ///
-    /// Pass the identifier from [`crate::Reply::generator_id`]. The `entity`
-    /// and `claim` stages accept the identifier without recording it.
-    ///
-    /// # Errors
-    /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
-    /// error if rebuilding the input or saving the response fails.
-    pub fn save_llm_response(
-        &self,
-        ticket: &Ticket,
-        response: &str,
-        generator: GeneratorId,
-        cancel: &Cancel,
-    ) -> Result<SaveLlmOutcome> {
-        self.write(cancel, |writer| {
-            let outcome = if ticket.stage == Stage::Entity {
-                if !scope_exists(writer, ticket.scope_id)? {
-                    return Ok(SaveLlmOutcome::Stale);
-                }
-                entity::save(writer, ticket, response)?
-            } else {
-                let Some(rebuilt) = revalidate(writer, ticket)? else {
-                    return Ok(SaveLlmOutcome::Stale);
-                };
-                match rebuilt.input.map(|built| built.input) {
-                    Some(Built::Plan(input)) => {
-                        plan::save(writer, ticket, &input, response, generator)?
-                    }
-                    Some(Built::Contents(input)) => {
-                        contents::save(writer, ticket, input, response, generator)?
-                    }
-                    Some(Built::Claim(input)) => claim::save(writer, input, response)?,
-                    None => SaveLlmOutcome::Invalid,
-                }
-            };
-            if matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published) {
-                // The work went through, so a mark another caller left on it
-                // must not hide what the same unit needs later.
-                writer.execute(
-                    "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
-                    params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
-                )?;
-            }
-            Ok(outcome)
-        })
-    }
-
-    /// Marks the work a ticket describes as failed. For Claim work, this
-    /// marks the input pairs, or the first pair if it exceeded the limit.
-    /// The Claim source stays listed while other pending pairs remain.
-    /// Returns `false`, marking nothing, when the ticket no longer matches
-    /// the data or when a pair was added to an Entity source after preparation.
-    ///
-    /// # Errors
-    /// Returns [`crate::Error::Cancelled`] if cancelled before commit, or an
-    /// error if rebuilding the input, checking the pairs, or storing the
-    /// failure mark fails.
-    pub fn mark_llm_failed(&self, ticket: &Ticket, cancel: &Cancel) -> Result<bool> {
-        self.write(cancel, |writer| {
-            let current = match ticket.stage {
-                Stage::Entity => {
-                    let (Some(comparison), Some(source)) =
-                        (&ticket.entity_comparison, ticket.target_key.entity_source())
-                    else {
-                        return Ok(false);
-                    };
-                    scope_exists(writer, ticket.scope_id)?
-                        && entity::matches_ticket(writer, ticket)?
-                        && entity::newest_pair_row_id(&ReadView::Writer(writer), source)?
-                            == comparison.newest_pair_row_id
-                }
-                Stage::Claim => {
-                    let Some(rebuilt) = revalidate(writer, ticket)? else {
-                        return Ok(false);
-                    };
-                    let Some(Built::Claim(input)) = rebuilt
-                        .input
-                        .map(|rendered| rendered.input)
-                        .or(rebuilt.oversized_input)
-                    else {
-                        return Err(crate::Error::Corrupt("Claim ticket input"));
-                    };
-                    claim::mark_failed(writer, &input)?;
-                    return Ok(true);
-                }
-                Stage::Plan | Stage::Contents => revalidate(writer, ticket)?.is_some(),
-            };
-            if !current {
-                return Ok(false);
-            }
-            writer.execute(
-                "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
-                 ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
-                params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
-            )?;
-            Ok(true)
-        })
-    }
-
     /// Removes every failure mark of a stage in a Scope. Returns how many it
     /// removed. For Claim work, the count includes restored pairs and deleted
     /// legacy source marks.
@@ -444,6 +225,10 @@ impl Core {
     ) -> Result<u64> {
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
+            writer.execute(
+                "DELETE FROM llm_retry_count WHERE scope_id=? AND stage=?",
+                params![scope_id, stage.as_str()],
+            )?;
             let mut count = writer.execute(
                 "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ?",
                 params![stage.as_str(), scope_id],
@@ -473,6 +258,15 @@ impl Core {
         }
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
+            request::invalidate(
+                writer,
+                "scope_id=? AND stage=?",
+                params![scope_id, stage.as_str()],
+            )?;
+            writer.execute(
+                "DELETE FROM llm_retry_count WHERE scope_id=? AND stage=?",
+                params![scope_id, stage.as_str()],
+            )?;
             writer.execute(
                 "INSERT INTO llm_judgment_round(scope_id, stage, round) VALUES (?, ?, 1)
                  ON CONFLICT(scope_id, stage) DO UPDATE SET round = round + 1",
@@ -481,6 +275,136 @@ impl Core {
             Ok(())
         })
     }
+}
+
+fn list_work(
+    reader: &Reader,
+    query: LlmWorkQuery,
+    scopes: &[ScopeId],
+    limit: u32,
+    contents_kind: ContentsWorkKind,
+) -> Result<LlmWorkList> {
+    for &scope in scopes {
+        reader.check()?;
+        require_scope(reader, scope)?;
+    }
+    let mut listed = LlmWorkList {
+        work: Vec::new(),
+        waiting_for_vectors: Vec::new(),
+    };
+    match query {
+        LlmWorkQuery::Plan | LlmWorkQuery::Contents => {
+            listed.work = extraction::list(reader, query.stage(), scopes, limit, contents_kind)?;
+        }
+        LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) => {
+            vector::target_registered(reader, &target)?;
+            let list = if matches!(query, LlmWorkQuery::Entity(_)) {
+                entity::list
+            } else {
+                claim::list
+            };
+            for &scope in scopes {
+                let remaining = limit - listed.work.len() as u32;
+                let probe = list(reader, &[scope], 1)?;
+                if probe.is_empty() {
+                    continue;
+                }
+                if !vector::judgment_vectors_ready(reader, target.id, scope)? {
+                    listed.waiting_for_vectors.push(scope);
+                    continue;
+                }
+                if remaining == 0 {
+                    continue;
+                }
+                let work = if remaining == 1 {
+                    probe
+                } else {
+                    list(reader, &[scope], remaining)?
+                };
+                listed.work.extend(work);
+            }
+        }
+    }
+    Ok(listed)
+}
+
+fn save_work(
+    writer: &Writer,
+    ticket: &Ticket,
+    response: &str,
+    generator: GeneratorId,
+) -> Result<SaveLlmOutcome> {
+    let outcome = if ticket.stage == Stage::Entity {
+        if !scope_exists(writer, ticket.scope_id)? {
+            return Ok(SaveLlmOutcome::Stale);
+        }
+        entity::save(writer, ticket, response)?
+    } else {
+        let Some(rebuilt) = revalidate(writer, ticket)? else {
+            return Ok(SaveLlmOutcome::Stale);
+        };
+        match rebuilt.input.map(|built| built.input) {
+            Some(Built::Plan(input)) => plan::save(writer, ticket, &input, response, generator)?,
+            Some(Built::Contents(input)) => {
+                contents::save(writer, ticket, &input, response, generator)?
+            }
+            Some(Built::Claim(input)) => claim::save(writer, input, response)?,
+            None => SaveLlmOutcome::Invalid,
+        }
+    };
+    if ticket.chunk.is_none()
+        && matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published)
+    {
+        // The work went through, so a mark another caller left on it
+        // must not hide what the same unit needs later.
+        writer.execute(
+            "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
+            params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
+        )?;
+    }
+    Ok(outcome)
+}
+
+fn entity_failure_current(writer: &Writer<'_>, ticket: &Ticket) -> Result<bool> {
+    let (Some(comparison), Some(source)) =
+        (&ticket.entity_comparison, ticket.target_key.entity_source())
+    else {
+        return Ok(false);
+    };
+    Ok(scope_exists(writer, ticket.scope_id)?
+        && entity::matches_ticket(writer, ticket)?
+        && entity::newest_pair_row_id(&ReadView::Writer(writer), source)?
+            == comparison.newest_pair_row_id)
+}
+
+fn mark_work(writer: &Writer, ticket: &Ticket) -> Result<bool> {
+    let current = match ticket.stage {
+        Stage::Entity => entity_failure_current(writer, ticket)?,
+        Stage::Claim => {
+            let Some(rebuilt) = revalidate(writer, ticket)? else {
+                return Ok(false);
+            };
+            let Some(Built::Claim(input)) = rebuilt
+                .input
+                .map(|rendered| rendered.input)
+                .or(rebuilt.oversized_input)
+            else {
+                return Err(crate::Error::Corrupt("Claim ticket input"));
+            };
+            claim::mark_failed(writer, &input)?;
+            return Ok(true);
+        }
+        Stage::Plan | Stage::Contents => revalidate(writer, ticket)?.is_some(),
+    };
+    if !current {
+        return Ok(false);
+    }
+    writer.execute(
+        "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
+                 ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
+        params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
+    )?;
+    Ok(true)
 }
 
 enum Built {
@@ -521,8 +445,6 @@ struct Rebuilt<T> {
     /// Retains the first Claim pair for failure marking when no request fits.
     oversized_input: Option<T>,
     fingerprint: [u8; 32],
-    /// Set only for the first plan ticket.
-    max_input_row_id: Option<i64>,
 }
 
 struct Rendered<T> {
@@ -539,7 +461,6 @@ impl<T> Rebuilt<T> {
             }),
             oversized_input: self.oversized_input.map(wrap),
             fingerprint: self.fingerprint,
-            max_input_row_id: self.max_input_row_id,
         }
     }
 }
@@ -557,12 +478,8 @@ fn revalidate(writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Bui
     if !scope_exists(writer, ticket.scope_id)? {
         return Ok(None);
     }
-    Ok(
-        rebuild(&ReadView::Writer(writer), ticket)?.filter(|rebuilt| {
-            rebuilt.fingerprint == ticket.input_fingerprint
-                && rebuilt.max_input_row_id == ticket.max_input_row_id
-        }),
-    )
+    Ok(rebuild(&ReadView::Writer(writer), ticket)?
+        .filter(|rebuilt| rebuilt.fingerprint == ticket.input_fingerprint))
 }
 
 fn input_hasher(ticket: &Ticket, fingerprint: &[u8; 32]) -> FieldHasher {

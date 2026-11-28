@@ -123,7 +123,7 @@ fn scope_metadata(db: &TestDb, scope: ScopeId, group: GroupId, alias: &str) {
         w.execute("INSERT INTO scope_alias VALUES (?, 'display_name', ?)", params![scope, alias])?;
         w.execute(
             "INSERT INTO llm_usage(call_id, scope_id, stage, target_key, provider_id,
-             model_id, started_at, duration_ms, result) VALUES (?, ?, ?, ?, 'test', 'model', ?, 1, 'completed')",
+             model_id, started_at, duration_ms, result, batch) VALUES (?, ?, ?, ?, 'test', 'model', ?, 1, 'completed', 0)",
             params![CallId::random(), scope, Stage::Plan.as_str(), TargetKey::of_group(group), w.now()],
         )?;
         Ok(())
@@ -168,8 +168,8 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, read: InputId) {
             params![Stage::Contents.as_str(), scope, TargetKey::of_section(section)],
         )?;
         w.execute(
-            "INSERT INTO extraction_draft VALUES (?, ?, randomblob(16), 1, ?, ?, 1, 1, ?)",
-            params![scope, group, pending_row.max(read_row), read_row, claim],
+            "INSERT INTO extraction_draft VALUES (?, ?, randomblob(16), ?, 'contents', 65536)",
+            params![scope, group, pending_row.max(read_row)],
         )?;
         Ok(())
     })
@@ -529,7 +529,7 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
         // The draft under way is gone; an empty one with a new ID replaces it.
-        ("extraction_draft", 1),
+        ("extraction_draft", 0),
         ("extraction_done", 2),
         ("memory_vector", 4),
         ("vector_failure", 4),
@@ -723,6 +723,7 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
         .unwrap()
         .ticket;
     let usage = LlmUsageRecord {
+        batch: false,
         call_id: CallId::random(),
         stage: Stage::Plan,
         scope_id: scope,
@@ -853,6 +854,7 @@ fn hidden_scope_usage_is_purged_in_bounded_writes_before_removing_the_scope() {
     let cancel = Cancel::new();
     let scope = db.scope("usage to purge");
     let mut usage = LlmUsageRecord {
+        batch: false,
         call_id: CallId::random(),
         stage: Stage::Plan,
         scope_id: scope,
@@ -1077,7 +1079,7 @@ fn check_rebuild(by_topic: bool) {
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
         // The rebuild leaves one empty draft with a new ID in place of the old one.
-        ("extraction_draft", 1),
+        ("extraction_draft", 0),
         ("extraction_done", 1),
         ("llm_failure", 3),
         ("section", 1),
@@ -1111,8 +1113,8 @@ fn rebuild_finds_group_memories_by_the_conversation_and_input_id_indexes() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let group = GroupId::random();
-    // The work check stops at the first unextracted Memory, so it lists no row IDs.
-    for (sql, lists_rows) in [(UNMARK_GROUP_SQL, true), (GROUP_HAS_WORK_SQL, false)] {
+    let sql = UNMARK_GROUP_SQL;
+    {
         let plan = db
             .read(&Cancel::new(), |reader| {
                 let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -1133,10 +1135,9 @@ fn rebuild_finds_group_memories_by_the_conversation_and_input_id_indexes() {
             ],
             "expected the group's Memories, not a walk over the Scope: {plan:#?}"
         );
-        assert_eq!(
+        assert!(
             plan.iter()
                 .any(|detail| detail.starts_with("LIST SUBQUERY")),
-            lists_rows,
             "{plan:#?}"
         );
     }
@@ -1200,19 +1201,7 @@ fn a_memory_without_a_conversation_is_its_own_group() {
         1
     );
 
-    // The rebuild left an empty draft; replace it with one that is under way.
-    assert_eq!(
-        db.query_i64(
-            "SELECT count(*) FROM extraction_draft
-             WHERE revision = 1 AND read_input_row_id IS NULL AND read_complete = 0"
-        ),
-        1
-    );
-    db.write(&cancel, |w| {
-        w.execute("DELETE FROM extraction_draft", [])?;
-        Ok(())
-    })
-    .unwrap();
+    assert_eq!(db.count("extraction_draft"), 0);
     draft(&db, scope, solo, solo);
     group_failures(&db, scope, group);
     assert_eq!(
@@ -1321,8 +1310,8 @@ fn a_read_retries_only_when_an_operation_deletes_rows() {
         read_runs_during(&db, || {
             assert_eq!(db.rebuild_conversation(scope, group, &cancel).unwrap(), 0);
         }),
-        2,
-        "a second rebuild replaces the empty draft the first one left"
+        1,
+        "no new round has started, so the second rebuild deletes nothing"
     );
     assert_eq!(
         read_runs_during(&db, || {
@@ -1384,9 +1373,9 @@ fn forgetting_the_last_pending_memory_leaves_no_draft_behind() {
     draft(&db, scope, pending, pending);
     let cancel = Cancel::new();
 
-    // Work is left, so a new draft replaces the discarded one.
+    // The remaining Memory will start a round on its next lease.
     assert_eq!(db.forget(scope, &[pending], &cancel).unwrap(), [pending]);
-    assert_eq!(db.count("extraction_draft"), 1);
+    assert_eq!(db.count("extraction_draft"), 0);
 
     // Nothing is left to extract: a draft would only fix a range without work.
     assert_eq!(db.forget(scope, &[kept], &cancel).unwrap(), [kept]);

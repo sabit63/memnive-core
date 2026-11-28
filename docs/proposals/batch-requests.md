@@ -2,7 +2,7 @@
 
 - **作成日**: 2026-11-23
 - **最終更新**: 2026-11-28（境界案 A として `memnive-core` 側の仕様に純化。`llm_batch`・`llm_retry_count` を `core` DB に一元化し、`memnive` 側運用・I/F 仕様を分離。13 章）
-- **ステータス**: 設計案（未実装）。実装前の実 API 検証（9.2）が残っています
+- **ステータス**: Core・HTTP 実装済み。実 API の検証結果は 9.2 にあります
 - **関連文書**:
   - [知識グラフ構築時のLLM呼出し](../design/llm-execution.md)（「呼出しの流れ」「準備の札と指紋」）
   - [EmbeddingとLLMのAPIの部品](../design/api-clients.md)（「生成の要求」「通信の規則」）
@@ -29,7 +29,7 @@
 - [8. Provider側に残るデータ](#8-provider側に残るデータ)
 - [9. 採らなかった案と未決・対象外](#9-採らなかった案と未決対象外)
   - [9.1 採らなかった案](#91-採らなかった案)
-  - [9.2 実装の前に確かめること](#92-実装の前に確かめること)
+  - [9.2 実 API での確認結果](#92-実-api-での確認結果2026-11-28)
   - [9.3 対象外と、確かめていないこと](#93-対象外と確かめていないこと)
 - [10. 変更の一覧](#10-変更の一覧)
 - [11. 文書の更新](#11-文書の更新)
@@ -778,13 +778,18 @@ pub enum BatchItemEnd { ProviderError, Expired, Cancelled }
 | キャッシュを 1 時間にする | 書き込み単価が 2 倍になり、5 分のままで高い命中率が期待できるため |
 | 送信中の項目に忘却がかかったらバッチごと取り消す | 同じバッチの無関係な項目まで再送・再課金になり、取消し待ちも増えるため、自動では取り消さず完了後に `delete` します |
 
-### 9.2 実装の前に確かめること
+### 9.2 実 API での確認結果（2026-11-28）
 
-- **探し直し（`recover`）と一覧 API の実 API 検証**:
-  - `anthropic`: `GET /v1/messages/batches` のページング仕様・並び順、および終了済みバッチの `results_url` の先頭 1 行だけを読んで途中切断したときの挙動・制限。
-  - `openai`: `GET /v1/batches` と `GET /v1/files?purpose=batch` のページング仕様・並び順、および `metadata` の返却形式。
-  - 実 API で確かめられなければ、`Unknown` / `recover` の扱いを決め直します。
-- **`openai` の `output_expires_after = 72時間`（259,200 秒）**: 作成が受理されることと、エラーファイル（`error_file_id`）にも同じ 72 時間の期限が適用されるか（24h・1h は受理済み、エラーファイルは未確認）。
+合成データだけを送信し、一覧のカーソルと応答を確認しました。
+
+| 確認項目 | 観測結果 |
+| --- | --- |
+| Anthropic の一覧・結果 | 作成時刻の降順で `after_id` が次ページを返しました。2 件入りのバッチを 2 つ作成し、それぞれ JSONL の先頭 1 件を読んで接続を閉じ、バッチを削除しました。 |
+| Anthropic の Rust クライアント | 合成入力 1 件で `HttpGenerator` の送信・状態取得・`results_url` からの結果照合・削除を通しました。 |
+| OpenAI の一覧 | `GET /v1/batches` は降順で `after` を受け付け、作成時の `metadata.submission_id` を返しました。`GET /v1/files?purpose=batch&order=desc` でも `after` と降順を確認しました。 |
+| OpenAI の保持期限 | 入力ファイルの `expires_at - created_at` は 90,000 秒でした。成功予定・失敗予定を 1 件ずつ含むバッチで `output_expires_after.seconds = 259200` が受理されました。11 月 28 日 10:35 JST の確認時点では `in_progress`（完了 0 件・失敗 0 件）で、出力・エラーファイルの実測と削除確認は保留です。 |
+
+OpenAI の処理枠は `24h` で、`in_progress` は入力ファイルの検証が済んだ状態です。`output_expires_after` は成功出力とエラーファイルの両方に適用され、起点は各ファイルの作成時刻です。指定可能範囲は 3,600〜2,592,000 秒です。[Batch ガイド](https://developers.openai.com/api/docs/guides/batch)・[Batch 作成 API](https://developers.openai.com/api/reference/resources/batches/methods/create)
 
 ### 9.3 対象外と、確かめていないこと
 
