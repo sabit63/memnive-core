@@ -80,7 +80,7 @@ Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収
 ### バッチの送信と再開
 
 1. 起動時と復元後は `release_unbatched_llm_requests` で未送信リースを解放し、`list_llm_batches` の状態から再開します。OpenAI のバッチリースは処理 24 時間と結果保持 72 時間を合わせて少なくとも 96 時間に設定します。
-2. `plan` と通常の `contents` をバッチ用に借り、`item_wire_bytes` と `check` でまとめます。`begin_llm_batch` が返した有効項目だけを送信します。未使用項目は解放します。
+2. `plan` と通常の `contents` をバッチ用に借り、`batch_overhead_bytes()` に各項目の `item_wire_bytes` を足して `max_bytes()` 以内にまとめ、`check` で確認します。`begin_llm_batch` が返した有効項目だけを送信します。未使用項目は解放します。
 3. 成功時は控えを `record_llm_batch_submitted` に保存します。送信結果不明時は終了時刻を記録し（送信中のクラッシュで時刻が空なら再起動時刻を記録）、既知の控えを除外して `recover` を繰り返します。送信されていないことが確定したら `finish_llm_batch` で解放します。
 4. `poll` で終了したら取消し・失敗時も `results` を読みます。項目ごとに使用量を記録し、応答を保存するかリースを解放します。失効済み項目も使用量の対象です。Scope 消去後の `UnknownScope` は読み飛ばします。途中停止なら後で先頭から再開します。
 5. 回収完了・結果期限切れでは `mark_llm_batch_deleting`、Provider の `delete`、`finish_llm_batch` の順に進めます。全体を取り消す場合は先に取消し要求を DB に記録し、`cancel_batch` を呼びます。

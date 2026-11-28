@@ -64,7 +64,7 @@ pub struct LlmUsageRecord {
     pub reasoning_output_tokens: Option<u64>,
 }
 
-/// The calls of one stage, model and result, added up.
+/// Totals for calls with the same delivery mode, stage, model and result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmUsageSummary {
     /// Whether these calls used batch delivery.
@@ -152,7 +152,7 @@ impl Core {
     }
 
     /// Adds up the LLM calls of a Scope that started inside a period, by
-    /// stage, model and result. Totals saturate at `u64::MAX`.
+    /// delivery mode, stage, model and result. Totals saturate at `u64::MAX`.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or

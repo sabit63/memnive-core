@@ -11,6 +11,10 @@ fn stage(r: &Row<'_>, i: usize) -> Result<Stage> {
 }
 impl Core {
     /// Registers an unknown submission and returns its surviving leases in input order.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for invalid identifiers, timestamps or a duplicate submission ID.
+    /// Cancellation and storage errors propagate.
     pub fn begin_llm_batch(
         &self,
         spec: &BeginLlmBatch<'_>,
@@ -18,14 +22,18 @@ impl Core {
     ) -> Result<Vec<RequestId>> {
         validate_text("provider_id", spec.provider_id, 256)?;
         validate_text("model_id", spec.model_id, 256)?;
-        if spec.started_at < 0 || spec.expires_at < spec.started_at {
+        if spec.started_at < 0 {
+            return Err(Invalid::new("started_at", InvalidReason::OutOfRange).into());
+        }
+        if spec.expires_at < spec.started_at {
             return Err(Invalid::new("expires_at", InvalidReason::OutOfRange).into());
         }
         self.write(cancel, |w| {
             request::expire(w)?;
-            w.execute(
+            let inserted = w.execute(
                 "INSERT INTO llm_batch(submission_id,provider_id,model_id,state,cancel_requested,
-                                       started_at,expires_at) VALUES (?,?,?,'unknown',0,?,?)",
+                                       started_at,expires_at) VALUES (?,?,?,'unknown',0,?,?)
+                 ON CONFLICT(submission_id) DO NOTHING",
                 params![
                     spec.submission_id,
                     spec.provider_id,
@@ -34,6 +42,9 @@ impl Core {
                     spec.expires_at
                 ],
             )?;
+            if inserted == 0 {
+                return Err(Invalid::new("submission_id", InvalidReason::Reserved).into());
+            }
             let mut attached = Vec::new();
             let mut update = w.prepare_cached(
                 "UPDATE llm_request SET submission_id=? WHERE request_id=? AND batch=1
@@ -56,6 +67,9 @@ impl Core {
     }
 
     /// Persists the provider receipt after submission or successful recovery.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for an empty receipt, or a cancellation or database error.
     pub fn record_llm_batch_submitted(
         &self,
         id: SubmissionId,
@@ -76,6 +90,9 @@ impl Core {
     }
 
     /// Fixes the upper bound of an ambiguous submission’s recovery window.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a negative timestamp, or a cancellation or database error.
     pub fn record_llm_batch_unknown_ended(
         &self,
         id: SubmissionId,
@@ -96,6 +113,9 @@ impl Core {
     }
 
     /// Records cancellation intent before the provider call and releases active items.
+    ///
+    /// # Errors
+    /// Returns a cancellation or database error if recording intent or releasing items fails.
     pub fn mark_llm_batch_cancel_requested(
         &self,
         id: SubmissionId,
@@ -107,12 +127,17 @@ impl Core {
                  WHERE submission_id=? AND state <> 'deleting' AND cancel_requested=0",
                 [id],
             )?;
-            request::invalidate(w, "submission_id=?", [id])?;
+            if changed != 0 {
+                request::invalidate(w, "submission_id=?", [id])?;
+            }
             Ok(changed > 0)
         })
     }
 
     /// Releases missing items and records that provider deletion is pending.
+    ///
+    /// # Errors
+    /// Returns a cancellation or database error if the transition or release fails.
     pub fn mark_llm_batch_deleting(&self, id: SubmissionId, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |w| {
             let changed = w.execute(
@@ -127,6 +152,9 @@ impl Core {
     }
 
     /// Removes the batch and its items after deletion or a confirmed unsent submission.
+    ///
+    /// # Errors
+    /// Returns a cancellation or database error if removal fails.
     pub fn finish_llm_batch(&self, id: SubmissionId, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |w| {
             Ok(w.execute(
@@ -137,6 +165,9 @@ impl Core {
     }
 
     /// Lists active requests in the selected visible scopes, including their delivery routes.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown scope, cancellation, or a failure reading or expiring leases.
     pub fn list_active_llm_requests(
         &self,
         scope_ids: &[ScopeId],
@@ -161,6 +192,7 @@ impl Core {
             )?;
             let mut items = vec![];
             for s in scopes {
+                w.check()?;
                 crate::db::require_scope(w, s)?;
                 let mut rows = q.query([s])?;
                 while let Some(r) = rows.next()? {
@@ -186,6 +218,9 @@ impl Core {
     }
 
     /// Returns outstanding submissions, receipts and per-item accounting state.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled, if persisted state cannot be decoded, or if a database operation fails.
     pub fn list_llm_batches(&self, cancel: &Cancel) -> Result<Vec<LlmBatchView>> {
         self.write(cancel, |w| {
             request::expire(w)?;

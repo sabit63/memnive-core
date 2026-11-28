@@ -27,8 +27,15 @@ pub(super) fn index(w: &Writer<'_>, chunk: i64) -> Result<u32> {
     )?)
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Split {
+    Ready,
+    InUse,
+    Discarded,
+}
+
 /// Stage-specific limits may differ even for the same model.
-pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<bool> {
+pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split> {
     let existing = w
         .query_row(
             "SELECT max_input_row_id, input_limit_bytes
@@ -46,7 +53,7 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<bool>
             )?
             .exists(params![t.scope_id, group, t.stage.as_str()])?;
         if split && limit == t.input_limit_bytes {
-            return Ok(true);
+            return Ok(Split::Ready);
         }
         if split {
             if w.prepare_cached(
@@ -54,11 +61,15 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<bool>
             )?
             .exists(params![t.scope_id, t.target_key])?
             {
-                return Ok(false);
+                return Ok(Split::InUse);
             }
+            w.execute(
+                "DELETE FROM extraction_origin WHERE scope_id=? AND group_id=? AND draft_only=1",
+                params![t.scope_id, group],
+            )?;
             crate::delete::discard_extraction(w, t.scope_id, group)?;
             if t.stage == Stage::Contents {
-                return Ok(false);
+                return Ok(Split::Discarded);
             }
         } else {
             max = Some(end);
@@ -85,7 +96,7 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<bool>
         Stage::Contents => contents::split_round(w, t, group)?,
         _ => return Err(crate::Error::Corrupt("extraction stage")),
     }
-    Ok(true)
+    Ok(Split::Ready)
 }
 
 pub(super) fn finish(

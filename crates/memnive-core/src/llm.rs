@@ -39,6 +39,7 @@ pub(crate) use entity::{insert_pair as insert_entity_candidate, name_key};
 pub(crate) use extraction::group_memory_rows;
 #[cfg(test)]
 pub(crate) use origin::origin_row;
+pub(crate) use origin::retain_draft_origins;
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
@@ -57,7 +58,7 @@ use std::ops::Deref;
 
 /// One pending unit of work in [`LlmWorkList::work`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LlmWork {
+pub(crate) struct LlmWork {
     /// The Scope of the work.
     pub scope_id: ScopeId,
     /// The target shared by preparation, failure marking and usage records.
@@ -95,7 +96,7 @@ impl LlmWorkQuery {
 
 /// Eligible targets and scopes still waiting on vectors.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LlmWorkList {
+pub(crate) struct LlmWorkList {
     /// The work, at most `limit` units.
     pub work: Vec<LlmWork>,
     /// Given Scopes whose judgment work was held back because a published
@@ -158,7 +159,7 @@ enum LlmTimeBoundary {
 
 /// Validation data and optional model input for one reserved unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedLlmInput {
+pub(crate) struct PreparedLlmInput {
     /// The ticket to pass back with the response or a failure mark.
     pub ticket: Ticket,
     /// The request to send, or `None` when it exceeds the given byte limit.
@@ -198,7 +199,7 @@ pub struct LlmRequest {
 
 /// Result of validating and applying a stage response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveLlmOutcome {
+pub(crate) enum SaveLlmOutcome {
     /// Stored; more calls are needed before the unit is published.
     Saved,
     /// Stored and published.
@@ -328,83 +329,121 @@ fn list_work(
     Ok(listed)
 }
 
-fn save_work(
-    writer: &Writer,
-    ticket: &Ticket,
-    response: &str,
-    generator: GeneratorId,
-) -> Result<SaveLlmOutcome> {
-    let outcome = if ticket.stage == Stage::Entity {
-        if !scope_exists(writer, ticket.scope_id)? {
-            return Ok(SaveLlmOutcome::Stale);
+/// Prepared once per writer transaction and consumed before releasing its lock.
+enum CheckedWork {
+    Stale,
+    Entity,
+    Ready(Built),
+    Oversized(Option<Built>),
+}
+
+impl CheckedWork {
+    fn load(writer: &Writer<'_>, ticket: &Ticket) -> Result<Self> {
+        if ticket.stage == Stage::Entity {
+            return Ok(
+                if scope_exists(writer, ticket.scope_id)? && entity::matches_ticket(writer, ticket)?
+                {
+                    Self::Entity
+                } else {
+                    Self::Stale
+                },
+            );
         }
-        entity::save(writer, ticket, response)?
-    } else {
         let Some(rebuilt) = revalidate(writer, ticket)? else {
-            return Ok(SaveLlmOutcome::Stale);
+            return Ok(Self::Stale);
         };
-        match rebuilt.input.map(|built| built.input) {
-            Some(Built::Plan(input)) => plan::save(writer, ticket, &input, response, generator)?,
-            Some(Built::Contents(input)) => {
-                contents::save(writer, ticket, &input, response, generator)?
+        Ok(match rebuilt.input {
+            Some(rendered) => Self::Ready(rendered.input),
+            None => Self::Oversized(rebuilt.oversized_input),
+        })
+    }
+
+    fn save(
+        &self,
+        writer: &Writer<'_>,
+        ticket: &Ticket,
+        response: &str,
+        generator: GeneratorId,
+    ) -> Result<SaveLlmOutcome> {
+        let outcome = match self {
+            Self::Stale => return Ok(SaveLlmOutcome::Stale),
+            Self::Entity => entity::save_validated(writer, ticket, response)?,
+            Self::Ready(Built::Plan(input)) => {
+                plan::save(writer, ticket, input, response, generator)?
             }
-            Some(Built::Claim(input)) => claim::save(writer, input, response)?,
-            None => SaveLlmOutcome::Invalid,
+            Self::Ready(Built::Contents(input)) => {
+                contents::save(writer, ticket, input, response, generator)?
+            }
+            Self::Ready(Built::Claim(input)) => claim::save(writer, input, response)?,
+            Self::Oversized(_) => SaveLlmOutcome::Invalid,
+        };
+        if ticket.chunk.is_none()
+            && matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published)
+        {
+            writer.execute(
+                "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
+                params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
+            )?;
         }
-    };
-    if ticket.chunk.is_none()
-        && matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published)
-    {
-        // The work went through, so a mark another caller left on it
-        // must not hide what the same unit needs later.
-        writer.execute(
-            "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
-            params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
-        )?;
+        Ok(outcome)
     }
-    Ok(outcome)
-}
 
-fn entity_failure_current(writer: &Writer<'_>, ticket: &Ticket) -> Result<bool> {
-    let (Some(comparison), Some(source)) =
-        (&ticket.entity_comparison, ticket.target_key.entity_source())
-    else {
-        return Ok(false);
-    };
-    Ok(scope_exists(writer, ticket.scope_id)?
-        && entity::matches_ticket(writer, ticket)?
-        && entity::newest_pair_row_id(&ReadView::Writer(writer), source)?
-            == comparison.newest_pair_row_id)
-}
-
-fn mark_work(writer: &Writer, ticket: &Ticket) -> Result<bool> {
-    let current = match ticket.stage {
-        Stage::Entity => entity_failure_current(writer, ticket)?,
-        Stage::Claim => {
-            let Some(rebuilt) = revalidate(writer, ticket)? else {
-                return Ok(false);
-            };
-            let Some(Built::Claim(input)) = rebuilt
-                .input
-                .map(|rendered| rendered.input)
-                .or(rebuilt.oversized_input)
-            else {
+    fn failure_target(self, writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<FailureTarget>> {
+        match self {
+            Self::Stale => return Ok(None),
+            Self::Ready(Built::Claim(input)) | Self::Oversized(Some(Built::Claim(input))) => {
+                return Ok(Some(FailureTarget::ClaimPairs {
+                    source: input.source,
+                    candidates: input.candidate_rows,
+                }));
+            }
+            Self::Entity => {
+                // New pairs allow saving the original comparison, but prevent marking it failed.
+                let (Some(comparison), Some(source)) =
+                    (&ticket.entity_comparison, ticket.target_key.entity_source())
+                else {
+                    return Ok(None);
+                };
+                if entity::newest_pair_row_id(&ReadView::Writer(writer), source)?
+                    != comparison.newest_pair_row_id
+                {
+                    return Ok(None);
+                }
+            }
+            _ if ticket.stage == Stage::Claim => {
                 return Err(crate::Error::Corrupt("Claim ticket input"));
-            };
-            claim::mark_failed(writer, &input)?;
-            return Ok(true);
+            }
+            _ => {}
         }
-        Stage::Plan | Stage::Contents => revalidate(writer, ticket)?.is_some(),
-    };
-    if !current {
-        return Ok(false);
+        Ok(Some(FailureTarget::Work(
+            ticket.stage,
+            ticket.scope_id,
+            ticket.target_key,
+        )))
     }
-    writer.execute(
-        "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
-                 ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
-        params![ticket.stage.as_str(), ticket.scope_id, ticket.target_key],
-    )?;
-    Ok(true)
+}
+
+enum FailureTarget {
+    Work(Stage, ScopeId, TargetKey),
+    ClaimPairs { source: i64, candidates: Vec<i64> },
+}
+
+impl FailureTarget {
+    fn mark(&self, writer: &Writer<'_>) -> Result<()> {
+        match self {
+            Self::Work(stage, scope, key) => {
+                writer.execute(
+                    "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
+                     ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
+                    params![stage.as_str(), scope, key],
+                )?;
+                Ok(())
+            }
+            Self::ClaimPairs { source, candidates } => {
+                claim::mark_failed(writer, *source, candidates)
+            }
+        }
+    }
 }
 
 enum Built {

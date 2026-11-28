@@ -54,7 +54,7 @@ fn pending_claims_sql() -> &'static str {
 
 pub(super) struct Prepared {
     pub(super) input: ClaimInput,
-    source: i64,
+    pub(super) source: i64,
     pub(super) candidate_rows: Vec<i64>,
     mark: [u8; 32],
 }
@@ -168,11 +168,11 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     })
 }
 
-pub(super) fn mark_failed(writer: &Writer<'_>, prepared: &Prepared) -> Result<()> {
+pub(super) fn mark_failed(writer: &Writer<'_>, source: i64, candidates: &[i64]) -> Result<()> {
     let mut update = writer.prepare_cached(UPDATE_MARK)?;
-    for &candidate in &prepared.candidate_rows {
+    for &candidate in candidates {
         writer.check()?;
-        update.execute(params![FAILED, prepared.source, candidate])?;
+        update.execute(params![FAILED, source, candidate])?;
     }
     Ok(())
 }
@@ -226,7 +226,7 @@ pub(in crate::llm) fn accepts_response(
 
 pub(super) fn save(
     writer: &Writer<'_>,
-    prepared: Prepared,
+    prepared: &Prepared,
     response: &str,
 ) -> Result<SaveLlmOutcome> {
     let Some(decisions) = decisions(writer, response, &prepared.input)? else {
@@ -242,7 +242,7 @@ pub(super) fn save(
             known_from) VALUES (?, ?, ?, ?)",
     )?;
     let mut update = writer.prepare_cached(UPDATE_MARK)?;
-    for (candidate, decision) in prepared.candidate_rows.into_iter().zip(decisions) {
+    for (candidate, decision) in prepared.candidate_rows.iter().zip(decisions) {
         writer.check()?;
         close.execute(params![now, prepared.source, candidate])?;
         insert.execute(params![prepared.source, candidate, decision.as_str(), now])?;

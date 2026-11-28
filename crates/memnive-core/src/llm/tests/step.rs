@@ -218,7 +218,10 @@ fn saves_plan_and_publishes_contents_with_usage_for_each_call() {
     let memory = db.memory(scope, "Beacon is a service");
     let key = TargetKey::of_group(memory.into());
     let plan = extracted(&[claim("c1", "Beacon is a service", &["m1"])]);
-    let policy = LlmPolicy::default();
+    let policy = LlmPolicy {
+        max_invalid: 1,
+        ..LlmPolicy::default()
+    };
     let cancel = Cancel::new();
 
     for (query, text, outcome) in [
@@ -230,12 +233,15 @@ fn saves_plan_and_publishes_contents_with_usage_for_each_call() {
         ),
     ] {
         let generator = Fake::new(|_, _| Ok(reply(text)));
+        let admissions = AtomicU32::new(0);
+        let admit = |_| admissions.fetch_add(1, Relaxed) == 0;
         assert_eq!(
-            db.run_llm_step(query, &[scope], &generator, &admit_all, &policy, &cancel)
+            db.run_llm_step(query, &[scope], &generator, &admit, &policy, &cancel)
                 .unwrap(),
             ran(scope, key, 1, outcome)
         );
         assert_eq!(generator.calls.load(Relaxed), 1);
+        assert_eq!(admissions.load(Relaxed), 1);
         assert_usage(&db, query.stage(), scope, key, 1, None);
     }
     assert_eq!(db.count("llm_usage"), 2);
@@ -917,6 +923,8 @@ fn a_refused_generator_does_not_mark_its_last_invalid_reply() {
     );
     assert_usage(&db, Stage::Plan, scope, key, 2, None);
     assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
+    assert_eq!(db.count("llm_request"), 0);
 }
 
 #[test]
@@ -1050,4 +1058,41 @@ fn a_persisted_invalid_attempt_requires_admission_before_the_final_mark() {
     assert_eq!(outcome, ran(scope, key, 1, LlmStepOutcome::NotAdmitted));
     assert_eq!(db.count("llm_failure"), 0);
     assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
+}
+
+#[test]
+fn rebuilding_during_final_admission_leaves_the_new_round_pending() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let group = db.memory(scope, "pending").into();
+    let key = TargetKey::of_group(group);
+    let generator = Fake::new(|_, _| Ok(reply("{}")));
+    let cancel = Cancel::new();
+    let admissions = AtomicU32::new(0);
+    let admit = |_| {
+        if admissions.fetch_add(1, Relaxed) == 1 {
+            db.rebuild_conversation(scope, group, &cancel).unwrap();
+        }
+        true
+    };
+    let policy = LlmPolicy {
+        max_invalid: 1,
+        ..LlmPolicy::default()
+    };
+    assert_eq!(
+        db.run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &admit,
+            &policy,
+            &cancel
+        )
+        .unwrap(),
+        ran(scope, key, 1, LlmStepOutcome::Stale)
+    );
+    assert_eq!(admissions.load(Relaxed), 2);
+    assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(db.count("llm_retry_count"), 0);
+    assert_usage(&db, Stage::Plan, scope, key, 1, None);
 }

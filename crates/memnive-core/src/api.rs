@@ -8,7 +8,10 @@
 //! caller on tokio uses `spawn_blocking`, as for every other operation.
 
 mod batch;
-pub use batch::*;
+pub use batch::{
+    BatchEnd, BatchGenerator, BatchItem, BatchItemEnd, BatchItemError, BatchReceipt, BatchRefusal,
+    BatchReply, BatchResult, BatchResults, BatchState, Recovery, RecoveryQuery, SubmitError,
+};
 mod embedding;
 mod endpoint;
 mod generation;

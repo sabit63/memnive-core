@@ -12,7 +12,11 @@ fn invalid(field: &'static str) -> Error {
 }
 
 pub(super) fn expire(w: &Writer<'_>) -> Result<()> {
-    invalidate(w, "expires_at <= ?1", [system_now_ms()])?;
+    expire_at(w, system_now_ms())
+}
+
+fn expire_at(w: &Writer<'_>, now: i64) -> Result<()> {
+    invalidate(w, "expires_at <= ?1", [now])?;
     Ok(())
 }
 
@@ -134,8 +138,102 @@ fn chunk_indices(w: &Writer<'_>, t: &Ticket, limit: usize) -> Result<Vec<(Option
     }
 }
 
+#[derive(Clone, Copy)]
+struct LeaseLifetime {
+    created_at: i64,
+    expires_at: i64,
+}
+
+fn lease_listed(
+    w: &Writer<'_>,
+    spec: &LeaseLlmRequests<'_>,
+    lifetime: LeaseLifetime,
+    work_list: Vec<LlmWork>,
+    leased: &mut LeasedLlmRequests,
+) -> Result<bool> {
+    let stage = spec.query.stage();
+    let mut discarded = false;
+    for work in work_list {
+        w.check()?;
+        let mut t = Ticket {
+            stage,
+            scope_id: work.scope_id,
+            target_key: work.target_key,
+            input_limit_bytes: spec.input_limit_bytes,
+            input_fingerprint: [0; 32],
+            entity_comparison: None,
+            chunk: None,
+        };
+        if let Some(at) = work.first_pending_saved_at
+            && (spec.plan_ready_before.is_some_and(|cutoff| at > cutoff)
+                || leased.requests.len() >= spec.limit as usize)
+        {
+            if available(w, t.scope_id, t.target_key, t.stage)? > 0 {
+                leased.next_ready_at = Some(leased.next_ready_at.map_or(at, |other| other.min(at)));
+                break;
+            }
+            continue;
+        }
+        if leased.requests.len() >= spec.limit as usize {
+            break;
+        }
+        if let Some(group) = t.target_key.group() {
+            match chunks::ensure(w, &t, group)? {
+                chunks::Split::Ready => {}
+                chunks::Split::InUse => continue,
+                chunks::Split::Discarded => {
+                    discarded = true;
+                    continue;
+                }
+            }
+        }
+        for (chunk, index, count) in
+            chunk_indices(w, &t, spec.limit as usize - leased.requests.len())?
+        {
+            t.chunk = chunk;
+            let db = ReadView::Writer(w);
+            let mut candidates = Vec::new();
+            let prepared = if stage == Stage::Entity {
+                entity::prepare(&db, t.clone())?
+            } else {
+                rebuild(&db, &t)?.map(|built| {
+                    if let Some(Built::Claim(input)) = built
+                        .input
+                        .as_ref()
+                        .map(|r| &r.input)
+                        .or(built.oversized_input.as_ref())
+                    {
+                        candidates.extend_from_slice(&input.candidate_rows);
+                    }
+                    t.input_fingerprint = built.fingerprint;
+                    PreparedLlmInput::new(t.clone(), built.input.map(|r| r.markdown))
+                })
+            };
+            if let Some(p) = prepared {
+                leased
+                    .requests
+                    .push(store(w, p, index, count, spec, lifetime, &candidates)?);
+            }
+            if leased.requests.len() == spec.limit as usize {
+                if index + 1 < count
+                    && work.first_pending_saved_at.is_some()
+                    && available(w, t.scope_id, t.target_key, t.stage)? > 0
+                {
+                    leased.next_ready_at = work.first_pending_saved_at;
+                }
+                break;
+            }
+        }
+    }
+    Ok(discarded)
+}
+
 impl Core {
     /// Atomically splits ready conversations and reserves up to the requested number of inputs.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for invalid limits, an unrepresentable expiry or an unsupported batch route.
+    /// Scope lookup, cancellation and database errors propagate.
     pub fn lease_llm_requests(
         &self,
         spec: &LeaseLlmRequests<'_>,
@@ -160,14 +258,20 @@ impl Core {
         }
         let scopes = scopes(spec.scope_ids);
         self.write(cancel, |w| {
-            expire(w)?;
+            let created_at = system_now_ms();
+            let lifetime = LeaseLifetime {
+                created_at,
+                expires_at: created_at
+                    .checked_add(spec.ttl_ms)
+                    .ok_or_else(|| invalid("ttl_ms"))?,
+            };
+            expire_at(w, created_at)?;
             let kind = if spec.batch {
                 ContentsWorkKind::DraftOnly
             } else {
                 spec.contents_kind
             };
-            // At most one target per active request can be unavailable. Look one
-            // target past the lease limit for the earliest remaining Plan time.
+            // Include targets blocked by active requests and one more for the next Plan time.
             let active = active_count(w, &scopes, stage)?;
             let listed_limit = spec
                 .limit
@@ -179,79 +283,25 @@ impl Core {
                 waiting_for_vectors: list.waiting_for_vectors,
                 next_ready_at: None,
             };
-            for work in list.work {
-                w.check()?;
-                let mut t = Ticket {
-                    stage,
-                    scope_id: work.scope_id,
-                    target_key: work.target_key,
-                    input_limit_bytes: spec.input_limit_bytes,
-                    input_fingerprint: [0; 32],
-                    entity_comparison: None,
-                    chunk: None,
-                };
-                if let Some(at) = work.first_pending_saved_at
-                    && (spec.plan_ready_before.is_some_and(|cutoff| at > cutoff)
-                        || leased.requests.len() >= spec.limit as usize)
-                {
-                    if available(w, t.scope_id, t.target_key, t.stage)? > 0 {
-                        leased.next_ready_at =
-                            Some(leased.next_ready_at.map_or(at, |other| other.min(at)));
-                        break;
-                    }
-                    continue;
-                }
-                if leased.requests.len() >= spec.limit as usize {
+            let mut work_list = list.work;
+            loop {
+                let discarded = lease_listed(w, spec, lifetime, work_list, &mut leased)?;
+                if !discarded || leased.requests.len() == spec.limit as usize {
                     break;
                 }
-                if let Some(group) = t.target_key.group()
-                    && !chunks::ensure(w, &t, group)?
-                {
-                    continue;
-                }
-                for (chunk, index, count) in
-                    chunk_indices(w, &t, spec.limit as usize - leased.requests.len())?
-                {
-                    t.chunk = chunk;
-                    let db = ReadView::Writer(w);
-                    let mut candidates = Vec::new();
-                    let prepared = if stage == Stage::Entity {
-                        entity::prepare(&db, t.clone())?
-                    } else {
-                        rebuild(&db, &t)?.map(|built| {
-                            if let Some(Built::Claim(input)) = built
-                                .input
-                                .as_ref()
-                                .map(|r| &r.input)
-                                .or(built.oversized_input.as_ref())
-                            {
-                                candidates.extend_from_slice(&input.candidate_rows);
-                            }
-                            t.input_fingerprint = built.fingerprint;
-                            PreparedLlmInput::new(t.clone(), built.input.map(|r| r.markdown))
-                        })
-                    };
-                    if let Some(p) = prepared {
-                        leased
-                            .requests
-                            .push(store(w, p, index, count, spec, &candidates)?);
-                    }
-                    if leased.requests.len() == spec.limit as usize {
-                        if index + 1 < count
-                            && work.first_pending_saved_at.is_some()
-                            && available(w, t.scope_id, t.target_key, t.stage)? > 0
-                        {
-                            leased.next_ready_at = work.first_pending_saved_at;
-                        }
-                        break;
-                    }
-                }
+                // A discarded Contents draft has returned to Plan. The next
+                // page can now include work beyond the original list limit.
+                work_list = list_work(&w.reader(), spec.query, &scopes, listed_limit, kind)?.work;
             }
             Ok(leased)
         })
     }
 
     /// Stores a response and consumes the lease in the same transaction.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a zero invalid-reply limit. Cancellation and storage errors propagate.
+    /// A stale lease or invalid reply is reported in the outcome.
     pub fn complete_llm_request(
         &self,
         id: RequestId,
@@ -264,34 +314,61 @@ impl Core {
             return Err(invalid("max_invalid"));
         }
         self.write(cancel, |w| {
-            expire(w)?;
-            let state = load(w, id)?;
-            let outcome = match state {
-                Loaded::Processed => return Ok(CompleteLlmOutcome::AlreadyProcessed),
-                Loaded::Stale => CompleteLlmOutcome::Stale,
-                Loaded::Active(t) => match save_work(w, &t, response, generator)? {
-                    saved @ (SaveLlmOutcome::Saved | SaveLlmOutcome::Published) => {
-                        clear_retry(w, id)?;
-                        if saved == SaveLlmOutcome::Published {
-                            CompleteLlmOutcome::Published
-                        } else {
-                            CompleteLlmOutcome::Saved
-                        }
-                    }
-                    SaveLlmOutcome::Stale => CompleteLlmOutcome::Stale,
-                    SaveLlmOutcome::Invalid => match retry(w, id, &t, max_invalid)? {
-                        FailLlmOutcome::MarkedFailed => CompleteLlmOutcome::MarkedFailed,
-                        FailLlmOutcome::Stale => CompleteLlmOutcome::Stale,
-                        _ => CompleteLlmOutcome::Invalid,
-                    },
-                },
-            };
-            processed(w, id)?;
-            Ok(outcome)
+            match save_leased_reply(w, id, response, generator)? {
+                LeasedReply::Finished(outcome) => Ok(outcome),
+                LeasedReply::Invalid(target) => {
+                    let outcome = record_failure(w, id, &target, max_invalid)?;
+                    processed(w, id)?;
+                    Ok(completed_failure(outcome))
+                }
+            }
         })
     }
 
+    /// Returns None if the caller declined to mark a final invalid response.
+    pub(super) fn complete_step_reply(
+        &self,
+        id: RequestId,
+        reply: &crate::Reply,
+        max_invalid: u32,
+        admit_mark: impl FnOnce() -> bool,
+        cancel: &Cancel,
+    ) -> Result<Option<CompleteLlmOutcome>> {
+        let finished = self.write(cancel, |w| {
+            let target = match save_leased_reply(w, id, &reply.text, reply.generator_id)? {
+                LeasedReply::Finished(outcome) => return Ok(Some(outcome)),
+                LeasedReply::Invalid(target) => target,
+            };
+            if max_invalid == 1
+                || w.prepare_cached(
+                    "SELECT 1 FROM llm_request JOIN llm_retry_count
+                 USING(stage, scope_id, target_key, chunk_index, work_hash, generator_id)
+                 WHERE request_id=? AND failures>=?",
+                )?
+                .exists(params![id, max_invalid - 1])?
+            {
+                // Keep this lease and its previous count while the caller decides.
+                return Ok(None);
+            }
+            let outcome = record_failure(w, id, &target, Some(max_invalid))?;
+            processed(w, id)?;
+            Ok(Some(completed_failure(outcome)))
+        })?;
+        if finished.is_some() {
+            return Ok(finished);
+        }
+        let admitted = admit_mark();
+        let outcome = self.fail_llm_request(id, admitted.then_some(max_invalid), cancel)?;
+        if !admitted && outcome == FailLlmOutcome::Released {
+            return Ok(None);
+        }
+        Ok(Some(completed_failure(outcome)))
+    }
+
     /// Releases an attempt and optionally counts it toward the consecutive invalid limit.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a zero failure limit. Cancellation and storage errors propagate.
     pub fn fail_llm_request(
         &self,
         id: RequestId,
@@ -314,6 +391,9 @@ impl Core {
     }
 
     /// Releases an active lease. Attached items retain their usage IDs for collection.
+    ///
+    /// # Errors
+    /// Returns a cancellation or database error if the lease cannot be released.
     pub fn cancel_llm_request(&self, id: RequestId, cancel: &Cancel) -> Result<bool> {
         self.write(cancel, |w| {
             expire(w)?;
@@ -322,6 +402,9 @@ impl Core {
     }
 
     /// Releases all unattached leases after a restart or restore.
+    ///
+    /// # Errors
+    /// Returns a cancellation or database error if the leases cannot be released.
     pub fn release_unbatched_llm_requests(&self, cancel: &Cancel) -> Result<u64> {
         self.write(cancel, |w| {
             Ok(w.execute("DELETE FROM llm_request WHERE submission_id IS NULL", [])? as u64)
@@ -329,6 +412,9 @@ impl Core {
     }
 
     /// Counts ready and active requests without splitting or leasing work.
+    ///
+    /// # Errors
+    /// Returns an error if the scope or vector lookup fails, the scan is cancelled, or the database cannot be read or updated.
     pub fn llm_work_status(
         &self,
         query: LlmWorkQuery,
@@ -346,6 +432,7 @@ impl Core {
                 earliest_pending_saved_at: None,
             };
             for work in list.work {
+                w.check()?;
                 let count = available(w, work.scope_id, work.target_key, query.stage())?;
                 status.pending_unleased += count;
                 if count > 0
@@ -369,6 +456,7 @@ fn store(
     index: u32,
     count: u32,
     spec: &LeaseLlmRequests<'_>,
+    lifetime: LeaseLifetime,
     candidates: &[i64],
 ) -> Result<LeasedLlmRequest> {
     let t = p.ticket;
@@ -393,10 +481,6 @@ fn store(
         .finish();
     let id = RequestId::random();
     let call_id = CallId::random();
-    let now = system_now_ms();
-    let expires = now
-        .checked_add(spec.ttl_ms)
-        .ok_or_else(|| invalid("ttl_ms"))?;
     w.execute(
         "INSERT INTO llm_request(request_id, scope_id, stage, target_key, chunk_index,
             chunk_row_id, batch, call_id, status, prompt_fingerprint, input_format_revision,
@@ -416,28 +500,13 @@ fn store(
             t.input_limit_bytes,
             spec.generator_id,
             hash,
-            now,
-            expires
+            lifetime.created_at,
+            lifetime.expires_at
         ],
     )?;
-    let section = t.target_key.section();
-    let mark = if matches!(t.stage, Stage::Entity | Stage::Claim) {
-        Some(entity::judge::judgment_mark(w, t.scope_id, t.stage)?)
-    } else {
-        None
-    };
     w.execute(
-        "INSERT INTO llm_request_input(request_id, fingerprint, section_row_id, has_more,
-            judgment_mark, entity_comparison)
-            VALUES(?,?,?,?,?,?)",
-        params![
-            id,
-            t.input_fingerprint,
-            section,
-            section.map(|_| p.request.is_none()),
-            mark,
-            entity
-        ],
+        "INSERT INTO llm_request_input(request_id, fingerprint, entity_comparison) VALUES(?,?,?)",
+        params![id, t.input_fingerprint, entity],
     )?;
     if let Some(source) = t.target_key.claim_source() {
         references(
@@ -449,10 +518,10 @@ fn store(
     }
     if let (Some(source), Some(data)) = (t.target_key.entity_source(), t.entity_comparison.as_ref())
     {
-        references(w, id, "entity", data.entity_rows(source))?;
+        references(w, id, "entity", data.entity_rows(w, source)?.into_iter())?;
         references(w, id, "claim", data.claim_rows())?;
     }
-    if let Some(section) = section {
+    if let Some(section) = t.target_key.section() {
         w.execute(
             "INSERT INTO llm_request_reference SELECT ?1,'claim', row_number() OVER (ORDER BY
                 row_id)-1, row_id
@@ -471,7 +540,7 @@ fn store(
         chunk_count: count,
         batch: spec.batch,
         work_hash: hash,
-        expires_at: expires,
+        expires_at: lifetime.expires_at,
         request: p.request,
     })
 }
@@ -552,6 +621,57 @@ fn load(w: &Writer<'_>, id: RequestId) -> Result<Loaded> {
         entity_comparison,
     })))
 }
+enum LeasedReply {
+    Finished(CompleteLlmOutcome),
+    Invalid(FailureTarget),
+}
+
+fn save_leased_reply(
+    w: &Writer<'_>,
+    id: RequestId,
+    response: &str,
+    generator: GeneratorId,
+) -> Result<LeasedReply> {
+    expire(w)?;
+    let outcome = match load(w, id)? {
+        Loaded::Processed => {
+            return Ok(LeasedReply::Finished(CompleteLlmOutcome::AlreadyProcessed));
+        }
+        Loaded::Stale => CompleteLlmOutcome::Stale,
+        Loaded::Active(t) => {
+            let work = CheckedWork::load(w, &t)?;
+            match work.save(w, &t, response, generator)? {
+                SaveLlmOutcome::Invalid => {
+                    if let Some(target) = work.failure_target(w, &t)? {
+                        return Ok(LeasedReply::Invalid(target));
+                    }
+                    CompleteLlmOutcome::Stale
+                }
+                SaveLlmOutcome::Stale => CompleteLlmOutcome::Stale,
+                saved @ (SaveLlmOutcome::Saved | SaveLlmOutcome::Published) => {
+                    clear_retry(w, id)?;
+                    if saved == SaveLlmOutcome::Published {
+                        CompleteLlmOutcome::Published
+                    } else {
+                        CompleteLlmOutcome::Saved
+                    }
+                }
+            }
+        }
+    };
+    processed(w, id)?;
+    Ok(LeasedReply::Finished(outcome))
+}
+
+fn completed_failure(outcome: FailLlmOutcome) -> CompleteLlmOutcome {
+    match outcome {
+        FailLlmOutcome::Released => CompleteLlmOutcome::Invalid,
+        FailLlmOutcome::Stale => CompleteLlmOutcome::Stale,
+        FailLlmOutcome::MarkedFailed => CompleteLlmOutcome::MarkedFailed,
+        FailLlmOutcome::AlreadyProcessed => CompleteLlmOutcome::AlreadyProcessed,
+    }
+}
+
 fn processed(w: &Writer<'_>, id: RequestId) -> Result<()> {
     w.execute(
         "DELETE FROM llm_request WHERE request_id=? AND submission_id IS NULL",
@@ -576,14 +696,19 @@ fn clear_retry(w: &Writer<'_>, id: RequestId) -> Result<()> {
     Ok(())
 }
 fn retry(w: &Writer<'_>, id: RequestId, t: &Ticket, max: Option<u32>) -> Result<FailLlmOutcome> {
-    let current = if t.stage == Stage::Entity {
-        entity_failure_current(w, t)?
-    } else {
-        revalidate(w, t)?.is_some()
-    };
-    if !current {
+    let work = CheckedWork::load(w, t)?;
+    let Some(target) = work.failure_target(w, t)? else {
         return Ok(FailLlmOutcome::Stale);
-    }
+    };
+    record_failure(w, id, &target, max)
+}
+
+fn record_failure(
+    w: &Writer<'_>,
+    id: RequestId,
+    target: &FailureTarget,
+    max: Option<u32>,
+) -> Result<FailLlmOutcome> {
     let Some(max) = max else {
         return Ok(FailLlmOutcome::Released);
     };
@@ -620,9 +745,6 @@ fn retry(w: &Writer<'_>, id: RequestId, t: &Ticket, max: Option<u32>) -> Result<
     if failures < i64::from(max) {
         return Ok(FailLlmOutcome::Released);
     }
-    Ok(if mark_work(w, t)? {
-        FailLlmOutcome::MarkedFailed
-    } else {
-        FailLlmOutcome::Stale
-    })
+    target.mark(w)?;
+    Ok(FailLlmOutcome::MarkedFailed)
 }

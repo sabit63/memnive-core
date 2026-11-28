@@ -30,7 +30,8 @@ pub struct LeaseLlmRequests<'a> {
     pub ttl_ms: i64,
     /// For `Plan`: only lease groups whose `first_pending_saved_at <= cutoff`.
     pub plan_ready_before: Option<i64>,
-    /// Filter for `Contents`; ignored for other stages.
+    /// Filter for `Contents`; ignored for other stages. Batch delivery treats
+    /// `All` as `DraftOnly` and rejects `SectionRebuildOnly`.
     pub contents_kind: ContentsWorkKind,
 }
 
@@ -99,6 +100,7 @@ pub enum LlmRequestStatus {
 }
 
 /// Binds surviving leases to a submission before its first network call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BeginLlmBatch<'a> {
     pub submission_id: SubmissionId,
     pub provider_id: &'a str,

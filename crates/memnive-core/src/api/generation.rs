@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use super::batch::BatchReply;
 use super::transport::{self, Auth, Post};
 use super::{ApiError, ApiErrorKind, ApiKey, Generator, Reply, TokenUsage, unless_cancelled};
 use crate::hash::FieldHasher;
@@ -473,37 +474,37 @@ fn read_reply(
     let text = std::str::from_utf8(bytes).map_err(|_| ApiErrorKind::InvalidResponse)?;
     let envelope: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|_| ApiErrorKind::InvalidResponse)?;
+    let reply = read_reply_value(format, &envelope)?;
+    Ok(Reply {
+        text: reply.text,
+        usage: reply.usage,
+        stop_reason: reply.stop_reason,
+        generator_id,
+    })
+}
+
+fn read_reply_value(format: RequestFormat, envelope: &Value) -> Result<BatchReply, ApiError> {
     if !envelope.is_object() {
         return Err(ApiErrorKind::InvalidResponse.into());
     }
 
+    let usage = reply_usage(format, envelope);
     if matches!(format, RequestFormat::AnthropicMessages { .. }) {
-        return read_anthropic_reply(&envelope, generator_id);
+        return read_anthropic_reply(envelope, usage);
     }
-    let counts = &envelope["usage"];
-    let usage = TokenUsage {
-        input_tokens: token_count(&counts["prompt_tokens"]),
-        output_tokens: token_count(&counts["completion_tokens"]),
-        cached_input_tokens: token_count(&counts["prompt_tokens_details"]["cached_tokens"]),
-        reasoning_output_tokens: token_count(
-            &counts["completion_tokens_details"]["reasoning_tokens"],
-        ),
-    };
     let choice = &envelope["choices"][0];
     let text = choice["message"]["content"].as_str().ok_or(ApiError {
         kind: ApiErrorKind::InvalidResponse,
         usage,
     })?;
-    Ok(Reply {
+    Ok(BatchReply {
         text: text.to_owned(),
         usage,
         stop_reason: choice["finish_reason"].as_str().map(str::to_owned),
-        generator_id,
     })
 }
 
-fn read_anthropic_reply(envelope: &Value, generator_id: GeneratorId) -> Result<Reply, ApiError> {
-    let usage = anthropic_usage(envelope);
+fn read_anthropic_reply(envelope: &Value, usage: TokenUsage) -> Result<BatchReply, ApiError> {
     let invalid = || ApiError {
         kind: ApiErrorKind::InvalidResponse,
         usage,
@@ -527,12 +528,26 @@ fn read_anthropic_reply(envelope: &Value, generator_id: GeneratorId) -> Result<R
         return Err(invalid());
     }
 
-    Ok(Reply {
+    Ok(BatchReply {
         text,
         usage,
         stop_reason: envelope["stop_reason"].as_str().map(str::to_owned),
-        generator_id,
     })
+}
+
+fn reply_usage(format: RequestFormat, envelope: &Value) -> TokenUsage {
+    if matches!(format, RequestFormat::AnthropicMessages { .. }) {
+        return anthropic_usage(envelope);
+    }
+    let counts = &envelope["usage"];
+    TokenUsage {
+        input_tokens: token_count(&counts["prompt_tokens"]),
+        output_tokens: token_count(&counts["completion_tokens"]),
+        cached_input_tokens: token_count(&counts["prompt_tokens_details"]["cached_tokens"]),
+        reasoning_output_tokens: token_count(
+            &counts["completion_tokens_details"]["reasoning_tokens"],
+        ),
+    }
 }
 
 fn anthropic_usage(envelope: &Value) -> TokenUsage {

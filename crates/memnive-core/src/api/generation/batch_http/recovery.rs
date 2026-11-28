@@ -1,6 +1,14 @@
 //! Bounded newest-first scans after ambiguous submission.
-use super::*;
+use super::{HEADER_TIMEOUT, HttpGenerator, INVALID, ids};
+use crate::{ApiError, ApiErrorKind, BatchReceipt, BatchState, Cancel, Recovery, RecoveryQuery};
 use chrono::DateTime;
+use reqwest::Method;
+use serde_json::Value;
+use std::ops::ControlFlow;
+use url::Url;
+
+const RECOVERY_WINDOW_MARGIN_MS: i64 = 10 * 60 * 1000;
+const LISTING_GRACE_MS: i64 = 5 * 60 * 1000;
 
 impl HttpGenerator {
     fn scan_window(
@@ -25,7 +33,7 @@ impl HttpGenerator {
                     params.append_pair(if self.openai() { "after" } else { "after_id" }, id);
                 }
             }
-            let page = self.json(self.builder(Method::GET, &url)?, cancel)?;
+            let page = self.json(self.builder(Method::GET, &url)?, HEADER_TIMEOUT, cancel)?;
             for row in page["data"].as_array().ok_or(INVALID)? {
                 let time = if self.openai() {
                     row["created_at"]
@@ -37,13 +45,10 @@ impl HttpGenerator {
                         .map_err(|_| INVALID)?
                         .timestamp_millis()
                 };
-                if time < query.started_at.saturating_sub(600_000) {
+                if time < query.started_at.saturating_sub(RECOVERY_WINDOW_MARGIN_MS) {
                     return Ok(());
                 }
-                if query
-                    .ended_at
-                    .is_some_and(|t| time > t.saturating_add(600_000))
-                {
+                if time > query.ended_at.saturating_add(RECOVERY_WINDOW_MARGIN_MS) {
                     continue;
                 }
                 if visit(row)? {
@@ -81,9 +86,11 @@ impl HttpGenerator {
                     running = true;
                     return Ok(false);
                 }
-                let Some(url) = v["results_url"].as_str().and_then(|s| Url::parse(s).ok()) else {
+                let raw = v.get("results_url").ok_or(INVALID)?;
+                if raw.is_null() {
                     return Ok(false);
-                };
+                }
+                let url = Url::parse(raw.as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
                 let mut matches = false;
                 match self.stream(&url, cancel, |line| {
                     matches = serde_json::from_slice::<Value>(line)
@@ -94,7 +101,7 @@ impl HttpGenerator {
                 }) {
                     Ok(_)
                     | Err(ApiError {
-                        kind: ApiErrorKind::HttpStatus(404 | 410) | ApiErrorKind::InvalidResponse,
+                        kind: ApiErrorKind::HttpStatus(404 | 410),
                         ..
                     }) => {}
                     Err(e) => return Err(e),
@@ -116,6 +123,12 @@ impl HttpGenerator {
             return Ok(Recovery::Found(receipt));
         }
         if self.openai() {
+            // The upload itself can still be invisible during the listing grace period.
+            if chrono::Utc::now().timestamp_millis()
+                < query.ended_at.saturating_add(LISTING_GRACE_MS)
+            {
+                return Ok(Recovery::NotYetKnown);
+            }
             let filename = format!("{submission}.jsonl");
             let mut files = Vec::new();
             self.scan_window("/v1/files", query, cancel, |v| {
@@ -124,13 +137,6 @@ impl HttpGenerator {
                 }
                 Ok(false)
             })?;
-            // A crash can leave an upload in progress. The worker records its
-            // startup time as the end of the search window before orphan cleanup.
-            if query.ended_at.is_none_or(|end| {
-                chrono::Utc::now().timestamp_millis() < end.saturating_add(300_000)
-            }) {
-                return Ok(Recovery::NotYetKnown);
-            }
             for url in files {
                 self.remove(&url, cancel)?;
             }

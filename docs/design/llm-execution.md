@@ -122,12 +122,12 @@ sequenceDiagram
 
 ### モデル向けの簡易ID
 
-LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使います。対応は同じ入力から同じ規則で作り直せるので記録しません。
+LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使います。通常の `contents` はチャンクごとに Claim と簡易 ID の対応を DB に保存し、再起動後も同じ番号で応答を解釈します。
 
 | 表記 | 使う段階 | 意味 |
 | --- | --- | --- |
 | `m1…` | 1 | 入力の Memory の範囲。読む順に付けます |
-| `c1…` | 1・2 | 1 では応答内の Claim。2 では入力の Claim を行番号の順に並べた番号で、1 回の抽出の中で通し番号です。作り直しの組では `c1` から付けます |
+| `c1…` | 1・2 | 1 では応答内の Claim。通常の 2 では元の抽出チャンク番号、次に Claim 行番号の順で付ける通し番号。組の作り直しでは残った Claim を行番号順に並べて `c1` から付けます |
 | `d1…` | 2 | 応答内の Topic 案 |
 | `e1…` | 2・3 | 2 では応答内の Entity。3 は比較元が `e1`、候補のメンバーが `e2` から。先に各候補の必ず入れるメンバーに候補の順で付け、続けて入る分のメンバーに入れた順で付けます。1 つの候補の中で番号が続くとは限りません。3 の応答は `eN` を参照しません |
 | `p1…` | 3・4 | 3 では候補のプロフィール（入力に入れた順）。4 では調査元と候補の組（候補の順） |
@@ -149,7 +149,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 
 ### プロンプト・生成を変えたとき
 
-プロンプトの指紋は `core` が段階ごとに指示文と応答 Schema から作ります。指示文も Schema も `core` に埋め込まれているので、変わるのは `core` を入れ替えたときです。札はプロセスの中だけにあるので、入れ替えの前の札は残りません。生成（モデルや設定）は呼び出し側が選びます。
+プロンプトの指紋は `core` が段階ごとに指示文と応答 Schema から作ります。指示文も Schema も `core` に埋め込まれているので、変わるのは `core` を入れ替えたときです。貸出し時の指紋と入力形式の版は DB に残ります。再起動後も応答を回収でき、どちらかが現行の値と異なると保存時に `Stale` を返します。生成（モデルや設定）は呼び出し側が選びます。
 
 `core` は、プロンプトや生成が変わっても公開済みの知識を自動では作り直しません。古いものを見分ける記録とやり直しを始める操作を持ち、いつ作り直すかは呼び出し側が決めます。どの段階でも、失敗の印の付いた対象は指紋や判断の回が変わっても一覧に戻りません（`clear_llm_failures` で戻します）。
 
@@ -177,6 +177,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 
 | 抽出の記録が消える時 | 理由 |
 | --- | --- |
+| 入力上限変更によるドラフト破棄 | そのドラフトで初めて使った生成記録だけを消します。公開済みの抽出や Section の作り直しで使った記録は残ります |
 | 会話の作り直し | 作り直しの前にその会話の記録をすべて消します。Memory が残っていない会話でも消すので一覧から外れます |
 | 忘却で、その会話の Memory が 1 件も残らないとき | 会話の知識がなくなるためです。Memory が残るときは消えた知識を作った生成の記録も残し、古い会話を見落とさないようにします |
 | `clear_scope`・Scope の削除 | 途中の状態や失敗の印と同じく消します |
@@ -206,7 +207,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 - **読む範囲の固定**。最初の貸出しで最大の Memory 行番号と入力上限を固定し、発言順に全チャンクの Memory と文字範囲を保存します。新着の Memory は次の回で扱います。入力上限の変更時は現段階のリースが解放されてから未完了の回を切り直します。
 - **分け方と持ち越しなし**: 分け方は `core` が決め、同じ範囲を 2 回読ませません。
   - 1 回の入力には読む順に次の Memory の未読部分が丸ごと収まる限り足し、入力の先頭の Memory が丸ごと収まらないときだけその Memory を分けて収まる先頭の 1 片だけを入れます（境目は空行（段落）・文・語・書記素・文字の順、[text/split.rs](../../crates/memnive-core/src/text/split.rs)）。続きは次の呼出しの先頭に入ります。
-  - 応答を保存するたびに読んだ位置を進めるため、分けた Memory は重ならない範囲を何回かに分けて読ませます。
+  - 応答を保存すると、そのチャンクが完了します。応答が到着する順序によらず、各チャンクは最初の貸出しで固定した範囲を読みます。
   - LLM が内容を保留して次の回に回す仕組み（持ち越し）はありません（保留を覚え同じ Memory を 2 回読ませて重複を見分ける規則で内容が落ちるリスクを避けるため）。区切りをまたぐ条件や指示語は抽出では補わず、区切りの前後の Claim は Vector で候補の組になれば公開後の訂正・撤回の調査が比べます。
   - Memory の一部だけを入れたときは、本文の前に `continuesBefore`・`continuesAfter` を真偽値で書き、前と後に続きがあるかを伝えます。丸ごと入れた Memory ではこの 2 行を省きます。
 
@@ -696,6 +697,8 @@ Entity は公開した後に書き換えません。同じ対象であること�
 
 | 確認したい箇所 | 主な実装 |
 | --- | --- |
+| チャンク分割・貸出し・応答の保存 | [chunks.rs](../../crates/memnive-core/src/llm/chunks.rs)、[request.rs](../../crates/memnive-core/src/llm/request.rs)、[request_types.rs](../../crates/memnive-core/src/llm/request_types.rs) |
+| バッチの送信・回収・再開 | [バッチの永続状態](../../crates/memnive-core/src/llm/batch.rs)、[Provider の契約](../../crates/memnive-core/src/api/batch.rs)、[HTTP 実装](../../crates/memnive-core/src/api/generation/batch_http.rs) |
 | 一覧・準備・保存・失敗の印 | [llm.rs](../../crates/memnive-core/src/llm.rs)、[ticket.rs](../../crates/memnive-core/src/llm/ticket.rs)、[target.rs](../../crates/memnive-core/src/llm/target.rs) |
 | プロンプト・応答 Schema・入力の整形 | [prompt.rs](../../crates/memnive-core/src/llm/prompt.rs)、[prompts/](../../crates/memnive-core/src/llm/prompts)、[markdown.rs](../../crates/memnive-core/src/llm/markdown.rs) |
 | 1・2: 抽出・途中の状態・公開 | [extraction.rs](../../crates/memnive-core/src/llm/extraction.rs)、[plan.rs](../../crates/memnive-core/src/llm/plan.rs)、[contents.rs](../../crates/memnive-core/src/llm/contents.rs)、[text/split.rs](../../crates/memnive-core/src/text/split.rs)、[time/bounds.rs](../../crates/memnive-core/src/time/bounds.rs) |

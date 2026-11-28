@@ -409,7 +409,7 @@ pub(super) fn save(
         writer.check()?;
         claim.store(writer, scope, group, index)?;
     }
-    origin::record_extraction(writer, scope, group, ticket.stage, generator)?;
+    origin::record_extraction(writer, ticket, group, generator)?;
     super::chunks::finish(writer, ticket, group, chunk, prepared.max_row)
 }
 

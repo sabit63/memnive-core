@@ -6,7 +6,7 @@ use crate::types::Stage;
 
 /// What one prepared LLM input was built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ticket {
+pub(crate) struct Ticket {
     pub(super) chunk: Option<i64>,
     pub(crate) stage: Stage,
     pub(crate) scope_id: ScopeId,

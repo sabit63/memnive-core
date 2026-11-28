@@ -229,6 +229,7 @@ CREATE TABLE extraction_origin (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     group_id BLOB NOT NULL CHECK (length(group_id) = 16),
     origin_row_id INTEGER NOT NULL REFERENCES llm_origin(row_id),
+    draft_only INTEGER NOT NULL DEFAULT 0 CHECK (draft_only IN (0, 1)),
     PRIMARY KEY (scope_id, group_id, origin_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -327,18 +328,19 @@ CREATE TABLE extraction_chunk (
 
 CREATE TABLE extraction_chunk_memory (
     chunk_row_id INTEGER NOT NULL REFERENCES extraction_chunk(chunk_row_id) ON DELETE CASCADE,
-    position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
     input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
-    start_char INTEGER NOT NULL, end_char INTEGER NOT NULL,
+    start_char INTEGER NOT NULL CHECK (start_char >= 0),
+    end_char INTEGER NOT NULL CHECK (end_char > start_char),
     PRIMARY KEY(chunk_row_id,position)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX extraction_chunk_by_memory ON extraction_chunk_memory(input_row_id);
 
 CREATE TABLE extraction_chunk_claim (
     chunk_row_id INTEGER NOT NULL REFERENCES extraction_chunk(chunk_row_id) ON DELETE CASCADE,
-    position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    short_id_number INTEGER NOT NULL,
+    short_id_number INTEGER NOT NULL CHECK (short_id_number >= 1),
     PRIMARY KEY(chunk_row_id,position)
 ) STRICT, WITHOUT ROWID;
 
@@ -398,12 +400,11 @@ CREATE TABLE llm_retry_count (
     PRIMARY KEY (stage, scope_id, target_key, chunk_index)
 ) STRICT, WITHOUT ROWID;
 
+CREATE INDEX llm_retry_count_by_scope ON llm_retry_count(scope_id, target_key);
+
 CREATE TABLE llm_request_input (
     request_id BLOB PRIMARY KEY REFERENCES llm_request(request_id) ON DELETE CASCADE,
     fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
-    section_row_id INTEGER,
-    has_more INTEGER CHECK(has_more IN (0,1)),
-    judgment_mark BLOB CHECK(length(judgment_mark)=32),
     entity_comparison BLOB
 ) STRICT, WITHOUT ROWID;
 
@@ -420,7 +421,7 @@ CREATE INDEX llm_request_by_reference ON llm_request_reference(kind,record_row_i
 
 CREATE TABLE llm_retry_reference (
     stage TEXT NOT NULL, scope_id BLOB NOT NULL, target_key BLOB NOT NULL, chunk_index INTEGER NOT NULL,
-    kind TEXT NOT NULL, record_row_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('claim', 'entity')), record_row_id INTEGER NOT NULL,
     PRIMARY KEY (stage,scope_id,target_key,chunk_index,kind,record_row_id),
     FOREIGN KEY (stage,scope_id,target_key,chunk_index)
         REFERENCES llm_retry_count(stage,scope_id,target_key,chunk_index) ON DELETE CASCADE

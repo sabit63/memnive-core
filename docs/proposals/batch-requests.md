@@ -222,9 +222,9 @@ CREATE TABLE llm_retry_count (
 - **`claim.chunk_index` 列**: `claim` 表に `chunk_index INTEGER` を追加します。順不同のバッチ応答で後のチャンクが先に保存されても、`contents` の分割時に `ORDER BY chunk_index, row_id` で読むことで会話の時系列順を保ちます。
 - **チャンク表と子表の役割分担**:
   - **`plan`・通常 `contents`**: 対象 ID の順序付きリスト（`extraction_chunk_memory`・`extraction_chunk_claim`）は `extraction_chunk` 側が持ち、`llm_request.chunk_row_id` で参照することで子表の二重持ちをなくします。
-  - **`section_rebuild`（`contents`）**: 対象 Section（`section_row_id`）・`has_more` と、入力に含めた `claim` の ID・簡易 ID 番号（`cN`）を `llm_request` の子表に保持します。
-  - **`entity` 用子表**: 比較元の Entity ID、復元 ID（`restore_id`）、比較元の所属、準備時の判断の印、比較元最大組行番号、入力に載せた候補プロフィール（当たった組・相手所属・プロフィール名版・表示メンバー）と比較元 Claim を保持します。
-  - **`claim` 用子表**: 調査元の Claim ID、準備時の判断の印、および入力（または上限超過時の先頭）の候補 Claim ID の順序付きリストを保持します。
+  - **`section_rebuild`（`contents`）**: 対象 Section は `target_key` から復元します。子表には Claim の行番号と順序を保存します。保存時は組の入力を再構築し、上限に収まったかも含めて入力の指紋を照合します。
+  - **`entity` 用子表**: 比較元の Entity ID、復元 ID（`restore_id`）、比較元の所属、準備時の判断の印、比較元最大組行番号、入力に載せた候補プロフィール（当たった組・相手所属・プロフィール名版・表示メンバー）と比較元 Claim を保持します。失効用の参照には、表示の有無にかかわらず各候補プロフィール名の作成元 Entity も含めます。
+  - **`claim` 用子表**: 調査元と入力に含めた候補（上限超過時は先頭）の Claim 行番号を保持します。準備時の判断の印は入力の指紋に含めます。
 
 ### 4.2 進行規則・自動失効・有効期限・部分失敗保護
 
@@ -285,7 +285,8 @@ pub struct LeaseLlmRequests<'a> {
     pub ttl_ms: i64,
     /// For `Plan`: only lease groups whose `first_pending_saved_at <= cutoff`.
     pub plan_ready_before: Option<i64>,
-    /// Filter for `Contents`; ignored for other stages.
+    /// Filter for `Contents`; ignored for other stages. Batch delivery treats
+    /// `All` as `DraftOnly` and rejects `SectionRebuildOnly`.
     pub contents_kind: ContentsWorkKind,
 }
 
@@ -545,8 +546,10 @@ pub trait BatchGenerator: Send + Sync {
     /// Provider hard limit on wire payload bytes per batch.
     fn max_bytes(&self) -> usize;
 
-    /// Validates one item and returns its serialized wire size (including
-    /// envelope/JSONL framing) so callers can pack batches in O(N).
+    /// Fixed bytes per nonempty batch, in addition to the sum of item sizes.
+    fn batch_overhead_bytes(&self) -> usize { 0 }
+
+    /// Validates an item and returns its wire size including one separator.
     fn item_wire_bytes(&self, item: &BatchItem<'_>) -> Result<usize, BatchRefusal>;
 
     /// Checks the items as [`Self::submit`] does, without sending anything.
@@ -627,7 +630,7 @@ pub struct RecoveryQuery<'a> {
     /// When `submit` started, in UTC Unix milliseconds.
     pub started_at: i64,
     /// When `submit` returned `Unknown` (or caller startup time after a crash), in UTC Unix milliseconds.
-    pub ended_at: Option<i64>,
+    pub ended_at: i64,
     /// Receipts of other batches already known, to avoid `NotYetKnown` livelocks.
     pub exclude: &'a [&'a BatchReceipt],
 }
@@ -683,7 +686,7 @@ pub enum BatchItemEnd { ProviderError, Expired, Cancelled }
 ```
 
 - **本文と応答読取りは、同期の経路と共通です。** `openai` は `/v1/chat/completions` の本文、`anthropic` は Messages の本文をそのまま 1 件として載せ、`generator_id(stage)` も同期経路と同一です。
-- **送る前の検査と O(N) の箱詰め**: `item_wire_bytes` は `input_limit_bytes` 一致・Schema JSON の妥当性・実電文バイト数を返し、呼び出し側は自身のソフト上限と合わせて 1 件ずつ足し込むことで $O(N^2)$ の再直列化を避けます。`check` と `submit` は空バッチ・件数・合計バイト数・`request_id` 重複・全件の `input_limit_bytes` / Schema を検査し、違反があれば何も送らず `Refused` を返します。
+- **送る前の検査と O(N) の箱詰め**: `item_wire_bytes` は `input_limit_bytes` 一致・Schema JSON の妥当性・実電文バイト数を返し、呼び出し側は `batch_overhead_bytes()` を初期値とし、各項目のサイズを足して `max_bytes()` と自身のソフト上限を守ることで $O(N^2)$ の再直列化を避けます。`check` と `submit` は空バッチ・件数・合計バイト数・`request_id` 重複・全件の `input_limit_bytes` / Schema を検査し、違反があれば何も送らず `Refused` を返します。
 - **Provider に送る `custom_id` の符号化**: `SubmissionId`（16B）と `RequestId`（16B）を URL-safe base64 で固定長 `<22文字>-<22文字>` の 45 文字にし（`anthropic` の 64 文字制限・`[a-zA-Z0-9_-]` を両 Provider で満たす）、**デコード時は `-` を含み得る base64url を `split('-')` せず固定位置 `[..22]` / `b'-'` / `[23..]` でスライスして検証します**。
 - **結果の突き合わせの責務分担**:
   - `BatchGenerator::results` の実装が捨てるもの: `custom_id` の書式不正、`receipt` の `SubmissionId` と不一致の項目、同一ストリーム内で 2 回目に出た同じ `request_id`。
@@ -697,7 +700,7 @@ pub enum BatchItemEnd { ProviderError, Expired, Cancelled }
 | 操作 | `anthropic` | `openai` |
 | --- | --- | --- |
 | 送信（`submit`） | `POST /v1/messages/batches` に `custom_id` と Messages 本文の組を送ります | JSONL ファイルを上げ（`POST /v1/files`, `purpose = "batch"`, 期限 25 時間, `.jsonl` 拡張子付きのファイル名に `SubmissionId`）、`POST /v1/batches` でバッチを作ります（`completion_window = "24h"`, `output_expires_after = 72時間 (259,200秒)`, `metadata` に `SubmissionId`） |
-| 探し直し（`recover`） | 探索窓内のバッチ一覧を取り、終了済みバッチは `results_url` の先頭 1 行の `custom_id` で判別します（他アプリの `results_url == null`・404/410・巨大/不正行はスキップ）。`exclude` 外の実行中バッチが窓内に残る間だけ `NotYetKnown` を返します | バッチ一覧から `metadata` の `SubmissionId` で判別します。バッチが見つからず入力ファイルだけ残っている場合、`ended_at` から短い猶予（5 分）の間は一覧反映遅延を考慮して `NotYetKnown` を返し、猶予経過後に入力ファイルを消して `NotFound` を返します |
+| 探し直し（`recover`） | 探索窓内のバッチ一覧を取り、終了済みバッチは `results_url` の先頭 1 行の `custom_id` で判別します（他アプリの `results_url == null`・404/410・巨大/不正行はスキップ）。不正な URL・別オリジン・圧縮応答などの異常はエラーとして返します。`exclude` 外の実行中バッチが窓内に残る間だけ `NotYetKnown` を返します | バッチ一覧から `metadata` の `SubmissionId` で判別します。バッチが見つからなければ、`ended_at` から5分間はバッチ一覧だけを確認し、`NotYetKnown` を返します。猶予後も見つからなければ入力ファイルを探し、該当ファイルをすべて削除して `NotFound` を返します。該当ファイルが0件でも同じです |
 | 状態（`poll`） | `processing_status == "ended"` なら終了。`cancel_initiated_at` あり → `Cancelled`、`request_counts.succeeded > 0` → `Completed`、全件 `expired` → `Expired`、それ以外 → `Failed` | `status` が `completed` / `failed` / `expired` / `cancelled` なら対応する `BatchEnd` として終了 |
 | 結果（`results`） | 終了後に `results_url` の JSONL を 1 行ずつ読みます。期限切れ（`results_url == null`・404/410）なら `BatchResults::Expired` | `output_file_id` と `error_file_id` を順に読みます（どちらも無い場合・`failed` バッチは 0 件渡して `Complete`、残項目は呼び出し側が扱う）。404/410 なら `BatchResults::Expired` |
 | 取消し（`cancel_batch`） | `POST /v1/messages/batches/{id}/cancel` | `POST /v1/batches/{id}/cancel` |
@@ -712,11 +715,12 @@ pub enum BatchItemEnd { ProviderError, Expired, Cancelled }
   - **ページング上限**: 一覧 API の走査にはページ上限（例: 10 ページ / 1,000 件）を置きます。上限に達して探索窓の下限時刻まで辿り着けなかった場合、見落としによる二重送信を防ぐため `NotFound` には倒さず `Err(ApiError)` を返します。
   - **`exclude` によるライブロック回避**: 未着の `unknown` バッチが残った後に新しいバッチを送り続けても、`exclude` 済みのバッチと `ended_at + 余裕` より後のバッチは無視するため、`NotYetKnown` の無限ループに陥らず有限時間で収束します。
 - **項目エラーの分類**:
-  - `openai` の `status_code` が `429`・`408`・`5xx`、および `anthropic` の `rate_limit_error`・`overloaded_error`・`api_error` は一時失敗のため `Retryable { end: BatchItemEnd::ProviderError, .. }` に分類します（`Refused` にすると誤って `llm_failure` が付いてしまうため）。
+  - `openai` の `status_code` が `429`・`408`・`5xx` の場合、または `rate_limit_exceeded` が報告された場合は、`Retryable { end: BatchItemEnd::ProviderError, .. }` を返します。`anthropic` の `rate_limit_error`・`overloaded_error`・`api_error`・`timeout_error` も同じ一時失敗として扱います。
+  - `openai` の項目に未知の `error` があり、`status_code` が 2xx の場合は、本文の使用量を保持して `InvalidResponse` を返します。
   - 要求不正（`400`・`422`・`invalid_request_error`）を `Refused`、期限切れを `Retryable { end: BatchItemEnd::Expired, .. }`、取消しを `Retryable { end: BatchItemEnd::Cancelled, .. }` に分類します。
 - **終了状態と結果回収**: `BatchEnd::Cancelled`・`Expired`・`Failed` のバッチであっても、完了済み項目や個別エラーが結果として返る場合があるため、`poll` が `Ended` を返したらまず `results` を呼びます。
 - **通信の規則**:
-  - 固定ホスト（`anthropic` の `results_url` へ `x-api-key` を送る前に、スキーム・ホスト・ポートが `HttpGenerator` のベース URL と一致することを検証）、リダイレクトをたどらない、自動再送しない、圧縮応答を受け付けない、1 件 16 MiB 上限とストリーム全体の上限、受信アイドルタイムアウト＋長い全体タイムアウト、JSONL 用の `Accept` ヘッダと 0 バイト空出力ファイルの許容、`multipart/form-data`、API キーをデバッグ出力に出さないことを守ります（[通信の規則](../design/api-clients.md#通信の規則)）。
+  - 固定ホスト（`anthropic` の `results_url` へ `x-api-key` を送る前に、スキーム・ホスト・ポートが `HttpGenerator` のベース URL と一致することを検証）、リダイレクトをたどらない、自動再送しない、圧縮応答を受け付けない、改行（LF または CRLF）を除く 1 行 16 MiB 上限とストリーム全体の上限、受信アイドルタイムアウト＋長い全体タイムアウト、JSONL 用の `Accept` ヘッダと 0 バイト空出力ファイルの許容（結果ファイル中の空行は不正な JSON として扱う）、`multipart/form-data`、API キーをデバッグ出力に出さないことを守ります（[通信の規則](../design/api-clients.md#通信の規則)）。
 
 ## 7. 呼び出し側（Worker）との契約
 
@@ -732,7 +736,7 @@ pub enum BatchItemEnd { ProviderError, Expired, Cancelled }
   1. **借り出しと箱詰め**: `lease_llm_requests(batch = true)` で借り、`request: None`（入力上限超過）は `admit` 確認後に `fail_llm_request(id, Some(1))`（`admit` 拒否時は `cancel_llm_request(id)`）を呼びます。`item_wire_bytes` と `check` でバッチを組み立て、使わなかった `request_id` は `cancel_llm_request` で解放します。
   2. **原子的なバッチ登録**: 送信直前に `core.begin_llm_batch` を呼びます。1 トランザクション内で今も `'active'` な `request_id` だけが `llm_batch(state = 'unknown')` に紐づくため、直前に忘却・作り直しされた項目は自動で除外され、アップロード中に `forget` 等をブロックする必要もありません。返された空でないリストで `submit` を呼びます。
   3. **`submit` 結果の反映**: `Ok(receipt)` なら `record_llm_batch_submitted`、`NotSent`/`Refused` なら `finish_llm_batch`（配下の未処理項目を一括解放＋削除）、`Unknown` なら `record_llm_batch_unknown_ended` を呼んで `recover` へ進みます。
-  4. **探し直しと状態確認**: `recover` には `list_llm_batches` で得た他の既知 `BatchReceipt` を `exclude` に渡します。`Found(receipt)` で `record_llm_batch_submitted`、`NotFound` で `finish_llm_batch` を呼びます。`poll` で `Ended(end)` を確認します。
+  4. **探し直しと状態確認**: クラッシュ後に `unknown` の `ended_at` が空なら、復旧開始時刻を `record_llm_batch_unknown_ended` で一度だけ記録します。毎回の `recover` に保存済みの時刻を渡します。`recover` には `list_llm_batches` で得た他の既知 `BatchReceipt` を `exclude` に渡します。`Found(receipt)` で `record_llm_batch_submitted`、`NotFound` で `finish_llm_batch` を呼びます。`poll` で `Ended(end)` を確認します。
   5. **結果回収**: `results` を呼び、1 件ごとに `status != Processed` の項目について `record_llm_usage(batch = true)`（`call_id` べき等、`Cancelled` は非記録、`UnknownScope` が返っても止めず先へ進む）を呼んだ上で、成功応答は `complete_llm_request`、`Refused` は `fail_llm_request` に渡します。呼び出し側の `admit` が真のときだけ `max_invalid = Some(n)` を渡し、設定変更や `allow_generation` 無効化時・`InvalidResponse`・`Retryable` は `max_invalid = None` として誤った `llm_failure` を防ぎます。`BatchResults::Stopped` なら削除へ進まず再開を待ち、`Complete` 後の欠落項目や `Expired` 時は `mark_llm_batch_deleting` で未処理項目を解放します。
   6. **削除**: `mark_llm_batch_deleting` → `BatchGenerator::delete` → 成功時に `finish_llm_batch` を呼び、DB から `llm_batch` と配下 `llm_request` を消去します。
 - **観測とキャンセルの土台**:

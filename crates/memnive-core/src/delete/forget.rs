@@ -62,7 +62,9 @@ pub(super) fn forget(
 
     // A draft can point at a Claim that is about to be removed.
     for &group in &groups {
-        discard_extraction(w, scope_id, group)?;
+        if discard_extraction(w, scope_id, group)? {
+            crate::llm::retain_draft_origins(w, scope_id, group)?;
+        }
         // The input of the group changed, with or without a draft: a stage
         // that failed on the old input may be tried again.
         clear_group_failures(w, scope_id, group)?;

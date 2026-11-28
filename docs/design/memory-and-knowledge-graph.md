@@ -192,7 +192,7 @@ flowchart TD
 | `entity_candidate` | 同一性判断の候補の組（Scope を持ちます）と、比べ済みの印（比べたときのプロンプトの指紋と判断の回から作る値） | どちらかの Entity を消すとき |
 | `claim_candidate` | 訂正・撤回の調査の候補の組（発言日時の新しい Claim → 古い Claim）と、判断を保存したときの印。諦めた組は印の代わりに失敗の値 | どちらかの Claim を消すとき。失敗の値は `clear_llm_failures` で空に戻り、前の判断は比べ直して保存するまで有効です |
 | `llm_judgment_round` | `entity`・`claim` の段階の Scope ごとの判断の回 | Scope を消すとき |
-| `extraction_origin` | 会話ごとの、抽出に使った段階・プロンプトの指紋・生成の識別子の組（`llm_origin` の行） | 会話の作り直し、Memory が 1 件も残らない忘却、`clear_scope`、Scope を消すとき |
+| `extraction_origin` | 会話ごとの、抽出に使った段階・プロンプトの指紋・生成の識別子の組（`llm_origin` の行） | 入力上限変更でドラフトを破棄するとき（そのドラフトだけの記録）、会話の作り直し、Memory が 1 件も残らない忘却、`clear_scope`、Scope を消すとき |
 | `llm_failure` | 段階・Scope・対象の鍵ごとの失敗の印（`claim` の印は `claim_candidate` に持ちます） | その対象の応答を保存したとき、`entity` の比較元に候補の組を新しく書いたとき、`clear_llm_failures`。忘却ではまとまりの `plan`・`contents` と影響を受けた組の `contents` の印も外れます |
 | `vector_failure` など | 接続先・記録ごとの Vector の失敗の印 | Vector を保存したとき、`clear_vector_failures` |
 

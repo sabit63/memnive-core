@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use super::LlmWorkQuery;
+use super::{CompleteLlmOutcome, LlmWorkQuery};
 use crate::api::{ApiError, ApiErrorKind, Generator};
 use crate::cancel::Cancel;
 use crate::db::Core;
@@ -99,8 +99,9 @@ impl Core {
     /// Callers check there whether they may still send this Scope's data with
     /// this generator.
     ///
-    /// This is the standard path. The listing, preparation, saving, failure
-    /// marking and usage methods are the lower layer for tests, benchmarks and batching.
+    /// This is the sequential path. Batch callers lease work with
+    /// [`Core::lease_llm_requests`], register it with [`Core::begin_llm_batch`],
+    /// and record usage and outcomes as provider results arrive.
     ///
     /// # Errors
     /// Returns [`Error::Invalid`] for an out-of-range policy and [`Error::Cancelled`]
@@ -214,7 +215,6 @@ impl Core {
             // Keep the usage and result of a returned call even if cancellation was raised.
             // A failed usage record must not discard a paid-for response, so it is
             // reported after the save.
-            let finish = Cancel::new();
             let recorded = self.record_llm_usage(
                 &LlmUsageRecord {
                     batch: false,
@@ -240,41 +240,25 @@ impl Core {
             let recorded = if scope_gone { Ok(()) } else { recorded };
             let outcome = match reply {
                 Ok(reply) => {
-                    let failures: u32 = self.read(&finish, |db| {
-                        Ok(db.query_row(
-                            "SELECT coalesce((SELECT failures FROM llm_retry_count
-                          WHERE stage=? AND scope_id=? AND target_key=? AND chunk_index=?
-                            AND work_hash=? AND generator_id=?), 0)",
-                            rusqlite::params![
-                                stage.as_str(),
-                                work.scope_id,
-                                work.target_key,
-                                work.chunk_index,
-                                work.work_hash,
-                                spec.generator_id
-                            ],
-                            |row| row.get(0),
-                        )?)
-                    })?;
-                    let admitted = failures < policy.max_invalid - 1 || admit(work.scope_id);
-                    let result = self.complete_llm_request(
+                    let result = self.complete_step_reply(
                         id,
-                        &reply.text,
-                        reply.generator_id,
-                        admitted.then_some(policy.max_invalid),
+                        &reply,
+                        policy.max_invalid,
+                        || admit(work.scope_id),
                         &finish,
                     );
                     recorded?;
                     match result? {
-                        super::CompleteLlmOutcome::Saved => LlmStepOutcome::Saved,
-                        super::CompleteLlmOutcome::Published => LlmStepOutcome::Published,
-                        super::CompleteLlmOutcome::Stale
-                        | super::CompleteLlmOutcome::AlreadyProcessed => LlmStepOutcome::Stale,
-                        super::CompleteLlmOutcome::Invalid if admitted => continue,
-                        super::CompleteLlmOutcome::Invalid => LlmStepOutcome::NotAdmitted,
-                        super::CompleteLlmOutcome::MarkedFailed => {
+                        Some(CompleteLlmOutcome::Saved) => LlmStepOutcome::Saved,
+                        Some(CompleteLlmOutcome::Published) => LlmStepOutcome::Published,
+                        Some(CompleteLlmOutcome::Stale | CompleteLlmOutcome::AlreadyProcessed) => {
+                            LlmStepOutcome::Stale
+                        }
+                        Some(CompleteLlmOutcome::Invalid) => continue,
+                        Some(CompleteLlmOutcome::MarkedFailed) => {
                             LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse)
                         }
+                        None => LlmStepOutcome::NotAdmitted,
                     }
                 }
                 Err(error) => {

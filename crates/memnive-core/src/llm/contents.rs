@@ -292,7 +292,7 @@ pub(super) fn save(
     let group = match &prepared.context {
         Context::Draft { group, .. } | Context::Section { group, .. } => *group,
     };
-    origin::record_extraction(writer, scope, group, ticket.stage, generator)?;
+    origin::record_extraction(writer, ticket, group, generator)?;
     match prepared.context {
         Context::Draft {
             group,

@@ -173,6 +173,7 @@ pub(super) fn publish_group(
         index_knowledge(writer, KnowledgeText::Claim, row.get(0)?, &text)?;
     }
     publish_topics_and_entities(writer, scope, Publication::Group(group))?;
+    super::origin::retain_draft_origins(writer, scope, group)?;
     writer.execute(MARK_GROUP_DONE_SQL, params![scope, group, max_row])?;
     writer.execute(
         "DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?",

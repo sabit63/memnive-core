@@ -36,12 +36,19 @@ impl crate::testing::TestDb {
         cancel: &Cancel,
     ) -> Result<SaveLlmOutcome> {
         self.write(cancel, |writer| {
-            save_work(writer, ticket, response, generator)
+            CheckedWork::load(writer, ticket)?.save(writer, ticket, response, generator)
         })
     }
 
     pub(crate) fn mark_llm_failed(&self, ticket: &Ticket, cancel: &Cancel) -> Result<bool> {
-        self.write(cancel, |writer| mark_work(writer, ticket))
+        self.write(cancel, |writer| {
+            let work = CheckedWork::load(writer, ticket)?;
+            let Some(target) = work.failure_target(writer, ticket)? else {
+                return Ok(false);
+            };
+            target.mark(writer)?;
+            Ok(true)
+        })
     }
 }
 pub(super) fn prepare_work(
@@ -80,7 +87,7 @@ pub(super) fn prepare_work(
             )?.exists(params![ticket.scope_id,group])?,
             _ => false,
         };
-        if !exists || !chunks::ensure(w, &ticket, group)? {
+        if !exists || chunks::ensure(w, &ticket, group)? != chunks::Split::Ready {
             return Ok(None);
         }
         ticket.chunk = w

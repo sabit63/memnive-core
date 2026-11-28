@@ -84,14 +84,18 @@ pub(super) struct ComparisonTicket {
 }
 
 impl ComparisonTicket {
-    pub(super) fn entity_rows(&self, source: i64) -> impl Iterator<Item = i64> + '_ {
-        std::iter::once(source).chain(self.matches.iter().flat_map(|profile| {
-            profile
-                .pairs
-                .iter()
-                .map(|pair| pair.member)
-                .chain(profile.extra_members.iter().copied())
-        }))
+    pub(super) fn entity_rows(&self, w: &Writer<'_>, source: i64) -> Result<BTreeSet<i64>> {
+        let mut entities = BTreeSet::from([source]);
+        let mut creator = w.prepare_cached(
+            "SELECT creator_entity_row_id FROM entity_profile_name WHERE row_id = ?",
+        )?;
+        for profile in &self.matches {
+            w.check()?;
+            entities.insert(creator.query_row([profile.name_version], |r| r.get(0))?);
+            entities.extend(profile.pairs.iter().map(|pair| pair.member));
+            entities.extend(&profile.extra_members);
+        }
+        Ok(entities)
     }
     pub(super) fn claim_rows(&self) -> impl Iterator<Item = i64> + '_ {
         self.source_claims
@@ -387,10 +391,11 @@ pub(in crate::llm) fn accepts_response(input: &input::EntityInput, response: &st
     }
 }
 
-pub(super) fn save(writer: &Writer<'_>, ticket: &Ticket, response: &str) -> Result<SaveLlmOutcome> {
-    if !matches_ticket(writer, ticket)? {
-        return Ok(SaveLlmOutcome::Stale);
-    }
+pub(super) fn save_validated(
+    writer: &Writer<'_>,
+    ticket: &Ticket,
+    response: &str,
+) -> Result<SaveLlmOutcome> {
     let (Some(data), Some(source)) = (&ticket.entity_comparison, ticket.target_key.entity_source())
     else {
         return Err(crate::Error::Corrupt("Entity comparison ticket"));
