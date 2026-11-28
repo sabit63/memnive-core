@@ -1,3 +1,4 @@
+mod claim_input;
 mod claim_vectors;
 mod entity_evidence;
 mod extraction;
