@@ -113,7 +113,8 @@ pub(super) const SECTION_CLAIMS_SQL: &str =
     "SELECT c.row_id, c.claim_id, c.text, c.position FROM claim c INDEXED BY claim_by_section
                  JOIN section s ON s.row_id = c.section_row_id
                  WHERE c.scope_id = ?1 AND c.section_row_id = ?3 AND ?2 IS NULL
-                   AND c.group_id = s.group_id AND c.known_from IS NOT NULL ORDER BY c.row_id";
+                   AND c.group_id = s.group_id AND c.known_from IS NOT NULL
+                 ORDER BY c.chunk_index, c.row_id";
 
 impl Context {
     fn load(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Self>> {

@@ -438,13 +438,12 @@ pub(super) fn write_candidate_pairs(
             "WITH pair AS (
                  SELECT c.scope_id, c.row_id AS source_id,
                         CASE c.row_id WHEN ?2 THEN ?3 ELSE ?2 END AS candidate_id
-                 FROM claim AS c WHERE c.row_id IN (?2, ?3) AND {has_vector}
-                 ORDER BY coalesce((
-                     SELECT max(coalesce(m.occurred_at, m.saved_at))
-                     FROM claim_evidence AS e
-                     JOIN memory_input AS m ON m.row_id = e.input_row_id
-                     WHERE e.claim_row_id = c.row_id
-                 ), 0) DESC, c.row_id DESC
+                 FROM claim AS c
+                 LEFT JOIN claim_evidence AS e ON e.claim_row_id = c.row_id
+                 LEFT JOIN memory_input AS m ON m.row_id = e.input_row_id
+                 WHERE c.row_id IN (?2, ?3) AND {has_vector}
+                 ORDER BY coalesce(m.occurred_at, m.saved_at, 0) DESC,
+                          m.row_id DESC, e.start_char DESC, c.row_id DESC
                  LIMIT 1
              )
              INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id,

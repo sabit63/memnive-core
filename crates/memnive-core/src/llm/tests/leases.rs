@@ -37,6 +37,179 @@ fn attach(db: &TestDb, ids: &[RequestId]) -> SubmissionId {
 }
 
 #[test]
+fn reversed_batch_replies_keep_the_later_equal_time_memory_as_claim_source() {
+    let original = "Friday launch is planned.";
+    let withdrawal = "Friday launch is cancelled.";
+    assert_reversed_claim_direction(
+        &[original.repeat(7), withdrawal.repeat(7)],
+        original,
+        withdrawal,
+    );
+}
+
+#[test]
+fn reversed_batch_replies_keep_the_later_memory_fragment_as_claim_source() {
+    let original = "Friday launch is planned.";
+    let withdrawal = "Friday launch is cancelled.";
+    let body = format!("{}\n\n{}", original.repeat(7), withdrawal.repeat(7));
+    assert_reversed_claim_direction(&[body], original, withdrawal);
+}
+
+fn assert_reversed_claim_direction(bodies: &[String], original: &str, withdrawal: &str) {
+    let db = TestDb::new();
+    let scopes = [db.scope("scope")];
+    let group = ConversationId::random();
+    let cancel = Cancel::new();
+    for body in bodies {
+        memory(&db, scopes[0], group, body, Some(1_000));
+    }
+    let plan = spec(&scopes, LlmWorkQuery::Plan, 400);
+    let requests = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
+    let [first, second] = requests.as_slice() else {
+        panic!("expected two plan chunks, got {}", requests.len());
+    };
+    attach(&db, &[first.request_id, second.request_id]);
+    for (request, text) in [(second, withdrawal), (first, original)] {
+        assert!(request.request.as_ref().unwrap().input.contains(text));
+        assert_eq!(
+            db.complete_llm_request(
+                request.request_id,
+                &extracted(&[claim("c1", text, &["m1"])]),
+                GENERATOR,
+                None,
+                &cancel
+            )
+            .unwrap(),
+            CompleteLlmOutcome::Saved
+        );
+    }
+    let contents = spec(&scopes, LlmWorkQuery::Contents, 1000);
+    let requests = db.lease_llm_requests(&contents, &cancel).unwrap().requests;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        db.complete_llm_request(
+            requests[0].request_id,
+            super::EMPTY_CONTENTS,
+            GENERATOR,
+            None,
+            &cancel
+        )
+        .unwrap(),
+        CompleteLlmOutcome::Published
+    );
+    let target = super::target(1);
+    for item in db
+        .missing_vector_chunks(&target, VectorSubject::Claim, &scopes, 2, &cancel)
+        .unwrap()
+    {
+        db.vector(&target, item.subject, &[1.0, 0.0]);
+    }
+    let judgments = LeaseLlmRequests {
+        batch: false,
+        ..spec(&scopes, LlmWorkQuery::Claim(target), 1000)
+    };
+    let requests = db.lease_llm_requests(&judgments, &cancel).unwrap().requests;
+    assert_eq!(requests.len(), 1);
+    let input = &requests[0].request.as_ref().unwrap().input;
+    let (source, candidates) = input.split_once("## candidates").unwrap();
+    assert!(
+        source.contains(withdrawal) && candidates.contains(original),
+        "{input}"
+    );
+}
+
+#[test]
+fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of_order() {
+    for order in [
+        [0, 1, 2, 3, 4, 5, 6],
+        [1, 0, 2, 3, 4, 5, 6],
+        [6, 5, 4, 3, 2, 1, 0],
+    ] {
+        let db = TestDb::new();
+        let scopes = [db.scope("scope")];
+        let cancel = Cancel::new();
+        let _ = db.memory(scopes[0], "Example project");
+        let plan = spec(&scopes, LlmWorkQuery::Plan, 1000);
+        let plan = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
+        let claims: Vec<_> = (1..=7)
+            .map(|i| {
+                claim(
+                    &format!("c{i}"),
+                    &format!("Example {i} ").repeat(14),
+                    &["m1"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            db.complete_llm_request(
+                plan[0].request_id,
+                &extracted(&claims),
+                GENERATOR,
+                None,
+                &cancel
+            )
+            .unwrap(),
+            CompleteLlmOutcome::Saved
+        );
+        let contents = spec(&scopes, LlmWorkQuery::Contents, 270);
+        let requests = db.lease_llm_requests(&contents, &cancel).unwrap().requests;
+        assert_eq!(requests.len(), 7);
+        attach(
+            &db,
+            &requests.iter().map(|r| r.request_id).collect::<Vec<_>>(),
+        );
+        for (step, index) in order.into_iter().enumerate() {
+            let response = super::organized(&format!("c{}", index + 1), &index.to_string());
+            assert_eq!(
+                db.complete_llm_request(
+                    requests[index].request_id,
+                    &response,
+                    GENERATOR,
+                    None,
+                    &cancel
+                )
+                .unwrap(),
+                if step == 6 {
+                    CompleteLlmOutcome::Published
+                } else {
+                    CompleteLlmOutcome::Saved
+                }
+            );
+        }
+        assert_eq!(
+            db.query_i64(
+                "SELECT count(*) FROM entity_claim ec
+                 JOIN entity e ON e.row_id = ec.entity_row_id
+                 JOIN claim c ON c.row_id = ec.claim_row_id
+                 WHERE ec.is_target AND e.section_row_id = c.section_row_id"
+            ),
+            7,
+            "each Entity must still point to its own target Claim"
+        );
+        let pairs = db
+            .read(&cancel, |r| {
+                let mut q = r.prepare(
+                    "SELECT lt.title, rt.title FROM entity_candidate p
+                 JOIN entity l ON l.row_id = p.left_entity_row_id
+                 JOIN topic lt ON lt.section_row_id = l.section_row_id
+                 JOIN entity r ON r.row_id = p.right_entity_row_id
+                 JOIN topic rt ON rt.section_row_id = r.section_row_id
+                 ORDER BY rt.title, lt.title",
+                )?;
+                let rows = q.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let expected = (1usize..7)
+            .flat_map(|i| (i.saturating_sub(5)..i).map(move |j| (j.to_string(), i.to_string())))
+            .collect::<Vec<_>>();
+        assert_eq!(pairs, expected, "contents completion order {order:?}");
+    }
+}
+
+#[test]
 fn parallel_chunks_publish_together_in_conversation_order_after_a_partial_failure() {
     let db = TestDb::new();
     let scope = db.scope("scope");
@@ -452,6 +625,115 @@ fn reopen_and_forget_invalidate_only_leases_referencing_the_changed_judgments() 
     }
     assert!(active().is_empty());
     assert_eq!(db.count("llm_request_reference"), 0);
+}
+
+#[test]
+fn section_rebuild_keeps_claim_order_after_reversed_plan_replies_and_forgetting() {
+    let db = TestDb::new();
+    let scopes = [db.scope("scope")];
+    let cancel = Cancel::new();
+    let group = ConversationId::random();
+    let memories = [0, 1, 2].map(|i| {
+        memory(
+            &db,
+            scopes[0],
+            group,
+            &format!("Example{i} ").repeat(23),
+            Some(i),
+        )
+    });
+    let plan = spec(&scopes, LlmWorkQuery::Plan, 400);
+    let requests = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
+    assert_eq!(requests.len(), 3);
+    attach(
+        &db,
+        &requests.iter().map(|r| r.request_id).collect::<Vec<_>>(),
+    );
+    for request in requests.iter().rev() {
+        let text = format!("Example{}", request.chunk_index);
+        assert!(request.request.as_ref().unwrap().input.contains(&text));
+        let mut claims = vec![claim("c1", &text, &["m1"])];
+        if request.chunk_index == 0 {
+            claims.push(claim("c2", "Example0 detail", &["m1"]));
+        }
+        assert_eq!(
+            db.complete_llm_request(
+                request.request_id,
+                &extracted(&claims),
+                GENERATOR,
+                None,
+                &cancel
+            )
+            .unwrap(),
+            CompleteLlmOutcome::Saved
+        );
+    }
+    let publish = |spec: &LeaseLlmRequests<'_>, expected: &[&str], member: &str, title: &str| {
+        let requests = db.lease_llm_requests(spec, &cancel).unwrap().requests;
+        assert_eq!(requests.len(), 1);
+        let input = &requests[0].request.as_ref().unwrap().input;
+        let claim_lines: Vec<_> = input
+            .lines()
+            .filter(|line| line.starts_with("### c") || line.starts_with("Example"))
+            .collect();
+        assert_eq!(claim_lines, expected);
+        assert_eq!(
+            db.complete_llm_request(
+                requests[0].request_id,
+                &super::organized(member, title),
+                GENERATOR,
+                None,
+                &cancel
+            )
+            .unwrap(),
+            CompleteLlmOutcome::Published
+        );
+    };
+    let contents = spec(&scopes, LlmWorkQuery::Contents, 3000);
+    publish(
+        &contents,
+        &[
+            "### c1",
+            "Example0",
+            "### c2",
+            "Example0 detail",
+            "### c3",
+            "Example1",
+            "### c4",
+            "Example2",
+        ],
+        "c4",
+        "original",
+    );
+
+    db.forget(scopes[0], &[memories[1]], &cancel).unwrap();
+    let repair = LeaseLlmRequests {
+        batch: false,
+        contents_kind: ContentsWorkKind::SectionRebuildOnly,
+        ..contents
+    };
+    publish(
+        &repair,
+        &[
+            "### c1",
+            "Example0",
+            "### c2",
+            "Example0 detail",
+            "### c3",
+            "Example2",
+        ],
+        "c3",
+        "repaired",
+    );
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM topic t
+             JOIN topic_member tm ON tm.topic_row_id = t.row_id
+             JOIN claim c ON c.row_id = tm.claim_row_id
+             WHERE t.title = 'repaired' AND c.text = 'Example2'"
+        ),
+        1
+    );
 }
 
 #[test]

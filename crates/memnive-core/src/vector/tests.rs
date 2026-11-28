@@ -1112,7 +1112,7 @@ fn claim_pairs_point_from_the_later_utterance_to_the_earlier_one() {
 }
 
 #[test]
-fn claim_pairs_with_equal_utterance_times_point_from_the_larger_row() {
+fn claim_pairs_with_the_same_evidence_span_point_from_the_larger_claim_row() {
     let db = TestDb::new();
     let scope = db.scope("local");
     let target = target(1);

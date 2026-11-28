@@ -155,12 +155,59 @@ pub(super) fn body_hash(body: &str) -> [u8; 32] {
     FieldHasher::new("llm-memory-content").text(body).finish()
 }
 
+/// Entity comparisons use the larger row ID as their source. Assign this round's
+/// draft row IDs in Contents order before profiles, indexes or candidates see them.
+fn order_draft_entities(writer: &Writer<'_>, scope: ScopeId, group: GroupId) -> Result<()> {
+    // Each Contents chunk owns one Section. Its first Claim identifies that
+    // Section even if the model did not link the Claim to an Entity.
+    let mut select = writer.prepare_cached(
+        "SELECT e.row_id FROM extraction_chunk AS chunk
+         JOIN extraction_chunk_claim AS first ON first.chunk_row_id = chunk.chunk_row_id AND first.position = 0
+         JOIN claim AS c ON c.row_id = first.claim_row_id
+         JOIN entity AS e ON e.section_row_id = c.section_row_id
+         WHERE chunk.scope_id = ? AND chunk.group_id = ? AND chunk.stage = 'contents'
+           AND e.known_from IS NULL
+         ORDER BY chunk.chunk_index, e.row_id",
+    )?;
+    let ordered = select
+        .query_map(params![scope, group], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ordered.is_sorted() {
+        return Ok(());
+    }
+    let mut slots = ordered.clone();
+    slots.sort_unstable();
+    let moves: Vec<_> = ordered
+        .into_iter()
+        .zip(slots)
+        .filter(|(old, new)| old != new)
+        .collect();
+
+    // Only entity_claim can reference a draft Entity. Stage the moved rows in
+    // negative slots to permit swaps; SQLite checks their FKs at commit.
+    writer.pragma_update(None, "defer_foreign_keys", true)?;
+    let mut entity = writer.prepare_cached("UPDATE entity SET row_id = ?2 WHERE row_id = ?1")?;
+    let mut links = writer
+        .prepare_cached("UPDATE entity_claim SET entity_row_id = ?2 WHERE entity_row_id = ?1")?;
+    for (from, to) in moves
+        .iter()
+        .map(|&(old, _)| (old, -old))
+        .chain(moves.iter().map(|&(old, new)| (-old, new)))
+    {
+        writer.check()?;
+        entity.execute(params![from, to])?;
+        links.execute(params![from, to])?;
+    }
+    Ok(())
+}
+
 pub(super) fn publish_group(
     writer: &Writer<'_>,
     scope: ScopeId,
     group: GroupId,
     max_row: i64,
 ) -> Result<SaveLlmOutcome> {
+    order_draft_entities(writer, scope, group)?;
     let now = writer.now();
     let mut statement = writer.prepare_cached(
         "UPDATE claim SET known_from = ?1
