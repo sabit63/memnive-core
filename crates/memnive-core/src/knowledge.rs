@@ -7,7 +7,7 @@ use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
 use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
 
 mod read;
-pub(crate) use read::{profile_row, profile_view};
+pub(crate) use read::{claim, collect, profile_row, profile_view};
 pub(crate) mod visibility;
 
 #[cfg(test)]

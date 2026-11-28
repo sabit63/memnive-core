@@ -14,7 +14,7 @@ mod cursor;
 mod query;
 
 pub(crate) use cursor::{PageKey, deserialize_restore_id, serialize_restore_id};
-pub(crate) use query::ordered_by;
+pub(crate) use query::{entity_terms_json, matching_entities_sql, ordered_by};
 
 #[cfg(test)]
 mod tests;

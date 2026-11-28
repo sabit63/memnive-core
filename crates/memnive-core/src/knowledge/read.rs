@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
 use crate::model::{EvidenceSpan, Position, TimeAxis, TimeBound, TopicCategory};
 
-pub(super) fn claim(
+pub(crate) fn claim(
     reader: &Reader<'_>,
     scope: ScopeId,
     id: ClaimId,
@@ -294,7 +294,7 @@ pub(super) fn profile_members_sql() -> String {
     )
 }
 
-fn collect<T>(
+pub(crate) fn collect<T>(
     reader: &Reader<'_>,
     sql: &str,
     params: impl Params,

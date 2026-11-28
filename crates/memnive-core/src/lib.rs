@@ -26,6 +26,8 @@ mod find;
 mod knowledge;
 mod llm;
 mod memory;
+mod profile_history;
+mod profiles;
 mod related;
 mod scope;
 mod search;
@@ -42,10 +44,12 @@ pub use ids::{
     CallId, ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, InvalidId, RequestId,
     ScopeId, SubmissionId, TargetId, TargetKey, TopicId,
 };
-// The fixture builders in `testing` take these; no operation does.
+// Used by the fixture builders in `testing`.
 #[cfg(any(test, feature = "testing"))]
-pub use model::{ClaimDecision, TimeAxis};
-pub use model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
+pub use model::TimeAxis;
+pub use model::{
+    ClaimDecision, EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory,
+};
 pub use text::Excerpt;
 pub use types::{
     DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, Stage, VectorSubject, VectorTarget,
@@ -68,6 +72,8 @@ pub use llm::{
 #[cfg(test)]
 pub(crate) use llm::{LlmInputRequest, PreparedLlmInput, SaveLlmOutcome};
 pub use memory::*;
+pub use profile_history::*;
+pub use profiles::*;
 pub use related::*;
 pub use scope::*;
 pub use search::*;

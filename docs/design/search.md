@@ -16,6 +16,8 @@
   - [知識の条件](#知識の条件)
   - [結果](#結果)
 - [たどる（`related`）](#たどるrelated)
+- [共通プロフィールの一覧（`profiles`）](#共通プロフィールの一覧profiles)
+- [共通プロフィールの履歴（`profile_history`）](#共通プロフィールの履歴profile_history)
 - [記録時点](#記録時点)
 - [取得と書き出し](#取得と書き出し)
 - [読取りの実行](#読取りの実行)
@@ -26,19 +28,21 @@
 
 ## 読取りの操作
 
-`core` の読取りの操作は次の 6 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。ただし `find` と `related` の続きの要求だけは、最初のページの後に消された Scope を空として扱います。
+`core` の読取りの操作は次の 8 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。続きの要求では、消された Scope を `find`・`related`・`profiles` は空として扱い、`profile_history` は `None` を返します。
 
 | 操作 | 答える問い | 返すもの |
 | --- | --- | --- |
 | `find` | この語は、どこに出てくるか | 渡した語をすべて含む記録を、新しい順に、漏れなく。抜粋付き。cursor で続きを辿れます |
 | `search` | この話題について何が分かっているか | 字句・意味・関係の近さを合わせた近い順の上位。続きのページはなく、候補の数を返します |
 | `related` | この記録から関係を 1 歩たどると何があるか | 起点の記録から関係を 1 歩たどった記録を、新しい順に、漏れなく。検索語は使いません。cursor で続きを辿れます |
+| `profiles` | どんな共通プロフィールがあるか | 所属している Entity の数、名前、履歴を開くための Entity。語で絞り、最後に Entity が加わった順にページで読みます |
+| `profile_history` | このプロフィールのグラフはどう変わったか | 名前の版、所属した Entity、その Claim・Topic・訂正と撤回の判断を、グラフに現れる期間付きで返します |
 | `get` | この原文の全文は | 1 件の Memory の全文と属性 |
 | `get_knowledge` | この Claim・Topic・Entity の中身は | 指定した記録時点で見える 1 件の知識 |
 | `export_memories` | Scope の原文をすべて | Memory を `row_id` の順に、すべての属性と全文で。ページごと |
 
 - `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さに使う検索語の Vector は呼び出し側が Embedding の部品で作って渡し、`core` は検索語を片に区切りません。
-- `core` は読取りの結果を保存しません。`find` と `related` の cursor も DB に保存せず文字列にして返します。同じ会話の前後の発言を読む操作は最初の版には入れていません。
+- `core` は読取りの結果を保存しません。これらの操作の cursor も DB に保存せず文字列にして返します。同じ会話の前後の発言を読む操作は最初の版には入れていません。
 
 ## 構成と検索対象
 
@@ -325,11 +329,62 @@ cursor の扱いは `find` にそろえています（[related/cursor.rs](../../
 
 全ページを読む時間が実際のデータで問題になったら、そのときに、続きの位置から索引で読み始められる並べ方（種類と `row_id` の順など）に変えます。
 
+## 共通プロフィールの一覧（`profiles`）
+
+指定した Scope 内で、記録時点に所属があるプロフィールを 1 件ずつ返します。`words` を渡すと、1 つの Entity の呼称・説明か、その時点のプロフィール名に、すべての語が含まれるものに絞ります。語の抽出と一致は `find` と共通です。空文字列・NUL は `Invalid`、抽出後に語が残らない場合は空のページです。
+
+各ヒットは、その時点のメンバー数と名前（忘却で消えていれば `None`）、履歴を開くための Entity を持ちます。並びはメンバー全体の最新の所属開始時刻、次にその Entity の行番号の降順です。一致したメンバーがあれば、その中で同じ順の先頭を返します。名前だけの一致と語の省略では、並びを決めた Entity を返します。一覧から履歴を開くときは、ヒットの Scope・Entity と、一覧の結果の `known_at` を渡します。
+
+```rust
+let page = core.profiles(&ProfilesInput { scope_ids, ..Default::default() }, &cancel)?;
+if let Some(hit) = page.hits.first() {
+    let input = ProfileHistoryInput {
+        known_at: Some(page.known_at),
+        ..ProfileHistoryInput::new(hit.scope_id, hit.entity)
+    };
+    let history = core.profile_history(&input, &cancel)?;
+}
+```
+
+## 共通プロフィールの履歴（`profile_history`）
+
+指定した Entity が記録時点で所属するプロフィールの履歴です。Entity がその Scope と時点で見えなければ `None` です。読み取れるのはその時点までに始まった期間で、それより後の終了は `known_to: None` で返します。`present` の各期間は開始を含み、終わりを含みません。重なる期間と隣り合う期間はまとめ、空の期間を除きます。
+
+| 記録 | ページに含める範囲と期間 |
+| --- | --- |
+| 名前 | 忘却で消えた版を除く全版の `period` を、毎ページに古い順で返します |
+| Entity | 過去に退出した Entity を含みます。`present` は中心のプロフィールへの所属期間です。最後に加わった時刻、次に行番号の降順です |
+| Claim | ページ内の関連 Entity の所属期間を合わせ、Claim 公開前を除きます。本文・根拠・時間境界は `get_knowledge` と共通です。`others` は記録時点で別のプロフィールにいる関連 Entity と、その時点のプロフィール名です |
+| Topic | ページの所属 Claim の期間から Topic 公開前を除いて合わせます。重なりが残る Claim の ID を返します |
+| 訂正・撤回 | ページにある端点の Claim の期間を合わせ、判断の記録期間と交差させます。同じ調査元・候補・判断値はまとめます。ページ外の相手も ID で示します |
+
+両操作の `limit` は 1〜100、既定は 20 です。履歴の単位は Entity で、次の Entity を含めると異なる Claim が 2,000 件を超えるときは手前で切ります。先頭の Entity は単独で上限を超えても関連 Claim をすべて返します。ページを合わせるときは、Claim と Topic は ID、判断は調査元・候補・判断値の組でまとめ、期間の和と Topic の Claim ID の集合を取ります。
+
+続きには最初と同じ条件と元の `known_at`（省略を含む）を渡します。`limit` は変えられます。記録時点の指定が違えば `KnownAtMismatch`、別の条件・別の操作・壊れた cursor は `InvalidCursor`、復元後は `CursorExpired` です。忘却で一覧の並びを決めた Entity が消えると同じプロフィールが再度現れます。名前だけで一致していたものは、その版が消えると続きから外れます。履歴では起点が消えると `None` です。ページ間で削除があり、グラフ全体を同じ状態で揃えたい場合は先頭から読み直します。
+
+### プロフィールの計測値
+
+`cargo run --release --features testing --example perf -- profile-reads` の合成データで測りました。単独ページは 5 回の中央値、全ページは先頭から最後まで 1 回読んだ合計です。DB の作成時間は除きます。
+
+| 一覧のプロフィール数（各 1 Entity） | 語なし・20 件 | 全件に一致する 1 語・20 件 |
+| ---: | ---: | ---: |
+| 4,000 | 11.38 ms | 15.02 ms |
+| 40,000 | 134.03 ms | 170.72 ms |
+
+| 履歴の Entity 数 | ページ件数 | 先頭 | 最後 | 全ページ |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,000 | 20 | 3.79 ms | 3.02 ms | 683 ms |
+| 4,000 | 100 | 4.23 ms | 3.27 ms | 153 ms |
+| 20,000 | 20 | 20.12 ms | 15.91 ms | 18.34 秒 |
+| 20,000 | 100 | 21.29 ms | 16.34 ms | 3.75 秒 |
+
+履歴の表は全員が 1 Claim と 1 Topic を共有する場合です。各ページで対象プロフィールへの所属を再集計するため、全件を読む時間はページ件数で変わります。別の 4,000 Entity のプロフィールで、直近の 20 Entity が各 5 回退出して戻り、名前が 21 版ある場合、先頭 20 Entity と異なる 200 Claim を読む時間は 3.23 ms でした。
+
 ## 記録時点
 
 記録時点（`known_at`）は、どの記録が見えるかを決める軸です。原文の発言日時、記録時点、内容の適用期間は別の軸です。
 
-- **既定と切り詰め**: 省略すると、DB に持つ最後の記録の時刻（`core_state` の `last_write_at`）にします。それより後の時刻を渡しても最後の記録の時刻に切り詰めます。負の値は拒みます。`find`・`search`・`related` は切り詰めた後の値を結果に付けて返します。
+- **既定と切り詰め**: 省略すると、DB に持つ最後の記録の時刻（`core_state` の `last_write_at`）にします。それより後の時刻を渡しても最後の記録の時刻に切り詰めます。負の値は拒みます。`find`・`search`・`related`・`profiles`・`profile_history` は切り詰めた後の値を結果に付けて返します。
 - **知識の可視性**: 記録時点までに公開された Claim・Topic・Entity と、記録時点で開いている判断と共通プロフィールの所属・名前（`known_from` が記録時点以前で、`known_to` がないか記録時点より後のもの）が見えます（[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs)）。
 - **原文の可視性**: `search` と `related` は原文も保存時刻が記録時点以前のものだけを見ます。`find` は原文を最初のページの時点の最大の `row_id` で決めます。
 - **記録時間の開始（`known_since`）**: `search` は `known_since` を渡すと `(known_since, 切り詰めた後の known_at]` に新たに可視になった記録だけに結果を絞ります。負の値と明示指定された `known_at` より大きい値は拒み、切り詰め後の `known_at` 以上のときは空結果を返します。
@@ -360,7 +415,7 @@ cursor の扱いは `find` にそろえています（[related/cursor.rs](../../
 - **削除の後の読み直し**: 記録を消す書込みは、`COMMIT` の前と後で削除の回数を進めます。
   - 読取りは、試行が成功した後に回数が試行の前と違えば、削除の後の状態で読み直します（確認のときに削除の `COMMIT` が進行中でも読み直します）。読取り自体のエラーは読み直さずにそのまま返します。
   - 専用のスレッドが名前のない Scope の中身を消す書込みは、どの操作からも読めない記録なので読み直しを起こしません。
-  - 対象は `find`・`search`・`related`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
+  - 対象は `find`・`search`・`related`・`profiles`・`profile_history`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
   - 確認より前に確定した削除は必ず反映され、確認の直後に確定した削除はその読取りには反映されません。返し終えた結果を持ち越さないのは呼び出し側の役目です。
 - **消している途中の Scope**: `delete_scope` と `clear_scope` の中身は専用のスレッドが後から消しますが、名前のない Scope の記録はどの操作からも読めません。
 
@@ -385,6 +440,8 @@ LLM の段階を Vector なしで進める構成は想定しません。LLM の�
 
 `related` は Vector を使いません。LLM の段階を進めていなければ知識がないので、原文を起点にした 1 歩先は空です。
 
+`profiles` と `profile_history` は保存済みの所属・名前・判断を読み、Vector や LLM を呼びません。同一性判断を進めていないときは、公開済みの Entity ごとに単独のプロフィールが返ります。
+
 意味の近さだけで見つかっていた記録は、検索語の Vector を渡さないと見つからなくなる場合があります。`core` は意味の候補を作れなかったことを結果の値では知らせません。呼び出し側が、Vector を渡したかどうかと Embedding の呼出しが失敗したかどうかを知っています。
 
 ## 実装の入口
@@ -397,4 +454,6 @@ LLM の段階を Vector なしで進める構成は想定しません。LLM の�
 | `related` | [related.rs](../../crates/memnive-core/src/related.rs)、[related/cursor.rs](../../crates/memnive-core/src/related/cursor.rs)。1 歩先の SQL は `related_to` と共通の [search/relations.rs](../../crates/memnive-core/src/search/relations.rs) |
 | 語の抽出・索引・照合・抜粋 | [text/words.rs](../../crates/memnive-core/src/text/words.rs)、[text/index.rs](../../crates/memnive-core/src/text/index.rs)、[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs) |
 | 取得と書き出し | [memory.rs](../../crates/memnive-core/src/memory.rs)、[knowledge.rs](../../crates/memnive-core/src/knowledge.rs)、[knowledge/read.rs](../../crates/memnive-core/src/knowledge/read.rs)、[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs) |
+| `profiles` | [profiles.rs](../../crates/memnive-core/src/profiles.rs)。一覧と履歴の cursor は [profiles/cursor.rs](../../crates/memnive-core/src/profiles/cursor.rs) |
+| `profile_history` | [profile_history.rs](../../crates/memnive-core/src/profile_history.rs)、[期間の計算](../../crates/memnive-core/src/profile_history/period.rs)、[関連する記録](../../crates/memnive-core/src/profile_history/graph.rs) |
 | 読取りの実行と記録時点 | [db.rs](../../crates/memnive-core/src/db.rs) |

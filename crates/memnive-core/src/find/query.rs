@@ -44,13 +44,7 @@ impl Query<'_> {
             let matching = if kind == RecordKind::Entity && expression.is_some() {
                 // Entity names and descriptions have separate FTS documents. Bind
                 // one expression per word so either document can satisfy it.
-                let mut expressions = Vec::with_capacity(terms.len());
-                for term in terms {
-                    reader.check()?;
-                    expressions.push(match_expression(std::slice::from_ref(term), Combine::All));
-                }
-                entity_terms = serde_json::to_string(&expressions)
-                    .map_err(|_| Error::Corrupt("failed to encode Entity search terms"))?;
+                entity_terms = entity_terms_json(terms, || reader.check())?;
                 Some(entity_terms.as_str())
             } else {
                 expression
@@ -171,18 +165,33 @@ fn match_filter(kind: RecordKind) -> String {
                  )",
             knowledge_index_fields(kind),
         ),
-        RecordKind::Entity => format!(
-            "AND r.row_id IN (
-                 SELECT k.record_row_id FROM json_each(:matching) AS term
-                 CROSS JOIN knowledge_fts ON knowledge_fts MATCH term.value
-                 JOIN knowledge_text AS k ON k.row_id = knowledge_fts.rowid
-                 WHERE k.kind IN ({})
-                 GROUP BY k.record_row_id
-                 HAVING count(DISTINCT term.key) = json_array_length(:matching)
-             )",
-            knowledge_index_fields(kind),
-        ),
+        RecordKind::Entity => format!("AND r.row_id IN ({})", matching_entities_sql()),
     }
+}
+
+pub(crate) fn entity_terms_json(
+    terms: &[String],
+    check: impl Fn() -> Result<()>,
+) -> Result<String> {
+    let mut expressions = Vec::with_capacity(terms.len());
+    for term in terms {
+        check()?;
+        expressions.push(match_expression(std::slice::from_ref(term), Combine::All));
+    }
+    serde_json::to_string(&expressions)
+        .map_err(|_| Error::Corrupt("failed to encode Entity search terms"))
+}
+
+pub(crate) fn matching_entities_sql() -> String {
+    format!(
+        "SELECT k.record_row_id FROM json_each(:matching) AS term
+             CROSS JOIN knowledge_fts ON knowledge_fts MATCH term.value
+             JOIN knowledge_text AS k ON k.row_id = knowledge_fts.rowid
+             WHERE k.kind IN ({})
+             GROUP BY k.record_row_id
+             HAVING count(DISTINCT term.key) = json_array_length(:matching)",
+        knowledge_index_fields(RecordKind::Entity)
+    )
 }
 
 impl PageKey {

@@ -19,6 +19,7 @@ use memnive_core::{
     RelatedInput, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef,
     Stage, SubjectVectors, TargetId, TargetKey, VectorSubject, VectorTarget,
 };
+use memnive_core::{ProfileHistoryInput, ProfilesInput};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -1039,9 +1040,116 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
     let _ = &data.entities;
 }
 
+/// Run independently with `perf profile-reads`; fixture construction is untimed.
+fn profile_reads() {
+    let cancel = Cancel::new();
+    for size in [4_000, 40_000] {
+        let db = TestDb::new();
+        let scope = db.scope("profile list");
+        let evidence = db.memory(scope, "Evidence.");
+        let claim = db.claim(scope, "A claim.", &[evidence]);
+        for i in 0..size {
+            let _ = db.entity(scope, &format!("subject {i}"), None, &[(claim, true)]);
+        }
+        for words in [None, Some("subject".to_owned())] {
+            let label = format!("profiles {size}, words {words:?}");
+            let input = ProfilesInput {
+                scope_ids: vec![scope],
+                words,
+                ..Default::default()
+            };
+            let result = measure(&label, 5, || {
+                db.profiles(&input, &cancel).expect("profile list")
+            });
+            assert_eq!(result.hits.len(), 20);
+        }
+    }
+    for size in [4_000, 20_000] {
+        let db = TestDb::new();
+        let scope = db.scope("profile history");
+        let evidence = db.memory(scope, "Evidence.");
+        let claim = db.claim(scope, "A shared claim.", &[evidence]);
+        let _topic = db.topic(scope, "Shared topic", &[claim]);
+        let root = db.entity(scope, "root", None, &[(claim, true)]);
+        for i in 1..size {
+            let e = db.entity(scope, &format!("member {i}"), None, &[(claim, true)]);
+            db.join_profile(e, root);
+        }
+        for limit in [20, 100] {
+            let label = format!("history {size}, limit {limit}");
+            let mut input = ProfileHistoryInput {
+                limit: Some(limit),
+                ..ProfileHistoryInput::new(scope, root)
+            };
+            let page = |input: &ProfileHistoryInput| {
+                db.profile_history(input, &cancel)
+                    .expect("profile history")
+                    .expect("anchor")
+            };
+            measure(&format!("{label}, first"), 5, || page(&input));
+            let start = Instant::now();
+            let mut total = 0;
+            loop {
+                let result = page(&input);
+                total += result.entities.len();
+                let Some(next) = result.next_cursor else {
+                    break;
+                };
+                input.cursor = Some(next);
+            }
+            assert_eq!(total, size);
+            report(&format!("{label}, all"), start.elapsed());
+            measure(&format!("{label}, last"), 5, || page(&input));
+        }
+        if size == 4_000 {
+            let long_root = db.entity(scope, "long history", None, &[(claim, true)]);
+            for i in 0..20 {
+                db.rename_profile(long_root, &format!("version {i}"));
+            }
+            for i in 0..size - 21 {
+                let member = db.entity(scope, &format!("older {i}"), None, &[(claim, true)]);
+                db.join_profile(member, long_root);
+            }
+            let outside = db.entity(scope, "outside", None, &[(claim, true)]);
+            for i in 0..20 {
+                let distinct = (0..10)
+                    .map(|j| {
+                        (
+                            db.claim(scope, &format!("claim {i} {j}"), &[evidence]),
+                            true,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let entity = db.entity(scope, &format!("returning {i}"), None, &distinct);
+                for _ in 0..5 {
+                    db.join_profile(entity, long_root);
+                    db.join_profile(entity, outside);
+                }
+                db.join_profile(entity, long_root);
+            }
+            let input = ProfileHistoryInput::new(scope, long_root);
+            let first = measure(
+                "history 4000, 5 returns, 21 names, 200 claims, first",
+                5,
+                || {
+                    db.profile_history(&input, &cancel)
+                        .expect("profile history")
+                        .expect("anchor")
+                },
+            );
+            assert_eq!((first.names.len(), first.claims.len()), (21, 200));
+        }
+    }
+}
+
 fn main() {
     let mut arguments = std::env::args().skip(1);
-    let count: usize = arguments.next().map_or(2_000, |value| {
+    let first = arguments.next();
+    if first.as_deref() == Some("profile-reads") {
+        profile_reads();
+        return;
+    }
+    let count: usize = first.map_or(2_000, |value| {
         value.parse().expect("the number of Memories")
     });
     let dimensions: usize = arguments

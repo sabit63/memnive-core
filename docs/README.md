@@ -45,7 +45,7 @@ flowchart LR
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
 | [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) | 知識グラフ・保存処理の開発者 | 全体構成、用語と保存単位、保存から公開・Vector・判断・忘却・再構築・Scope削除までのライフサイクル |
-| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`related`・`get`・`get_knowledge`・`export_memories`、RRF（IDF・訂正伝播・区間重なり・時間順位）と意味の下限、知識の条件、記録時点・記録区間、Vector/LLMなし時の挙動 |
+| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`related`・`profiles`・`profile_history`・`get`・`get_knowledge`・`export_memories`、RRF（IDF・訂正伝播・区間重なり・時間順位）と意味の下限、知識の条件、記録時点・記録区間、Vector/LLMなし時の挙動 |
 | [知識グラフ構築時のLLM呼出し](design/llm-execution.md) | プロンプト・LLM連携の開発者 | 4段階（`plan`・`contents`・`entity`・`claim`）の呼出し手順、準備の札と指紋、入力Markdown・出力Schema・検証・保存・作り直し |
 | [DBの設計](design/database.md) | DB・スキーマ・削除処理の開発者 | SQLiteのファイル・排他ロック・スキーマ検証、接続と耐久性、索引と実行計画の工夫、字句索引、secure-delete、バックアップと復元 |
 | [EmbeddingとLLMのAPIの部品](design/api-clients.md) | APIクライアント利用者・拡張者 | `Generator` / `Embedder` トレイトと `HttpGenerator` / `HttpEmbedder` の設計、対応モデルの考え方、要求・通信・取消しの規則 |
@@ -69,6 +69,7 @@ flowchart LR
 | ドキュメント | ステータス | 扱う内容 |
 | --- | --- | --- |
 | [`plan` と `contents` をバッチで送る（設計案）](proposals/batch-requests.md) | 設計案（未実装） | 費用削減のための `BatchGenerator`・札の直列化・一覧カーソル・使用量記録と Worker 手順 |
+| [共通プロフィールの一覧と履歴を読む（設計案）](proposals/profile-reads.md) | 実装済み | 共通プロフィールを一覧する `profiles` と、1 つのプロフィールのグラフを記録期間付きで読む `profile_history` の型・決まり・cursor・テスト・計測 |
 | [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
 
 ## 判断記録
