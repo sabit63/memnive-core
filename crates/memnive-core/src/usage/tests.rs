@@ -1,4 +1,4 @@
-use super::{LlmCallResult, LlmUsageRecord, LlmUsageSummary};
+use super::{LlmCallResult, LlmUsageRecord, LlmUsageSummary, MAX_USAGE_INTERVALS};
 use crate::testing::{TestDb, TestMemory};
 use crate::{
     CallId, Cancel, Error, GroupId, Invalid, InvalidReason, Period, ScopeId, Stage, TargetKey,
@@ -463,4 +463,140 @@ fn batch_and_sequential_usage_have_separate_totals_after_replay() {
             .collect::<Vec<_>>(),
         [(false, 1, 10), (true, 1, 10)]
     );
+}
+
+#[test]
+fn intervals_include_the_start_and_report_each_requested_scope_once_in_order() {
+    let db = TestDb::new();
+    let mut scopes = [db.scope("first"), db.scope("second")];
+    scopes.sort();
+    let [low, high] = scopes;
+    let unlisted = db.scope("unlisted");
+    let cancel = Cancel::new();
+    for (scope, start) in [
+        (low, 20),
+        (high, 41),
+        (high, 9),
+        (high, 19),
+        (high, 10),
+        (high, 40),
+        (high, 20),
+        (unlisted, 20),
+    ] {
+        db.record_llm_usage(&record(scope, start), &cancel).unwrap();
+    }
+
+    let groups = db
+        .llm_usage_by_interval(&[high, low, high], &[10, 20, 25, 40, 41], &cancel)
+        .unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| (g.scope_id, g.interval, g.summary.calls))
+            .collect::<Vec<_>>(),
+        [(high, 0, 2), (high, 1, 1), (high, 3, 1), (low, 1, 1)]
+    );
+}
+
+#[test]
+fn single_interval_matches_all_period_summaries_in_order() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    for call in [
+        LlmUsageRecord {
+            batch: true,
+            ..record(scope, 5)
+        },
+        LlmUsageRecord {
+            stage: Stage::Claim,
+            ..record(scope, 5)
+        },
+        LlmUsageRecord {
+            model_id: "another".into(),
+            ..record(scope, 5)
+        },
+        LlmUsageRecord {
+            result: LlmCallResult::Failed {
+                reason: "timeout".into(),
+            },
+            ..record(scope, 5)
+        },
+        record(scope, 5),
+    ] {
+        db.record_llm_usage(&call, &cancel).unwrap();
+    }
+    for start in 6..9 {
+        let call = LlmUsageRecord {
+            input_tokens: Some(i64::MAX as u64),
+            output_tokens: None,
+            cached_input_tokens: Some(3),
+            reasoning_output_tokens: Some(7),
+            ..record(scope, start)
+        };
+        db.record_llm_usage(&call, &cancel).unwrap();
+    }
+    let period = Period {
+        from: Some(-1),
+        to: Some(9),
+    };
+    let expected = db.llm_usage(scope, period, &cancel).unwrap();
+    let groups = db
+        .llm_usage_by_interval(&[scope], &[-1, 9], &cancel)
+        .unwrap();
+    assert_eq!(
+        groups.into_iter().map(|g| g.summary).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn intervals_require_each_scope_and_accept_an_empty_list() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    assert!(matches!(
+        db.llm_usage_by_interval(&[scope, ScopeId::random()], &[0, 1], &cancel),
+        Err(Error::UnknownScope)
+    ));
+    assert!(
+        db.llm_usage_by_interval(&[], &[0, 1], &cancel)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn intervals_validate_bounds_before_reading_and_accept_the_maximum() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let cancel = Cancel::new();
+    let max = i64::try_from(MAX_USAGE_INTERVALS).unwrap();
+    let bounds: Vec<_> = (0..=max).collect();
+    db.record_llm_usage(&record(scope, max - 1), &cancel)
+        .unwrap();
+    let groups = db
+        .llm_usage_by_interval(&[scope], &bounds, &cancel)
+        .unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].interval, MAX_USAGE_INTERVALS - 1);
+
+    let too_many: Vec<_> = (0..=max + 1).collect();
+    cancel.cancel();
+    for invalid in [&[][..], &[0], &[0, 1, 1], &[0, 2, 1], &too_many] {
+        assert!(
+            matches!(
+                db.llm_usage_by_interval(&[scope], invalid, &cancel),
+                Err(Error::Invalid(Invalid {
+                    field: "bounds",
+                    reason: InvalidReason::OutOfRange
+                }))
+            ),
+            "{invalid:?}"
+        );
+    }
+    assert!(matches!(
+        db.llm_usage_by_interval(&[scope], &bounds, &cancel),
+        Err(Error::Cancelled)
+    ));
 }
