@@ -34,12 +34,6 @@ pub trait BatchGenerator: Send + Sync {
     /// Returns a refusal if the request uses a different input limit or has an invalid schema.
     fn item_wire_bytes(&self, item: &BatchItem<'_>) -> Result<usize, BatchRefusal>;
 
-    /// Checks the items as [`Self::submit`] does, without sending anything.
-    ///
-    /// # Errors
-    /// Returns the first item, duplicate key, empty batch or size limit violation.
-    fn check(&self, items: &[BatchItem<'_>]) -> Result<(), BatchRefusal>;
-
     /// Sends the items as one batch and returns the receipt to keep.
     ///
     /// # Errors

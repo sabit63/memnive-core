@@ -44,24 +44,28 @@ fn both_providers_wrap_the_same_generation_body_and_validate_before_sending() {
             request_id: id,
             request: &req,
         };
-        assert_eq!(http.check(&[]), Err(BatchRefusal::Empty));
-        assert_eq!(http.check(&[item, item]), Err(BatchRefusal::DuplicateKey));
+        let submit = |items: &[BatchItem<'_>]| http.submit(sub, items, &Cancel::new());
+        assert_eq!(submit(&[]), Err(SubmitError::Refused(BatchRefusal::Empty)));
+        assert_eq!(
+            submit(&[item, item]),
+            Err(SubmitError::Refused(BatchRefusal::DuplicateKey))
+        );
         let mut bad = req.clone();
         bad.response_schema = "bad";
         assert_eq!(
-            http.check(&[BatchItem {
+            submit(&[BatchItem {
                 request_id: id,
                 request: &bad
             }]),
-            Err(BatchRefusal::InvalidSchema)
+            Err(SubmitError::Refused(BatchRefusal::InvalidSchema))
         );
         bad.input_limit_bytes -= 1;
         assert_eq!(
-            http.check(&[BatchItem {
+            submit(&[BatchItem {
                 request_id: id,
                 request: &bad
             }]),
-            Err(BatchRefusal::InputLimitMismatch)
+            Err(SubmitError::Refused(BatchRefusal::InputLimitMismatch))
         );
         let cancel = Cancel::new();
         cancel.cancel();
@@ -84,7 +88,7 @@ fn both_providers_wrap_the_same_generation_body_and_validate_before_sending() {
             assert_eq!(calls[0].path, "/v1/files");
             assert!(calls[0].body.contains("90000"));
             let b: Value = serde_json::from_str(&calls[1].body).unwrap();
-            assert_eq!(b["output_expires_after"]["seconds"], 259200);
+            assert_eq!(b["output_expires_after"]["seconds"], 259_200);
             calls[0]
                 .body
                 .lines()
@@ -470,7 +474,10 @@ fn packing_accounts_for_the_exact_frame_and_checks_limits_before_upload() {
             Err(BatchRefusal::TooLarge)
         );
         let many = vec![items[0]; http.max_items() + 1];
-        assert_eq!(http.check(&many), Err(BatchRefusal::TooManyItems));
+        assert_eq!(
+            http.submit(sub, &many, &Cancel::new()),
+            Err(SubmitError::Refused(BatchRefusal::TooManyItems))
+        );
         assert!(s.requests().is_empty());
     }
 }
@@ -760,4 +767,91 @@ fn bom_is_accepted_only_at_the_start_of_each_json_response_or_result_file() {
         assert_eq!(seen, ids);
         assert_eq!(result, expected);
     }
+}
+
+#[test]
+fn anthropic_results_distinguish_malformed_details_from_expiry() {
+    let model = GenerationModel::ClaudeHaiku55;
+    for (details, expected) in [
+        (json!({"processing_status":"ended"}), Err(INVALID.into())),
+        (
+            json!({"processing_status":"ended","results_url":42}),
+            Err(INVALID.into()),
+        ),
+        (
+            json!({"processing_status":"ended","results_url":null}),
+            Ok(BatchResults::Expired),
+        ),
+    ] {
+        let (server, http) = server(model, vec![Canned::json(200, &details.to_string())]);
+        assert_eq!(
+            http.results(
+                &receipt(model),
+                &mut |_| panic!("unexpected result"),
+                &Cancel::new()
+            ),
+            expected,
+            "{details}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn openai_malformed_file_ids_fail_before_fetching_or_deleting_files() {
+    let model = GenerationModel::Gpt6Luna;
+    for bad_id in [json!(42), json!("bad/id")] {
+        let details = json!({"status":"completed","output_file_id":"out","error_file_id":bad_id});
+        for delete in [false, true] {
+            let (server, http) = server(
+                model,
+                vec![
+                    Canned::json(200, &details.to_string()),
+                    Canned::json(200, ""),
+                    Canned::json(200, ""),
+                ],
+            );
+            let cancel = Cancel::new();
+            let result = if delete {
+                http.delete(&receipt(model), &cancel)
+            } else {
+                http.results(
+                    &receipt(model),
+                    &mut |_| panic!("unexpected result"),
+                    &cancel,
+                )
+                .map(|_| ())
+            };
+            assert_eq!(result, Err(INVALID.into()), "delete={delete}, {details}");
+            assert_eq!(server.requests().len(), 1, "delete={delete}, {details}");
+        }
+    }
+}
+
+#[test]
+fn recovery_finds_the_batch_when_the_clock_moved_back_during_submission() {
+    let submission = SubmissionId::random();
+    let query = RecoveryQuery {
+        submission,
+        started_at: 30 * 60_000,
+        ended_at: 0,
+        exclude: &[],
+    };
+    let batch = json!({
+        "has_more": false,
+        "data": [{"id":"owned", "created_at":28 * 60, "metadata":{"submission_id":submission.to_string()}}]
+    });
+    let (server, http) = server(
+        GenerationModel::Gpt6Luna,
+        vec![
+            Canned::json(200, &batch.to_string()),
+            Canned::json(200, r#"{"has_more":false,"data":[]}"#),
+        ],
+    );
+    let result = http.recover(&query, &Cancel::new()).unwrap();
+    assert!(
+        matches!(&result, Recovery::Found(r) if r.batch_id() == "owned"),
+        "{result:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
 }

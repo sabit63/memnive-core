@@ -1,8 +1,11 @@
 //! Durable provider submission state, independent of the HTTP transport.
-use super::{request, request_types::*};
+use super::{
+    ActiveLlmRequest, BeginLlmBatch, LlmBatchItemView, LlmBatchState, LlmBatchView,
+    LlmRequestStatus, request,
+};
 use crate::{
     Cancel, Core, Error, Invalid, InvalidReason, RequestId, Result, ScopeId, Stage, SubmissionId,
-    text::validate_text,
+    text::validate_text, time::system_now_ms,
 };
 use rusqlite::{Row, params};
 
@@ -89,7 +92,7 @@ impl Core {
         })
     }
 
-    /// Fixes the upper bound of an ambiguous submission’s recovery window.
+    /// Records the end time of an ambiguous submission once for subsequent recovery attempts.
     ///
     /// # Errors
     /// Returns [`Error::Invalid`] for a negative timestamp, or a cancellation or database error.
@@ -167,7 +170,7 @@ impl Core {
     /// Lists active requests in the selected visible scopes, including their delivery routes.
     ///
     /// # Errors
-    /// Returns an error for an unknown scope, cancellation, or a failure reading or expiring leases.
+    /// Returns an error for an unknown scope, cancellation, or a failure reading leases.
     pub fn list_active_llm_requests(
         &self,
         scope_ids: &[ScopeId],
@@ -176,9 +179,9 @@ impl Core {
         let mut scopes = scope_ids.to_vec();
         scopes.sort_unstable();
         scopes.dedup();
-        self.write(cancel, |w| {
-            request::expire(w)?;
-            let mut q = w.prepare_cached(
+        self.read(cancel, |reader| {
+            let now = system_now_ms();
+            let mut q = reader.prepare_cached(
                 "SELECT r.request_id, r.call_id, r.scope_id, r.stage, r.target_key, r.chunk_index,
                     coalesce((SELECT (SELECT max(c.chunk_index)+1 FROM extraction_chunk c
                                       WHERE c.scope_id=k.scope_id AND c.group_id=k.group_id
@@ -187,16 +190,16 @@ impl Core {
                     r.batch,
                     r.submission_id, r.generator_id, r.created_at, r.expires_at
                     FROM llm_request r
-                    WHERE scope_id=? AND status='active'
+                    WHERE scope_id=? AND status='active' AND expires_at > ?
                     ORDER BY stage, target_key, chunk_index",
             )?;
             let mut items = vec![];
-            for s in scopes {
-                w.check()?;
-                crate::db::require_scope(w, s)?;
-                let mut rows = q.query([s])?;
+            for &s in &scopes {
+                reader.check()?;
+                crate::db::require_scope(reader, s)?;
+                let mut rows = q.query(params![s, now])?;
                 while let Some(r) = rows.next()? {
-                    w.check()?;
+                    reader.check()?;
                     items.push(ActiveLlmRequest {
                         request_id: r.get(0)?,
                         call_id: r.get(1)?,
@@ -222,28 +225,29 @@ impl Core {
     /// # Errors
     /// Returns an error if cancelled, if persisted state cannot be decoded, or if a database operation fails.
     pub fn list_llm_batches(&self, cancel: &Cancel) -> Result<Vec<LlmBatchView>> {
-        self.write(cancel, |w| {
-            request::expire(w)?;
-            let mut batches = w.prepare_cached(
+        self.read(cancel, |reader| {
+            let now = system_now_ms();
+            let mut batches = reader.prepare_cached(
                 "SELECT submission_id,provider_id,model_id,state,cancel_requested,receipt,
                         started_at,ended_at,expires_at
                  FROM llm_batch ORDER BY started_at,submission_id",
             )?;
-            let mut items = w.prepare_cached(
-                "SELECT request_id,call_id,scope_id,stage,target_key,chunk_index,generator_id,status
+            let mut items = reader.prepare_cached(
+                "SELECT request_id,call_id,scope_id,stage,target_key,chunk_index,generator_id,status,expires_at
                  FROM llm_request WHERE submission_id=?
                  ORDER BY scope_id,stage,target_key,chunk_index,request_id",
             )?;
             let mut result = Vec::new();
             let mut rows = batches.query([])?;
             while let Some(r) = rows.next()? {
-                w.check()?;
+                reader.check()?;
                 let id = r.get::<_, SubmissionId>(0)?;
                 let mut members = items.query([id])?;
                 let mut view = Vec::new();
                 while let Some(m) = members.next()? {
-                    w.check()?;
+                    reader.check()?;
                     let status = match m.get::<_, String>(7)?.as_str() {
+                        "active" if m.get::<_, i64>(8)? <= now => LlmRequestStatus::Abandoned,
                         "active" => LlmRequestStatus::Active,
                         "abandoned" => LlmRequestStatus::Abandoned,
                         "processed" => LlmRequestStatus::Processed,

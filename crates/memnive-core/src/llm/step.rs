@@ -238,11 +238,22 @@ impl Core {
             // and its work vanished: the caller lists again instead of waiting.
             let scope_gone = matches!(recorded, Err(Error::UnknownScope));
             let recorded = if scope_gone { Ok(()) } else { recorded };
+            // Usage belongs to the returned call even if its settings do not match the lease.
+            let reply = reply.and_then(|reply| {
+                if reply.generator_id == spec.generator_id {
+                    Ok(reply)
+                } else {
+                    Err(ApiError {
+                        kind: ApiErrorKind::InvalidResponse,
+                        usage: reply.usage,
+                    })
+                }
+            });
             let outcome = match reply {
                 Ok(reply) => {
                     let result = self.complete_step_reply(
                         id,
-                        &reply,
+                        &reply.text,
                         policy.max_invalid,
                         || admit(work.scope_id),
                         &finish,

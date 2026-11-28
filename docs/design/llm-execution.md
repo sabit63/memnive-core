@@ -54,7 +54,7 @@ sequenceDiagram
         W->>L: 指示文・入力・応答Schema
         L-->>W: 応答の文字列と生成の識別子
         W->>C: record_llm_usage（成功も失敗も）
-        W->>C: complete_llm_request（request_id・応答・生成の識別子）
+        W->>C: complete_llm_request（request_id・応答・不正応答の上限）
         C-->>W: Saved・Published・Stale・Invalid
     end
 ```
@@ -173,13 +173,13 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 
 生成の識別子（`GeneratorId`、32 バイト）は応答を作った生成と設定を表します。`Generator::generator_id` が段階ごとに返し、`generate` の応答（`Reply`）もその呼出しの識別子を持ちます（`HttpGenerator` の識別子に入れるものは [EmbeddingとLLMのAPIの部品](api-clients.md#応答と生成の識別子) にあります）。
 
-`complete_llm_request` が 1 か 2 の応答を保存して `Saved` か `Published` を返すたびに、`core` は段階・その段階のプロンプトの指紋・渡された生成の識別子の組（`llm_origin`）を、その会話の抽出の記録（`extraction_origin`）になければ足します。Claim が 0 件の 1 の応答や、Topic・Entity が 0 件の 2 の応答、忘却の後の Section の作り直しでも足します（応答が空でもその範囲を読んだ判断はその生成のものだからです）。3 と 4 の応答では何も記録しません。
+`complete_llm_request` が 1 か 2 の応答を保存して `Saved` か `Published` を返すたびに、`core` は段階・その段階のプロンプトの指紋・リース時に記録した生成の識別子の組（`llm_origin`）を、その会話の抽出の記録（`extraction_origin`）になければ足します。Claim が 0 件の 1 の応答や、Topic・Entity が 0 件の 2 の応答、忘却の後の Section の作り直しでも足します（応答が空でもその範囲を読んだ判断はその生成のものだからです）。3 と 4 の応答では何も記録しません。
 
 | 抽出の記録が消える時 | 理由 |
 | --- | --- |
-| 入力上限変更によるドラフト破棄 | そのドラフトで初めて使った生成記録だけを消します。公開済みの抽出や Section の作り直しで使った記録は残ります |
+| 入力上限の変更・忘却によるドラフト破棄 | 破棄したドラフトでだけ使った生成記録を消します。公開済みの抽出や Section の作り直しで使った記録は残ります |
 | 会話の作り直し | 作り直しの前にその会話の記録をすべて消します。Memory が残っていない会話でも消すので一覧から外れます |
-| 忘却で、その会話の Memory が 1 件も残らないとき | 会話の知識がなくなるためです。Memory が残るときは消えた知識を作った生成の記録も残し、古い会話を見落とさないようにします |
+| 忘却で、その会話の Memory が 1 件も残らないとき | 会話の知識がなくなるため、公開済みの抽出記録も消します |
 | `clear_scope`・Scope の削除 | 途中の状態や失敗の印と同じく消します |
 
 `llm_origin` の行は消しません。持つのはハッシュだけで、行の数は使ったプロンプトと生成の組の数だけです。

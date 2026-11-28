@@ -1,8 +1,18 @@
 //! SQLite leases shared by sequential and batch delivery.
-use super::*;
+use super::{
+    Built, CheckedWork, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome, FailureTarget,
+    LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmWork, LlmWorkQuery, LlmWorkStatus,
+    PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, chunks, entity, input_hasher, list_work,
+    prompt, rebuild,
+};
+use crate::db::{Reader, Writer};
 use crate::time::system_now_ms;
-use crate::{CallId, Error, GroupId, RequestId};
-use rusqlite::Params;
+use crate::types::LIMIT_RANGE;
+use crate::{
+    CallId, Cancel, Core, Error, GeneratorId, GroupId, Invalid, InvalidReason, RequestId, Result,
+    ScopeId, Stage, TargetKey,
+};
+use rusqlite::{Params, params};
 
 /// Bump when Markdown layout or the interpretation of model responses changes.
 pub const INPUT_FORMAT_REVISION: i64 = 1;
@@ -26,22 +36,32 @@ pub(crate) fn invalidate(
     predicate: &str,
     bindings: impl Params + Copy,
 ) -> Result<usize> {
-    let deleted = w
-        .prepare_cached(&format!(
-            "DELETE FROM llm_request WHERE status='active' AND submission_id IS NULL AND ({predicate})"
-        ))?
-        .execute(bindings)?;
-    let abandoned = w
-        .prepare_cached(&format!(
-            "UPDATE llm_request
-            SET status='abandoned', chunk_row_id=NULL
-            WHERE status='active' AND submission_id IS NOT NULL AND ({predicate})"
-        ))?
-        .execute(bindings)?;
+    let [delete, abandon] = invalidation_sql(predicate);
+    let deleted = w.prepare_cached(&delete)?.execute(bindings)?;
+    let abandoned = w.prepare_cached(&abandon)?.execute(bindings)?;
     Ok(deleted + abandoned)
 }
-pub(crate) fn invalidate_target(w: &Writer<'_>, scope: ScopeId, key: TargetKey) -> Result<()> {
-    invalidate(w, "scope_id=? AND target_key=?", params![scope, key])?;
+
+fn invalidation_sql(predicate: &str) -> [String; 2] {
+    [
+        format!(
+            "DELETE FROM llm_request WHERE status='active' AND submission_id IS NULL AND ({predicate})"
+        ),
+        format!(
+            "UPDATE llm_request SET status='abandoned', chunk_row_id=NULL
+                 WHERE status='active' AND submission_id IS NOT NULL AND ({predicate})"
+        ),
+    ]
+}
+
+const EXTRACTION_TARGET: &str = "scope_id=? AND target_key=? AND stage IN ('plan', 'contents')";
+
+pub(crate) fn invalidate_extraction_target(
+    w: &Writer<'_>,
+    scope: ScopeId,
+    key: TargetKey,
+) -> Result<()> {
+    invalidate(w, EXTRACTION_TARGET, params![scope, key])?;
     w.execute(
         "DELETE FROM llm_retry_count WHERE scope_id=? AND target_key=?",
         params![scope, key],
@@ -60,15 +80,15 @@ fn scopes(scope_ids: &[ScopeId]) -> Vec<ScopeId> {
     scopes.dedup();
     scopes
 }
-fn active_count(w: &Writer<'_>, scopes: &[ScopeId], stage: Stage) -> Result<u64> {
-    let mut query = w.prepare_cached(
-        "SELECT count(*) FROM llm_request WHERE scope_id=? AND stage=? AND status='active'",
+fn active_count(reader: &Reader<'_>, scopes: &[ScopeId], stage: Stage, now: i64) -> Result<u64> {
+    let mut query = reader.prepare_cached(
+        "SELECT count(*) FROM llm_request WHERE scope_id=? AND stage=? AND status='active' AND expires_at > ?",
     )?;
     let mut count = 0;
     for scope in scopes {
-        w.check()?;
+        reader.check()?;
         count += query
-            .query_row(params![scope, stage.as_str()], |r| r.get::<_, i64>(0))?
+            .query_row(params![scope, stage.as_str(), now], |r| r.get::<_, i64>(0))?
             .unsigned_abs();
     }
     Ok(count)
@@ -79,59 +99,73 @@ const PENDING_CHUNKS: &str = "
     WHERE c.scope_id=?1 AND c.group_id=?2 AND c.stage=?3 AND c.status='pending'
       AND NOT EXISTS (
           SELECT 1 FROM llm_request r WHERE r.stage=c.stage AND r.scope_id=c.scope_id
-            AND r.target_key=?4 AND r.chunk_index=c.chunk_index AND r.status='active'
+            AND r.target_key=?4 AND r.chunk_index=c.chunk_index AND r.status='active' AND r.expires_at > ?5
       )";
 
-fn available(w: &Writer<'_>, scope: ScopeId, key: TargetKey, stage: Stage) -> Result<u64> {
+fn available(
+    reader: &Reader<'_>,
+    scope: ScopeId,
+    key: TargetKey,
+    stage: Stage,
+    now: i64,
+) -> Result<u64> {
     if let Some(group) = key.group() {
-        let total = chunk_count(w, scope, group, stage)?;
+        let total = chunk_count(reader, scope, group, stage)?;
         if total == 0 {
             return Ok(1);
         }
         let sql = format!("SELECT count(*) {PENDING_CHUNKS}");
-        return Ok(w
+        return Ok(reader
             .prepare_cached(&sql)?
-            .query_row(params![scope, group, stage.as_str(), key], |r| {
+            .query_row(params![scope, group, stage.as_str(), key, now], |r| {
                 r.get::<_, i64>(0)
             })?
             .unsigned_abs());
     }
-    let active = w
+    let active = reader
         .prepare_cached(
             "SELECT 1 FROM llm_request WHERE scope_id=? AND stage=?
-           AND target_key=? AND status='active'",
+           AND target_key=? AND status='active' AND expires_at > ?",
         )?
-        .exists(params![scope, stage.as_str(), key])?;
+        .exists(params![scope, stage.as_str(), key, now])?;
     Ok(u64::from(!active))
 }
 
-fn chunk_count(w: &Writer<'_>, scope: ScopeId, group: GroupId, stage: Stage) -> Result<u32> {
-    Ok(w.prepare_cached(
-        "SELECT coalesce(max(chunk_index)+1, 0) FROM extraction_chunk
+fn chunk_count(reader: &Reader<'_>, scope: ScopeId, group: GroupId, stage: Stage) -> Result<u32> {
+    Ok(reader
+        .prepare_cached(
+            "SELECT coalesce(max(chunk_index)+1, 0) FROM extraction_chunk
          WHERE scope_id=? AND group_id=? AND stage=?",
-    )?
-    .query_row(params![scope, group, stage.as_str()], |r| r.get(0))?)
+        )?
+        .query_row(params![scope, group, stage.as_str()], |r| r.get(0))?)
 }
 
-fn chunk_indices(w: &Writer<'_>, t: &Ticket, limit: usize) -> Result<Vec<(Option<i64>, u32, u32)>> {
+fn chunk_indices(
+    reader: &Reader<'_>,
+    t: &Ticket,
+    limit: usize,
+    now: i64,
+) -> Result<Vec<(Option<i64>, u32, u32)>> {
     if let Some(group) = t.target_key.group() {
-        let count = chunk_count(w, t.scope_id, group, t.stage)?;
+        let count = chunk_count(reader, t.scope_id, group, t.stage)?;
         let sql = format!(
-            "SELECT c.chunk_row_id,c.chunk_index {PENDING_CHUNKS} ORDER BY c.chunk_index LIMIT ?5"
+            "SELECT c.chunk_row_id,c.chunk_index {PENDING_CHUNKS} ORDER BY c.chunk_index LIMIT ?6"
         );
-        Ok(w.prepare_cached(&sql)?
+        Ok(reader
+            .prepare_cached(&sql)?
             .query_map(
                 params![
                     t.scope_id,
                     group,
                     t.stage.as_str(),
                     t.target_key,
+                    now,
                     limit as i64
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?, count)),
             )?
             .collect::<rusqlite::Result<_>>()?)
-    } else if available(w, t.scope_id, t.target_key, t.stage)? == 1 {
+    } else if available(reader, t.scope_id, t.target_key, t.stage, now)? == 1 {
         Ok(vec![(None, 0, 1)])
     } else {
         Ok(Vec::new())
@@ -152,6 +186,8 @@ fn lease_listed(
     leased: &mut LeasedLlmRequests,
 ) -> Result<bool> {
     let stage = spec.query.stage();
+    let reader = w.reader();
+    let now = lifetime.created_at;
     let mut discarded = false;
     for work in work_list {
         w.check()?;
@@ -168,7 +204,7 @@ fn lease_listed(
             && (spec.plan_ready_before.is_some_and(|cutoff| at > cutoff)
                 || leased.requests.len() >= spec.limit as usize)
         {
-            if available(w, t.scope_id, t.target_key, t.stage)? > 0 {
+            if available(&reader, t.scope_id, t.target_key, t.stage, now)? > 0 {
                 leased.next_ready_at = Some(leased.next_ready_at.map_or(at, |other| other.min(at)));
                 break;
             }
@@ -187,9 +223,12 @@ fn lease_listed(
                 }
             }
         }
-        for (chunk, index, count) in
-            chunk_indices(w, &t, spec.limit as usize - leased.requests.len())?
-        {
+        for (chunk, index, count) in chunk_indices(
+            &reader,
+            &t,
+            spec.limit as usize - leased.requests.len(),
+            now,
+        )? {
             t.chunk = chunk;
             let db = ReadView::Writer(w);
             let mut candidates = Vec::new();
@@ -217,7 +256,7 @@ fn lease_listed(
             if leased.requests.len() == spec.limit as usize {
                 if index + 1 < count
                     && work.first_pending_saved_at.is_some()
-                    && available(w, t.scope_id, t.target_key, t.stage)? > 0
+                    && available(&reader, t.scope_id, t.target_key, t.stage, now)? > 0
                 {
                     leased.next_ready_at = work.first_pending_saved_at;
                 }
@@ -272,7 +311,7 @@ impl Core {
                 spec.contents_kind
             };
             // Include targets blocked by active requests and one more for the next Plan time.
-            let active = active_count(w, &scopes, stage)?;
+            let active = active_count(&w.reader(), &scopes, stage, created_at)?;
             let listed_limit = spec
                 .limit
                 .saturating_add(u32::try_from(active).unwrap_or(u32::MAX))
@@ -297,7 +336,7 @@ impl Core {
         })
     }
 
-    /// Stores a response and consumes the lease in the same transaction.
+    /// Stores a response using the leased generator ID and consumes the lease in the same transaction.
     ///
     /// # Errors
     /// Returns [`Error::Invalid`] for a zero invalid-reply limit. Cancellation and storage errors propagate.
@@ -306,21 +345,18 @@ impl Core {
         &self,
         id: RequestId,
         response: &str,
-        generator: GeneratorId,
         max_invalid: Option<u32>,
         cancel: &Cancel,
     ) -> Result<CompleteLlmOutcome> {
         if max_invalid == Some(0) {
             return Err(invalid("max_invalid"));
         }
-        self.write(cancel, |w| {
-            match save_leased_reply(w, id, response, generator)? {
-                LeasedReply::Finished(outcome) => Ok(outcome),
-                LeasedReply::Invalid(target) => {
-                    let outcome = record_failure(w, id, &target, max_invalid)?;
-                    processed(w, id)?;
-                    Ok(completed_failure(outcome))
-                }
+        self.write(cancel, |w| match save_leased_reply(w, id, response)? {
+            LeasedReply::Finished(outcome) => Ok(outcome),
+            LeasedReply::Invalid(target) => {
+                let outcome = record_failure(w, id, &target, max_invalid)?;
+                processed(w, id)?;
+                Ok(completed_failure(outcome))
             }
         })
     }
@@ -329,13 +365,13 @@ impl Core {
     pub(super) fn complete_step_reply(
         &self,
         id: RequestId,
-        reply: &crate::Reply,
+        response: &str,
         max_invalid: u32,
         admit_mark: impl FnOnce() -> bool,
         cancel: &Cancel,
     ) -> Result<Option<CompleteLlmOutcome>> {
         let finished = self.write(cancel, |w| {
-            let target = match save_leased_reply(w, id, &reply.text, reply.generator_id)? {
+            let target = match save_leased_reply(w, id, response)? {
                 LeasedReply::Finished(outcome) => return Ok(Some(outcome)),
                 LeasedReply::Invalid(target) => target,
             };
@@ -383,7 +419,7 @@ impl Core {
             let outcome = match load(w, id)? {
                 Loaded::Processed => return Ok(FailLlmOutcome::AlreadyProcessed),
                 Loaded::Stale => FailLlmOutcome::Stale,
-                Loaded::Active(t) => retry(w, id, &t, max_invalid)?,
+                Loaded::Active(t, _) => retry(w, id, &t, max_invalid)?,
             };
             processed(w, id)?;
             Ok(outcome)
@@ -414,7 +450,7 @@ impl Core {
     /// Counts ready and active requests without splitting or leasing work.
     ///
     /// # Errors
-    /// Returns an error if the scope or vector lookup fails, the scan is cancelled, or the database cannot be read or updated.
+    /// Returns an error if the scope or vector lookup fails, the scan is cancelled, or the database cannot be read.
     pub fn llm_work_status(
         &self,
         query: LlmWorkQuery,
@@ -422,18 +458,18 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<LlmWorkStatus> {
         let scopes = scopes(scope_ids);
-        self.write(cancel, |w| {
-            expire(w)?;
-            let list = list_work(&w.reader(), query, &scopes, u32::MAX, ContentsWorkKind::All)?;
+        self.read(cancel, |reader| {
+            let now = system_now_ms();
+            let list = list_work(reader, query, &scopes, u32::MAX, ContentsWorkKind::All)?;
             let mut status = LlmWorkStatus {
                 pending_unleased: 0,
-                active_requests: active_count(w, &scopes, query.stage())?,
+                active_requests: active_count(reader, &scopes, query.stage(), now)?,
                 waiting_for_vectors: list.waiting_for_vectors,
                 earliest_pending_saved_at: None,
             };
             for work in list.work {
-                w.check()?;
-                let count = available(w, work.scope_id, work.target_key, query.stage())?;
+                reader.check()?;
+                let count = available(reader, work.scope_id, work.target_key, query.stage(), now)?;
                 status.pending_unleased += count;
                 if count > 0
                     && let Some(at) = work.first_pending_saved_at
@@ -579,12 +615,12 @@ pub(crate) fn invalidate_reference(w: &Writer<'_>, kind: &str, row: i64) -> Resu
 enum Loaded {
     Processed,
     Stale,
-    Active(Box<Ticket>),
+    Active(Box<Ticket>, GeneratorId),
 }
 fn load(w: &Writer<'_>, id: RequestId) -> Result<Loaded> {
     let mut q = w.prepare_cached(
         "SELECT status, stage, scope_id, target_key, chunk_row_id, input_limit_bytes,
-            prompt_fingerprint, input_format_revision, fingerprint, entity_comparison
+            prompt_fingerprint, input_format_revision, fingerprint, entity_comparison, generator_id
             FROM llm_request LEFT
             JOIN llm_request_input
             USING(request_id)
@@ -611,34 +647,32 @@ fn load(w: &Writer<'_>, id: RequestId) -> Result<Loaded> {
         .map(|b| serde_json::from_slice(&b))
         .transpose()
         .map_err(|_| Error::Corrupt("Entity comparison"))?;
-    Ok(Loaded::Active(Box::new(Ticket {
-        stage,
-        scope_id: r.get(2)?,
-        target_key: r.get(3)?,
-        chunk: r.get(4)?,
-        input_limit_bytes: r.get(5)?,
-        input_fingerprint: r.get(8)?,
-        entity_comparison,
-    })))
+    Ok(Loaded::Active(
+        Box::new(Ticket {
+            stage,
+            scope_id: r.get(2)?,
+            target_key: r.get(3)?,
+            chunk: r.get(4)?,
+            input_limit_bytes: r.get(5)?,
+            input_fingerprint: r.get(8)?,
+            entity_comparison,
+        }),
+        r.get(10)?,
+    ))
 }
 enum LeasedReply {
     Finished(CompleteLlmOutcome),
     Invalid(FailureTarget),
 }
 
-fn save_leased_reply(
-    w: &Writer<'_>,
-    id: RequestId,
-    response: &str,
-    generator: GeneratorId,
-) -> Result<LeasedReply> {
+fn save_leased_reply(w: &Writer<'_>, id: RequestId, response: &str) -> Result<LeasedReply> {
     expire(w)?;
     let outcome = match load(w, id)? {
         Loaded::Processed => {
             return Ok(LeasedReply::Finished(CompleteLlmOutcome::AlreadyProcessed));
         }
         Loaded::Stale => CompleteLlmOutcome::Stale,
-        Loaded::Active(t) => {
+        Loaded::Active(t, generator) => {
             let work = CheckedWork::load(w, &t)?;
             match work.save(w, &t, response, generator)? {
                 SaveLlmOutcome::Invalid => {
@@ -747,4 +781,33 @@ fn record_failure(
     }
     target.mark(w)?;
     Ok(FailLlmOutcome::MarkedFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXTRACTION_TARGET, chunks, invalidation_sql};
+    use crate::{Cancel, testing::TestDb};
+
+    #[test]
+    fn extraction_lease_queries_search_the_active_target() {
+        let db = TestDb::new();
+        db.read(&Cancel::new(), |reader| {
+            let [delete, abandon] = invalidation_sql(EXTRACTION_TARGET);
+            for sql in [chunks::ACTIVE_GROUP_REQUEST, &delete, &abandon] {
+                let mut stmt = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let plan = stmt
+                    .raw_query()
+                    .mapped(|row| row.get::<_, String>(3))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert!(
+                    plan.iter().any(|line| line.contains(
+                        "llm_request_active_target (stage=? AND scope_id=? AND target_key=?)"
+                    )),
+                    "{sql}: {plan:?}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }

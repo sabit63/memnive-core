@@ -3,18 +3,12 @@ use super::{SaveLlmOutcome, Ticket, contents, extraction::publish_group, plan};
 use crate::{GroupId, Result, Stage, db::Writer};
 use rusqlite::{OptionalExtension, params};
 
-pub(super) fn insert(
-    w: &Writer<'_>,
-    t: &Ticket,
-    group: GroupId,
-    index: u32,
-    oversized: bool,
-) -> Result<i64> {
+pub(super) fn insert(w: &Writer<'_>, t: &Ticket, group: GroupId, index: u32) -> Result<i64> {
     Ok(w.query_row(
-        "INSERT INTO extraction_chunk(scope_id, group_id, stage, chunk_index, status, oversized)
-            VALUES (?,?,?,?,'pending',?)
+        "INSERT INTO extraction_chunk(scope_id, group_id, stage, chunk_index, status)
+            VALUES (?,?,?,?,'pending')
             RETURNING chunk_row_id",
-        params![t.scope_id, group, t.stage.as_str(), index, oversized],
+        params![t.scope_id, group, t.stage.as_str(), index],
         |r| r.get(0),
     )?)
 }
@@ -33,6 +27,10 @@ pub(super) enum Split {
     InUse,
     Discarded,
 }
+
+pub(super) const ACTIVE_GROUP_REQUEST: &str =
+    "SELECT 1 FROM llm_request WHERE scope_id=? AND target_key=?
+     AND stage IN ('plan', 'contents') AND status='active'";
 
 /// Stage-specific limits may differ even for the same model.
 pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split> {
@@ -56,17 +54,11 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split
             return Ok(Split::Ready);
         }
         if split {
-            if w.prepare_cached(
-                "SELECT 1 FROM llm_request WHERE scope_id=? AND target_key=? AND status='active'",
-            )?
-            .exists(params![t.scope_id, t.target_key])?
+            if w.prepare_cached(ACTIVE_GROUP_REQUEST)?
+                .exists(params![t.scope_id, t.target_key])?
             {
                 return Ok(Split::InUse);
             }
-            w.execute(
-                "DELETE FROM extraction_origin WHERE scope_id=? AND group_id=? AND draft_only=1",
-                params![t.scope_id, group],
-            )?;
             crate::delete::discard_extraction(w, t.scope_id, group)?;
             if t.stage == Stage::Contents {
                 return Ok(Split::Discarded);
@@ -86,9 +78,11 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split
             } else {
                 let end: i64 =
                     w.query_row("SELECT max(row_id) FROM memory_input", [], |r| r.get(0))?;
-                w.execute("INSERT INTO extraction_draft(scope_id, group_id, draft_id, max_input_row_id, phase,
-                        input_limit_bytes)
-                        VALUES (?,?,?,?,'plan',?)",params![t.scope_id,group,GroupId::random(),end,t.input_limit_bytes])?;
+                w.execute(
+                    "INSERT INTO extraction_draft(scope_id, group_id, max_input_row_id, phase, input_limit_bytes)
+                     VALUES (?,?,?,'plan',?)",
+                    params![t.scope_id, group, end, t.input_limit_bytes],
+                )?;
                 end
             };
             plan::split_round(w, t, group, end)?;

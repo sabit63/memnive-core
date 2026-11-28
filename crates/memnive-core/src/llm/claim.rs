@@ -25,13 +25,17 @@ const FAILED: [u8; 32] = [0xff; 32];
 // Keep this predicate equivalent to the three ranges in pending_claims_sql.
 // The join supplies the previous judgment row ID for the ticket fingerprint.
 const PENDING_CANDIDATES: &str = "
+    SELECT c.candidate_claim_row_id, j.row_id
     FROM claim_candidate AS c
     JOIN claim AS candidate ON candidate.row_id = c.candidate_claim_row_id
     LEFT JOIN claim_judgment AS j
       ON j.source_claim_row_id = c.source_claim_row_id
      AND j.candidate_claim_row_id = c.candidate_claim_row_id AND j.known_to IS NULL
-    WHERE c.scope_id = :scope
-      AND (c.judged_mark IS NULL OR (c.judged_mark <> :mark AND c.judged_mark <> :failed))";
+    -- Keep the scope check without using the scope-wide mark index for a single source.
+    WHERE +c.scope_id = :scope
+      AND (c.judged_mark IS NULL OR (c.judged_mark <> :mark AND c.judged_mark <> :failed))
+      AND c.source_claim_row_id = :source
+    ORDER BY candidate.known_from, candidate.chunk_index, candidate.row_id";
 
 const UPDATE_MARK: &str = "UPDATE claim_candidate SET judged_mark = ?
      WHERE source_claim_row_id = ? AND candidate_claim_row_id = ?";
@@ -104,11 +108,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     };
     let scope = ticket.scope_id;
     let at = known_at(db, None)?;
-    let mut pending = db.prepare_cached(&format!(
-        "SELECT c.candidate_claim_row_id, j.row_id {PENDING_CANDIDATES}
-         AND c.source_claim_row_id = :source
-         ORDER BY candidate.known_from, candidate.chunk_index, candidate.row_id"
-    ))?;
+    let mut pending = db.prepare_cached(PENDING_CANDIDATES)?;
     let mark = judge::judgment_mark(db, scope, Stage::Claim)?;
     let mut rows = pending.query(named_params! {
         ":scope": scope, ":mark": mark, ":failed": FAILED, ":source": source,

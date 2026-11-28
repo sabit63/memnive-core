@@ -667,7 +667,7 @@ pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId, max: i64) 
         if oversized && done {
             break;
         }
-        let id = super::chunks::insert(w, t, group, index, oversized)?;
+        let id = super::chunks::insert(w, t, group, index)?;
         if oversized {
             let memory = w.query_row(
                 READ_CHUNK_SQL,
@@ -710,16 +710,16 @@ fn prepare_stored(
     id: i64,
 ) -> Result<Option<Rebuilt<Prepared>>> {
     use rusqlite::OptionalExtension;
-    let Some((max_row, oversized)) = db
+    let Some(max_row) = db
         .query_row(
-            "SELECT d.max_input_row_id, c.oversized
+            "SELECT d.max_input_row_id
             FROM extraction_chunk c
             JOIN extraction_draft d
             USING(scope_id, group_id)
             WHERE c.chunk_row_id=? AND c.scope_id=? AND c.group_id=? AND c.stage='plan' AND
             c.status='pending'",
             params![id, t.scope_id, group],
-            |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
+            |r| r.get(0),
         )
         .optional()?
     else {
@@ -753,7 +753,7 @@ fn prepare_stored(
         span.hash(&mut hash);
     }
     let markdown = chunk.input.markdown();
-    let input = (!oversized && markdown.len() <= t.markdown_limit()).then_some(Rendered {
+    let input = (markdown.len() <= t.markdown_limit()).then_some(Rendered {
         markdown,
         input: Prepared {
             group,

@@ -2445,7 +2445,7 @@ fn first_plan_ticket_stales_when_a_later_memory_in_its_range_is_forgotten() {
 }
 
 #[test]
-fn new_draft_id_invalidates_a_ticket_even_at_the_same_revision_and_read_position() {
+fn rebuilding_a_draft_invalidates_an_old_ticket_with_identical_input() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let conversation = ConversationId::from_bytes([7; 16]);

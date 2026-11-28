@@ -349,13 +349,7 @@ fn run_stage(
             }
         };
         let outcome = core
-            .complete_llm_request(
-                item.request_id,
-                &reply.text,
-                reply.generator_id,
-                Some(1),
-                &finish,
-            )
+            .complete_llm_request(item.request_id, &reply.text, Some(1), &finish)
             .unwrap();
         println!(
             "{stage:?}: {outcome:?} ({} ms, in {:?} out {:?})",

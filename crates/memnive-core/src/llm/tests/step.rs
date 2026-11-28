@@ -82,7 +82,7 @@ fn reply(text: &str) -> Reply {
         text: text.into(),
         usage: USAGE,
         stop_reason: None,
-        generator_id: GeneratorId::from_bytes([1; 32]),
+        generator_id: GeneratorId::from_bytes([0; 32]),
     }
 }
 
@@ -1095,4 +1095,58 @@ fn rebuilding_during_final_admission_leaves_the_new_round_pending() {
     assert_eq!(db.count("llm_failure"), 0);
     assert_eq!(db.count("llm_retry_count"), 0);
     assert_usage(&db, Stage::Plan, scope, key, 1, None);
+}
+
+#[test]
+fn mismatched_generator_keeps_usage_and_releases_work_without_saving() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let key = TargetKey::of_group(db.memory(scope, "pending").into());
+    let cancel = Cancel::new();
+    let generator = Fake::new(|_, _| {
+        Ok(Reply {
+            generator_id: GeneratorId::from_bytes([2; 32]),
+            ..reply(EMPTY_PLAN)
+        })
+    });
+    let result = db
+        .run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &admit_all,
+            &LlmPolicy::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        ran_with(
+            scope,
+            key,
+            1,
+            true,
+            LlmStepOutcome::ApiFailed(ApiError {
+                kind: ApiErrorKind::InvalidResponse,
+                usage: USAGE,
+            })
+        )
+    );
+    assert_usage(&db, Stage::Plan, scope, key, 1, None);
+    assert_eq!(db.count("extraction_origin"), 0);
+    assert_eq!(db.count("llm_retry_count"), 0);
+    assert_eq!(db.count("llm_failure"), 0);
+    let good = Fake::new(|_, _| Ok(reply(EMPTY_PLAN)));
+    assert_eq!(
+        db.run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &good,
+            &admit_all,
+            &LlmPolicy::default(),
+            &cancel
+        )
+        .unwrap(),
+        ran(scope, key, 1, LlmStepOutcome::Published)
+    );
 }

@@ -69,7 +69,7 @@ pub(super) fn publish_chunks(
                     .generate(r.request.as_ref().unwrap(), &cancel)
                     .unwrap();
                 let result = db
-                    .complete_llm_request(r.request_id, &reply.text, GENERATOR, None, &cancel)
+                    .complete_llm_request(r.request_id, &reply.text, None, &cancel)
                     .unwrap();
                 assert_eq!(
                     result,

@@ -11,7 +11,11 @@ pub use request::INPUT_FORMAT_REVISION;
 mod batch;
 mod chunks;
 mod request_types;
-pub use request_types::*;
+pub use request_types::{
+    ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome,
+    LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmBatchItemView, LlmBatchState,
+    LlmBatchView, LlmRequestStatus, LlmWorkStatus,
+};
 mod claim;
 mod contents;
 mod entity;
@@ -39,14 +43,13 @@ pub(crate) use entity::{insert_pair as insert_entity_candidate, name_key};
 pub(crate) use extraction::group_memory_rows;
 #[cfg(test)]
 pub(crate) use origin::origin_row;
-pub(crate) use origin::retain_draft_origins;
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::{Invalid, InvalidReason, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{GeneratorId, ScopeId, TargetKey};
-use crate::types::{LIMIT_RANGE, Stage, VectorTarget};
+use crate::types::{Stage, VectorTarget};
 use crate::vector;
 
 use rusqlite::{Connection, params};

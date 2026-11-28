@@ -131,7 +131,7 @@ const UNMARK_GROUP_SQL: &str = concat!(
 );
 
 fn delete_draft(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) -> Result<()> {
-    crate::llm::request::invalidate_target(w, scope_id, TargetKey::of_group(group_id))?;
+    crate::llm::request::invalidate_extraction_target(w, scope_id, TargetKey::of_group(group_id))?;
     delete_rows(
         w,
         params![scope_id, group_id],
@@ -153,7 +153,7 @@ fn clear_group_failures(w: &Writer<'_>, scope_id: ScopeId, group_id: GroupId) ->
 }
 
 fn clear_section_failure(w: &Writer<'_>, scope_id: ScopeId, section: i64) -> Result<()> {
-    crate::llm::request::invalidate_target(w, scope_id, TargetKey::of_section(section))?;
+    crate::llm::request::invalidate_extraction_target(w, scope_id, TargetKey::of_section(section))?;
     delete_rows(
         w,
         params![

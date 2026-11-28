@@ -558,13 +558,7 @@ pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<
         let mut item = String::new();
         claim.write_markdown(&mut item);
         if chunk.is_none() || size + item.len() > t.markdown_limit() {
-            chunk = Some(super::chunks::insert(
-                w,
-                t,
-                group,
-                index,
-                heading + item.len() > t.markdown_limit(),
-            )?);
+            chunk = Some(super::chunks::insert(w, t, group, index)?);
             index += 1;
             position = 0;
             size = heading;

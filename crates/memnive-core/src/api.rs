@@ -89,7 +89,7 @@ pub struct Reply {
     pub usage: TokenUsage,
     /// The Provider's stop reason verbatim, or `None` if no string was reported.
     pub stop_reason: Option<String>,
-    /// The identifier of the settings this call used. Pass it to [`crate::Core::complete_llm_request`].
+    /// The identifier of the settings this call used. Must match [`Generator::generator_id`] for its stage.
     pub generator_id: GeneratorId,
 }
 

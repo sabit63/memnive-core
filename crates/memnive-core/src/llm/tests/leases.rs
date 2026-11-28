@@ -80,7 +80,6 @@ fn assert_reversed_claim_direction(bodies: &[String], original: &str, withdrawal
             db.complete_llm_request(
                 request.request_id,
                 &extracted(&[claim("c1", text, &["m1"])]),
-                GENERATOR,
                 None,
                 &cancel
             )
@@ -92,14 +91,8 @@ fn assert_reversed_claim_direction(bodies: &[String], original: &str, withdrawal
     let requests = db.lease_llm_requests(&contents, &cancel).unwrap().requests;
     assert_eq!(requests.len(), 1);
     assert_eq!(
-        db.complete_llm_request(
-            requests[0].request_id,
-            super::EMPTY_CONTENTS,
-            GENERATOR,
-            None,
-            &cancel
-        )
-        .unwrap(),
+        db.complete_llm_request(requests[0].request_id, super::EMPTY_CONTENTS, None, &cancel)
+            .unwrap(),
         CompleteLlmOutcome::Published
     );
     let target = super::target(1);
@@ -146,14 +139,8 @@ fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of
             })
             .collect();
         assert_eq!(
-            db.complete_llm_request(
-                plan[0].request_id,
-                &extracted(&claims),
-                GENERATOR,
-                None,
-                &cancel
-            )
-            .unwrap(),
+            db.complete_llm_request(plan[0].request_id, &extracted(&claims), None, &cancel)
+                .unwrap(),
             CompleteLlmOutcome::Saved
         );
         let contents = spec(&scopes, LlmWorkQuery::Contents, 270);
@@ -166,14 +153,8 @@ fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of
         for (step, index) in order.into_iter().enumerate() {
             let response = super::organized(&format!("c{}", index + 1), &index.to_string());
             assert_eq!(
-                db.complete_llm_request(
-                    requests[index].request_id,
-                    &response,
-                    GENERATOR,
-                    None,
-                    &cancel
-                )
-                .unwrap(),
+                db.complete_llm_request(requests[index].request_id, &response, None, &cancel)
+                    .unwrap(),
                 if step == 6 {
                     CompleteLlmOutcome::Published
                 } else {
@@ -262,7 +243,6 @@ fn parallel_chunks_publish_together_in_conversation_order_after_a_partial_failur
         db.complete_llm_request(
             id,
             &extracted(&[claim("c1", text, &["m1"])]),
-            GENERATOR,
             Some(1),
             &cancel,
         )
@@ -316,7 +296,6 @@ fn parallel_chunks_publish_together_in_conversation_order_after_a_partial_failur
             db.complete_llm_request(
                 r.request_id,
                 r#"{"topics":[],"entities":[]}"#,
-                GENERATOR,
                 Some(1),
                 &cancel
             )
@@ -379,7 +358,7 @@ fn leases_survive_reopen_and_forgetting_only_abandons_affected_items() {
         LlmRequestStatus::Abandoned
     );
     assert_eq!(
-        db.complete_llm_request(forgotten.request_id, "{}", GENERATOR, Some(1), &cancel)
+        db.complete_llm_request(forgotten.request_id, "{}", Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -440,7 +419,7 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
     let same = lease(&big).pop().unwrap();
     assert_eq!(same.work_hash, next.work_hash);
     assert_eq!(
-        db.complete_llm_request(same.request_id, "{}", GENERATOR, None, &cancel)
+        db.complete_llm_request(same.request_id, "{}", None, &cancel)
             .unwrap(),
         CompleteLlmOutcome::Invalid
     );
@@ -471,13 +450,13 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
             .is_empty()
     );
     assert_eq!(
-        db.complete_llm_request(expired.request_id, "{}", GENERATOR, Some(2), &cancel)
+        db.complete_llm_request(expired.request_id, "{}", Some(2), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
     let last = lease(&big).pop().unwrap();
     assert_eq!(
-        db.complete_llm_request(last.request_id, "{}", GENERATOR, Some(2), &cancel)
+        db.complete_llm_request(last.request_id, "{}", Some(2), &cancel)
             .unwrap(),
         CompleteLlmOutcome::MarkedFailed
     );
@@ -539,7 +518,7 @@ fn lending_passes_one_hundred_active_targets_and_attachment_filters_races() {
         .unwrap();
     assert_eq!(survivors, [ids[1]]);
     assert_eq!(
-        db.complete_llm_request(ids[0], "{}", GENERATOR, None, &cancel)
+        db.complete_llm_request(ids[0], "{}", None, &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -572,8 +551,7 @@ fn clear_and_delete_scope_invalidate_and_sweep_submitted_requests() {
         }
         assert_eq!(db.count("llm_request_input"), 0);
         assert_eq!(
-            db.complete_llm_request(id, "{}", GENERATOR, Some(1), &cancel)
-                .unwrap(),
+            db.complete_llm_request(id, "{}", Some(1), &cancel).unwrap(),
             CompleteLlmOutcome::Stale
         );
         assert!(db.finish_llm_batch(batch, &cancel).unwrap());
@@ -662,14 +640,8 @@ fn section_rebuild_keeps_claim_order_after_reversed_plan_replies_and_forgetting(
             claims.push(claim("c2", "Example0 detail", &["m1"]));
         }
         assert_eq!(
-            db.complete_llm_request(
-                request.request_id,
-                &extracted(&claims),
-                GENERATOR,
-                None,
-                &cancel
-            )
-            .unwrap(),
+            db.complete_llm_request(request.request_id, &extracted(&claims), None, &cancel)
+                .unwrap(),
             CompleteLlmOutcome::Saved
         );
     }
@@ -686,7 +658,6 @@ fn section_rebuild_keeps_claim_order_after_reversed_plan_replies_and_forgetting(
             db.complete_llm_request(
                 requests[0].request_id,
                 &super::organized(member, title),
-                GENERATOR,
                 None,
                 &cancel
             )
@@ -763,7 +734,6 @@ fn contents_filters_route_section_repairs_and_topic_rebuild_rejects_an_old_respo
     db.complete_llm_request(
         plan[0].request_id,
         &extracted(&[claim("c1", "a claim", &["m1"])]),
-        GENERATOR,
         None,
         &cancel,
     )
@@ -791,7 +761,6 @@ fn contents_filters_route_section_repairs_and_topic_rebuild_rejects_an_old_respo
         db.complete_llm_request(
             repairs[0].request_id,
             &super::organized("c1", "repaired"),
-            GENERATOR,
             None,
             &cancel
         )
@@ -814,7 +783,7 @@ fn contents_filters_route_section_repairs_and_topic_rebuild_rejects_an_old_respo
         .requests;
     db.rebuild_topic(scope, topic, &cancel).unwrap();
     assert_eq!(
-        db.complete_llm_request(update[0].request_id, "{}", GENERATOR, None, &cancel)
+        db.complete_llm_request(update[0].request_id, "{}", None, &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -839,7 +808,6 @@ fn contents_lease_reaches_the_ready_group_after_discarding_old_splits() {
             db.complete_llm_request(
                 work.request_id,
                 &extracted(&[claim("c1", "text", &["m1"])]),
-                GENERATOR,
                 None,
                 &cancel
             )
@@ -879,30 +847,19 @@ fn discarding_an_appended_round_keeps_only_previously_published_origins() {
         };
         memory(&db, scopes[0], group, "published", None);
         assert_eq!(
-            db.complete_llm_request(
-                lease(&plan).request_id,
-                &extracted(&[]),
-                GENERATOR,
-                None,
-                &cancel
-            )
-            .unwrap(),
+            db.complete_llm_request(lease(&plan).request_id, &extracted(&[]), None, &cancel)
+                .unwrap(),
             CompleteLlmOutcome::Published
         );
         for word in ["first", "second"] {
             memory(&db, scopes[0], group, &word.repeat(40), None);
         }
+        plan.generator_id = draft_generator;
         let pending = lease(&plan);
         assert_eq!(pending.chunk_count, 2);
         assert_eq!(
-            db.complete_llm_request(
-                pending.request_id,
-                &extracted(&[]),
-                draft_generator,
-                None,
-                &cancel
-            )
-            .unwrap(),
+            db.complete_llm_request(pending.request_id, &extracted(&[]), None, &cancel)
+                .unwrap(),
             CompleteLlmOutcome::Saved
         );
         plan.input_limit_bytes += 500;
@@ -925,44 +882,64 @@ fn discarding_an_appended_round_keeps_only_previously_published_origins() {
 }
 
 #[test]
-fn forgetting_part_of_a_draft_keeps_its_origin_across_a_later_resplit() {
-    let db = TestDb::new();
-    let scopes = [db.scope("scope")];
-    let cancel = Cancel::new();
-    let group = ConversationId::random();
-    let forgotten = memory(&db, scopes[0], group, &"first".repeat(40), None);
-    memory(&db, scopes[0], group, &"second".repeat(40), None);
-    let mut plan = spec(&scopes, LlmWorkQuery::Plan, 400);
-    plan.limit = 1;
-    let work = db
-        .lease_llm_requests(&plan, &cancel)
-        .unwrap()
-        .requests
-        .pop()
-        .unwrap();
-    assert_eq!(work.chunk_count, 2);
-    assert_eq!(
-        db.complete_llm_request(work.request_id, &extracted(&[]), GENERATOR, None, &cancel)
-            .unwrap(),
-        CompleteLlmOutcome::Saved
-    );
-    db.forget(scopes[0], &[forgotten], &cancel).unwrap();
-    let next = db
-        .lease_llm_requests(&plan, &cancel)
-        .unwrap()
-        .requests
-        .pop()
-        .unwrap();
-    assert!(db.cancel_llm_request(next.request_id, &cancel).unwrap());
-    plan.input_limit_bytes += 100;
-    assert_eq!(
-        db.lease_llm_requests(&plan, &cancel)
-            .unwrap()
-            .requests
-            .len(),
-        1
-    );
-    assert_eq!(db.count("extraction_origin"), 1);
+fn forgetting_a_draft_keeps_only_previously_published_origins_after_reextraction() {
+    for old_generator_published in [true, false] {
+        let db = TestDb::new();
+        let scopes = [db.scope("scope")];
+        let cancel = Cancel::new();
+        let group = ConversationId::random();
+        let mut plan = spec(&scopes, LlmWorkQuery::Plan, 400);
+        plan.limit = 1;
+        let lease = |plan: &LeaseLlmRequests<'_>| {
+            let mut requests = db.lease_llm_requests(plan, &cancel).unwrap().requests;
+            assert_eq!(requests.len(), 1);
+            requests.pop().unwrap()
+        };
+        let complete = |work: &LeasedLlmRequest| {
+            db.complete_llm_request(work.request_id, &extracted(&[]), None, &cancel)
+                .unwrap()
+        };
+
+        if old_generator_published {
+            memory(&db, scopes[0], group, "published earlier", None);
+            assert_eq!(complete(&lease(&plan)), CompleteLlmOutcome::Published);
+        }
+        let forgotten = memory(&db, scopes[0], group, &"first".repeat(40), None);
+        memory(&db, scopes[0], group, &"second".repeat(40), None);
+        let draft = lease(&plan);
+        assert_eq!(draft.chunk_count, 2);
+        assert_eq!(complete(&draft), CompleteLlmOutcome::Saved);
+        assert_eq!(
+            db.forget(scopes[0], &[forgotten], &cancel).unwrap(),
+            [forgotten]
+        );
+
+        plan.generator_id = GeneratorId::from_bytes([2; 32]);
+        let next = lease(&plan);
+        assert!(db.cancel_llm_request(next.request_id, &cancel).unwrap());
+        plan.input_limit_bytes += 100;
+        assert_eq!(complete(&lease(&plan)), CompleteLlmOutcome::Published);
+
+        let outdated = db
+            .list_outdated_conversations(
+                scopes[0],
+                &AcceptedGenerators {
+                    plan: Some(&[plan.generator_id]),
+                    contents: None,
+                },
+                10,
+                &cancel,
+            )
+            .unwrap();
+        if old_generator_published {
+            assert_eq!(outdated, [GroupId::from(group)]);
+        } else {
+            assert!(
+                outdated.is_empty(),
+                "discarded draft still marks the conversation outdated: {outdated:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1003,4 +980,115 @@ fn begin_batch_identifies_negative_start_and_duplicate_submission() {
         matches!(db.begin_llm_batch(&batch,&cancel), Err(Error::Invalid(e)) if e == Invalid::new("submission_id", InvalidReason::Reserved))
     );
     assert_eq!(db.list_llm_batches(&cancel).unwrap().len(), 1);
+}
+
+#[test]
+fn status_reads_expired_leases_while_the_writer_is_busy() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let db = TestDb::new();
+    let scopes = [db.scope("scope")];
+    let cancel = Cancel::new();
+    let _ = db.memory(scopes[0], "pending");
+    let _ = db.memory(scopes[0], "another conversation");
+    let plan = spec(&scopes, LlmWorkQuery::Plan, 1000);
+    let leased = db.lease_llm_requests(&plan, &cancel).unwrap();
+    let [pending, done] = leased.requests.as_slice() else {
+        panic!("expected one lease for each conversation");
+    };
+    let id = pending.request_id;
+    let processed_id = done.request_id;
+    attach(&db, &[id, processed_id]);
+    assert_eq!(
+        db.complete_llm_request(processed_id, &extracted(&[]), None, &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Published
+    );
+    // Reach the expiry boundary without racing the test runner's clock.
+    db.write(&cancel, |w| {
+        w.execute("UPDATE llm_request SET expires_at=created_at", [])?;
+        Ok(())
+    })
+    .unwrap();
+
+    thread::scope(|threads| {
+        let (send, receive) = mpsc::channel();
+        let db = &db;
+        let cancel = &cancel;
+        let result = db
+            .write(cancel, |_| {
+                threads.spawn(move || {
+                    let status = db
+                        .llm_work_status(LlmWorkQuery::Plan, &scopes, cancel)
+                        .unwrap();
+                    let active = db.list_active_llm_requests(&scopes, cancel).unwrap();
+                    let batches = db.list_llm_batches(cancel).unwrap();
+                    let _ = send.send((status, active, batches));
+                });
+                Ok(receive.recv_timeout(Duration::from_secs(5)))
+            })
+            .unwrap();
+        let (status, active, batches) = result.expect("status queries waited for the writer");
+        assert_eq!((status.active_requests, status.pending_unleased), (0, 1));
+        assert!(active.is_empty());
+        let items = &batches[0].items;
+        assert_eq!(items.len(), 2);
+        for (id, status) in [
+            (id, LlmRequestStatus::Abandoned),
+            (processed_id, LlmRequestStatus::Processed),
+        ] {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.request_id == id)
+                    .unwrap()
+                    .status,
+                status
+            );
+        }
+    });
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM llm_request WHERE status='active'"),
+        1
+    );
+    let next = db.lease_llm_requests(&plan, &cancel).unwrap();
+    assert_eq!(next.requests.len(), 1);
+    assert_ne!(next.requests[0].request_id, id);
+    assert_eq!(
+        db.query_i64("SELECT count(*) FROM llm_request WHERE status='abandoned'"),
+        1
+    );
+}
+
+#[test]
+fn batch_completion_uses_the_leased_generator_after_reopen() {
+    let mut db = TestDb::new();
+    let scopes = [db.scope("scope")];
+    let _ = db.memory(scopes[0], "pending");
+    let cancel = Cancel::new();
+    let mut plan = spec(&scopes, LlmWorkQuery::Plan, 1000);
+    plan.generator_id = GeneratorId::from_bytes([3; 32]);
+    let work = db.lease_llm_requests(&plan, &cancel).unwrap();
+    let id = work.requests[0].request_id;
+    attach(&db, &[id]);
+    db.reopen();
+    assert_eq!(
+        db.complete_llm_request(id, &extracted(&[]), None, &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Published
+    );
+    for (accepted, expected) in [(plan.generator_id, 0), (GENERATOR, 1)] {
+        let outdated = db
+            .list_outdated_conversations(
+                scopes[0],
+                &AcceptedGenerators {
+                    plan: Some(&[accepted]),
+                    contents: None,
+                },
+                10,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(outdated.len(), expected);
+    }
 }

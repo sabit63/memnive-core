@@ -411,7 +411,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     // The first round: no Claims, so the conversation is published at once.
     let first = prepare().unwrap();
     assert_eq!(
-        core.complete_llm_request(first.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(first.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Published
     );
@@ -422,7 +422,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     core.rebuild_conversation(scope, GroupId::from(conversation), &cancel)
         .unwrap();
     assert_eq!(
-        core.complete_llm_request(first.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(first.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -431,12 +431,12 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     let second = prepare().unwrap();
     assert_ne!(second.request_id, first.request_id);
     assert_eq!(
-        core.complete_llm_request(second.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(second.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Published
     );
     assert_eq!(
-        core.complete_llm_request(second.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(second.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -494,7 +494,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         .unwrap();
     assert_eq!(core.forget(scope, &[later], &cancel).unwrap(), [later]);
     assert_eq!(
-        core.complete_llm_request(early.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(early.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -515,7 +515,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         memnive_core::FailLlmOutcome::MarkedFailed
     );
     assert_eq!(
-        core.complete_llm_request(fresh.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(fresh.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Stale
     );
@@ -523,7 +523,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
         .unwrap();
     let fresh = prepare().unwrap();
     assert_eq!(
-        core.complete_llm_request(fresh.request_id, no_claims, GENERATOR, Some(1), &cancel)
+        core.complete_llm_request(fresh.request_id, no_claims, Some(1), &cancel)
             .unwrap(),
         CompleteLlmOutcome::Published
     );

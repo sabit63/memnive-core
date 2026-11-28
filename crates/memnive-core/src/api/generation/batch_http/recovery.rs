@@ -1,11 +1,10 @@
 //! Bounded newest-first scans after ambiguous submission.
-use super::{HEADER_TIMEOUT, HttpGenerator, INVALID, ids};
+use super::{HEADER_TIMEOUT, HttpGenerator, INVALID, anthropic_results_url, ids};
 use crate::{ApiError, ApiErrorKind, BatchReceipt, BatchState, Cancel, Recovery, RecoveryQuery};
 use chrono::DateTime;
 use reqwest::Method;
 use serde_json::Value;
 use std::ops::ControlFlow;
-use url::Url;
 
 const RECOVERY_WINDOW_MARGIN_MS: i64 = 10 * 60 * 1000;
 const LISTING_GRACE_MS: i64 = 5 * 60 * 1000;
@@ -18,6 +17,15 @@ impl HttpGenerator {
         cancel: &Cancel,
         mut visit: impl FnMut(&Value) -> Result<bool, ApiError>,
     ) -> Result<(), ApiError> {
+        // A wall-clock adjustment can place the recorded end before the start.
+        let lower = query
+            .started_at
+            .min(query.ended_at)
+            .saturating_sub(RECOVERY_WINDOW_MARGIN_MS);
+        let upper = query
+            .started_at
+            .max(query.ended_at)
+            .saturating_add(RECOVERY_WINDOW_MARGIN_MS);
         let mut cursor: Option<String> = None;
         for _ in 0..10 {
             let mut url = self.batch_url(path);
@@ -45,10 +53,10 @@ impl HttpGenerator {
                         .map_err(|_| INVALID)?
                         .timestamp_millis()
                 };
-                if time < query.started_at.saturating_sub(RECOVERY_WINDOW_MARGIN_MS) {
+                if time < lower {
                     return Ok(());
                 }
-                if time > query.ended_at.saturating_add(RECOVERY_WINDOW_MARGIN_MS) {
+                if time > upper {
                     continue;
                 }
                 if visit(row)? {
@@ -86,11 +94,9 @@ impl HttpGenerator {
                     running = true;
                     return Ok(false);
                 }
-                let raw = v.get("results_url").ok_or(INVALID)?;
-                if raw.is_null() {
+                let Some(url) = anthropic_results_url(v)? else {
                     return Ok(false);
-                }
-                let url = Url::parse(raw.as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
+                };
                 let mut matches = false;
                 match self.stream(&url, cancel, |line| {
                     matches = serde_json::from_slice::<Value>(line)

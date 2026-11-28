@@ -54,8 +54,8 @@ pub(super) fn record_extraction(
     Ok(())
 }
 
-/// Keeps the group's provisional origins when its round is published or forgotten.
-pub(crate) fn retain_draft_origins(
+/// Keeps the group's provisional origins when its round is published.
+pub(super) fn retain_draft_origins(
     writer: &Writer<'_>,
     scope: ScopeId,
     group: GroupId,

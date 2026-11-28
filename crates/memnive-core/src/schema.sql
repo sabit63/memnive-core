@@ -307,7 +307,6 @@ CREATE TABLE extraction_done (
 CREATE TABLE extraction_draft (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     group_id BLOB NOT NULL CHECK (length(group_id) = 16),
-    draft_id BLOB NOT NULL UNIQUE CHECK (length(draft_id) = 16),
     max_input_row_id INTEGER NOT NULL CHECK (max_input_row_id >= 1),
     phase TEXT NOT NULL CHECK (phase IN ('plan', 'contents')),
     input_limit_bytes INTEGER NOT NULL CHECK (input_limit_bytes > 0),
@@ -321,7 +320,6 @@ CREATE TABLE extraction_chunk (
     stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents')),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     status TEXT NOT NULL CHECK (status IN ('pending', 'done')),
-    oversized INTEGER NOT NULL CHECK (oversized IN (0, 1)),
     FOREIGN KEY (scope_id, group_id) REFERENCES extraction_draft(scope_id, group_id) ON DELETE CASCADE,
     UNIQUE (scope_id, group_id, stage, chunk_index)
 ) STRICT;

@@ -168,7 +168,8 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, read: InputId) {
             params![Stage::Contents.as_str(), scope, TargetKey::of_section(section)],
         )?;
         w.execute(
-            "INSERT INTO extraction_draft VALUES (?, ?, randomblob(16), ?, 'contents', 65536)",
+            "INSERT INTO extraction_draft(scope_id, group_id, max_input_row_id, phase, input_limit_bytes)
+             VALUES (?, ?, ?, 'contents', 65536)",
             params![scope, group, pending_row.max(read_row)],
         )?;
         Ok(())

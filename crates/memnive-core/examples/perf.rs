@@ -662,7 +662,6 @@ fn llm(db: &TestDb, data: &Data) {
                 db.complete_llm_request(
                     prepared.request_id,
                     &response.to_string(),
-                    GENERATOR,
                     Some(1),
                     &cancel,
                 )
@@ -690,7 +689,7 @@ fn llm(db: &TestDb, data: &Data) {
         println!("    pairs: {}", judgments.len());
         let response = serde_json::json!({"judgments": judgments}).to_string();
         let (outcome, time) = timed(|| {
-            db.complete_llm_request(prepared.request_id, &response, GENERATOR, Some(1), &cancel)
+            db.complete_llm_request(prepared.request_id, &response, Some(1), &cancel)
                 .expect("save the Claim judgments")
         });
         report("complete_llm_request: Claim", time);
@@ -894,13 +893,7 @@ fn outdated_conversations(db: &TestDb) {
         assert_eq!(work.len(), inputs.len());
         for prepared in work {
             let saved = db
-                .complete_llm_request(
-                    prepared.request_id,
-                    r#"{"claims":[]}"#,
-                    GENERATOR,
-                    Some(1),
-                    &cancel,
-                )
+                .complete_llm_request(prepared.request_id, r#"{"claims":[]}"#, Some(1), &cancel)
                 .expect("save the plan response");
             assert_eq!(saved, CompleteLlmOutcome::Published);
         }

@@ -30,6 +30,21 @@ const OPENAI_INPUT_RETENTION_SECS: u32 = 25 * 60 * 60;
 const OPENAI_OUTPUT_RETENTION_SECS: u32 = 72 * 60 * 60;
 const CHAT: &str = "/v1/chat/completions";
 
+fn optional_file_id<'a>(details: &'a Value, key: &str) -> Result<Option<&'a str>, ApiError> {
+    match details.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(value.as_str().ok_or(INVALID)?)),
+    }
+}
+
+fn anthropic_results_url(details: &Value) -> Result<Option<Url>, ApiError> {
+    match details.get("results_url") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(url)) => Ok(Some(Url::parse(url).map_err(|_| INVALID)?)),
+        _ => Err(INVALID.into()),
+    }
+}
+
 fn custom_id(submission: SubmissionId, request: RequestId) -> String {
     format!(
         "{}-{}",
@@ -371,14 +386,6 @@ impl BatchGenerator for HttpGenerator {
     fn item_wire_bytes(&self, item: &BatchItem<'_>) -> Result<usize, BatchRefusal> {
         Ok(self.item(SubmissionId::from_bytes([0; 16]), item)?.len() + 1)
     }
-    fn check(&self, items: &[BatchItem<'_>]) -> Result<(), BatchRefusal> {
-        self.pack(
-            SubmissionId::from_bytes([0; 16]),
-            items,
-            self.max_bytes(),
-            |_| {},
-        )
-    }
     fn submit(
         &self,
         submission: SubmissionId,
@@ -501,12 +508,12 @@ impl BatchGenerator for HttpGenerator {
         let mut urls = Vec::new();
         if self.openai() {
             for key in ["output_file_id", "error_file_id"] {
-                if let Some(id) = v[key].as_str() {
+                if let Some(id) = optional_file_id(&v, key)? {
                     urls.push(self.file_url(id, true)?);
                 }
             }
-        } else if let Some(url) = v["results_url"].as_str() {
-            urls.push(Url::parse(url).map_err(|_| INVALID)?);
+        } else if let Some(url) = anthropic_results_url(&v)? {
+            urls.push(url);
         } else {
             return Ok(BatchResults::Expired);
         }
@@ -552,18 +559,19 @@ impl BatchGenerator for HttpGenerator {
             return Err(INVALID.into());
         }
         let mut seen = HashSet::new();
-        for id in [
+        let urls = [
             r.input_file_id.as_deref(),
-            v["input_file_id"].as_str(),
-            v["output_file_id"].as_str(),
-            v["error_file_id"].as_str(),
+            optional_file_id(&v, "input_file_id")?,
+            optional_file_id(&v, "output_file_id")?,
+            optional_file_id(&v, "error_file_id")?,
         ]
         .into_iter()
         .flatten()
-        {
-            if seen.insert(id) {
-                self.remove(&self.file_url(id, false)?, cancel)?;
-            }
+        .filter(|&id| seen.insert(id))
+        .map(|id| self.file_url(id, false))
+        .collect::<Result<Vec<_>, _>>()?;
+        for url in urls {
+            self.remove(&url, cancel)?;
         }
         Ok(())
     }

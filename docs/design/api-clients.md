@@ -69,7 +69,7 @@ effort と入力・出力の上限は表の組ごとに固定しており、呼�
 
 - **終了理由（`stop_reason`）**: OpenAI の最初の選択肢の `finish_reason`、または Anthropic の `stop_reason` の文字列がそのまま入ります。文字列が返らなかったときは `None` です。
 - **Token 数の統一**: 入力の Token 数はキャッシュから読んだ分を含めた全体です。`anthropic` はキャッシュに書いた分と読んだ分を入力に足して、`openai` とそろえます。
-- **生成の識別子（`generator_id`）**: `Reply::generator_id` は、その要求の段階の `Generator::generator_id` と同じ値です。呼び出し側はこれを `complete_llm_request` に渡し、`core` はどの生成で抽出したかを記録します（[プロンプト・生成を変えたとき](llm-execution.md#プロンプト生成を変えたとき)）。
+- **生成の識別子（`generator_id`）**: `Reply::generator_id` は、その要求の段階の `Generator::generator_id` と同じ値です。`core` はリース時の識別子を抽出元として記録します。`run_llm_step` は応答の識別子がリースと異なる場合、使用量を記録し、リースを解放して `ApiFailed(InvalidResponse)` を返します（[プロンプト・生成を変えたとき](llm-execution.md#プロンプト生成を変えたとき)）。
   - **識別子に含める値**: Provider・モデル・その段階で送る effort・`max_tokens`（`anthropic` だけ）・その段階の入力の上限・要求の組み立ての版（`REQUEST_REVISION`）。どれも応答を変えるためです（入力の上限は `plan` で Memory の区切りを変えます）。
   - **識別子に含めない値**: URL と API キー。同じモデルを別の経路で呼んでも応答の質は変わらないため、作り直す理由にしません（Vector の接続先 ID が URL を入れるのは、別のサーバーが同じ名前で別のモデルを返すと Vector の空間が合わなくなるためで、生成にはこの事情がありません）。
   - **要求組み立ての版（`REQUEST_REVISION`）**: 要求の本文・ヘッダ・Schema の変換を変えたときに上げます。要求の本文を固定するテストがその変更を知らせます。

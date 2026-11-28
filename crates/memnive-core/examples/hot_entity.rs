@@ -143,14 +143,8 @@ fn judge(db: &TestDb, scope: ScopeId, target: &VectorTarget, totals: &mut Totals
             totals.input_bytes += input.len();
             totals.largest_input = totals.largest_input.max(input.len());
             let (outcome, time) = timed(|| {
-                db.complete_llm_request(
-                    prepared.request_id,
-                    EXISTING,
-                    memnive_core::GeneratorId::from_bytes([0; 32]),
-                    Some(1),
-                    &cancel,
-                )
-                .expect("save the response")
+                db.complete_llm_request(prepared.request_id, EXISTING, Some(1), &cancel)
+                    .expect("save the response")
             });
             totals.save += time;
             totals.slowest_save = totals.slowest_save.max(time);
