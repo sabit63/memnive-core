@@ -82,7 +82,7 @@ fn reply(text: &str) -> Reply {
         text: text.into(),
         usage: USAGE,
         stop_reason: None,
-        generator_id: GeneratorId::from_bytes([1; 32]),
+        generator_id: GeneratorId::from_bytes([0; 32]),
     }
 }
 
@@ -173,7 +173,9 @@ fn idle_reports_scopes_waiting_for_vectors() {
             }
         );
     }
-    assert_eq!(generator.preparations.load(Relaxed), 0);
+    assert_eq!(generator.calls.load(Relaxed), 0);
+    assert_eq!(db.count("llm_request"), 0);
+    assert_eq!(db.count("extraction_chunk"), 0);
     assert_eq!(db.count("llm_usage"), 0);
 }
 
@@ -203,7 +205,9 @@ fn plan_waits_from_the_first_pending_memory_saved_at() {
             ready_at: saved_at + policy.plan_min_age_ms
         }
     );
-    assert_eq!(generator.preparations.load(Relaxed), 0);
+    assert_eq!(generator.calls.load(Relaxed), 0);
+    assert_eq!(db.count("llm_request"), 0);
+    assert_eq!(db.count("extraction_chunk"), 0);
     assert_eq!(db.count("llm_usage"), 0);
 }
 
@@ -214,7 +218,10 @@ fn saves_plan_and_publishes_contents_with_usage_for_each_call() {
     let memory = db.memory(scope, "Beacon is a service");
     let key = TargetKey::of_group(memory.into());
     let plan = extracted(&[claim("c1", "Beacon is a service", &["m1"])]);
-    let policy = LlmPolicy::default();
+    let policy = LlmPolicy {
+        max_invalid: 1,
+        ..LlmPolicy::default()
+    };
     let cancel = Cancel::new();
 
     for (query, text, outcome) in [
@@ -226,12 +233,15 @@ fn saves_plan_and_publishes_contents_with_usage_for_each_call() {
         ),
     ] {
         let generator = Fake::new(|_, _| Ok(reply(text)));
+        let admissions = AtomicU32::new(0);
+        let admit = |_| admissions.fetch_add(1, Relaxed) == 0;
         assert_eq!(
-            db.run_llm_step(query, &[scope], &generator, &admit_all, &policy, &cancel)
+            db.run_llm_step(query, &[scope], &generator, &admit, &policy, &cancel)
                 .unwrap(),
             ran(scope, key, 1, outcome)
         );
         assert_eq!(generator.calls.load(Relaxed), 1);
+        assert_eq!(admissions.load(Relaxed), 1);
         assert_usage(&db, query.stage(), scope, key, 1, None);
     }
     assert_eq!(db.count("llm_usage"), 2);
@@ -613,7 +623,7 @@ impl<H: Fn(u32) + Send + Sync> Generator for BeforePreparing<H> {
 }
 
 #[test]
-fn the_invalid_count_does_not_carry_over_to_changed_work() {
+fn a_rebuilt_round_starts_with_a_fresh_invalid_count() {
     let db = TestDb::new();
     let scope = db.scope("scope");
     let said = crate::testing::TestMemory {
@@ -629,6 +639,12 @@ fn the_invalid_count_does_not_carry_over_to_changed_work() {
         preparations: AtomicU32::new(0),
         hook: |preparation| {
             if preparation == 1 {
+                db.rebuild_conversation(
+                    scope,
+                    said.conversation_id.unwrap().into(),
+                    &Cancel::new(),
+                )
+                .unwrap();
                 let _ = db.memory_with(&crate::testing::TestMemory {
                     body: "A later remark.",
                     ..said.clone()
@@ -907,6 +923,8 @@ fn a_refused_generator_does_not_mark_its_last_invalid_reply() {
     );
     assert_usage(&db, Stage::Plan, scope, key, 2, None);
     assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
+    assert_eq!(db.count("llm_request"), 0);
 }
 
 #[test]
@@ -940,60 +958,6 @@ fn a_claim_retry_compares_tickets_not_rendered_text() {
             .unwrap(),
         ran(scope, key, 1, LlmStepOutcome::Stale)
     );
-}
-
-#[test]
-fn retries_compare_first_plan_text_and_other_tickets() {
-    use crate::llm::step::same_work;
-
-    let scope = ScopeId::from_bytes([1; 16]);
-    let ticket = |stage, fingerprint: u8, max_input_row_id| crate::Ticket {
-        stage,
-        scope_id: scope,
-        target_key: TargetKey::of_claim_source(1),
-        input_limit_bytes: LIMIT,
-        input_fingerprint: [fingerprint; 32],
-        max_input_row_id,
-        entity_comparison: None,
-    };
-    let first_plan = ticket(Stage::Plan, 1, Some(10));
-
-    // A save elsewhere moves the row bound and the fingerprint, not the text.
-    assert!(same_work(
-        &first_plan,
-        "m1",
-        &ticket(Stage::Plan, 2, Some(11)),
-        "m1"
-    ));
-    assert!(!same_work(
-        &first_plan,
-        "m1",
-        &ticket(Stage::Plan, 1, Some(10)),
-        "m2"
-    ));
-    // Another caller saved the first chunk: a draft now exists.
-    assert!(!same_work(
-        &first_plan,
-        "m1",
-        &ticket(Stage::Plan, 1, None),
-        "m1"
-    ));
-    // Later chunks and other stages compare tickets, whatever the text.
-    let chunk = ticket(Stage::Plan, 3, None);
-    assert!(same_work(&chunk, "m1", &chunk.clone(), "m1"));
-    assert!(!same_work(
-        &chunk,
-        "m1",
-        &ticket(Stage::Plan, 4, None),
-        "m1"
-    ));
-    let claim = ticket(Stage::Claim, 5, None);
-    assert!(!same_work(
-        &claim,
-        "p1",
-        &ticket(Stage::Claim, 6, None),
-        "p1"
-    ));
 }
 
 /// Fits the first preparation only, and always replies invalid.
@@ -1049,4 +1013,140 @@ fn a_retry_that_no_longer_fits_is_other_work_and_is_not_marked() {
         ran(scope, key, 1, LlmStepOutcome::Stale)
     );
     assert_eq!(db.count("llm_failure"), 0);
+}
+
+#[test]
+fn a_persisted_invalid_attempt_requires_admission_before_the_final_mark() {
+    let db = TestDb::new();
+    let scope = db.scope("retry");
+    let cancel = Cancel::new();
+    let key = TargetKey::of_group(db.memory(scope, "pending").into());
+    let generator = Fake::new(|_, _| Ok(reply("{}")));
+    let work = db
+        .lease_llm_requests(
+            &crate::LeaseLlmRequests {
+                query: LlmWorkQuery::Plan,
+                scope_ids: &[scope],
+                batch: true,
+                input_limit_bytes: LIMIT,
+                generator_id: generator.generator_id(Stage::Plan),
+                limit: 1,
+                ttl_ms: 60000,
+                plan_ready_before: None,
+                contents_kind: crate::ContentsWorkKind::All,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .requests;
+    db.fail_llm_request(work[0].request_id, Some(2), &cancel)
+        .unwrap();
+    let admissions = AtomicU32::new(0);
+    let outcome = db
+        .run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &|_| admissions.fetch_add(1, Relaxed) == 0,
+            &LlmPolicy {
+                max_invalid: 2,
+                ..LlmPolicy::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(outcome, ran(scope, key, 1, LlmStepOutcome::NotAdmitted));
+    assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
+}
+
+#[test]
+fn rebuilding_during_final_admission_leaves_the_new_round_pending() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let group = db.memory(scope, "pending").into();
+    let key = TargetKey::of_group(group);
+    let generator = Fake::new(|_, _| Ok(reply("{}")));
+    let cancel = Cancel::new();
+    let admissions = AtomicU32::new(0);
+    let admit = |_| {
+        if admissions.fetch_add(1, Relaxed) == 1 {
+            db.rebuild_conversation(scope, group, &cancel).unwrap();
+        }
+        true
+    };
+    let policy = LlmPolicy {
+        max_invalid: 1,
+        ..LlmPolicy::default()
+    };
+    assert_eq!(
+        db.run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &admit,
+            &policy,
+            &cancel
+        )
+        .unwrap(),
+        ran(scope, key, 1, LlmStepOutcome::Stale)
+    );
+    assert_eq!(admissions.load(Relaxed), 2);
+    assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(db.count("llm_retry_count"), 0);
+    assert_usage(&db, Stage::Plan, scope, key, 1, None);
+}
+
+#[test]
+fn mismatched_generator_keeps_usage_and_releases_work_without_saving() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let key = TargetKey::of_group(db.memory(scope, "pending").into());
+    let cancel = Cancel::new();
+    let generator = Fake::new(|_, _| {
+        Ok(Reply {
+            generator_id: GeneratorId::from_bytes([2; 32]),
+            ..reply(EMPTY_PLAN)
+        })
+    });
+    let result = db
+        .run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &admit_all,
+            &LlmPolicy::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        ran_with(
+            scope,
+            key,
+            1,
+            true,
+            LlmStepOutcome::ApiFailed(ApiError {
+                kind: ApiErrorKind::InvalidResponse,
+                usage: USAGE,
+            })
+        )
+    );
+    assert_usage(&db, Stage::Plan, scope, key, 1, None);
+    assert_eq!(db.count("extraction_origin"), 0);
+    assert_eq!(db.count("llm_retry_count"), 0);
+    assert_eq!(db.count("llm_failure"), 0);
+    let good = Fake::new(|_, _| Ok(reply(EMPTY_PLAN)));
+    assert_eq!(
+        db.run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &good,
+            &admit_all,
+            &LlmPolicy::default(),
+            &cancel
+        )
+        .unwrap(),
+        ran(scope, key, 1, LlmStepOutcome::Published)
+    );
 }

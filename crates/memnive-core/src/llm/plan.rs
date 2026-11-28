@@ -1,6 +1,6 @@
 //! Prepares the next raw-text chunk and stores the Claims it supports.
 
-use super::extraction::{Draft, body_hash, group_memory_rows, publish_group};
+use super::extraction::body_hash;
 use super::{
     LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket,
     input_hasher, markdown, nullable, object, origin, prompt, short_id,
@@ -97,9 +97,9 @@ pub(super) struct Prepared {
     #[cfg(test)]
     pub(super) input: PlanInput,
     group: GroupId,
-    draft: Option<Draft>,
+
     max_row: i64,
-    read_complete: bool,
+
     spans: Vec<Span>,
 }
 
@@ -301,88 +301,11 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
     let Some(group) = ticket.target_key.group() else {
         return Ok(None);
     };
-    let draft = Draft::load(db, ticket.scope_id, group)?;
-    if draft
-        .as_ref()
-        .is_some_and(|draft| draft.read_complete || ticket.max_input_row_id.is_some())
-    {
+    let Some(row) = ticket.chunk else {
         return Ok(None);
-    }
-    let mut hasher = input_hasher(ticket, &prompt::for_stage(ticket.stage).fingerprint());
-    let max_row = if let Some(draft) = &draft {
-        draft.hash(&mut hasher);
-        draft.max_row
-    } else {
-        let max_row = match ticket.max_input_row_id {
-            Some(max) => max,
-            None => db.query_row(
-                "SELECT coalesce(max(row_id), 0) FROM memory_input",
-                [],
-                |row| row.get(0),
-            )?,
-        };
-        hasher.int(max_row);
-        if !hash_initial_range(db, ticket.scope_id, group, max_row, &mut hasher)? {
-            return Ok(None);
-        }
-        max_row
     };
-    let (read_row, read_char) = draft.as_ref().map_or((0, 0), |d| (d.read_row, d.read_char));
-    let mut chunk = Chunk::new();
-    let limit = ticket.markdown_limit();
-    let read_complete = read_chunk(
-        db,
-        ticket.scope_id,
-        group,
-        max_row,
-        (read_row, read_char),
-        &mut chunk,
-        limit,
-    )?;
-    let markdown = if chunk.spans.is_empty() {
-        None
-    } else {
-        let markdown = chunk.input.markdown();
-        debug_assert_eq!(markdown.len(), chunk.markdown_bytes);
-        (markdown.len() <= limit).then_some(markdown)
-    };
-    hasher
-        .int(i64::from(markdown.is_some()))
-        .int(i64::from(!read_complete));
-    for (span, memory) in chunk.spans.iter().zip(&chunk.input.memories) {
-        db.check()?;
-        span.hash(&mut hasher);
-        hasher.optional(memory.speaker.as_deref().map(str::as_bytes));
-    }
-    let max_input_row_id = draft.is_none().then_some(max_row);
-    Ok(Some(Rebuilt {
-        input: markdown.map(|markdown| Rendered {
-            input: Prepared {
-                #[cfg(test)]
-                input: chunk.input,
-                group,
-                draft,
-                max_row,
-                read_complete,
-                spans: chunk.spans,
-            },
-            markdown,
-        }),
-        oversized_input: None,
-        fingerprint: hasher.finish(),
-        max_input_row_id,
-    }))
+    prepare_stored(db, ticket, group, row)
 }
-
-pub(super) const HASH_INITIAL_RANGE_SQL: &str = concat!(
-    "SELECT m.input_id, m.content_hash, CASE WHEN m.content_hash IS NULL THEN m.body END
-     FROM memory_input m
-     WHERE m.row_id IN (",
-    group_memory_rows!(),
-    ") AND m.row_id <= ?3
-       AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
-     ORDER BY m.row_id"
-);
 
 // One branch for each way of naming a group, as in `group_memory_rows`.
 // Each branch reads in time order from its index and the compound ORDER BY
@@ -411,30 +334,6 @@ pub(super) const READ_CHUNK_SQL: &str = concat!(
     chunk_rows!("m.scope_id = ?1 AND m.conversation_id IS NULL AND m.input_id = ?2"),
     " ORDER BY at, row_id"
 );
-
-// Before a draft exists, forgetting even a later Memory in the fixed range must stale the ticket.
-fn hash_initial_range(
-    db: &ReadView<'_>,
-    scope: ScopeId,
-    group: GroupId,
-    max_row: i64,
-    hash: &mut FieldHasher,
-) -> Result<bool> {
-    let mut statement = db.prepare_cached(HASH_INITIAL_RANGE_SQL)?;
-    let mut rows = statement.query(params![scope, group, max_row])?;
-    let mut found = false;
-    while let Some(row) = rows.next()? {
-        db.check()?;
-        found = true;
-        let id: InputId = row.get(0)?;
-        let content = match row.get::<_, Option<[u8; 32]>>(1)? {
-            Some(value) => value,
-            None => body_hash(&row.get::<_, String>(2)?),
-        };
-        hash.bytes(id.as_bytes()).bytes(&content);
-    }
-    Ok(found)
-}
 
 fn read_chunk(
     db: &ReadView<'_>,
@@ -504,48 +403,14 @@ pub(super) fn save(
         return Ok(SaveLlmOutcome::Invalid);
     };
     let group = prepared.group;
-    let last = prepared
-        .spans
-        .last()
-        .ok_or(Error::Corrupt("empty plan chunk"))?;
-    let read_complete = prepared.read_complete;
-    if prepared.draft.is_some() {
-        writer.execute(
-            "UPDATE extraction_draft SET revision = revision + 1, read_input_row_id = ?3,
-                 read_char = ?4, read_complete = ?5 WHERE scope_id = ?1 AND group_id = ?2",
-            params![scope, group, last.row, last.end as i64, read_complete],
-        )?;
-    } else {
-        writer.execute(
-            "INSERT INTO extraction_draft (scope_id, group_id, draft_id, revision,
-                 max_input_row_id, read_input_row_id, read_char, read_complete)
-             VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
-            params![
-                scope,
-                group,
-                GroupId::random(),
-                prepared.max_row,
-                last.row,
-                last.end as i64,
-                read_complete
-            ],
-        )?;
-    }
+    let chunk = ticket.chunk.ok_or(Error::Corrupt("missing plan chunk"))?;
+    let index = super::chunks::index(writer, chunk)?;
     for claim in claims {
         writer.check()?;
-        claim.store(writer, scope, group)?;
+        claim.store(writer, scope, group, index)?;
     }
-    origin::record_extraction(writer, scope, group, ticket.stage, generator)?;
-    if read_complete
-        && !writer
-            .prepare_cached(
-                "SELECT 1 FROM claim WHERE scope_id = ? AND group_id = ? AND known_from IS NULL",
-            )?
-            .exists(params![scope, group])?
-    {
-        return publish_group(writer, scope, group, prepared.max_row);
-    }
-    Ok(SaveLlmOutcome::Saved)
+    origin::record_extraction(writer, ticket, group, generator)?;
+    super::chunks::finish(writer, ticket, group, chunk, prepared.max_row)
 }
 
 #[cfg(test)]
@@ -676,14 +541,15 @@ impl<'a> AcceptedClaim<'a> {
         }))
     }
 
-    fn store(self, writer: &Writer<'_>, scope: ScopeId, group: GroupId) -> Result<()> {
+    fn store(self, writer: &Writer<'_>, scope: ScopeId, group: GroupId, index: u32) -> Result<()> {
         let row = writer.query_row(
-            "INSERT INTO claim(claim_id, scope_id, group_id, text, position)
-             VALUES (?, ?, ?, ?, ?) RETURNING row_id",
+            "INSERT INTO claim(claim_id, scope_id, group_id, chunk_index, text, position)
+             VALUES (?, ?, ?, ?, ?, ?) RETURNING row_id",
             params![
                 ClaimId::random(),
                 scope,
                 group,
+                index,
                 self.text,
                 self.position.map(Position::as_str)
             ],
@@ -780,4 +646,126 @@ fn absolute(value: String, basis: u32, span: &Span) -> Option<TimeBound> {
         basis,
         resolved_at: Some(resolved_at),
     })
+}
+
+/// Fixes the complete set of Memory ranges before any provider call.
+pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId, max: i64) -> Result<()> {
+    let db = ReadView::Writer(w);
+    let mut cursor = (0, 0);
+    for index in 0u32.. {
+        let mut chunk = Chunk::new();
+        let done = read_chunk(
+            &db,
+            t.scope_id,
+            group,
+            max,
+            cursor,
+            &mut chunk,
+            t.markdown_limit(),
+        )?;
+        let oversized = chunk.spans.is_empty();
+        if oversized && done {
+            break;
+        }
+        let id = super::chunks::insert(w, t, group, index)?;
+        if oversized {
+            let memory = w.query_row(
+                READ_CHUNK_SQL,
+                params![t.scope_id, group, max, cursor.0, cursor.1 as i64],
+                Memory::read,
+            )?;
+            let end = scalar_len(&memory.body);
+            let start = if cursor.0 == memory.row { cursor.1 } else { 0 };
+            w.execute(
+                "INSERT INTO extraction_chunk_memory VALUES (?,0,?,?,?)",
+                params![id, memory.row, start as i64, end as i64],
+            )?;
+            cursor = (memory.row, end);
+        } else {
+            for (position, span) in chunk.spans.iter().enumerate() {
+                w.execute(
+                    "INSERT INTO extraction_chunk_memory VALUES (?,?,?,?,?)",
+                    params![
+                        id,
+                        position as i64,
+                        span.row,
+                        span.start as i64,
+                        span.end as i64
+                    ],
+                )?;
+                cursor = (span.row, span.end);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_stored(
+    db: &ReadView<'_>,
+    t: &Ticket,
+    group: GroupId,
+    id: i64,
+) -> Result<Option<Rebuilt<Prepared>>> {
+    use rusqlite::OptionalExtension;
+    let Some(max_row) = db
+        .query_row(
+            "SELECT d.max_input_row_id
+            FROM extraction_chunk c
+            JOIN extraction_draft d
+            USING(scope_id, group_id)
+            WHERE c.chunk_row_id=? AND c.scope_id=? AND c.group_id=? AND c.stage='plan' AND
+            c.status='pending'",
+            params![id, t.scope_id, group],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut q = db.prepare_cached(
+        "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.owner, m.body, m.occurred_at,
+            m.saved_time_zone, i.start_char, i.end_char
+            FROM extraction_chunk_memory i
+            JOIN memory_input m ON m.row_id=i.input_row_id
+            WHERE i.chunk_row_id=?
+            ORDER BY i.position",
+    )?;
+    let mut rows = q.query([id])?;
+    let mut chunk = Chunk::new();
+    let mut hash = input_hasher(t, &prompt::for_stage(t.stage).fingerprint());
+    while let Some(row) = rows.next()? {
+        db.check()?;
+        let memory = Memory::read(row)?;
+        let start = row.get::<_, u32>(8)? as usize;
+        let end = row.get::<_, u32>(9)? as usize;
+        let (a, b) =
+            scalar_range(&memory.body, start, end).ok_or(Error::Corrupt("plan Memory range"))?;
+        let text = &memory.body[a..b];
+        let entry = chunk.entry(&memory, a, start);
+        let bytes = entry.view(text).markdown_bytes();
+        chunk.push(entry, text, bytes);
+        hash.optional(memory.speaker.as_deref().map(str::as_bytes));
+    }
+    for span in &chunk.spans {
+        span.hash(&mut hash);
+    }
+    let markdown = chunk.input.markdown();
+    let input = (markdown.len() <= t.markdown_limit()).then_some(Rendered {
+        markdown,
+        input: Prepared {
+            group,
+            max_row,
+            spans: chunk.spans,
+            #[cfg(test)]
+            input: chunk.input,
+        },
+    });
+    Ok(Some(Rebuilt {
+        input,
+        oversized_input: None,
+        fingerprint: hash.finish(),
+    }))
 }

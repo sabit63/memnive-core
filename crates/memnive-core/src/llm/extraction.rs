@@ -1,13 +1,13 @@
 //! State and publication shared by the two extraction stages.
 
-use super::{LlmWork, ReadView, SaveLlmOutcome};
+use super::{LlmWork, SaveLlmOutcome};
 use crate::db::{Reader, Writer};
 use crate::error::Result;
 use crate::hash::FieldHasher;
 use crate::ids::{GroupId, ScopeId, TargetKey};
 use crate::text::index::{KnowledgeText, index_knowledge};
 use crate::types::Stage;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 /// Selects the row IDs of an extraction group's Memories. `?1` is the Scope
 /// and `?2` the group: a conversation ID, or the input ID of a Memory saved
@@ -67,11 +67,35 @@ pub(super) fn list(
     stage: Stage,
     scopes: &[ScopeId],
     limit: u32,
+    contents_kind: super::ContentsWorkKind,
 ) -> Result<Vec<LlmWork>> {
     let mut result = Vec::new();
     let mut failed = reader.prepare_cached(
         "SELECT 1 FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
     )?;
+    if stage == Stage::Contents && contents_kind != super::ContentsWorkKind::DraftOnly {
+        for &scope_id in scopes {
+            let mut statement = reader.prepare_cached(SECTION_REBUILDS_SQL)?;
+            let mut rows = statement.query([scope_id])?;
+            while let Some(row) = rows.next()? {
+                reader.check()?;
+                let target_key = TargetKey::of_section(row.get(0)?);
+                if !failed.exists(params![stage.as_str(), scope_id, target_key])? {
+                    result.push(LlmWork {
+                        scope_id,
+                        target_key,
+                        first_pending_saved_at: None,
+                    });
+                    if result.len() == limit as usize {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+        if contents_kind == super::ContentsWorkKind::SectionRebuildOnly {
+            return Ok(result);
+        }
+    }
     for &scope_id in scopes {
         reader.check()?;
         let scope_start = result.len();
@@ -81,14 +105,14 @@ pub(super) fn list(
                  FROM memory_input m
                  LEFT JOIN extraction_draft d
                    ON d.scope_id = m.scope_id AND d.group_id = coalesce(m.conversation_id, m.input_id)
-                 WHERE m.scope_id = ?1 AND coalesce(d.read_complete, 0) = 0
+                 WHERE m.scope_id = ?1 AND coalesce(d.phase, 'plan') = 'plan'
                    AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
                  GROUP BY extraction_group
                  ORDER BY min(m.saved_at), extraction_group"
             }
             _ => {
                 "SELECT group_id, NULL FROM extraction_draft
-                 WHERE scope_id = ?1 AND read_complete = 1 ORDER BY group_id"
+                 WHERE scope_id = ?1 AND phase = 'contents' ORDER BY group_id"
             }
         })?;
         let mut rows = statement.query([scope_id])?;
@@ -113,24 +137,6 @@ pub(super) fn list(
                 }
             }
         }
-        if stage == Stage::Contents {
-            let mut statement = reader.prepare_cached(SECTION_REBUILDS_SQL)?;
-            let mut rows = statement.query([scope_id])?;
-            while let Some(row) = rows.next()? {
-                reader.check()?;
-                let target_key = TargetKey::of_section(row.get(0)?);
-                if !failed.exists(params![stage.as_str(), scope_id, target_key])? {
-                    result.push(LlmWork {
-                        scope_id,
-                        target_key,
-                        first_pending_saved_at: None,
-                    });
-                    if result.len() == limit as usize {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
     }
     if stage == Stage::Plan {
         result.sort_unstable_by_key(|work| {
@@ -149,50 +155,50 @@ pub(super) fn body_hash(body: &str) -> [u8; 32] {
     FieldHasher::new("llm-memory-content").text(body).finish()
 }
 
-#[derive(Debug)]
-pub(super) struct Draft {
-    pub(super) id: GroupId,
-    pub(super) revision: i64,
-    pub(super) max_row: i64,
-    pub(super) read_row: i64,
-    pub(super) read_char: usize,
-    pub(super) read_complete: bool,
-    pub(super) organized_row: Option<i64>,
-}
-
-impl Draft {
-    pub(super) fn load(db: &ReadView<'_>, scope: ScopeId, group: GroupId) -> Result<Option<Self>> {
-        Ok(db
-            .query_row(
-                "SELECT draft_id, revision, max_input_row_id, coalesce(read_input_row_id, 0),
-                        coalesce(read_char, 0), read_complete, organized_claim_row_id
-                 FROM extraction_draft WHERE scope_id = ? AND group_id = ?",
-                params![scope, group],
-                |row| {
-                    Ok(Self {
-                        id: row.get(0)?,
-                        revision: row.get(1)?,
-                        max_row: row.get(2)?,
-                        read_row: row.get(3)?,
-                        read_char: row.get::<_, u32>(4)? as usize,
-                        read_complete: row.get(5)?,
-                        organized_row: row.get(6)?,
-                    })
-                },
-            )
-            .optional()?)
+/// Entity comparisons use the larger row ID as their source. Assign this round's
+/// draft row IDs in Contents order before profiles, indexes or candidates see them.
+fn order_draft_entities(writer: &Writer<'_>, scope: ScopeId, group: GroupId) -> Result<()> {
+    // Each Contents chunk owns one Section. Its first Claim identifies that
+    // Section even if the model did not link the Claim to an Entity.
+    let mut select = writer.prepare_cached(
+        "SELECT e.row_id FROM extraction_chunk AS chunk
+         JOIN extraction_chunk_claim AS first ON first.chunk_row_id = chunk.chunk_row_id AND first.position = 0
+         JOIN claim AS c ON c.row_id = first.claim_row_id
+         JOIN entity AS e ON e.section_row_id = c.section_row_id
+         WHERE chunk.scope_id = ? AND chunk.group_id = ? AND chunk.stage = 'contents'
+           AND e.known_from IS NULL
+         ORDER BY chunk.chunk_index, e.row_id",
+    )?;
+    let ordered = select
+        .query_map(params![scope, group], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ordered.is_sorted() {
+        return Ok(());
     }
+    let mut slots = ordered.clone();
+    slots.sort_unstable();
+    let moves: Vec<_> = ordered
+        .into_iter()
+        .zip(slots)
+        .filter(|(old, new)| old != new)
+        .collect();
 
-    pub(super) fn hash(&self, hasher: &mut FieldHasher) {
-        hasher
-            .bytes(self.id.as_bytes())
-            .int(self.revision)
-            .int(self.max_row)
-            .int(self.read_row)
-            .int(self.read_char as i64)
-            .int(i64::from(self.read_complete))
-            .optional_int(self.organized_row);
+    // Only entity_claim can reference a draft Entity. Stage the moved rows in
+    // negative slots to permit swaps; SQLite checks their FKs at commit.
+    writer.pragma_update(None, "defer_foreign_keys", true)?;
+    let mut entity = writer.prepare_cached("UPDATE entity SET row_id = ?2 WHERE row_id = ?1")?;
+    let mut links = writer
+        .prepare_cached("UPDATE entity_claim SET entity_row_id = ?2 WHERE entity_row_id = ?1")?;
+    for (from, to) in moves
+        .iter()
+        .map(|&(old, _)| (old, -old))
+        .chain(moves.iter().map(|&(old, new)| (-old, new)))
+    {
+        writer.check()?;
+        entity.execute(params![from, to])?;
+        links.execute(params![from, to])?;
     }
+    Ok(())
 }
 
 pub(super) fn publish_group(
@@ -201,6 +207,7 @@ pub(super) fn publish_group(
     group: GroupId,
     max_row: i64,
 ) -> Result<SaveLlmOutcome> {
+    order_draft_entities(writer, scope, group)?;
     let now = writer.now();
     let mut statement = writer.prepare_cached(
         "UPDATE claim SET known_from = ?1
@@ -213,6 +220,7 @@ pub(super) fn publish_group(
         index_knowledge(writer, KnowledgeText::Claim, row.get(0)?, &text)?;
     }
     publish_topics_and_entities(writer, scope, Publication::Group(group))?;
+    super::origin::retain_draft_origins(writer, scope, group)?;
     writer.execute(MARK_GROUP_DONE_SQL, params![scope, group, max_row])?;
     writer.execute(
         "DELETE FROM extraction_draft WHERE scope_id = ? AND group_id = ?",

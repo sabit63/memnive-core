@@ -241,7 +241,7 @@ fn outdated_groups_follow_origin_order_and_stage_acceptance() {
         None
     );
     assert_eq!(outdated(&accepted, 100), [empty, old_contents]);
-    assert_eq!(db.count("extraction_draft"), 1);
+    assert_eq!(db.count("extraction_draft"), 0);
 }
 
 #[test]
@@ -385,14 +385,13 @@ fn outdated_rebuild_resets_groups_with_old_contents_or_prompt() {
         ] {
             assert_eq!(db.count(table), 0, "{table}");
         }
+        assert_eq!(db.count("extraction_draft"), 0);
         assert_eq!(
-            db.query_i64(
-                "SELECT count(*) FROM extraction_draft WHERE revision = 1 AND read_complete = 0
-                 AND read_input_row_id IS NULL AND read_char IS NULL AND organized_claim_row_id IS NULL"
-            ),
+            db.llm_work_status(crate::LlmWorkQuery::Plan, &[scope], &cancel)
+                .unwrap()
+                .pending_unleased,
             1
         );
-        assert_eq!(db.count("extraction_draft"), 1);
     }
 }
 

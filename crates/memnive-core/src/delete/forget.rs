@@ -61,11 +61,8 @@ pub(super) fn forget(
     }
 
     // A draft can point at a Claim that is about to be removed.
-    let mut restarted = Vec::new();
     for &group in &groups {
-        if discard_extraction(w, scope_id, group)? {
-            restarted.push(group);
-        }
+        discard_extraction(w, scope_id, group)?;
         // The input of the group changed, with or without a draft: a stage
         // that failed on the old input may be tried again.
         clear_group_failures(w, scope_id, group)?;
@@ -89,16 +86,11 @@ pub(super) fn forget(
             &[DELETE_EMPTY_GROUP_ORIGINS_SQL],
         )?;
     }
-    // A discarded draft took its ID with it. Without a new one, a ticket
-    // prepared before the draft existed would match the group again.
-    for group in restarted {
-        super::start_over(w, scope_id, group)?;
-    }
     Ok(deleted)
 }
 
-/// Throws away the extraction under way for a group. Returns whether there was one.
-fn discard_extraction(w: &Writer<'_>, scope_id: ScopeId, group: GroupId) -> Result<bool> {
+/// Discards the group's unfinished extraction and its provisional origins.
+pub(crate) fn discard_extraction(w: &Writer<'_>, scope_id: ScopeId, group: GroupId) -> Result<()> {
     w.check()?;
     let has_draft: bool = w
         .prepare_cached(
@@ -106,10 +98,14 @@ fn discard_extraction(w: &Writer<'_>, scope_id: ScopeId, group: GroupId) -> Resu
         )?
         .query_row(params![scope_id, group], |row| row.get(0))?;
     if !has_draft {
-        return Ok(false);
+        return Ok(());
     }
 
     delete_draft(w, scope_id, group)?;
+    w.execute(
+        "DELETE FROM extraction_origin WHERE scope_id=? AND group_id=? AND draft_only=1",
+        params![scope_id, group],
+    )?;
     for claim in row_ids(
         w,
         "SELECT row_id FROM claim WHERE scope_id = ? AND group_id = ? AND known_from IS NULL",
@@ -145,7 +141,7 @@ fn discard_extraction(w: &Writer<'_>, scope_id: ScopeId, group: GroupId) -> Resu
     )? {
         delete_section(w, scope_id, section)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn finish_section(w: &Writer<'_>, scope_id: ScopeId, section: i64) -> Result<()> {

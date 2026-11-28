@@ -1,6 +1,6 @@
 //! Records the prompt and generator used for an extraction response.
 
-use super::prompt;
+use super::{Ticket, prompt};
 use crate::db::Writer;
 use crate::error::Result;
 use crate::ids::{GeneratorId, GroupId, ScopeId};
@@ -34,22 +34,35 @@ pub(crate) fn origin_row(
 
 pub(super) fn record_extraction(
     writer: &Writer<'_>,
-    scope: ScopeId,
+    ticket: &Ticket,
     group: GroupId,
-    stage: Stage,
     generator: GeneratorId,
 ) -> Result<()> {
     let origin = origin_row(
         writer,
-        stage,
-        prompt::for_stage(stage).fingerprint(),
+        ticket.stage,
+        prompt::for_stage(ticket.stage).fingerprint(),
         generator,
     )?;
     writer
         .prepare_cached(
-            "INSERT INTO extraction_origin(scope_id, group_id, origin_row_id) VALUES (?, ?, ?)
-             ON CONFLICT(scope_id, group_id, origin_row_id) DO NOTHING",
+            "INSERT INTO extraction_origin(scope_id, group_id, origin_row_id, draft_only) VALUES (?, ?, ?, ?)
+             ON CONFLICT(scope_id, group_id, origin_row_id) DO UPDATE SET draft_only = 0
+             WHERE extraction_origin.draft_only = 1 AND excluded.draft_only = 0",
         )?
-        .execute(params![scope, group, origin])?;
+        .execute(params![ticket.scope_id, group, origin, ticket.chunk.is_some()])?;
+    Ok(())
+}
+
+/// Keeps the group's provisional origins when its round is published.
+pub(super) fn retain_draft_origins(
+    writer: &Writer<'_>,
+    scope: ScopeId,
+    group: GroupId,
+) -> Result<()> {
+    writer.execute(
+        "UPDATE extraction_origin SET draft_only=0 WHERE scope_id=? AND group_id=? AND draft_only=1",
+        params![scope, group],
+    )?;
     Ok(())
 }

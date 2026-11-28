@@ -28,6 +28,7 @@ impl Core {
                 return Err(Error::GlobalScopeUndeletable);
             }
             let count = memory_count(w, scope_id)?;
+            crate::llm::request::invalidate_scope(w, scope_id)?;
             w.prepare_cached("UPDATE scope SET name = NULL WHERE scope_id = ?")?
                 .execute([scope_id])?;
             w.prepare_cached("DELETE FROM scope_alias WHERE scope_id = ?")?
@@ -49,6 +50,7 @@ impl Core {
         let count = self.write(cancel, |w| {
             require_scope(w, scope_id)?;
             let count = memory_count(w, scope_id)?;
+            crate::llm::request::invalidate_scope(w, scope_id)?;
             let hidden = ScopeId::random();
             w.prepare_cached(
                 "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, NULL, 0)",
@@ -153,6 +155,7 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: ScopeId) -> Result<Batch> {
         scope,
         BATCH_SIZE,
         &[
+            "DELETE FROM llm_request WHERE request_id IN (SELECT request_id FROM llm_request WHERE scope_id=? LIMIT ?)",
             "DELETE FROM extraction_draft WHERE (scope_id, group_id) IN (
                  SELECT scope_id, group_id FROM extraction_draft WHERE scope_id = ? LIMIT ?
              )",

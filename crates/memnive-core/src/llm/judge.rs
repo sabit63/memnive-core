@@ -76,7 +76,6 @@ pub(in crate::llm) fn rebuilt<I: Serialize, T>(
         input,
         oversized_input,
         fingerprint,
-        max_input_row_id: None,
     }))
 }
 

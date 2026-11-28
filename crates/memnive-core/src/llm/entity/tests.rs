@@ -1350,3 +1350,57 @@ fn extra_member_profile_check_uses_current_membership_index() {
         ]
     );
 }
+
+#[test]
+fn forgetting_undisplayed_profile_name_creator_releases_lease_and_retry_after_restart() {
+    let mut db = TestDb::new();
+    let scope = db.scope("profile");
+    let (memory, _, creator) = entity(&db, scope, "Creator", None);
+    let (_, _, member) = entity(&db, scope, "Member", None);
+    db.join_profile(member, creator);
+    let (_, _, source) = entity(&db, scope, "Source", None);
+    db.entity_pair(scope, member, source);
+    db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
+    let cancel = Cancel::new();
+    let spec = crate::LeaseLlmRequests {
+        scope_ids: &[scope],
+        query: ENTITY_QUERY,
+        batch: false,
+        input_limit_bytes: 1,
+        generator_id: crate::GeneratorId::from_bytes([1; 32]),
+        limit: 1,
+        ttl_ms: 60000,
+        plan_ready_before: None,
+        contents_kind: crate::ContentsWorkKind::All,
+    };
+    let lease = |db: &TestDb| {
+        db.lease_llm_requests(&spec, &cancel)
+            .unwrap()
+            .requests
+            .remove(0)
+    };
+    let first = lease(&db);
+    assert_eq!(first.target_key, key(&db, source));
+    assert!(first.request.is_none());
+    assert_eq!(
+        db.fail_llm_request(first.request_id, Some(2), &cancel)
+            .unwrap(),
+        crate::FailLlmOutcome::Released
+    );
+    assert_eq!(db.count("llm_retry_count"), 1);
+    let second = lease(&db);
+    db.close();
+    db.reopen();
+    assert_eq!(
+        db.list_active_llm_requests(&[scope], &cancel).unwrap()[0].request_id,
+        second.request_id
+    );
+    db.forget(scope, &[memory], &cancel).unwrap();
+    assert!(
+        db.list_active_llm_requests(&[scope], &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(db.count("llm_retry_count"), 0);
+    assert_eq!(lease(&db).target_key, first.target_key);
+}

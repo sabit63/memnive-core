@@ -1,16 +1,13 @@
 use std::time::Instant;
 
-use rusqlite::params;
-
-use super::{LlmInputRequest, LlmWorkQuery, PreparedLlmInput, SaveLlmOutcome, Ticket};
+use super::{CompleteLlmOutcome, LlmWorkQuery};
 use crate::api::{ApiError, ApiErrorKind, Generator};
 use crate::cancel::Cancel;
 use crate::db::Core;
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::{CallId, ScopeId, TargetKey};
+use crate::ids::{ScopeId, TargetKey};
 use crate::text::validate_text;
 use crate::time::system_now_ms;
-use crate::types::Stage;
 use crate::usage::{LlmCallResult, LlmUsageRecord};
 
 /// How [`Core::run_llm_step`] gives up and waits.
@@ -102,8 +99,9 @@ impl Core {
     /// Callers check there whether they may still send this Scope's data with
     /// this generator.
     ///
-    /// This is the standard path. The listing, preparation, saving, failure
-    /// marking and usage methods are the lower layer for tests, benchmarks and batching.
+    /// This is the sequential path. Batch callers lease work with
+    /// [`Core::lease_llm_requests`], register it with [`Core::begin_llm_batch`],
+    /// and record usage and outcomes as provider results arrive.
     ///
     /// # Errors
     /// Returns [`Error::Invalid`] for an out-of-range policy and [`Error::Cancelled`]
@@ -130,78 +128,69 @@ impl Core {
         validate_text("provider_id", &provider_id, 256)?;
         validate_text("model_id", &model_id, 256)?;
 
-        let listed = self.list_llm_work(query, scope_ids, 1, cancel)?;
-        let Some(work) = listed.work.into_iter().next() else {
-            return Ok(LlmStep::Idle {
-                waiting_for_vectors: listed.waiting_for_vectors,
-            });
-        };
-        // Zero disables waiting even when the monotonic save timestamp is ahead of wall time.
-        if policy.plan_min_age_ms > 0
-            && query == LlmWorkQuery::Plan
-            && let Some(saved_at) = work.first_pending_saved_at
-        {
-            let ready_at = saved_at.saturating_add(policy.plan_min_age_ms);
-            if ready_at > system_now_ms() {
-                return Ok(LlmStep::NotYet { ready_at });
-            }
-        }
-
         let stage = query.stage();
+        let cutoff = (policy.plan_min_age_ms > 0)
+            .then(|| system_now_ms().saturating_sub(policy.plan_min_age_ms));
         let mut calls = 0;
-        let mut first_attempt: Option<(Ticket, String)> = None;
         let mut responded = false;
-        let outcome = loop {
-            let input = LlmInputRequest {
+        let mut first = None;
+        let mut previous = None;
+        let (scope_id, target_key, outcome) = loop {
+            let spec = super::LeaseLlmRequests {
                 query,
-                scope_id: work.scope_id,
-                target_key: work.target_key,
+                scope_ids,
+                batch: false,
                 input_limit_bytes: generator.input_limit_bytes(stage),
+                generator_id: generator.generator_id(stage),
+                limit: 1,
+                ttl_ms: 1_800_000,
+                plan_ready_before: cutoff,
+                contents_kind: super::ContentsWorkKind::All,
             };
-            // A Scope deleted after the listing is work that vanished, not bad input.
-            let prepared = match self.prepare_llm_input(&input, cancel) {
-                Err(Error::UnknownScope) => None,
-                prepared => prepared?,
-            };
-            let Some(PreparedLlmInput { ticket, request }) = prepared else {
-                break LlmStepOutcome::Stale;
-            };
-            let Some(request) = request else {
-                // The earlier attempt's input fit this generator, so a retry
-                // that no longer fits is other work.
-                if first_attempt.is_some() {
-                    break LlmStepOutcome::Stale;
+            let leased = match self.lease_llm_requests(&spec, cancel) {
+                Err(Error::UnknownScope) if previous.is_some() => {
+                    break previous.expect("retrying a selected request");
                 }
-                // The limit is this generator's; a refused generator must not
-                // hide the work from the one the caller switches to.
-                if !admit(work.scope_id) {
-                    break LlmStepOutcome::NotAdmitted;
-                }
-                break self.mark_llm_step_failed(&ticket, LlmMarkReason::InputTooLarge, cancel)?;
+                result => result?,
             };
-            // Invalid responses count against the input they answered. If another
-            // caller changed the work between attempts, the count starts over.
-            match &first_attempt {
-                Some((first_ticket, first_input))
-                    if !same_work(first_ticket, first_input, &ticket, &request.input) =>
-                {
-                    break LlmStepOutcome::Stale;
+            let Some(work) = leased.requests.into_iter().next() else {
+                if let Some(previous) = previous {
+                    break previous;
                 }
-                Some(_) => {}
-                None => first_attempt = Some((ticket.clone(), request.input.clone())),
+                if let Some(at) = leased.next_ready_at {
+                    return Ok(LlmStep::NotYet {
+                        ready_at: at.saturating_add(policy.plan_min_age_ms),
+                    });
+                }
+                return Ok(LlmStep::Idle {
+                    waiting_for_vectors: leased.waiting_for_vectors,
+                });
+            };
+            let finish = Cancel::new();
+            let id = work.request_id;
+            if first.is_some_and(|hash| hash != work.work_hash) {
+                self.cancel_llm_request(id, &finish)?;
+                break previous.expect("retrying a selected request");
             }
-            // Preparation does not check failure marks; another caller may have
-            // marked this target after the listing. Claim pairs are excluded by
-            // preparation itself.
-            if stage != Stage::Claim
-                && self.llm_target_failed(stage, work.scope_id, work.target_key, cancel)?
-            {
-                break LlmStepOutcome::Stale;
-            }
-
-            cancel.check()?;
+            first = Some(work.work_hash);
+            previous = Some((work.scope_id, work.target_key, LlmStepOutcome::Stale));
             if !admit(work.scope_id) {
-                break LlmStepOutcome::NotAdmitted;
+                self.cancel_llm_request(id, &finish)?;
+                break (work.scope_id, work.target_key, LlmStepOutcome::NotAdmitted);
+            }
+            let Some(request) = work.request else {
+                let outcome = if self.fail_llm_request(id, Some(1), &finish)?
+                    == super::FailLlmOutcome::MarkedFailed
+                {
+                    LlmStepOutcome::Marked(LlmMarkReason::InputTooLarge)
+                } else {
+                    LlmStepOutcome::Stale
+                };
+                break (work.scope_id, work.target_key, outcome);
+            };
+            if cancel.is_cancelled() {
+                self.cancel_llm_request(id, &finish)?;
+                return Err(Error::Cancelled);
             }
             let started_at = system_now_ms();
             let started = Instant::now();
@@ -212,6 +201,7 @@ impl Core {
             let (usage, result) = match &reply {
                 Ok(reply) => (reply.usage, LlmCallResult::Completed),
                 Err(error) if error.kind == ApiErrorKind::Cancelled => {
+                    self.cancel_llm_request(id, &finish)?;
                     return Err(Error::Cancelled);
                 }
                 Err(error) => (
@@ -225,10 +215,10 @@ impl Core {
             // Keep the usage and result of a returned call even if cancellation was raised.
             // A failed usage record must not discard a paid-for response, so it is
             // reported after the save.
-            let finish = Cancel::new();
             let recorded = self.record_llm_usage(
                 &LlmUsageRecord {
-                    call_id: CallId::random(),
+                    batch: false,
+                    call_id: work.call_id,
                     stage,
                     scope_id: work.scope_id,
                     target_key: work.target_key,
@@ -248,100 +238,59 @@ impl Core {
             // and its work vanished: the caller lists again instead of waiting.
             let scope_gone = matches!(recorded, Err(Error::UnknownScope));
             let recorded = if scope_gone { Ok(()) } else { recorded };
-            let reply = match reply {
-                Ok(reply) => reply,
-                Err(_) if scope_gone => break LlmStepOutcome::Stale,
-                Err(error) => {
-                    recorded?;
-                    break LlmStepOutcome::ApiFailed(error);
+            // Usage belongs to the returned call even if its settings do not match the lease.
+            let reply = reply.and_then(|reply| {
+                if reply.generator_id == spec.generator_id {
+                    Ok(reply)
+                } else {
+                    Err(ApiError {
+                        kind: ApiErrorKind::InvalidResponse,
+                        usage: reply.usage,
+                    })
                 }
-            };
-            let saved = self.save_llm_response(&ticket, &reply.text, reply.generator_id, &finish);
-            recorded?;
-            let saved = match saved {
-                Err(Error::UnknownScope) => SaveLlmOutcome::Stale,
-                saved => saved?,
-            };
-            match saved {
-                SaveLlmOutcome::Saved => break LlmStepOutcome::Saved,
-                SaveLlmOutcome::Published => break LlmStepOutcome::Published,
-                SaveLlmOutcome::Stale => break LlmStepOutcome::Stale,
-                // Only invalid responses reach another iteration, so calls is also their count.
-                SaveLlmOutcome::Invalid if calls < policy.max_invalid => {}
-                SaveLlmOutcome::Invalid => {
-                    // As with an oversized input: a refused generator must not hide the work.
-                    if !admit(work.scope_id) {
-                        break LlmStepOutcome::NotAdmitted;
-                    }
-                    break self.mark_llm_step_failed(
-                        &ticket,
-                        LlmMarkReason::InvalidResponse,
+            });
+            let outcome = match reply {
+                Ok(reply) => {
+                    let result = self.complete_step_reply(
+                        id,
+                        &reply.text,
+                        policy.max_invalid,
+                        || admit(work.scope_id),
                         &finish,
-                    )?;
+                    );
+                    recorded?;
+                    match result? {
+                        Some(CompleteLlmOutcome::Saved) => LlmStepOutcome::Saved,
+                        Some(CompleteLlmOutcome::Published) => LlmStepOutcome::Published,
+                        Some(CompleteLlmOutcome::Stale | CompleteLlmOutcome::AlreadyProcessed) => {
+                            LlmStepOutcome::Stale
+                        }
+                        Some(CompleteLlmOutcome::Invalid) => continue,
+                        Some(CompleteLlmOutcome::MarkedFailed) => {
+                            LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse)
+                        }
+                        None => LlmStepOutcome::NotAdmitted,
+                    }
                 }
-            }
+                Err(error) => {
+                    self.fail_llm_request(id, None, &finish)?;
+                    recorded?;
+                    if scope_gone {
+                        LlmStepOutcome::Stale
+                    } else {
+                        LlmStepOutcome::ApiFailed(error)
+                    }
+                }
+            };
+            break (work.scope_id, work.target_key, outcome);
         };
         Ok(LlmStep::Ran(LlmStepReport {
-            scope_id: work.scope_id,
-            target_key: work.target_key,
+            scope_id,
+            target_key,
             calls,
             responded,
             outcome,
         }))
-    }
-
-    fn llm_target_failed(
-        &self,
-        stage: Stage,
-        scope_id: ScopeId,
-        target_key: TargetKey,
-        cancel: &Cancel,
-    ) -> Result<bool> {
-        self.read(cancel, |reader| {
-            Ok(reader
-                .prepare_cached(
-                    "SELECT EXISTS (SELECT 1 FROM llm_failure
-                     WHERE stage = ? AND scope_id = ? AND target_key = ?)",
-                )?
-                .query_row(params![stage.as_str(), scope_id, target_key], |row| {
-                    row.get(0)
-                })?)
-        })
-    }
-
-    fn mark_llm_step_failed(
-        &self,
-        ticket: &Ticket,
-        reason: LlmMarkReason,
-        cancel: &Cancel,
-    ) -> Result<LlmStepOutcome> {
-        Ok(match self.mark_llm_failed(ticket, cancel) {
-            Ok(true) => LlmStepOutcome::Marked(reason),
-            Ok(false) | Err(Error::UnknownScope) => LlmStepOutcome::Stale,
-            Err(error) => return Err(error),
-        })
-    }
-}
-
-/// Whether a retry prepared the same work as the first attempt.
-///
-/// Tickets are compared, except between two first `plan` tickets of a group
-/// (no draft yet): those also hash the database-wide largest Memory row, which
-/// saves elsewhere move, so their input text is compared instead. Text is not
-/// enough elsewhere: a Claim input does not render pair IDs, and later `plan`
-/// chunks number their Memories from `m1` again.
-pub(super) fn same_work(
-    first: &Ticket,
-    first_input: &str,
-    next: &Ticket,
-    next_input: &str,
-) -> bool {
-    let first_plan =
-        |ticket: &Ticket| ticket.stage == Stage::Plan && ticket.max_input_row_id.is_some();
-    if first_plan(first) && first_plan(next) {
-        first_input == next_input
-    } else {
-        first == next
     }
 }
 

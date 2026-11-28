@@ -11,8 +11,8 @@
 
 use memnive_core::testing::TestDb;
 use memnive_core::{
-    Cancel, ChunkVector, EntityId, InputId, KnowledgeRef, LlmInputRequest, LlmWorkQuery,
-    RecordKind, SaveLlmOutcome, ScopeId, SearchInput, SearchScope, SubjectVectors, TargetId,
+    Cancel, ChunkVector, CompleteLlmOutcome, EntityId, InputId, KnowledgeRef, LeaseLlmRequests,
+    LlmWorkQuery, RecordKind, ScopeId, SearchInput, SearchScope, SubjectVectors, TargetId,
     VectorSubject, VectorTarget,
 };
 use std::time::{Duration, Instant};
@@ -109,46 +109,46 @@ fn judge(db: &TestDb, scope: ScopeId, target: &VectorTarget, totals: &mut Totals
     let mut judged = 0;
     loop {
         let (listed, time) = timed(|| {
-            db.list_llm_work(query, &[scope], 10, &cancel)
+            db.llm_work_status(query, &[scope], &cancel)
                 .expect("list the work")
         });
         totals.list += time;
         totals.slowest_list = totals.slowest_list.max(time);
         assert!(listed.waiting_for_vectors.is_empty(), "the Scope is ready");
-        if listed.work.is_empty() {
+        if listed.pending_unleased == 0 {
             return judged;
         }
-        for unit in listed.work {
-            let request = LlmInputRequest {
-                query,
-                scope_id: scope,
-                target_key: unit.target_key,
-                input_limit_bytes: INPUT_LIMIT,
-            };
-            let (prepared, time) = timed(|| {
-                db.prepare_llm_input(&request, &cancel)
-                    .expect("prepare the input")
-            });
-            totals.prepare += time;
-            totals.slowest_prepare = totals.slowest_prepare.max(time);
-            // A unit listed earlier in this batch may have settled this one.
-            let Some(prepared) = prepared else { continue };
+        let (leased, time) = timed(|| {
+            db.lease_llm_requests(
+                &LeaseLlmRequests {
+                    query,
+                    scope_ids: &[scope],
+                    batch: false,
+                    limit: 10,
+                    ttl_ms: 60000,
+                    input_limit_bytes: INPUT_LIMIT,
+                    generator_id: memnive_core::GeneratorId::from_bytes([0; 32]),
+                    plan_ready_before: None,
+                    contents_kind: Default::default(),
+                },
+                &cancel,
+            )
+            .unwrap()
+        });
+        totals.prepare += time;
+        totals.slowest_prepare = totals.slowest_prepare.max(time);
+        for prepared in leased.requests {
             let input = prepared.request.expect("the input fits").input;
             totals.calls += 1;
             totals.input_bytes += input.len();
             totals.largest_input = totals.largest_input.max(input.len());
             let (outcome, time) = timed(|| {
-                db.save_llm_response(
-                    &prepared.ticket,
-                    EXISTING,
-                    memnive_core::GeneratorId::from_bytes([0; 32]),
-                    &cancel,
-                )
-                .expect("save the response")
+                db.complete_llm_request(prepared.request_id, EXISTING, Some(1), &cancel)
+                    .expect("save the response")
             });
             totals.save += time;
             totals.slowest_save = totals.slowest_save.max(time);
-            assert_eq!(outcome, SaveLlmOutcome::Published);
+            assert_eq!(outcome, CompleteLlmOutcome::Published);
             judged += 1;
         }
     }
@@ -217,17 +217,17 @@ fn main() {
         ms(totals.readiness_fixture)
     );
     println!(
-        "  list_llm_work:          {:>10.1} ms   slowest {:.3} ms",
+        "  llm_work_status:          {:>10.1} ms   slowest {:.3} ms",
         ms(totals.list),
         ms(totals.slowest_list)
     );
     println!(
-        "  prepare_llm_input:      {:>10.1} ms   slowest {:.3} ms",
+        "  lease_llm_requests:      {:>10.1} ms   slowest {:.3} ms",
         ms(totals.prepare),
         ms(totals.slowest_prepare)
     );
     println!(
-        "  save_llm_response:      {:>10.1} ms   slowest {:.3} ms",
+        "  complete_llm_request:      {:>10.1} ms   slowest {:.3} ms",
         ms(totals.save),
         ms(totals.slowest_save)
     );

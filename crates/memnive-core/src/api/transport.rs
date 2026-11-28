@@ -1,4 +1,4 @@
-//! One JSON POST with a timeout, a response size limit and the cancel flag.
+//! Shared, cancellable HTTP transport with bounded JSON and streaming JSONL responses.
 //!
 //! Every HTTP implementation shares one client and one small runtime that
 //! live for the process. A call blocks the calling thread; dropping the
@@ -144,31 +144,9 @@ async fn send(
     for &(name, value) in headers {
         request = request.header(name, value);
     }
-    let key = match auth {
-        Auth::None => None,
-        Auth::Bearer(key) => Some((AUTHORIZATION.as_str(), key.bearer())),
-        Auth::XApiKey(key) => Some(("x-api-key", key.0.clone())),
-    };
-    if let Some((name, key)) = key {
-        let mut value = HeaderValue::from_str(&key).map_err(|_| ApiErrorKind::Connection)?;
-        value.set_sensitive(true);
-        request = request.header(name, value);
-    }
+    let request = authorize(request, auth)?;
     let mut response = request.send().await.map_err(|_| ApiErrorKind::Connection)?;
-    let status = response.status();
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        return Err(ApiErrorKind::Authentication);
-    }
-    if !status.is_success() {
-        return Err(ApiErrorKind::HttpStatus(status.as_u16()));
-    }
-    if compressed(&response)
-        || response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-    {
-        return Err(ApiErrorKind::InvalidResponse);
-    }
+    validate(&response, limit)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -184,6 +162,179 @@ async fn send(
         return Err(ApiErrorKind::InvalidResponse);
     }
     Ok(bytes)
+}
+
+fn authorize(
+    mut request: reqwest::RequestBuilder,
+    auth: Auth<'_>,
+) -> Result<reqwest::RequestBuilder, ApiErrorKind> {
+    let key = match auth {
+        Auth::None => None,
+        Auth::Bearer(key) => Some((AUTHORIZATION.as_str(), key.bearer())),
+        Auth::XApiKey(key) => Some(("x-api-key", key.0.clone())),
+    };
+    if let Some((name, key)) = key {
+        let mut value = HeaderValue::from_str(&key).map_err(|_| ApiErrorKind::Connection)?;
+        value.set_sensitive(true);
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn validate(response: &reqwest::Response, limit: usize) -> Result<(), ApiErrorKind> {
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(ApiErrorKind::Authentication);
+    }
+    if !status.is_success() {
+        return Err(ApiErrorKind::HttpStatus(status.as_u16()));
+    }
+    if compressed(response)
+        || response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+    {
+        return Err(ApiErrorKind::InvalidResponse);
+    }
+    Ok(())
+}
+
+pub(super) fn client() -> Result<&'static Client, ApiErrorKind> {
+    Ok(&transport().ok_or(ApiErrorKind::Connection)?.client)
+}
+
+fn receive<T>(
+    cancel: &Cancel,
+    timeout: Duration,
+    future: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, ApiErrorKind> {
+    check_cancel(cancel)?;
+    if timeout.is_zero() {
+        return Err(ApiErrorKind::Timeout);
+    }
+    let result = transport()
+        .ok_or(ApiErrorKind::Connection)?
+        .runtime
+        .block_on(async {
+            tokio::select! {
+                biased;
+                () = raised(cancel) => Err(ApiErrorKind::Cancelled),
+                () = tokio::time::sleep(timeout) => Err(ApiErrorKind::Timeout),
+                result = future => result.map_err(|_| ApiErrorKind::Connection),
+            }
+        });
+    // The receive may complete between two polls of the flag.
+    check_cancel(cancel)?;
+    result
+}
+
+fn check_cancel(cancel: &Cancel) -> Result<(), ApiErrorKind> {
+    cancel.check().map_err(|_| ApiErrorKind::Cancelled)
+}
+
+/// How consumption of a JSONL response ended.
+pub(super) enum LineEnd {
+    Eof,
+    Stopped,
+    TooLong,
+}
+
+/// A bounded response reader. The runtime is entered only while receiving bytes.
+pub(super) struct Body {
+    response: reqwest::Response,
+    deadline: std::time::Instant,
+    remaining: usize,
+}
+
+impl Body {
+    pub(super) fn open(
+        request: reqwest::RequestBuilder,
+        auth: Auth<'_>,
+        cancel: &Cancel,
+        limit: usize,
+        header_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self, ApiErrorKind> {
+        let deadline = std::time::Instant::now() + total_timeout;
+        let response = receive(
+            cancel,
+            header_timeout.min(total_timeout),
+            authorize(request, auth)?.send(),
+        )?;
+        validate(&response, limit)?;
+        check_cancel(cancel)?;
+        Ok(Self {
+            response,
+            deadline,
+            remaining: limit,
+        })
+    }
+
+    fn chunk(&mut self, cancel: &Cancel) -> Result<Option<impl AsRef<[u8]> + use<>>, ApiErrorKind> {
+        const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+        let timeout = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(READ_IDLE_TIMEOUT);
+        let chunk = receive(cancel, timeout, self.response.chunk())?;
+        if let Some(bytes) = &chunk {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or(ApiErrorKind::InvalidResponse)?;
+        }
+        Ok(chunk)
+    }
+
+    pub(super) fn bytes(mut self, cancel: &Cancel) -> Result<Vec<u8>, ApiErrorKind> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk(cancel)? {
+            bytes.extend_from_slice(chunk.as_ref());
+        }
+        check_cancel(cancel)?;
+        Ok(bytes)
+    }
+
+    /// Delivers bounded lines until EOF, an oversized line, or the sink stops.
+    pub(super) fn lines(
+        mut self,
+        cancel: &Cancel,
+        mut sink: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, ApiErrorKind>,
+    ) -> Result<LineEnd, ApiErrorKind> {
+        const LINE_LIMIT: usize = 16 * 1024 * 1024;
+        let mut line = Vec::new();
+        while let Some(chunk) = self.chunk(cancel)? {
+            for part in chunk.as_ref().split_inclusive(|b| *b == b'\n') {
+                if line.len() + part.len() > LINE_LIMIT + 2 {
+                    return Ok(LineEnd::TooLong);
+                }
+                line.extend_from_slice(part);
+                if let Some(payload) = line.strip_suffix(b"\n") {
+                    let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
+                    if payload.len() > LINE_LIMIT {
+                        return Ok(LineEnd::TooLong);
+                    }
+                    check_cancel(cancel)?;
+                    if sink(payload)?.is_break() {
+                        return Ok(LineEnd::Stopped);
+                    }
+                    line.clear();
+                }
+            }
+        }
+        if line.len() > LINE_LIMIT {
+            return Ok(LineEnd::TooLong);
+        }
+        if !line.is_empty() {
+            // A complete final JSON value may omit the optional trailing newline.
+            check_cancel(cancel)?;
+            if sink(&line)?.is_break() {
+                return Ok(LineEnd::Stopped);
+            }
+        }
+        check_cancel(cancel)?;
+        Ok(LineEnd::Eof)
+    }
 }
 
 /// Whether the response names a content coding other than `identity`.
@@ -354,6 +505,65 @@ mod tests {
             Err(ApiErrorKind::Timeout)
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cancellation_at_receive_completion_wins_over_success() {
+        let cancel = Cancel::new();
+        let result = receive(&cancel, Duration::from_secs(5), async {
+            cancel.cancel();
+            Ok(())
+        });
+        assert_eq!(result, Err(ApiErrorKind::Cancelled));
+    }
+
+    #[test]
+    fn a_short_header_timeout_preserves_the_full_body_deadline() {
+        let mut slow = Canned::json(200, "{}");
+        slow.delay = Duration::from_secs(1);
+        let server = TestServer::start(vec![slow]);
+        let cancel = Cancel::new();
+        let total = Duration::from_secs(5);
+        let get = |server: &TestServer, headers| {
+            Body::open(
+                client().unwrap().get(url(server, "/")),
+                Auth::None,
+                &cancel,
+                1024,
+                headers,
+                total,
+            )
+        };
+        assert_eq!(
+            get(&server, Duration::from_millis(50)).err(),
+            Some(ApiErrorKind::Timeout)
+        );
+
+        let server = TestServer::start(vec![Canned::json(200, "{}")]);
+        let start = Instant::now();
+        let body = get(&server, Duration::from_secs(1)).unwrap();
+        assert!(body.deadline >= start + total);
+        assert_eq!(body.bytes(&cancel).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn cancellation_at_an_expired_body_deadline_wins_over_timeout() {
+        let server = TestServer::start(vec![Canned::json(200, "{}")]);
+        let cancel = Cancel::new();
+        let request = client().unwrap().get(url(&server, "/"));
+        let mut body = Body::open(
+            request,
+            Auth::None,
+            &cancel,
+            1024,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        body.deadline = Instant::now();
+        assert_eq!(body.chunk(&cancel).err(), Some(ApiErrorKind::Timeout));
+        cancel.cancel();
+        assert_eq!(body.bytes(&cancel), Err(ApiErrorKind::Cancelled));
     }
 
     #[test]

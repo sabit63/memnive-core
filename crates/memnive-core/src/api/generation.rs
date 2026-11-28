@@ -1,10 +1,12 @@
 //! HTTP adapters for generation LLMs.
 
+mod batch_http;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use super::batch::BatchReply;
 use super::transport::{self, Auth, Post};
 use super::{ApiError, ApiErrorKind, ApiKey, Generator, Reply, TokenUsage, unless_cancelled};
 use crate::hash::FieldHasher;
@@ -25,6 +27,8 @@ pub enum GenerationModel {
     /// Claude Haiku 5.5 via the Anthropic Messages API.
     ClaudeHaiku55,
 }
+
+const ANTHROPIC_VERSION: &str = "2026-10-21";
 
 impl GenerationModel {
     /// The Provider identifier to use in an LLM usage record.
@@ -194,13 +198,13 @@ const CLAUDE_HAIKU_55: ModelSpec = ModelSpec {
 /// HTTP calls block the calling thread. On Tokio, call from
 /// `tokio::task::spawn_blocking`.
 ///
-/// Pass the model's reply text and generator ID to [`crate::Core::save_llm_response`] for
-/// validation. [`crate::Core::prepare_llm_input`] supplies a valid JSON schema.
+/// Pass the model's reply text and generator ID to [`crate::Core::complete_llm_request`] for
+/// validation. [`crate::Core::lease_llm_requests`] supplies a valid JSON schema.
 /// A caller who builds an [`LlmRequest`] with malformed schema JSON gets
 /// [`ApiErrorKind::InvalidResponse`].
 ///
 /// For Anthropic structured output, this adapter removes unsupported schema
-/// constraints before sending. [`crate::Core::save_llm_response`] checks those
+/// constraints before sending. [`crate::Core::complete_llm_request`] checks those
 /// constraints when saving and rejects malformed JSON from truncated replies.
 ///
 /// # Panics
@@ -209,6 +213,7 @@ const CLAUDE_HAIKU_55: ModelSpec = ModelSpec {
 pub struct HttpGenerator {
     model: GenerationModel,
     api_key: ApiKey,
+    base: Url,
     url: Url,
     #[cfg(test)]
     reasoning_effort_override: Option<&'static str>,
@@ -222,6 +227,7 @@ impl HttpGenerator {
         Self {
             model,
             api_key,
+            base: Url::parse(spec.endpoint).expect("valid model endpoint"),
             url: spec.format.url(spec.endpoint),
             #[cfg(test)]
             reasoning_effort_override: None,
@@ -231,6 +237,7 @@ impl HttpGenerator {
     #[cfg(test)]
     fn new_for_test(model: GenerationModel, api_key: ApiKey, endpoint: &str) -> Self {
         Self {
+            base: Url::parse(endpoint).expect("valid test endpoint"),
             url: model.spec().format.url(endpoint),
             ..Self::new(model, api_key)
         }
@@ -294,7 +301,7 @@ impl HttpGenerator {
             RequestFormat::OpenAiChatCompletions => (Auth::Bearer(&self.api_key), &[][..]),
             RequestFormat::AnthropicMessages { .. } => (
                 Auth::XApiKey(&self.api_key),
-                &[("anthropic-version", "2026-10-21")][..],
+                &[("anthropic-version", ANTHROPIC_VERSION)][..],
             ),
         };
         let bytes = transport::post_json(
@@ -379,7 +386,7 @@ impl Generator for HttpGenerator {
 
 /// Builds the ordered Messages API request and filters the schema keywords its
 /// structured output does not accept. The omitted constraints remain checked
-/// by `Core::save_llm_response` when it saves the response.
+/// by `Core::complete_llm_request` when it saves the response.
 fn anthropic_request_body(
     model: &str,
     max_tokens: u32,
@@ -410,7 +417,7 @@ fn anthropic_request_body(
 /// schemas keyed by names, so their keys are preserved while their values are
 /// processed. Schema-valued fields are processed recursively; data-valued
 /// fields (`const`, `enum`, `default`, and `examples`) are left as-is.
-/// Constraints removed here are checked by `Core::save_llm_response` when the
+/// Constraints removed here are checked by `Core::complete_llm_request` when the
 /// response is saved.
 fn anthropic_schema(schema: Value) -> Value {
     let Value::Object(object) = schema else {
@@ -467,37 +474,37 @@ fn read_reply(
     let text = std::str::from_utf8(bytes).map_err(|_| ApiErrorKind::InvalidResponse)?;
     let envelope: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|_| ApiErrorKind::InvalidResponse)?;
+    let reply = read_reply_value(format, &envelope)?;
+    Ok(Reply {
+        text: reply.text,
+        usage: reply.usage,
+        stop_reason: reply.stop_reason,
+        generator_id,
+    })
+}
+
+fn read_reply_value(format: RequestFormat, envelope: &Value) -> Result<BatchReply, ApiError> {
     if !envelope.is_object() {
         return Err(ApiErrorKind::InvalidResponse.into());
     }
 
+    let usage = reply_usage(format, envelope);
     if matches!(format, RequestFormat::AnthropicMessages { .. }) {
-        return read_anthropic_reply(&envelope, generator_id);
+        return read_anthropic_reply(envelope, usage);
     }
-    let counts = &envelope["usage"];
-    let usage = TokenUsage {
-        input_tokens: token_count(&counts["prompt_tokens"]),
-        output_tokens: token_count(&counts["completion_tokens"]),
-        cached_input_tokens: token_count(&counts["prompt_tokens_details"]["cached_tokens"]),
-        reasoning_output_tokens: token_count(
-            &counts["completion_tokens_details"]["reasoning_tokens"],
-        ),
-    };
     let choice = &envelope["choices"][0];
     let text = choice["message"]["content"].as_str().ok_or(ApiError {
         kind: ApiErrorKind::InvalidResponse,
         usage,
     })?;
-    Ok(Reply {
+    Ok(BatchReply {
         text: text.to_owned(),
         usage,
         stop_reason: choice["finish_reason"].as_str().map(str::to_owned),
-        generator_id,
     })
 }
 
-fn read_anthropic_reply(envelope: &Value, generator_id: GeneratorId) -> Result<Reply, ApiError> {
-    let usage = anthropic_usage(envelope);
+fn read_anthropic_reply(envelope: &Value, usage: TokenUsage) -> Result<BatchReply, ApiError> {
     let invalid = || ApiError {
         kind: ApiErrorKind::InvalidResponse,
         usage,
@@ -521,12 +528,26 @@ fn read_anthropic_reply(envelope: &Value, generator_id: GeneratorId) -> Result<R
         return Err(invalid());
     }
 
-    Ok(Reply {
+    Ok(BatchReply {
         text,
         usage,
         stop_reason: envelope["stop_reason"].as_str().map(str::to_owned),
-        generator_id,
     })
+}
+
+fn reply_usage(format: RequestFormat, envelope: &Value) -> TokenUsage {
+    if matches!(format, RequestFormat::AnthropicMessages { .. }) {
+        return anthropic_usage(envelope);
+    }
+    let counts = &envelope["usage"];
+    TokenUsage {
+        input_tokens: token_count(&counts["prompt_tokens"]),
+        output_tokens: token_count(&counts["completion_tokens"]),
+        cached_input_tokens: token_count(&counts["prompt_tokens_details"]["cached_tokens"]),
+        reasoning_output_tokens: token_count(
+            &counts["completion_tokens_details"]["reasoning_tokens"],
+        ),
+    }
 }
 
 fn anthropic_usage(envelope: &Value) -> TokenUsage {

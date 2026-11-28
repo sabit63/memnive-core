@@ -7,6 +7,11 @@
 //! Calls block the calling thread. Make them outside an async runtime; a
 //! caller on tokio uses `spawn_blocking`, as for every other operation.
 
+mod batch;
+pub use batch::{
+    BatchEnd, BatchGenerator, BatchItem, BatchItemEnd, BatchItemError, BatchReceipt, BatchRefusal,
+    BatchReply, BatchResult, BatchResults, BatchState, Recovery, RecoveryQuery, SubmitError,
+};
 mod embedding;
 mod endpoint;
 mod generation;
@@ -27,7 +32,7 @@ pub use self::embedding::HttpEmbedder;
 pub use self::endpoint::HttpEndpoint;
 pub use self::generation::{GenerationModel, HttpGenerator};
 
-/// Calls a generation LLM with the request `Core::prepare_llm_input` built.
+/// Calls a generation LLM with the request `Core::lease_llm_requests` built.
 pub trait Generator: Send + Sync {
     /// The Provider identifier recorded with LLM usage (1 to 256 scalars).
     fn provider_id(&self) -> &str;
@@ -35,7 +40,7 @@ pub trait Generator: Send + Sync {
     /// The model identifier recorded with LLM usage (1 to 256 scalars).
     fn model_id(&self) -> &str;
 
-    /// The stage's byte limit to pass to [`crate::Core::prepare_llm_input`].
+    /// The stage's byte limit to pass to [`crate::Core::lease_llm_requests`].
     /// It covers instructions, input and response schema together in UTF-8 bytes.
     fn input_limit_bytes(&self, stage: Stage) -> u32;
 
@@ -78,13 +83,13 @@ pub trait Embedder: Send + Sync {
 /// What a generation call returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
-    /// The response text, to pass to `Core::save_llm_response` as it is.
+    /// The response text, to pass to `Core::complete_llm_request` as it is.
     pub text: String,
     /// The tokens the Provider reported.
     pub usage: TokenUsage,
     /// The Provider's stop reason verbatim, or `None` if no string was reported.
     pub stop_reason: Option<String>,
-    /// The identifier of the settings this call used. Pass it to [`crate::Core::save_llm_response`].
+    /// The identifier of the settings this call used. Must match [`Generator::generator_id`] for its stage.
     pub generator_id: GeneratorId,
 }
 

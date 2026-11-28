@@ -54,7 +54,7 @@ fn pending_entities_sql() -> &'static str {
      WHERE scope_id = :scope AND compared_mark > :mark"
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ProfileMatch {
     profile: i64,
     name_version: i64,
@@ -62,14 +62,14 @@ struct ProfileMatch {
     extra_members: Vec<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Pair {
     row: i64,
     member: i64,
 }
 
 /// Exact pair rows fix the request IDs, or the complete pending snapshot without a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ComparisonTicket {
     restore_id: [u8; 16],
     mark: [u8; 32],
@@ -80,8 +80,31 @@ pub(super) struct ComparisonTicket {
     pub(super) newest_pair_row_id: Option<i64>,
     /// The source Claims quoted in the request. `None` means no request was made.
     source_claims: Option<Vec<i64>>,
+    member_claims: Vec<i64>,
 }
 
+impl ComparisonTicket {
+    pub(super) fn entity_rows(&self, w: &Writer<'_>, source: i64) -> Result<BTreeSet<i64>> {
+        let mut entities = BTreeSet::from([source]);
+        let mut creator = w.prepare_cached(
+            "SELECT creator_entity_row_id FROM entity_profile_name WHERE row_id = ?",
+        )?;
+        for profile in &self.matches {
+            w.check()?;
+            entities.insert(creator.query_row([profile.name_version], |r| r.get(0))?);
+            entities.extend(profile.pairs.iter().map(|pair| pair.member));
+            entities.extend(&profile.extra_members);
+        }
+        Ok(entities)
+    }
+    pub(super) fn claim_rows(&self) -> impl Iterator<Item = i64> + '_ {
+        self.source_claims
+            .iter()
+            .flatten()
+            .chain(&self.member_claims)
+            .copied()
+    }
+}
 fn source_membership(db: &ReadView<'_>, scope: ScopeId, source: i64) -> Result<Option<Membership>> {
     Ok(db
         .prepare_cached(
@@ -214,9 +237,14 @@ pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<Pr
     let source = source_membership(db, scope, entity)?
         .ok_or(crate::Error::Corrupt("published Entity membership"))?;
     let evidence = input::render(db, scope, entity, &matches, ticket.markdown_limit())?;
-    let (markdown, matches, source_claims) = match evidence {
-        Some(data) => (Some(data.markdown), data.shown, Some(data.source_claims)),
-        None => (None, matches, None),
+    let (markdown, matches, source_claims, member_claims) = match evidence {
+        Some(data) => (
+            Some(data.markdown),
+            data.shown,
+            Some(data.source_claims),
+            data.member_claims,
+        ),
+        None => (None, matches, None, Vec::new()),
     };
     ticket.entity_comparison = Some(ComparisonTicket {
         restore_id,
@@ -225,6 +253,7 @@ pub(super) fn prepare(db: &ReadView<'_>, mut ticket: Ticket) -> Result<Option<Pr
         matches,
         newest_pair_row_id: newest_pair_row_id(db, entity)?,
         source_claims,
+        member_claims,
     });
     Ok(Some(PreparedLlmInput::new(ticket, markdown)))
 }
@@ -362,10 +391,11 @@ pub(in crate::llm) fn accepts_response(input: &input::EntityInput, response: &st
     }
 }
 
-pub(super) fn save(writer: &Writer<'_>, ticket: &Ticket, response: &str) -> Result<SaveLlmOutcome> {
-    if !matches_ticket(writer, ticket)? {
-        return Ok(SaveLlmOutcome::Stale);
-    }
+pub(super) fn save_validated(
+    writer: &Writer<'_>,
+    ticket: &Ticket,
+    response: &str,
+) -> Result<SaveLlmOutcome> {
     let (Some(data), Some(source)) = (&ticket.entity_comparison, ticket.target_key.entity_source())
     else {
         return Err(crate::Error::Corrupt("Entity comparison ticket"));

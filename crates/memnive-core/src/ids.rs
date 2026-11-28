@@ -170,6 +170,15 @@ uuid_id!(
     CallId
 );
 
+uuid_id!(
+    /// One leased generation request.
+    RequestId
+);
+uuid_id!(
+    /// One attempted provider batch submission.
+    SubmissionId
+);
+
 digest_id!(
     /// A vector target chosen by the caller; the core never interprets it.
     TargetId

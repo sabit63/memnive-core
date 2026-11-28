@@ -13,11 +13,11 @@
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
-    AcceptedGenerators, CallId, Cancel, ChunkVector, ClaimId, ConversationId, EntityId, FindInput,
-    FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef, LlmCallResult, LlmInputRequest,
-    LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, RelatedInput, SaveInput,
-    SaveLlmOutcome, SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef, Stage,
-    SubjectVectors, TargetId, TargetKey, VectorSubject, VectorTarget,
+    AcceptedGenerators, CallId, Cancel, ChunkVector, ClaimId, CompleteLlmOutcome, ConversationId,
+    EntityId, FindInput, FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef,
+    LeaseLlmRequests, LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind,
+    RelatedInput, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef,
+    Stage, SubjectVectors, TargetId, TargetKey, VectorSubject, VectorTarget,
 };
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -289,6 +289,7 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
         let mut target_key = [0; 32];
         target_key[..16].copy_from_slice(conversations[index / 20].as_bytes());
         let usage = LlmUsageRecord {
+            batch: false,
             call_id: CallId::from_bytes((index as u128 + 1).to_be_bytes()),
             stage: Stage::Plan,
             scope_id: scope,
@@ -600,45 +601,39 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
     println!("    candidates: {}", output.candidates);
 }
 
+fn lease(
+    db: &TestDb,
+    query: LlmWorkQuery,
+    scope: ScopeId,
+    limit: u32,
+    input_limit_bytes: u32,
+) -> Vec<memnive_core::LeasedLlmRequest> {
+    db.lease_llm_requests(
+        &LeaseLlmRequests {
+            query,
+            scope_ids: &[scope],
+            limit,
+            input_limit_bytes,
+            generator_id: GENERATOR,
+            ttl_ms: 60000,
+            batch: false,
+            plan_ready_before: None,
+            contents_kind: Default::default(),
+        },
+        &Cancel::new(),
+    )
+    .unwrap()
+    .requests
+}
+
 fn llm(db: &TestDb, data: &Data) {
     let cancel = Cancel::new();
     let scope = data.scope;
-    let list = |query, limit| {
-        let listed = db
-            .list_llm_work(query, &[scope], limit, &cancel)
-            .expect("list the work");
-        assert!(listed.waiting_for_vectors.is_empty(), "the Scope is ready");
-        listed.work
-    };
-    let request = |query: LlmWorkQuery, work: &memnive_core::LlmWork| {
-        // Keep the previous 64 KiB Markdown budget for the measured calls.
-        let overhead = match query.stage() {
-            Stage::Entity => {
-                include_str!("../src/llm/prompts/entity.txt").len()
-                    + include_str!("../src/llm/prompts/entity.schema.json").len()
-            }
-            Stage::Claim => {
-                include_str!("../src/llm/prompts/claim.txt").len()
-                    + include_str!("../src/llm/prompts/claim.schema.json").len()
-            }
-            Stage::Plan | Stage::Contents => unreachable!("only judgment stages are prepared"),
-        };
-        LlmInputRequest {
-            query,
-            scope_id: scope,
-            target_key: work.target_key,
-            input_limit_bytes: 65_536 + u32::try_from(overhead).expect("prompt size"),
-        }
-    };
-
     for query in [LlmWorkQuery::Plan, LlmWorkQuery::Contents] {
-        let stage = query.stage();
-        let work = measure(
-            &format!("list_llm_work: {stage:?} (nothing pending)"),
-            3,
-            || list(query, 10),
-        );
-        println!("    listed: {}", work.len());
+        let status = measure(&format!("llm_work_status: {:?}", query.stage()), 3, || {
+            db.llm_work_status(query, &[scope], &cancel).unwrap()
+        });
+        println!("    pending: {}", status.pending_unleased);
     }
 
     fn entity_name(input: &str) -> &str {
@@ -649,45 +644,39 @@ fn llm(db: &TestDb, data: &Data) {
             .and_then(|name| name.strip_suffix('`'))
             .expect("the source has a name")
     }
-    let entity_query = LlmWorkQuery::Entity(data.target);
-    let work = measure("list_llm_work: Entity, 10", 3, || list(entity_query, 10));
-    println!("    listed: {}", work.len());
-    if let Some(first) = work.first() {
-        let prepared = measure("prepare_llm_input: Entity", 3, || {
-            db.prepare_llm_input(&request(entity_query, first), &cancel)
-                .expect("prepare")
-        });
-        if let Some(prepared) = prepared {
-            let request = prepared.request.expect("the Entity comparisons fit");
-            let response = serde_json::json!({"profileId":null,"name":entity_name(&request.input)})
-                .to_string();
-            let (outcome, time) =
-                timed(|| db.save_llm_response(&prepared.ticket, &response, GENERATOR, &cancel));
-            report("save_llm_response: Entity, new profile", time);
+    for existing in [false, true] {
+        let query = LlmWorkQuery::Entity(data.target);
+        let bytes = 65_536
+            + include_str!("../src/llm/prompts/entity.txt").len()
+            + include_str!("../src/llm/prompts/entity.schema.json").len();
+        let (leased, time) = timed(|| lease(db, query, scope, 1, bytes as u32));
+        report("lease_llm_requests: Entity", time);
+        if let Some(prepared) = leased.into_iter().next() {
+            let request = prepared.request.expect("Entity comparisons fit");
+            let response = if existing {
+                serde_json::json!({"profileId":"p1","name":null})
+            } else {
+                serde_json::json!({"profileId":null,"name":entity_name(&request.input)})
+            };
+            let (outcome, time) = timed(|| {
+                db.complete_llm_request(
+                    prepared.request_id,
+                    &response.to_string(),
+                    Some(1),
+                    &cancel,
+                )
+            });
+            report("complete_llm_request: Entity", time);
             println!("    outcome: {outcome:?}");
         }
     }
-    if let Some(second) = list(entity_query, 10).first()
-        && let Some(prepared) = db
-            .prepare_llm_input(&request(entity_query, second), &cancel)
-            .expect("prepare")
-    {
-        let response = serde_json::json!({"profileId":"p1","name":null}).to_string();
-        let (outcome, time) =
-            timed(|| db.save_llm_response(&prepared.ticket, &response, GENERATOR, &cancel));
-        report("save_llm_response: Entity, existing profile", time);
-        println!("    outcome: {outcome:?}");
-    }
-
-    let claim_query = LlmWorkQuery::Claim(data.target);
-    let work = measure("list_llm_work: Claim, 10", 3, || list(claim_query, 10));
-    println!("    listed: {}", work.len());
-    if let Some(work) = work.last() {
-        let prepared = measure("prepare_llm_input: Claim", 3, || {
-            db.prepare_llm_input(&request(claim_query, work), &cancel)
-                .expect("prepare")
-                .expect("Claim work is pending")
-        });
+    let bytes = 65_536
+        + include_str!("../src/llm/prompts/claim.txt").len()
+        + include_str!("../src/llm/prompts/claim.schema.json").len();
+    let (leased, time) =
+        timed(|| lease(db, LlmWorkQuery::Claim(data.target), scope, 1, bytes as u32));
+    report("lease_llm_requests: Claim", time);
+    if let Some(prepared) = leased.into_iter().next() {
         let request = prepared.request.expect("the Claim comparisons fit");
         // The synthetic benchmark text contains no Markdown headings.
         let judgments: Vec<_> = request
@@ -700,12 +689,12 @@ fn llm(db: &TestDb, data: &Data) {
         println!("    pairs: {}", judgments.len());
         let response = serde_json::json!({"judgments": judgments}).to_string();
         let (outcome, time) = timed(|| {
-            db.save_llm_response(&prepared.ticket, &response, GENERATOR, &cancel)
+            db.complete_llm_request(prepared.request_id, &response, Some(1), &cancel)
                 .expect("save the Claim judgments")
         });
-        report("save_llm_response: Claim", time);
+        report("complete_llm_request: Claim", time);
         println!("    outcome: {outcome:?}");
-        assert_eq!(outcome, memnive_core::SaveLlmOutcome::Published);
+        assert_eq!(outcome, memnive_core::CompleteLlmOutcome::Published);
     }
 }
 
@@ -792,14 +781,14 @@ fn empty_judgment_queue() {
     let cancel = Cancel::new();
     for query in [LlmWorkQuery::Entity(target), LlmWorkQuery::Claim(target)] {
         let label = format!(
-            "list_llm_work: {:?}, empty ({CLAIMS} Claims, {ENTITIES} Entities)",
+            "llm_work_status: {:?}, empty ({CLAIMS} Claims, {ENTITIES} Entities)",
             query.stage()
         );
         let listed = measure(&label, 5, || {
-            db.list_llm_work(query, &[scope], 100, &cancel)
+            db.llm_work_status(query, &[scope], &cancel)
                 .expect("list the judgment queue")
         });
-        assert!(listed.work.is_empty() && listed.waiting_for_vectors.is_empty());
+        assert!(listed.pending_unleased == 0 && listed.waiting_for_vectors.is_empty());
     }
 }
 
@@ -839,27 +828,13 @@ fn claim_failure_with_many_pairs() {
     };
     db.mark_judgment_vectors_failed(&target, scope);
     let query = LlmWorkQuery::Claim(target);
-    let work = db
-        .list_llm_work(query, &[scope], 2, &cancel)
-        .expect("list the Claim source")
-        .work;
-    let [work] = work.as_slice() else {
-        panic!("expected one Claim source, got {work:?}");
-    };
     let total_bytes = MARKDOWN_BYTES
         + include_str!("../src/llm/prompts/claim.txt").len()
         + include_str!("../src/llm/prompts/claim.schema.json").len();
-    let request = LlmInputRequest {
-        query,
-        scope_id: scope,
-        target_key: work.target_key,
-        input_limit_bytes: u32::try_from(total_bytes).expect("input limit fits"),
-    };
-    let prepared = measure("prepare_llm_input: Claim, 2,000 pending pairs", 3, || {
-        db.prepare_llm_input(&request, &cancel)
-            .expect("prepare the Claim source")
-            .expect("Claim work is pending")
-    });
+    let (mut requests, time) = timed(|| lease(&db, query, scope, 2, total_bytes as u32));
+    report("lease_llm_requests: Claim, 2,000 pending pairs", time);
+    assert_eq!(requests.len(), 1);
+    let prepared = requests.pop().unwrap();
     let packed = prepared
         .request
         .expect("the Claim prefix fits")
@@ -871,25 +846,17 @@ fn claim_failure_with_many_pairs() {
     assert!((18..=22).contains(&packed), "expected about 20 pairs");
 
     let (marked, time) = timed(|| {
-        db.mark_llm_failed(&prepared.ticket, &cancel)
+        db.fail_llm_request(prepared.request_id, Some(1), &cancel)
             .expect("mark the packed Claim pairs failed")
     });
-    assert!(marked);
-    report("mark_llm_failed: Claim, 2,000 pending pairs", time);
+    assert_eq!(marked, memnive_core::FailLlmOutcome::MarkedFailed);
+    report("fail_llm_request: Claim, 2,000 pending pairs", time);
 
-    assert_eq!(
-        db.list_llm_work(query, &[scope], 2, &cancel)
-            .expect("list the remaining Claim work")
-            .work
-            .as_slice(),
-        std::slice::from_ref(work),
-    );
-    let next = db
-        .prepare_llm_input(&request, &cancel)
-        .expect("prepare the remaining Claim work")
-        .expect("Claim work is still pending")
-        .request
-        .expect("the next Claim prefix fits");
+    let mut requests = lease(&db, query, scope, 2, total_bytes as u32);
+    assert_eq!(requests.len(), 1);
+    let next = requests.pop().unwrap();
+    assert_eq!(next.target_key, prepared.target_key);
+    let next = next.request.expect("next Claim prefix fits");
     let first_pending = format!("Candidate {packed:04}");
     assert_eq!(
         next.input
@@ -922,28 +889,13 @@ fn outdated_conversations(db: &TestDb) {
                 .iter()
                 .all(|outcome| matches!(outcome, SaveManyOutcome::Saved(_)))
         );
-        let work = db
-            .list_llm_work(LlmWorkQuery::Plan, &[scope], LIMIT, &cancel)
-            .expect("list plan work")
-            .work;
+        let work = lease(db, LlmWorkQuery::Plan, scope, LIMIT, 128 * 1024);
         assert_eq!(work.len(), inputs.len());
-        for work in work {
-            let prepared = db
-                .prepare_llm_input(
-                    &LlmInputRequest {
-                        query: LlmWorkQuery::Plan,
-                        scope_id: scope,
-                        target_key: work.target_key,
-                        input_limit_bytes: 128 * 1024,
-                    },
-                    &cancel,
-                )
-                .expect("prepare the plan input")
-                .expect("the Plan work is pending");
+        for prepared in work {
             let saved = db
-                .save_llm_response(&prepared.ticket, r#"{"claims":[]}"#, GENERATOR, &cancel)
+                .complete_llm_request(prepared.request_id, r#"{"claims":[]}"#, Some(1), &cancel)
                 .expect("save the plan response");
-            assert_eq!(saved, SaveLlmOutcome::Published);
+            assert_eq!(saved, CompleteLlmOutcome::Published);
         }
     }
     let accepted = AcceptedGenerators {
@@ -981,7 +933,7 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
 
     // The fixture publishes the Entity in its own write with its name
     // candidates, which read every earlier Entity of the Scope. It measures
-    // that read, not the rest of `save_llm_response`. The middle Claim's
+    // that read, not the rest of `complete_llm_request`. The middle Claim's
     // conversation is one the forget and rebuild timings below leave alone.
     let claim = data.claims[data.claims.len() / 2];
     measure(

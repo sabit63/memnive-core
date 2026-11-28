@@ -17,7 +17,7 @@ use std::fmt::Write;
 pub(in crate::llm) struct ClaimInput {
     /// The Claim that might correct or withdraw the candidates.
     pub(in crate::llm) source: ComparedClaim,
-    /// The candidates included in this request, in Claim row ID order.
+    /// The candidates in publication, extraction chunk and within-chunk order.
     pub(in crate::llm) candidates: Vec<ClaimCandidate>,
 }
 

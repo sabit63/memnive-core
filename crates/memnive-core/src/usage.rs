@@ -34,13 +34,15 @@ impl LlmCallResult {
 /// One LLM call, reported by the caller whether it succeeded or failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmUsageRecord {
+    /// Whether the caller used batch delivery.
+    pub batch: bool,
     /// The caller's ID for the call; a resend is recorded once.
     pub call_id: CallId,
     /// The stage of the work.
     pub stage: Stage,
     /// The Scope of the work.
     pub scope_id: ScopeId,
-    /// The key from [`crate::LlmWork::target_key`].
+    /// The key from [`crate::LeasedLlmRequest::target_key`].
     pub target_key: TargetKey,
     /// The Provider (1 to 256 scalars).
     pub provider_id: String,
@@ -62,9 +64,11 @@ pub struct LlmUsageRecord {
     pub reasoning_output_tokens: Option<u64>,
 }
 
-/// The calls of one stage, model and result, added up.
+/// Totals for calls with the same delivery mode, stage, model and result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmUsageSummary {
+    /// Whether these calls used batch delivery.
+    pub batch: bool,
     /// The stage of the work.
     pub stage: Stage,
     /// The model.
@@ -123,8 +127,8 @@ impl Core {
                 .prepare_cached(
                     "INSERT INTO llm_usage(call_id, scope_id, stage, target_key, provider_id, \
                      model_id, started_at, duration_ms, result, failure_reason, input_tokens, \
-                     output_tokens, cached_input_tokens, reasoning_output_tokens) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     output_tokens, cached_input_tokens, reasoning_output_tokens, batch) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )?
                 .execute(params![
                     record.call_id,
@@ -141,13 +145,14 @@ impl Core {
                     sqlite_tokens(record.output_tokens),
                     sqlite_tokens(record.cached_input_tokens),
                     sqlite_tokens(record.reasoning_output_tokens),
+                    record.batch,
                 ])?;
             Ok(())
         })
     }
 
     /// Adds up the LLM calls of a Scope that started inside a period, by
-    /// stage, model and result. Totals saturate at `u64::MAX`.
+    /// delivery mode, stage, model and result. Totals saturate at `u64::MAX`.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope or
@@ -163,7 +168,7 @@ impl Core {
             require_scope(reader, scope_id)?;
             let mut statement = reader.prepare_cached(
                 "SELECT stage, model_id, result = ?, duration_ms, input_tokens, output_tokens, \
-                 cached_input_tokens, reasoning_output_tokens FROM llm_usage \
+                 cached_input_tokens, reasoning_output_tokens, batch FROM llm_usage \
                  WHERE scope_id = ? AND started_at BETWEEN ? AND ?",
             )?;
             // SQLite can use both ends of the time index. At i64::MIN the
@@ -188,9 +193,11 @@ impl Core {
                 })?;
                 let model_id: String = row.get(1)?;
                 let completed: bool = row.get(2)?;
+                let batch: bool = row.get(8)?;
                 let summary = summaries
-                    .entry((stage, model_id, completed))
-                    .or_insert_with_key(|(stage, model_id, completed)| LlmUsageSummary {
+                    .entry((stage, model_id, completed, batch))
+                    .or_insert_with_key(|(stage, model_id, completed, batch)| LlmUsageSummary {
+                        batch: *batch,
                         stage: *stage,
                         model_id: model_id.clone(),
                         completed: *completed,

@@ -8,7 +8,7 @@ use crate::text::index::{KnowledgeText, index_knowledge, unindex_knowledge};
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Membership {
     pub(crate) row: i64,
     pub(crate) profile: i64,

@@ -551,6 +551,31 @@ fn forgetting_a_claim_removes_its_failed_pairs() {
 }
 
 #[test]
+fn claim_preparation_searches_only_the_selected_source() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    db.read(&Cancel::new(), |reader| {
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::PENDING_CANDIDATES);
+        let plan = reader
+            .prepare(&sql)?
+            .query_map(
+                named_params! {
+                    ":scope": scope, ":mark": [0x80u8; 32], ":failed": super::FAILED, ":source": 1,
+                },
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH c USING PRIMARY KEY (source_claim_row_id=?)")),
+            "{plan:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn claim_listing_streams_sources_by_mark_index() {
     let db = TestDb::new();
     let scope = db.scope("project");

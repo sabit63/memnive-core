@@ -71,11 +71,17 @@ impl TestServer {
     /// Starts a server that answers the next connections with `responses`
     /// in order and then stops.
     pub(crate) fn start(responses: Vec<Canned>) -> Self {
+        Self::with_responses(|_| responses)
+    }
+
+    /// Builds responses containing URLs on this server after its port is assigned.
+    pub(crate) fn with_responses(build: impl FnOnce(&str) -> Vec<Canned>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         let url = format!("http://{}", listener.local_addr().expect("address"));
+        let responses = build(&url);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (captured, stopped) = (Arc::clone(&requests), Arc::clone(&stop));

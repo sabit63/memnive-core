@@ -34,6 +34,8 @@ pub(super) struct SubjectStorage {
     failures: &'static str,
     foreign_key: &'static str,
     field: Option<EntityField>,
+    /// For Claims, the stable publication, extraction chunk and within-chunk order.
+    claim_order: Option<&'static str>,
 }
 
 const MEMORY: SubjectStorage = SubjectStorage {
@@ -45,6 +47,7 @@ const MEMORY: SubjectStorage = SubjectStorage {
     failures: "vector_failure",
     foreign_key: "input_row_id",
     field: None,
+    claim_order: None,
 };
 
 const CLAIM: SubjectStorage = SubjectStorage {
@@ -56,6 +59,7 @@ const CLAIM: SubjectStorage = SubjectStorage {
     failures: "claim_vector_failure",
     foreign_key: "claim_row_id",
     field: None,
+    claim_order: Some("s.known_from, s.chunk_index, s.row_id"),
 };
 
 const ENTITY_NAME: SubjectStorage = SubjectStorage {
@@ -67,6 +71,7 @@ const ENTITY_NAME: SubjectStorage = SubjectStorage {
     failures: "entity_vector_failure",
     foreign_key: "entity_row_id",
     field: Some(EntityField::Name),
+    claim_order: None,
 };
 
 const ENTITY_DESCRIPTION: SubjectStorage = SubjectStorage {
@@ -84,6 +89,10 @@ impl SubjectStorage {
             VectorSubject::EntityName => ENTITY_NAME,
             VectorSubject::EntityDescription => ENTITY_DESCRIPTION,
         }
+    }
+
+    fn peer_order_columns(&self) -> &'static str {
+        self.claim_order.unwrap_or("0, NULL, s.row_id")
     }
 
     // These fragments interpolate only schema identifiers and fixed field values.
@@ -118,13 +127,14 @@ impl SubjectStorage {
                  SELECT s.row_id FROM {table} AS s \
                  WHERE s.scope_id IN (SELECT unhex(value, '-') FROM json_each(?2)) \
                    AND {missing} \
-                 ORDER BY s.row_id LIMIT ?3 \
+                 ORDER BY {order} LIMIT ?3 \
              ) \
-             ORDER BY s.row_id",
+             ORDER BY {order}",
             id = self.id,
             text = self.text,
             table = self.table,
             missing = self.missing_predicate_sql(),
+            order = self.claim_order.unwrap_or("s.row_id"),
         )
     }
 
@@ -313,7 +323,24 @@ struct Peer {
     chunks: Vec<Vec<u8>>,
 }
 
-type PeerVectors = BTreeMap<i64, Peer>;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerOrder {
+    published_at: i64,
+    chunk_index: Option<i64>,
+    row_id: i64,
+}
+
+impl PeerOrder {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            published_at: row.get(0)?,
+            chunk_index: row.get(1)?,
+            row_id: row.get(2)?,
+        })
+    }
+}
+
+type PeerVectors = BTreeMap<PeerOrder, Peer>;
 
 /// Caches the published peer embeddings read by one save call.
 pub(super) struct VectorCandidates {
@@ -346,15 +373,18 @@ impl VectorCandidates {
         };
         let storage = SubjectStorage::for_subject(subject);
         let (profile_column, membership) = profile_join(&storage);
-        let source: Option<(ScopeId, Option<i64>)> = db
+        let order = storage.peer_order_columns();
+        let source: Option<(PeerOrder, ScopeId, Option<i64>)> = db
             .prepare_cached(&format!(
-                "SELECT s.scope_id, {profile_column} FROM {} AS s {membership}
+                "SELECT {order}, s.scope_id, {profile_column} FROM {} AS s {membership}
                  WHERE s.row_id = ? AND s.known_from IS NOT NULL",
                 storage.table
             ))?
-            .query_row([row_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row([row_id], |row| {
+                Ok((PeerOrder::read(row)?, row.get(3)?, row.get(4)?))
+            })
             .optional()?;
-        let Some((scope, profile)) = source else {
+        let Some((source_order, scope, profile)) = source else {
             return Ok(Vec::new());
         };
 
@@ -365,7 +395,8 @@ impl VectorCandidates {
             }
         };
         let mut nearest: Vec<(f64, i64, Option<i64>)> = Vec::with_capacity(limit);
-        for (&peer, info) in peers.iter() {
+        for (order, info) in peers.iter() {
+            let peer = order.row_id;
             check()?;
             if peer == row_id || (profile.is_some() && info.profile == profile) {
                 continue;
@@ -390,16 +421,15 @@ impl VectorCandidates {
                     .iter()
                     .position(|&(_, _, group)| group == info.profile)
                 {
-                    let (prior, prior_row, _) = nearest[index];
-                    if prior > score || (prior == score && prior_row < peer) {
+                    let (prior, _, _) = nearest[index];
+                    if prior >= score {
                         continue;
                     }
                     nearest.remove(index);
                 }
             }
-            let index = nearest.partition_point(|&(prior, row, _)| {
-                prior.total_cmp(&score).is_gt() || (prior == score && row < peer)
-            });
+            // Peers are visited in tie-break order; earlier equal scores stay ahead.
+            let index = nearest.partition_point(|&(prior, _, _)| prior.total_cmp(&score).is_ge());
             if index < limit {
                 if nearest.len() == limit {
                     nearest.pop();
@@ -413,7 +443,7 @@ impl VectorCandidates {
             check()?;
             chunks.push(math::encode(&chunk.vector));
         }
-        peers.insert(row_id, Peer { profile, chunks });
+        peers.insert(source_order, Peer { profile, chunks });
         Ok(nearest.into_iter().map(|(_, peer, _)| peer).collect())
     }
 }
@@ -438,13 +468,12 @@ pub(super) fn write_candidate_pairs(
             "WITH pair AS (
                  SELECT c.scope_id, c.row_id AS source_id,
                         CASE c.row_id WHEN ?2 THEN ?3 ELSE ?2 END AS candidate_id
-                 FROM claim AS c WHERE c.row_id IN (?2, ?3) AND {has_vector}
-                 ORDER BY coalesce((
-                     SELECT max(coalesce(m.occurred_at, m.saved_at))
-                     FROM claim_evidence AS e
-                     JOIN memory_input AS m ON m.row_id = e.input_row_id
-                     WHERE e.claim_row_id = c.row_id
-                 ), 0) DESC, c.row_id DESC
+                 FROM claim AS c
+                 LEFT JOIN claim_evidence AS e ON e.claim_row_id = c.row_id
+                 LEFT JOIN memory_input AS m ON m.row_id = e.input_row_id
+                 WHERE c.row_id IN (?2, ?3) AND {has_vector}
+                 ORDER BY coalesce(m.occurred_at, m.saved_at, 0) DESC,
+                          m.row_id DESC, e.start_char DESC, c.row_id DESC
                  LIMIT 1
              )
              INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id,
@@ -502,8 +531,9 @@ fn load_peers(
         format!(" AND v.field = '{}'", field.as_str())
     });
     let (profile_column, membership) = profile_join(storage);
+    let order = storage.peer_order_columns();
     let mut select = db.prepare_cached(&format!(
-        "SELECT s.row_id, {profile_column}, v.embedding FROM {} AS v
+        "SELECT {order}, {profile_column}, v.embedding FROM {} AS v
          JOIN {} AS s ON s.row_id = v.{} {membership}
          WHERE v.target_id = ? AND s.scope_id = ? AND s.known_from IS NOT NULL
            AND s.row_id <> ?{field_filter}",
@@ -513,11 +543,11 @@ fn load_peers(
     let mut peers = PeerVectors::new();
     while let Some(row) = rows.next()? {
         check()?;
-        let peer = peers.entry(row.get(0)?).or_insert(Peer {
-            profile: row.get(1)?,
+        let peer = peers.entry(PeerOrder::read(row)?).or_insert(Peer {
+            profile: row.get(3)?,
             chunks: Vec::new(),
         });
-        peer.chunks.push(row.get(2)?);
+        peer.chunks.push(row.get(4)?);
     }
     Ok(peers)
 }

@@ -21,7 +21,7 @@ const CLAIMS: &str = "
           WHERE j.candidate_claim_row_id = c.row_id AND j.known_to IS NULL
             AND j.decision IN (?3, ?4)
       )
-    ORDER BY ec.is_target DESC, ec.claim_row_id";
+    ORDER BY ec.is_target DESC, c.chunk_index, c.row_id";
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -87,12 +87,14 @@ pub(super) struct Evidence {
     pub(super) markdown: String,
     pub(super) source_claims: Vec<i64>,
     pub(super) shown: Vec<ProfileMatch>,
+    pub(super) member_claims: Vec<i64>,
 }
 
 struct Context<'a> {
     db: &'a ReadView<'a>,
     scope: ScopeId,
     claims: CachedStatement<'a>,
+    member_claims: Vec<i64>,
 }
 
 struct Budget {
@@ -201,6 +203,8 @@ impl Context<'_> {
             first = false;
             if let ClaimSide::Source(ref mut included) = side {
                 included.push(claim);
+            } else {
+                self.member_claims.push(claim);
             }
         }
         Ok(false)
@@ -324,6 +328,7 @@ pub(super) fn render(
         db,
         scope,
         claims: db.prepare_cached(CLAIMS)?,
+        member_claims: Vec::new(),
     };
     let mut source = String::from(markdown::TITLE);
     source.push_str("\n## source\n");
@@ -396,6 +401,7 @@ pub(super) fn render(
         markdown: source,
         source_claims,
         shown,
+        member_claims: context.member_claims,
     }))
 }
 
