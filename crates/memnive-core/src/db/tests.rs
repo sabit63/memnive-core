@@ -135,6 +135,22 @@ fn a_new_database_has_the_schema_application_id_and_wal() {
 }
 
 #[test]
+fn memory_input_body_is_the_last_column() {
+    let db = TestDb::new();
+    // Metadata reads should never traverse the body's overflow pages.
+    db.read(&Cancel::new(), |reader| {
+        let last: String = reader.query_row(
+            "SELECT name FROM pragma_table_info('memory_input') ORDER BY cid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(last, "body");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn the_schema_check_compares_fts_shadow_tables_and_skips_internal_tables() {
     let db = TestDb::new();
     let cancel = Cancel::new();
@@ -1349,4 +1365,50 @@ fn a_backup_retries_when_a_concurrent_forget_commits_during_copy() {
         })
         .unwrap();
     assert_eq!(integrity, "ok");
+}
+
+#[test]
+fn cancelling_during_either_conversation_restores_all_deleted_rows() {
+    let db = TestDb::new();
+    let scope = db.scope("atomic rebuild");
+    let inputs = ["first", "second"].map(|body| {
+        let input = db.memory(scope, body);
+        let claim = db.claim(scope, body, &[input]);
+        let _ = db.topic(scope, body, &[claim]);
+        db.mark_extracted(&[input]);
+        input
+    });
+    for stop_after in [1, 2] {
+        let cancel = Cancel::new();
+        let signal = cancel.clone();
+        let mut deletes = 0;
+        // Raise the real cancellation flag after SQLite deletes the chosen group's Topic.
+        lock(&db.db.writer)
+            .db
+            .update_hook(Some(move |action, _: &str, table: &str, _| {
+                if action == rusqlite::hooks::Action::SQLITE_DELETE && table == "topic" {
+                    deletes += 1;
+                    if deletes == stop_after {
+                        signal.cancel();
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(matches!(
+            db.rebuild_conversations(scope, &inputs.map(Into::into), &cancel),
+            Err(Error::Cancelled)
+        ));
+        assert!(cancel.is_cancelled());
+        for table in [
+            "topic",
+            "claim",
+            "claim_evidence",
+            "topic_member",
+            "section",
+            "extraction_done",
+            "memory_input",
+        ] {
+            assert_eq!(db.count(table), 2, "{table}, stopped in group {stop_after}");
+        }
+    }
 }

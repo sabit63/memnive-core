@@ -1092,3 +1092,60 @@ fn batch_completion_uses_the_leased_generator_after_reopen() {
         assert_eq!(outdated.len(), expected);
     }
 }
+
+#[test]
+fn rebuilding_selected_groups_invalidates_leases_and_republishes_from_memory() {
+    let db = TestDb::new();
+    let scopes = [db.scope("rebuild")];
+    let conversation = ConversationId::random();
+    memory(&db, scopes[0], conversation, "example", None);
+    let cancel = Cancel::new();
+    let lease = |query| {
+        let request = LeaseLlmRequests {
+            batch: false,
+            ..spec(&scopes, query, 3000)
+        };
+        let requests = db.lease_llm_requests(&request, &cancel).unwrap().requests;
+        assert_eq!(requests.len(), 1);
+        requests[0].request_id
+    };
+    let complete = |id, reply: &str| db.complete_llm_request(id, reply, None, &cancel).unwrap();
+    let publish = || {
+        let plan = lease(LlmWorkQuery::Plan);
+        assert_eq!(
+            complete(plan, &extracted(&[claim("c1", "example", &["m1"])])),
+            CompleteLlmOutcome::Saved
+        );
+        assert_eq!(
+            complete(
+                lease(LlmWorkQuery::Contents),
+                &super::organized("c1", "example")
+            ),
+            CompleteLlmOutcome::Published
+        );
+    };
+    let state = || {
+        db.list_conversations(scopes[0], &AcceptedGenerators::default(), 1, None, &cancel)
+            .unwrap()
+            .conversations[0]
+            .extraction
+    };
+    publish();
+    memory(&db, scopes[0], conversation, "additional evidence", None);
+    let old = lease(LlmWorkQuery::Plan);
+    assert_eq!(
+        db.rebuild_conversations(scopes[0], &[conversation.into()], &cancel)
+            .unwrap()
+            .topics,
+        1
+    );
+    assert_eq!(complete(old, super::EMPTY_PLAN), CompleteLlmOutcome::Stale);
+    assert_eq!(state(), ConversationExtraction::Pending);
+    publish();
+    for table in ["claim", "topic", "entity"] {
+        assert_eq!(db.count(table), 1, "{table}");
+    }
+    assert_eq!(state(), ConversationExtraction::Done);
+    memory(&db, scopes[0], conversation, "next round", None);
+    assert_eq!(state(), ConversationExtraction::Pending);
+}

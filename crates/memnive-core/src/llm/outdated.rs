@@ -2,7 +2,7 @@
 
 use super::prompt;
 use crate::cancel::Cancel;
-use crate::db::{Core, require_scope};
+use crate::db::{Core, Reader, require_scope};
 use crate::delete::rebuild_group;
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{GeneratorId, GroupId, ScopeId};
@@ -33,14 +33,14 @@ pub struct AcceptedGenerators<'a> {
     pub contents: Option<&'a [GeneratorId]>,
 }
 
-struct OutdatedOrigins<'a> {
+pub(super) struct OutdatedOrigins<'a> {
     plan: [u8; 32],
     contents: [u8; 32],
     accepted: AcceptedGenerators<'a>,
 }
 
 impl<'a> OutdatedOrigins<'a> {
-    fn new(accepted: AcceptedGenerators<'a>) -> Result<Self> {
+    pub(super) fn new(accepted: AcceptedGenerators<'a>) -> Result<Self> {
         if [accepted.plan, accepted.contents]
             .into_iter()
             .flatten()
@@ -53,6 +53,23 @@ impl<'a> OutdatedOrigins<'a> {
             contents: prompt::for_stage(Stage::Contents).fingerprint(),
             accepted,
         })
+    }
+
+    pub(super) fn group_is_outdated(
+        &self,
+        reader: &Reader<'_>,
+        scope: ScopeId,
+        group: GroupId,
+    ) -> Result<bool> {
+        let mut statement = reader.prepare_cached(GROUP_ORIGINS_SQL)?;
+        let mut origins = statement.query(params![scope, group])?;
+        while let Some(origin) = origins.next()? {
+            reader.check()?;
+            if self.is_outdated(origin)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn is_outdated(&self, origin: &Row<'_>) -> Result<bool> {
@@ -138,14 +155,8 @@ impl Core {
         let outdated = OutdatedOrigins::new(*accepted)?;
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
-            let mut statement = writer.prepare_cached(GROUP_ORIGINS_SQL)?;
-            let mut origins = statement.query(params![scope_id, group_id])?;
-            while let Some(origin) = origins.next()? {
-                writer.check()?;
-                if outdated.is_outdated(origin)? {
-                    drop(origins);
-                    return rebuild_group(writer, scope_id, group_id).map(Some);
-                }
+            if outdated.group_is_outdated(&writer.reader(), scope_id, group_id)? {
+                return rebuild_group(writer, scope_id, group_id).map(Some);
             }
             Ok(None)
         })

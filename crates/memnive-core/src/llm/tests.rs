@@ -1,4 +1,5 @@
 mod contract;
+mod conversations;
 mod entity_threshold;
 mod helpers;
 mod leases;

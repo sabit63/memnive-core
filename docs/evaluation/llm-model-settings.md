@@ -2,7 +2,7 @@
 
 `core` が LLM を呼ぶ 2 つの組（`gpt-6-luna` と `claude-haiku-5-5`）の、effort・入力の上限・出力の上限が指示文（段階）ごとにどう決まったかをまとめます。
 
-- **関連文書**: 値そのものと送り方の規則は [EmbeddingとLLMのAPIの部品](../design/api-clients.md#生成の要求)、評価の仕組みは [プロンプトのテスト項目](prompt-tests.md)、費用削減の設計案は [`plan` と `contents` をバッチで送る](../proposals/batch-requests.md) を参照してください。
+- **関連文書**: 値そのものと送り方の規則は [EmbeddingとLLMのAPIの部品](../design/api-clients.md#生成の要求)、評価の仕組みは [プロンプトのテスト項目](prompt-tests.md)、バッチ送信の仕組みは [バッチ生成](../design/api-clients.md#バッチ生成) を参照してください。
 
 この文書の数字は、`llm::tests::prompt_eval::record` で実際に呼んだ記録から取りました。記録と分析は `reports/` にありますが、`reports/` は `.gitignore` で除外していてリポジトリには入っていません。ここでは記録のフォルダー名を、手元で探すための名前として書きます。「期待外れ」は、機械の期待に合わなかったか保存できなかった応答の数です。
 
@@ -78,7 +78,7 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
    - `max_tokens` を 128,000 にすると `l` も通りましたが枠の 98% を使い時間は 405 秒でした。`high`（`max_tokens` 64,000）にすると `l` の規則 216 件中 77 件を `end_turn` のまま黙って落としました。
    - そこで入力の上限を 256KiB から 48KiB に下げ、`max_tokens` を 128,000 にしました。決めたときに 48KiB 以下の入力で一番多かった出力は約 46,000 Token で枠の約 36% でした（`plan-26-haiku-budget-measure-20261122/`）。その後の全件の記録では 48KiB 以下の最大は 60,726 Token（枠の 47%）、別の版の記録では 70,409 Token です。
 4. **相対の期間の誤りは、effort ではなく Schema の直しで消えた。** `xhigh` でも相対の期間を 3 割ほど `relative` にしない誤りがありましたが、原因は Schema のキーの順でした。直した後は `xhigh` で対象の入力を呼んで 30 回中 30 回通り、`high` の全 33 件でも相対の期間の誤りは出ていません（`plan-10-claude-haiku-5-5-boundary-key-order-20261122.md`）。
-5. **`xhigh` を下げるかは決めていない（2026-11-23）。** 全 33 件を 1 回ずつ比べた結果は次のとおりです（`all-claude-haiku-5-5-{high,medium}-x1-effort-20261123/`）。費用は `medium` で約 66% 減りますが、1 回ずつなので品質が劣るかどうかはまだ言えません（なお、後続の確認で `medium` は採らない前提でバッチ化を検討しています。[batch-requests.md](../proposals/batch-requests.md#1-背景)）。
+5. **`xhigh` を下げるかは決めていない（2026-11-23）。** 全 33 件を 1 回ずつ比べた結果は次のとおりです（`all-claude-haiku-5-5-{high,medium}-x1-effort-20261123/`）。費用は `medium` で約 66% 減りますが、1 回ずつなので品質が劣るかどうかはまだ言えません（なお、後続の確認で `medium` は採らない前提とし、費用削減策としてバッチ送信を先に実装しました。[バッチ生成](../design/api-clients.md#バッチ生成)）。
 
    | effort | 期待外れ | 費用の見積もり | 最長 |
    | --- | ---: | ---: | ---: |
@@ -147,6 +147,6 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
 
 ## まだ決めていないこと
 
-1. **Haiku の `plan` の effort。** `medium` にすると費用が約 66% 減りますが、全件での比較は 1 回ずつしかありません（一方、7 入力×10 回の確認では不合格が増えたため、バッチ化による費用削減を優先検討しています。[batch-requests.md](../proposals/batch-requests.md#1-背景)）。
+1. **Haiku の `plan` の effort。** `medium` にすると費用が約 66% 減りますが、全件での比較は 1 回ずつしかありません（一方、7 入力×10 回の確認では不合格が増えたため、費用削減策としてバッチ送信を先に実装しました。[バッチ生成](../design/api-clients.md#バッチ生成)）。
 2. **luna の `claim-05` の決め打ちの残り。** 指示文の直しの後も 40 回中 4 回残っています。
 3. **luna の `contents` の effort。** `medium` 以外と比べていません。

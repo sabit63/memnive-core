@@ -39,6 +39,7 @@ pub mod testing;
 
 pub use cancel::Cancel;
 pub use db::Core;
+pub use delete::RebuiltConversations;
 pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
 pub use ids::{
     CallId, ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, InvalidId, RequestId,
@@ -65,6 +66,7 @@ pub use find::*;
 pub use knowledge::*;
 pub use llm::{
     AcceptedGenerators, ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind,
+    ConversationExtraction, ConversationPage, ConversationPosition, ConversationSummary,
     FailLlmOutcome, INPUT_FORMAT_REVISION, LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests,
     LlmBatchItemView, LlmBatchState, LlmBatchView, LlmMarkReason, LlmPolicy, LlmRequest,
     LlmRequestStatus, LlmStep, LlmStepOutcome, LlmStepReport, LlmWorkQuery, LlmWorkStatus,

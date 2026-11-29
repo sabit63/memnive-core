@@ -9,6 +9,16 @@ use crate::ids::{GroupId, InputId, ScopeId, TargetKey, TopicId};
 use crate::llm::group_memory_rows;
 use crate::types::Stage;
 use rusqlite::{OptionalExtension, Params, params};
+use std::collections::HashSet;
+
+/// Counts from rebuilding a selection of conversations in one Scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebuiltConversations {
+    /// Distinct selected groups with at least one Memory.
+    pub conversations: u64,
+    /// Published Topics deleted across those groups.
+    pub topics: u64,
+}
 
 mod forget;
 pub(crate) use forget::discard_extraction;
@@ -80,6 +90,34 @@ impl Core {
         self.write(cancel, |w| {
             require_scope(w, scope_id)?;
             rebuild_group(w, scope_id, group_id)
+        })
+    }
+
+    /// Deletes the selected conversations' knowledge in one transaction, keeping their Memories
+    /// for the usual extraction. Duplicate IDs and groups without Memories are skipped.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope. Cancellation or any other
+    /// error before commit rolls back the entire selection.
+    pub fn rebuild_conversations(
+        &self,
+        scope_id: ScopeId,
+        group_ids: &[GroupId],
+        cancel: &Cancel,
+    ) -> Result<RebuiltConversations> {
+        self.write(cancel, |writer| {
+            require_scope(writer, scope_id)?;
+            let mut seen = HashSet::new();
+            let mut rebuilt = RebuiltConversations::default();
+            let mut memories = writer.prepare_cached(group_memory_rows!())?;
+            for &group in group_ids {
+                writer.check()?;
+                if seen.insert(group) && memories.exists(params![scope_id, group])? {
+                    rebuilt.topics += rebuild_group(writer, scope_id, group)?;
+                    rebuilt.conversations += 1;
+                }
+            }
+            Ok(rebuilt)
         })
     }
 }

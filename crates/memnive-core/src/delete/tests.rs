@@ -5,10 +5,11 @@ use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::text::index::KnowledgeText;
 use crate::vector::VectorSubjectId;
 use crate::{
-    AliasKind, ChunkVector, ClaimDecision, FindInput, KnowledgeRef, LlmCallResult, LlmInputRequest,
-    LlmUsageRecord, LlmWorkQuery, Period, SaveInput, SaveLlmOutcome, SaveVectorsOutcome,
-    ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis, TimeBound,
-    TopicCategory, VectorRejection, VectorSubject, VectorTarget,
+    AcceptedGenerators, AliasKind, ChunkVector, ClaimDecision, FindInput, KnowledgeRef,
+    LlmCallResult, LlmInputRequest, LlmUsageRecord, LlmWorkQuery, Period, SaveInput,
+    SaveLlmOutcome, SaveVectorsOutcome, ScopeAlias, ScopeKind, ScopeUpdate, SearchInput,
+    SubjectVectors, TimeAxis, TimeBound, TopicCategory, VectorRejection, VectorSubject,
+    VectorTarget,
 };
 use rusqlite::types::Value;
 use std::cell::Cell;
@@ -822,6 +823,8 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     unknown(db.list_llm_work(LlmWorkQuery::Plan, &[scope], 10, &cancel));
     unknown(db.prepare_llm_input(&request, &cancel));
     unknown(db.rebuild_conversation(scope, group, &cancel));
+    unknown(db.rebuild_conversations(scope, &[group], &cancel));
+    unknown(db.list_conversations(scope, &AcceptedGenerators::default(), 10, None, &cancel));
     unknown(db.rebuild_topic(scope, published.topic, &cancel));
     unknown(db.clear_scope(scope, &cancel));
     unknown(db.delete_scope(scope, &cancel));
@@ -1553,4 +1556,202 @@ fn scope_purge_bounds_profile_name_removal_and_does_not_transfer_ownership() {
     assert_eq!(db.count("entity_profile_member"), 0);
     assert_eq!(db.count("knowledge_text"), 0);
     assert_integrity(&db);
+}
+
+#[test]
+fn rebuilding_selected_groups_preserves_other_graphs_and_hands_over_profile_names() {
+    let db = TestDb::new();
+    let scope = db.scope("selected conversations");
+    let cancel = Cancel::new();
+    let target = VectorTarget {
+        id: TargetId::from_bytes([1; 32]),
+        dimensions: 2,
+        max_chars: 64,
+    };
+    #[derive(Clone, Copy)]
+    struct Records {
+        input: InputId,
+        claim: ClaimId,
+        topic: TopicId,
+        entity: EntityId,
+    }
+    let records = [
+        "founder",
+        "oldest remaining",
+        "other remaining",
+        "departing",
+    ]
+    .map(|name| {
+        let input = db.memory(scope, name);
+        let claim = db.claim(scope, name, &[input]);
+        let topic = db.topic(scope, name, &[claim]);
+        let entity = db.entity(scope, name, None, &[(claim, true)]);
+        db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+        Records {
+            input,
+            claim,
+            topic,
+            entity,
+        }
+    });
+    let [founder, oldest, other, departing] = records;
+    db.rename_profile(founder.entity, "shared name");
+    for member in [oldest, other, departing] {
+        db.join_profile(member.entity, founder.entity);
+        db.entity_pair(scope, member.entity, founder.entity);
+    }
+    db.claim_judgment(departing.claim, oldest.claim, ClaimDecision::Corrects);
+    db.claim_judgment(other.claim, departing.claim, ClaimDecision::Withdraws);
+    assert_eq!(db.count("claim_judgment"), 2);
+    assert_eq!(db.count("claim_candidate"), 6);
+    let before = db.query_i64("SELECT last_write_at FROM core_state");
+    let profile = |at| {
+        let Some(crate::Knowledge::Entity(view)) = db
+            .get_knowledge(scope, KnowledgeRef::Entity(other.entity), at, &cancel)
+            .unwrap()
+        else {
+            panic!("missing remaining Entity");
+        };
+        view.profile
+    };
+    assert_eq!(
+        profile(before).members,
+        [
+            founder.entity,
+            oldest.entity,
+            other.entity,
+            departing.entity
+        ]
+    );
+    let empty = conversation_memory(&db, scope, ConversationId::random(), "no topics");
+    let empty_group = db.group_of(empty);
+    let foreign = db.memory(db.scope("foreign"), "elsewhere");
+    let selected = [
+        empty_group,
+        departing.input.into(),
+        foreign.into(),
+        departing.input.into(),
+        GroupId::random(),
+    ];
+    assert_eq!(
+        db.rebuild_conversations(scope, &selected, &cancel).unwrap(),
+        RebuiltConversations {
+            conversations: 2,
+            topics: 1
+        }
+    );
+    assert_eq!(db.count("claim_judgment"), 0);
+    assert_eq!(db.count("claim_candidate"), 3);
+    assert_eq!(db.count("entity_candidate"), 2);
+    assert_eq!(profile(before).name.as_deref(), Some("shared name"));
+    assert_eq!(profile(i64::MAX).name.as_deref(), Some("shared name"));
+    assert_eq!(
+        profile(before).members,
+        [founder.entity, oldest.entity, other.entity]
+    );
+
+    assert_eq!(
+        db.rebuild_conversations(scope, &[founder.input.into()], &cancel)
+            .unwrap(),
+        RebuiltConversations {
+            conversations: 1,
+            topics: 1
+        }
+    );
+    assert_eq!(profile(before).members, [oldest.entity, other.entity]);
+    assert_eq!(profile(before).name, None);
+    assert_eq!(profile(i64::MAX).name.as_deref(), Some("oldest remaining"));
+    assert_eq!(db.query_i64("SELECT count(*) FROM entity_profile_name WHERE name IN ('founder', 'shared name', 'departing')"), 0);
+    assert_eq!(db.count("entity_candidate"), 0);
+    assert_eq!(db.count("claim_candidate"), 1);
+    for Records {
+        input,
+        claim,
+        topic,
+        entity,
+    } in records
+    {
+        let kept = input == oldest.input || input == other.input;
+        assert!(db.get(scope, input, &cancel).unwrap().is_some());
+        for id in [
+            KnowledgeRef::Claim(claim),
+            KnowledgeRef::Topic(topic),
+            KnowledgeRef::Entity(entity),
+        ] {
+            assert_eq!(
+                db.get_knowledge(scope, id, i64::MAX, &cancel)
+                    .unwrap()
+                    .is_some(),
+                kept
+            );
+        }
+    }
+    assert_integrity(&db);
+
+    // Removing every remaining member in one call removes the profile with its names.
+    assert_eq!(
+        db.rebuild_conversations(scope, &[oldest.input.into(), other.input.into()], &cancel)
+            .unwrap(),
+        RebuiltConversations {
+            conversations: 2,
+            topics: 2
+        }
+    );
+    for table in [
+        "entity",
+        "entity_profile",
+        "entity_profile_member",
+        "entity_profile_name",
+    ] {
+        assert_eq!(db.count(table), 0, "{table}");
+    }
+    assert_integrity(&db);
+    assert!(matches!(
+        db.rebuild_conversations(ScopeId::random(), &[], &cancel),
+        Err(Error::UnknownScope)
+    ));
+}
+
+#[test]
+fn a_database_error_in_the_second_group_rolls_back_the_first() {
+    let db = TestDb::new();
+    let scope = db.scope("rollback");
+    let cancel = Cancel::new();
+    let groups = ["first", "second"].map(|title| {
+        let input = db.memory(scope, title);
+        let claim = db.claim(scope, title, &[input]);
+        let _ = db.topic(scope, title, &[claim]);
+        db.mark_extracted(&[input]);
+        GroupId::from(input)
+    });
+    db.write(&cancel, |w| {
+        w.execute_batch(
+            "CREATE TEMP TRIGGER fail_second BEFORE DELETE ON topic WHEN old.title = 'second'
+             BEGIN SELECT raise(ABORT, 'second group'); END",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let before = snapshot(&db, None);
+    assert!(
+        matches!(db.rebuild_conversations(scope, &groups, &cancel), Err(Error::Sqlite(error))
+        if error.extended_code() == Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER))
+    );
+    assert_eq!(snapshot(&db, None), before);
+
+    db.write(&cancel, |w| {
+        w.execute_batch("DROP TRIGGER temp.fail_second")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.rebuild_conversations(scope, &groups, &cancel).unwrap(),
+        RebuiltConversations {
+            conversations: 2,
+            topics: 2
+        }
+    );
+    assert_eq!(db.count("topic"), 0);
+    assert_eq!(db.count("claim"), 0);
+    assert_eq!(db.count("memory_input"), 2);
 }

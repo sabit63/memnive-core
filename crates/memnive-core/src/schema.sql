@@ -4,8 +4,6 @@ CREATE TABLE memory_input (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     owner TEXT CHECK (owner IS NULL OR (length(owner) BETWEEN 1 AND 128
         AND instr(CAST(owner AS BLOB), x'00') = 0)),
-    body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1048576
-        AND instr(CAST(body AS BLOB), x'00') = 0),
     occurred_at INTEGER CHECK (occurred_at IS NULL OR occurred_at >= 0),
     saved_at INTEGER NOT NULL CHECK (saved_at >= 0),
     saved_time_zone TEXT NOT NULL CHECK (length(saved_time_zone) BETWEEN 1 AND 64),
@@ -14,6 +12,9 @@ CREATE TABLE memory_input (
     conversation_id BLOB CHECK (conversation_id IS NULL OR length(conversation_id) = 16),
     dedupe_key BLOB CHECK (dedupe_key IS NULL OR length(dedupe_key) = 32),
     content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
+    -- Keep body last so reads of other columns never traverse its overflow pages.
+    body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1048576
+        AND instr(CAST(body AS BLOB), x'00') = 0),
     UNIQUE (scope_id, dedupe_key),
     CHECK ((dedupe_key IS NULL) = (content_hash IS NULL))
 ) STRICT;

@@ -195,6 +195,12 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 
 呼び出し側の手順（作り直す会話の数の抑え方、途中で止まったときの再開のしかた）は [Workerの責務](worker-responsibilities.md#生成やプロンプトを変えたとき) にあります。
 
+#### 会話セッションの一覧
+
+`list_conversations` は、Scope に Memory が 1 件以上ある会話を 1〜100 件ずつ返します。会話 ID の無い Memory は入力 ID でまとめます。最初の Memory の発言日時（無ければ保存時刻）の古い順で、同じ時刻は行番号の順です。次のページには返された `ConversationPosition` を渡します。各ページはその時点の Memory を読みます。ページの間に忘却や追加で会話の先頭が変わると、その会話が重なったり抜けたりすることがあります。
+
+各会話には最初の入力 ID、最初と最後の時刻、Memory の件数、抽出の状態、古いかどうかが付きます。会話の `plan`・`contents` か組の `contents` に失敗の印があれば `Failed` です。両段階に印があれば `plan` を返します。印が無く、未抽出の Memory、途中の状態、作り直しを待つ組のどれかがあれば `Pending`、どれも無ければ `Done` です。Claim が 0 件で済んだ会話も `Done` です。古いかどうかは途中の抽出の記録も含め、古い会話の一覧と同じ条件で決めます。記録の無い会話は古いとしません。
+
 ---
 
 ## 1. Claim抽出（`plan`）
@@ -688,6 +694,7 @@ Entity は公開した後に書き換えません。同じ対象であること�
 | 作り直し | 消すものと LLM の呼出し |
 | --- | --- |
 | 会話・Topic の作り直し | 会話の知識と抽出済みの印を消し、関係するリースを失効させます。次の貸出しで新しい入力範囲を固定します |
+| 複数の会話の作り直し | `list_conversations` で選んだ会話を `rebuild_conversations` にまとめて渡します。1 回の書込みで対象の知識を消してリースを失効させます。Memory のある会話の件数と、消した公開済みの Topic の件数を返します。取り消しや失敗ではすべて元に戻ります |
 | 公開済みの組の Memory の忘却 | 忘却した Memory を根拠に持つ Claim を消し、その Claim の組の Topic と Entity をすべて消します。組に Claim が残れば作り直しの印（`section_rebuild`）を付け、原文は読み直さず残った Claim で 2 だけを呼びます。残った Claim の ID と組は変わらず、Topic・Entity の ID は変わります。組に Claim が残らなければ組を消します |
 | 抽出途中の Memory の忘却 | 影響する途中状態と非公開の知識を捨て、リースを失効させます。残った Memory は次の貸出しで読み直します |
 
@@ -705,4 +712,5 @@ Entity は公開した後に書き換えません。同じ対象であること�
 | 3・4: 同一性判断と訂正・撤回の調査 | [entity.rs](../../crates/memnive-core/src/llm/entity.rs)、[entity/input.rs](../../crates/memnive-core/src/llm/entity/input.rs)、[candidates.rs](../../crates/memnive-core/src/llm/entity/candidates.rs)、[entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs)、[claim.rs](../../crates/memnive-core/src/llm/claim.rs)、[claim/input.rs](../../crates/memnive-core/src/llm/claim/input.rs)、[validity.rs](../../crates/memnive-core/src/llm/validity.rs) |
 | Vector の候補の組 | [vector.rs](../../crates/memnive-core/src/vector.rs)、[vector/storage.rs](../../crates/memnive-core/src/vector/storage.rs) |
 | 生成の部品・使用量 | [api.rs](../../crates/memnive-core/src/api.rs)、[api/generation.rs](../../crates/memnive-core/src/api/generation.rs)、[usage.rs](../../crates/memnive-core/src/usage.rs) |
-| 作り直し | [delete.rs](../../crates/memnive-core/src/delete.rs)、[delete/forget.rs](../../crates/memnive-core/src/delete/forget.rs) |
+| 会話の一覧（`list_conversations`） | [conversations.rs](../../crates/memnive-core/src/llm/conversations.rs)、[outdated.rs](../../crates/memnive-core/src/llm/outdated.rs) |
+| 作り直し（`rebuild_conversations` など） | [delete.rs](../../crates/memnive-core/src/delete.rs)、[delete/forget.rs](../../crates/memnive-core/src/delete/forget.rs) |

@@ -19,9 +19,10 @@ use rusqlite::params;
 /// so that no body is sorted.
 macro_rules! group_memory_rows {
     () => {
-        "SELECT row_id FROM memory_input WHERE scope_id = ?1 AND conversation_id = ?2
+        "SELECT row_id FROM memory_input INDEXED BY memory_input_by_conversation
+         WHERE scope_id = ?1 AND conversation_id = ?2
          UNION ALL
-         SELECT row_id FROM memory_input
+         SELECT row_id FROM memory_input INDEXED BY sqlite_autoindex_memory_input_1
          WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2"
     };
 }

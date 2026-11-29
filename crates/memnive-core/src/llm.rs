@@ -18,6 +18,7 @@ pub use request_types::{
 };
 mod claim;
 mod contents;
+mod conversations;
 mod entity;
 mod extraction;
 mod markdown;
@@ -33,6 +34,9 @@ mod validity;
 #[cfg(test)]
 mod tests;
 
+pub use conversations::{
+    ConversationExtraction, ConversationPage, ConversationPosition, ConversationSummary,
+};
 pub use outdated::AcceptedGenerators;
 pub use step::{LlmMarkReason, LlmPolicy, LlmStep, LlmStepOutcome, LlmStepReport};
 pub(crate) use ticket::Ticket;

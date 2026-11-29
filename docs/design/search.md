@@ -28,7 +28,7 @@
 
 ## 読取りの操作
 
-`core` の読取りの操作は次の 8 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。続きの要求では、消された Scope を `find`・`related`・`profiles` は空として扱い、`profile_history` は `None` を返します。
+`core` の読取りの操作は次の 9 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。続きの要求では、消された Scope を `find`・`related`・`profiles` は空として扱い、`profile_history` は `None` を返します。
 
 | 操作 | 答える問い | 返すもの |
 | --- | --- | --- |
@@ -40,9 +40,10 @@
 | `get` | この原文の全文は | 1 件の Memory の全文と属性 |
 | `get_knowledge` | この Claim・Topic・Entity の中身は | 指定した記録時点で見える 1 件の知識 |
 | `export_memories` | Scope の原文をすべて | Memory を `row_id` の順に、すべての属性と全文で。ページごと |
+| `list_conversations` | Scope にどの会話があり、抽出はどこまで済んだか | 最初の Memory の時刻順に、会話の ID・最初の入力 ID・最初と最後の時刻・件数・抽出の状態・古いかどうかをページで返します。選んだ会話は `rebuild_conversations` でまとめて作り直せます（[会話セッションの一覧](llm-execution.md#会話セッションの一覧)） |
 
 - `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さに使う検索語の Vector は呼び出し側が Embedding の部品で作って渡し、`core` は検索語を片に区切りません。
-- `core` は読取りの結果を保存しません。これらの操作の cursor も DB に保存せず文字列にして返します。同じ会話の前後の発言を読む操作は最初の版には入れていません。
+- `core` は読取りの結果を保存しません。続きの位置は呼び出し側が持ち回ります。`find`・`related`・`profiles`・`profile_history` の cursor は文字列、`export_memories` と `list_conversations` は位置を表す値です。同じ会話の前後の発言を読む操作は最初の版には入れていません。
 
 ## 構成と検索対象
 
