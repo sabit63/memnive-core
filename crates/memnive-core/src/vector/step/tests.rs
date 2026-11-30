@@ -25,6 +25,20 @@ fn good(texts: &[&str], _: &Cancel) -> Reply {
     Ok(vec![vec![1.0, 0.0]; texts.len()])
 }
 
+fn reject_text(texts: &[&str], cancel: &Cancel, rejected: &str, status: u16) -> Reply {
+    if texts.contains(&rejected) {
+        Err(ApiErrorKind::HttpStatus(status).into())
+    } else {
+        good(texts, cancel)
+    }
+}
+
+fn assert_nothing_stored(db: &TestDb) {
+    assert_eq!(db.count("memory_vector"), 0);
+    assert_eq!(db.count("vector_failure"), 0);
+    assert_eq!(db.count("vector_target"), 0);
+}
+
 fn ran(step: VectorStep) -> VectorStepReport {
     let VectorStep::Ran(report) = step else {
         panic!("expected a Vector step to run");
@@ -165,6 +179,18 @@ fn provider_and_shape_errors_leave_the_batch_pending() {
     let _ = db.memory(scope, "b");
     for (reply, kind) in [
         (Err(ApiErrorKind::Timeout.into()), ApiErrorKind::Timeout),
+        (
+            Err(ApiErrorKind::Authentication.into()),
+            ApiErrorKind::Authentication,
+        ),
+        (
+            Err(ApiErrorKind::HttpStatus(401).into()),
+            ApiErrorKind::HttpStatus(401),
+        ),
+        (
+            Err(ApiErrorKind::HttpStatus(429).into()),
+            ApiErrorKind::HttpStatus(429),
+        ),
         (Ok(vec![vec![1.0, 0.0]]), ApiErrorKind::InvalidResponse),
         (
             Ok(vec![vec![0.0, 1.0], vec![1.0]]),
@@ -194,6 +220,202 @@ fn provider_and_shape_errors_leave_the_batch_pending() {
             .unwrap(),
             2
         );
+    }
+}
+
+#[test]
+fn isolates_one_rejected_record_and_advances_to_the_next_scope() {
+    let db = TestDb::new();
+    let first = db.scope("first");
+    let second = db.scope("second");
+    let texts = ["one", "two", "bad", "four", "five", "six", "last", "end"];
+    let ids = texts.map(|text| db.memory(first, text));
+    let _ = db.memory(second, "next");
+    let calls = Mutex::new(Vec::new());
+    let fake = embedder(|texts, cancel| {
+        calls
+            .lock()
+            .unwrap()
+            .push(texts.iter().map(ToString::to_string).collect::<Vec<_>>());
+        reject_text(texts, cancel, "bad", 400)
+    });
+    let run = || {
+        db.run_vector_step(
+            &[first, second],
+            &fake,
+            &|_| true,
+            &VectorPolicy::default(),
+            &Cancel::new(),
+        )
+        .unwrap()
+    };
+    let report = ran(run());
+    let mut expected = vec![texts.to_vec()];
+    expected.extend(texts.map(|text| vec![text]));
+    assert_eq!(*calls.lock().unwrap(), expected);
+    assert_eq!(report.calls as usize, expected.len());
+    assert_eq!(
+        report.outcome,
+        VectorStepOutcome::Saved {
+            saved: 7,
+            marked: vec![(
+                VectorSubjectId::Memory(ids[2]),
+                VectorMark::InputRejected(400)
+            )],
+        }
+    );
+    assert_eq!(db.count("memory_vector"), 7);
+    assert_eq!(db.count("vector_failure"), 1);
+    let next = ran(run());
+    assert_eq!((next.scope_id, next.outcome), (second, saved(1)));
+    assert_eq!(run(), VectorStep::Idle);
+}
+
+#[test]
+fn probes_once_after_a_single_multicall_record_is_rejected() {
+    for status in [400, 413, 422] {
+        let db = TestDb::new();
+        let scope = db.scope("p");
+        let id = db.memory(scope, "abcdefgh");
+        let calls = Mutex::new(Vec::new());
+        let fake = embedder(|texts, cancel| {
+            assert_eq!(texts.len(), 1);
+            calls.lock().unwrap().push(texts[0].to_owned());
+            reject_text(texts, cancel, "efgh", status)
+        });
+        let report = ran(db
+            .run_vector_step(
+                &[scope],
+                &fake,
+                &|_| true,
+                &VectorPolicy {
+                    texts_per_call: 1,
+                    ..Default::default()
+                },
+                &Cancel::new(),
+            )
+            .unwrap());
+        assert_eq!(*calls.lock().unwrap(), ["abcd", "efgh", "memnive"]);
+        assert_eq!(report.calls as usize, calls.lock().unwrap().len());
+        assert_eq!(
+            report.outcome,
+            VectorStepOutcome::Saved {
+                saved: 0,
+                marked: vec![(
+                    VectorSubjectId::Memory(id),
+                    VectorMark::InputRejected(status)
+                )],
+            }
+        );
+        assert_eq!(db.count("memory_vector"), 0);
+        assert_eq!(db.count("vector_failure"), 1);
+    }
+}
+
+#[test]
+fn unsuccessful_probe_preserves_the_first_error_and_leaves_every_record_pending() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "one");
+    let _ = db.memory(scope, "two");
+    let mut first = ApiError::new(ApiErrorKind::HttpStatus(400));
+    first.usage.input_tokens = Some(17);
+    for probe in [
+        Err(ApiErrorKind::HttpStatus(400).into()),
+        Err(ApiErrorKind::Timeout.into()),
+        Ok(vec![]),
+        Ok(vec![vec![1.0]]),
+    ] {
+        let calls = Mutex::new(0);
+        let fake = embedder(|texts, _| {
+            *calls.lock().unwrap() += 1;
+            match texts {
+                ["one", "two"] => Err(first),
+                ["one"] | ["two"] => Err(ApiErrorKind::HttpStatus(400).into()),
+                ["memnive"] => probe.clone(),
+                _ => panic!("unexpected texts {texts:?}"),
+            }
+        });
+        let report = ran(db
+            .run_vector_step(
+                &[scope],
+                &fake,
+                &|_| true,
+                &VectorPolicy::default(),
+                &Cancel::new(),
+            )
+            .unwrap());
+        assert_eq!(report.outcome, VectorStepOutcome::ApiFailed(first));
+        assert_eq!((report.calls, *calls.lock().unwrap()), (4, 4));
+        assert_nothing_stored(&db);
+    }
+}
+
+#[test]
+fn provider_failure_during_retry_discards_both_vectors_and_marks() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    for text in ["ok", "bad", "down", "end"] {
+        let _ = db.memory(scope, text);
+    }
+    let calls = Mutex::new(0);
+    let fake = embedder(|texts, cancel| {
+        *calls.lock().unwrap() += 1;
+        if texts == ["down"] {
+            return Err(ApiErrorKind::HttpStatus(500).into());
+        }
+        reject_text(texts, cancel, "bad", 400)
+    });
+    let report = ran(db
+        .run_vector_step(
+            &[scope],
+            &fake,
+            &|_| true,
+            &VectorPolicy::default(),
+            &Cancel::new(),
+        )
+        .unwrap());
+    assert_eq!(
+        report.outcome,
+        VectorStepOutcome::ApiFailed(ApiErrorKind::HttpStatus(500).into())
+    );
+    assert_eq!((report.calls, *calls.lock().unwrap()), (4, 4));
+    assert_nothing_stored(&db);
+}
+
+#[test]
+fn admission_denied_before_retry_or_probe_leaves_every_record_pending() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "one");
+    let _ = db.memory(scope, "two");
+    for allowed in [1, 2, 3] {
+        let calls = Mutex::new(0);
+        let checks = Cell::new(0);
+        let fake = embedder(|_, _| {
+            *calls.lock().unwrap() += 1;
+            Err(ApiErrorKind::HttpStatus(400).into())
+        });
+        let admit = |id| {
+            assert_eq!(id, scope);
+            checks.set(checks.get() + 1);
+            checks.get() <= allowed
+        };
+        let report = ran(db
+            .run_vector_step(
+                &[scope],
+                &fake,
+                &admit,
+                &VectorPolicy::default(),
+                &Cancel::new(),
+            )
+            .unwrap());
+        assert_eq!(report.outcome, VectorStepOutcome::NotAdmitted);
+        assert_eq!(
+            (report.calls, *calls.lock().unwrap(), checks.get()),
+            (allowed, allowed, allowed + 1)
+        );
+        assert_nothing_stored(&db);
     }
 }
 
@@ -228,7 +450,10 @@ fn marks_only_non_comparable_records_and_saves_healthy_neighbors() {
         ran(run()).outcome,
         VectorStepOutcome::Saved {
             saved: 1,
-            marked: vec![VectorSubjectId::Memory(nan), VectorSubjectId::Memory(zero)]
+            marked: vec![
+                (VectorSubjectId::Memory(nan), VectorMark::NotComparable),
+                (VectorSubjectId::Memory(zero), VectorMark::NotComparable)
+            ]
         }
     );
     assert_eq!(run(), VectorStep::Idle);

@@ -44,7 +44,7 @@ pub struct VectorStepReport {
     pub scope_id: ScopeId,
     /// The kind of the selected records.
     pub subject: VectorSubject,
-    /// Embedding calls made, including a failed last call.
+    /// Embedding calls made, including failed calls, retries and the provider check.
     pub calls: u32,
     /// How the step ended.
     pub outcome: VectorStepOutcome,
@@ -57,8 +57,8 @@ pub enum VectorStepOutcome {
     Saved {
         /// Records whose Vectors were newly stored.
         saved: u32,
-        /// Records marked failed because a Vector was not finite or had a zero norm.
-        marked: Vec<VectorSubjectId>,
+        /// Records marked failed for this target and the reason for each mark.
+        marked: Vec<(VectorSubjectId, VectorMark)>,
     },
     /// A Vector deletion invalidated the selection.
     Stale,
@@ -66,6 +66,18 @@ pub enum VectorStepOutcome {
     NotAdmitted,
     /// The provider failed. This step leaves no failure marks.
     ApiFailed(ApiError),
+}
+
+/// Why a Vector step marked a record failed for the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorMark {
+    /// A returned Vector contained a non-finite value or had a zero norm.
+    NotComparable,
+    /// A working provider rejected this record's input.
+    InputRejected(
+        /// The HTTP status returned for this record.
+        u16,
+    ),
 }
 
 struct Selection {
@@ -143,49 +155,136 @@ impl Core {
                 outcome,
             }))
         };
-        let texts: Vec<_> = selection
-            .records
-            .iter()
-            .flat_map(|r| r.chunks.iter().map(|chunk| chunk.text.as_str()))
-            .collect();
-        let mut calls = 0;
-        let mut embeddings = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(policy.texts_per_call as usize) {
-            cancel.check()?;
-            if !admit(selection.scope_id) {
-                return report(calls, VectorStepOutcome::NotAdmitted);
+        let mut calls = EmbeddingCalls {
+            embedder,
+            admit,
+            scope: selection.scope_id,
+            cancel,
+            dimensions: target.dimensions as usize,
+            limit: policy.texts_per_call as usize,
+            count: 0,
+        };
+        let batch = match calls.send_selection(&selection.records) {
+            Ok(batch) => batch,
+            Err(CallFailure::NotAdmitted) => {
+                return report(calls.count, VectorStepOutcome::NotAdmitted);
             }
-            cancel.check()?;
-            calls += 1;
-            let vectors = match embedder.embed(batch, cancel) {
-                Ok(vectors) => vectors,
-                Err(error) if error.kind == ApiErrorKind::Cancelled => {
-                    return Err(Error::Cancelled);
-                }
-                Err(error) => return report(calls, VectorStepOutcome::ApiFailed(error)),
-            };
-            if vectors.len() != batch.len()
-                || vectors
-                    .iter()
-                    .any(|vector| vector.len() != target.dimensions as usize)
-            {
-                return report(
-                    calls,
-                    VectorStepOutcome::ApiFailed(ApiErrorKind::InvalidResponse.into()),
-                );
+            Err(CallFailure::Cancelled) => return Err(Error::Cancelled),
+            Err(CallFailure::Api(error)) => {
+                return report(calls.count, VectorStepOutcome::ApiFailed(error));
             }
-            embeddings.extend(vectors);
-        }
+        };
+        let outcome = self.save_vector_batch(
+            &target,
+            &batch.vectors,
+            floor,
+            Some(selection.deletions),
+            &Cancel::new(),
+            |writer, outcomes| finish_step(writer, &target, &batch, outcomes),
+        )?;
+        report(calls.count, outcome.unwrap_or(VectorStepOutcome::Stale))
+    }
+}
 
+#[derive(Default)]
+struct EmbeddedRecords {
+    vectors: Vec<SubjectVectors>,
+    rejected: Vec<(VectorSubjectId, VectorMark)>,
+}
+
+enum CallFailure {
+    NotAdmitted,
+    Cancelled,
+    Api(ApiError),
+}
+
+impl CallFailure {
+    fn input_rejection(self) -> std::result::Result<(ApiError, u16), Self> {
+        match self {
+            Self::Api(
+                error @ ApiError {
+                    kind: ApiErrorKind::HttpStatus(status @ (400 | 413 | 422)),
+                    ..
+                },
+            ) => Ok((error, status)),
+            other => Err(other),
+        }
+    }
+}
+
+struct EmbeddingCalls<'a> {
+    embedder: &'a dyn Embedder,
+    admit: &'a dyn Fn(ScopeId) -> bool,
+    scope: ScopeId,
+    cancel: &'a Cancel,
+    dimensions: usize,
+    limit: usize,
+    count: u32,
+}
+
+impl EmbeddingCalls<'_> {
+    fn send_selection(
+        &mut self,
+        records: &[MissingVectors],
+    ) -> std::result::Result<EmbeddedRecords, CallFailure> {
+        let (first_error, status) = match self.embed_records(records) {
+            Ok(vectors) => {
+                return Ok(EmbeddedRecords {
+                    vectors,
+                    rejected: Vec::new(),
+                });
+            }
+            Err(failure) => failure.input_rejection()?,
+        };
+
+        let mut batch = EmbeddedRecords::default();
+        if let [only] = records {
+            batch
+                .rejected
+                .push((only.subject, VectorMark::InputRejected(status)));
+        } else {
+            for record in records {
+                match self.embed_records(std::slice::from_ref(record)) {
+                    Ok(vectors) => batch.vectors.extend(vectors),
+                    Err(failure) => {
+                        let (_, status) = failure.input_rejection()?;
+                        batch
+                            .rejected
+                            .push((record.subject, VectorMark::InputRejected(status)));
+                    }
+                }
+            }
+        }
+        if batch.vectors.is_empty() {
+            match self.call(&["memnive"]) {
+                Ok(_) => {}
+                Err(CallFailure::Api(_)) => return Err(CallFailure::Api(first_error)),
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(batch)
+    }
+
+    fn embed_records(
+        &mut self,
+        records: &[MissingVectors],
+    ) -> std::result::Result<Vec<SubjectVectors>, CallFailure> {
+        let texts: Vec<_> = records
+            .iter()
+            .flat_map(|record| record.chunks.iter().map(|chunk| chunk.text.as_str()))
+            .collect();
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(self.limit) {
+            embeddings.extend(self.call(batch)?);
+        }
         let mut embeddings = embeddings.into_iter();
-        let subjects: Vec<_> = selection
-            .records
-            .into_iter()
+        Ok(records
+            .iter()
             .map(|record| SubjectVectors {
                 subject: record.subject,
                 vectors: record
                     .chunks
-                    .into_iter()
+                    .iter()
                     .zip(&mut embeddings)
                     .map(|(chunk, vector)| ChunkVector {
                         index: chunk.index,
@@ -193,47 +292,69 @@ impl Core {
                     })
                     .collect(),
             })
-            .collect();
-        let outcome = self.save_vector_batch(
-            &target,
-            &subjects,
-            floor,
-            Some(selection.deletions),
-            &Cancel::new(),
-            |writer, outcomes| finish_step(writer, &target, &subjects, outcomes),
-        )?;
-        report(calls, outcome.unwrap_or(VectorStepOutcome::Stale))
+            .collect())
+    }
+
+    fn call(&mut self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, CallFailure> {
+        if self.cancel.is_cancelled() {
+            return Err(CallFailure::Cancelled);
+        }
+        if !(self.admit)(self.scope) {
+            return Err(CallFailure::NotAdmitted);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(CallFailure::Cancelled);
+        }
+        self.count += 1;
+        let vectors =
+            self.embedder
+                .embed(texts, self.cancel)
+                .map_err(|error| match error.kind {
+                    ApiErrorKind::Cancelled => CallFailure::Cancelled,
+                    _ => CallFailure::Api(error),
+                })?;
+        if vectors.len() != texts.len()
+            || vectors.iter().any(|vector| vector.len() != self.dimensions)
+        {
+            return Err(CallFailure::Api(ApiErrorKind::InvalidResponse.into()));
+        }
+        Ok(vectors)
     }
 }
 
 fn finish_step(
     writer: &Writer<'_>,
     target: &VectorTarget,
-    subjects: &[SubjectVectors],
+    batch: &EmbeddedRecords,
     outcomes: Vec<SaveVectorsOutcome>,
 ) -> Result<VectorStepOutcome> {
     let mut saved = 0;
     let mut marked = Vec::new();
     let mut registered = target_registered(writer, target)?;
-    for (record, outcome) in subjects.iter().zip(outcomes) {
+    let mut mark = |subject: VectorSubjectId, reason| -> Result<()> {
+        let storage = SubjectStorage::for_subject(subject.subject());
+        // A forget or another save can commit between embedding and this write.
+        if let Some((row, false)) = storage.subject_status(writer, target.id, subject.as_bytes())? {
+            storage.mark_failure(writer, target, row, &mut registered)?;
+            marked.push((subject, reason));
+        }
+        Ok(())
+    };
+    for (record, outcome) in batch.vectors.iter().zip(outcomes) {
         match outcome {
             SaveVectorsOutcome::Saved => saved += 1,
             SaveVectorsOutcome::AlreadySaved
             | SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing) => {}
             SaveVectorsOutcome::Rejected(VectorRejection::NotComparable) => {
-                let storage = SubjectStorage::for_subject(record.subject.subject());
-                // A forget can commit between preparation and this write.
-                if let Some((row, false)) =
-                    storage.subject_status(writer, target.id, record.subject.as_bytes())?
-                {
-                    storage.mark_failure(writer, target, row, &mut registered)?;
-                    marked.push(record.subject);
-                }
+                mark(record.subject, VectorMark::NotComparable)?;
             }
             SaveVectorsOutcome::Rejected(
                 VectorRejection::ChunkMismatch | VectorRejection::DimensionMismatch,
             ) => return Err(Error::Corrupt("inconsistent Vector step chunks")),
         }
+    }
+    for &(subject, reason) in &batch.rejected {
+        mark(subject, reason)?;
     }
     Ok(VectorStepOutcome::Saved { saved, marked })
 }

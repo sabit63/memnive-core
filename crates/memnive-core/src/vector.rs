@@ -6,7 +6,7 @@ pub(crate) mod math;
 mod step;
 mod storage;
 
-pub use step::{VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport};
+pub use step::{VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport};
 
 #[cfg(test)]
 mod tests;
