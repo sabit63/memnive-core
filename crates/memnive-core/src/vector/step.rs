@@ -1,7 +1,7 @@
 use super::{
     ChunkVector, MAX_TEXTS_PER_CALL, MissingVectors, SaveVectorsOutcome, SubjectStorage,
-    SubjectVectors, VectorRejection, VectorSubjectId, entity_similarity, missing_chunks,
-    target_registered, vector_deletions,
+    SubjectVectors, VectorChunk, VectorRejection, VectorSubjectId, entity_similarity, math,
+    missing_chunks, target_registered, vector_deletions,
 };
 use crate::db::{Reader, Writer, require_scope};
 use crate::{
@@ -222,77 +222,99 @@ struct EmbeddingCalls<'a> {
     count: u32,
 }
 
+// A record becomes permanently rejected within this batch only after one of
+// its chunks is rejected on its own. Earlier successful replies stay in order.
+struct BatchReplies {
+    records: Vec<std::result::Result<Vec<ChunkVector>, u16>>,
+    first_rejection: Option<ApiError>,
+    saw_comparable: bool,
+}
+
 impl EmbeddingCalls<'_> {
     fn send_selection(
         &mut self,
         records: &[MissingVectors],
     ) -> std::result::Result<EmbeddedRecords, CallFailure> {
-        let (first_error, status) = match self.embed_records(records) {
-            Ok(vectors) => {
-                return Ok(EmbeddedRecords {
-                    vectors,
-                    rejected: Vec::new(),
-                });
-            }
-            Err(failure) => failure.input_rejection()?,
+        let mut replies = BatchReplies {
+            records: vec![Ok(Vec::new()); records.len()],
+            first_rejection: None,
+            saw_comparable: false,
         };
+        let chunks: Vec<_> = records
+            .iter()
+            .enumerate()
+            .flat_map(|(record, entry)| entry.chunks.iter().map(move |chunk| (record, chunk)))
+            .collect();
+        for batch in chunks.chunks(self.limit) {
+            self.send_chunks(batch, &mut replies)?;
+        }
 
         let mut batch = EmbeddedRecords::default();
-        if let [only] = records {
-            batch
-                .rejected
-                .push((only.subject, VectorMark::InputRejected(status)));
-        } else {
-            for record in records {
-                match self.embed_records(std::slice::from_ref(record)) {
-                    Ok(vectors) => batch.vectors.extend(vectors),
-                    Err(failure) => {
-                        let (_, status) = failure.input_rejection()?;
-                        batch
-                            .rejected
-                            .push((record.subject, VectorMark::InputRejected(status)));
-                    }
-                }
+        for (record, reply) in records.iter().zip(replies.records) {
+            match reply {
+                Ok(vectors) => batch.vectors.push(SubjectVectors {
+                    subject: record.subject,
+                    vectors,
+                }),
+                Err(status) => batch
+                    .rejected
+                    .push((record.subject, VectorMark::InputRejected(status))),
             }
         }
-        if batch.vectors.is_empty() {
+        if !batch.rejected.is_empty()
+            && !replies.saw_comparable
+            && let Some(first) = replies.first_rejection
+        {
             match self.call(&["memnive"]) {
-                Ok(_) => {}
-                Err(CallFailure::Api(_)) => return Err(CallFailure::Api(first_error)),
+                Ok(vectors) if math::is_comparable(&vectors[0]) => {}
+                Ok(_) | Err(CallFailure::Api(_)) => return Err(CallFailure::Api(first)),
                 Err(other) => return Err(other),
             }
         }
         Ok(batch)
     }
 
-    fn embed_records(
+    fn send_chunks(
         &mut self,
-        records: &[MissingVectors],
-    ) -> std::result::Result<Vec<SubjectVectors>, CallFailure> {
-        let texts: Vec<_> = records
-            .iter()
-            .flat_map(|record| record.chunks.iter().map(|chunk| chunk.text.as_str()))
-            .collect();
-        let mut embeddings = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(self.limit) {
-            embeddings.extend(self.call(batch)?);
+        chunks: &[(usize, &VectorChunk)],
+        replies: &mut BatchReplies,
+    ) -> std::result::Result<(), CallFailure> {
+        // We visit chunks left to right in record order. A previous call can
+        // already have rejected the record at the start of this slice.
+        let skipped = chunks.partition_point(|(record, _)| replies.records[*record].is_err());
+        let chunks = &chunks[skipped..];
+        if chunks.is_empty() {
+            return Ok(());
         }
-        let mut embeddings = embeddings.into_iter();
-        Ok(records
+        let texts: Vec<_> = chunks
             .iter()
-            .map(|record| SubjectVectors {
-                subject: record.subject,
-                vectors: record
-                    .chunks
-                    .iter()
-                    .zip(&mut embeddings)
-                    .map(|(chunk, vector)| ChunkVector {
-                        index: chunk.index,
-                        vector,
-                    })
-                    .collect(),
-            })
-            .collect())
+            .map(|(_, chunk)| chunk.text.as_str())
+            .collect();
+        match self.call(&texts) {
+            Ok(vectors) => {
+                for (&(record, chunk), vector) in chunks.iter().zip(vectors) {
+                    replies.saw_comparable = replies.saw_comparable || math::is_comparable(&vector);
+                    if let Ok(stored) = &mut replies.records[record] {
+                        stored.push(ChunkVector {
+                            index: chunk.index,
+                            vector,
+                        });
+                    }
+                }
+            }
+            Err(failure) => {
+                let (error, status) = failure.input_rejection()?;
+                replies.first_rejection.get_or_insert(error);
+                if let [(record, _)] = chunks {
+                    replies.records[*record] = Err(status);
+                } else {
+                    let (left, right) = chunks.split_at(chunks.len() / 2);
+                    self.send_chunks(left, replies)?;
+                    self.send_chunks(right, replies)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn call(&mut self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, CallFailure> {
@@ -306,13 +328,13 @@ impl EmbeddingCalls<'_> {
             return Err(CallFailure::Cancelled);
         }
         self.count += 1;
-        let vectors =
-            self.embedder
-                .embed(texts, self.cancel)
-                .map_err(|error| match error.kind {
-                    ApiErrorKind::Cancelled => CallFailure::Cancelled,
-                    _ => CallFailure::Api(error),
-                })?;
+        let vectors = self
+            .embedder
+            .embed_for_storage(texts, self.cancel)
+            .map_err(|error| match error.kind {
+                ApiErrorKind::Cancelled => CallFailure::Cancelled,
+                _ => CallFailure::Api(error),
+            })?;
         if vectors.len() != texts.len()
             || vectors.iter().any(|vector| vector.len() != self.dimensions)
         {

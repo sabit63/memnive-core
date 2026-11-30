@@ -250,8 +250,15 @@ fn isolates_one_rejected_record_and_advances_to_the_next_scope() {
         .unwrap()
     };
     let report = ran(run());
-    let mut expected = vec![texts.to_vec()];
-    expected.extend(texts.map(|text| vec![text]));
+    let expected = [
+        &texts[..],
+        &texts[..4],
+        &texts[..2],
+        &texts[2..4],
+        &texts[2..3],
+        &texts[3..4],
+        &texts[4..],
+    ];
     assert_eq!(*calls.lock().unwrap(), expected);
     assert_eq!(report.calls as usize, expected.len());
     assert_eq!(
@@ -272,7 +279,7 @@ fn isolates_one_rejected_record_and_advances_to_the_next_scope() {
 }
 
 #[test]
-fn probes_once_after_a_single_multicall_record_is_rejected() {
+fn a_comparable_chunk_confirms_the_provider_for_a_later_rejection() {
     for status in [400, 413, 422] {
         let db = TestDb::new();
         let scope = db.scope("p");
@@ -295,7 +302,7 @@ fn probes_once_after_a_single_multicall_record_is_rejected() {
                 &Cancel::new(),
             )
             .unwrap());
-        assert_eq!(*calls.lock().unwrap(), ["abcd", "efgh", "memnive"]);
+        assert_eq!(*calls.lock().unwrap(), ["abcd", "efgh"]);
         assert_eq!(report.calls as usize, calls.lock().unwrap().len());
         assert_eq!(
             report.outcome,
@@ -313,6 +320,71 @@ fn probes_once_after_a_single_multicall_record_is_rejected() {
 }
 
 #[test]
+fn splits_a_rejected_eight_chunk_record_and_saves_both_halves() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "aaaabbbbccccddddeeeeffffgggghhhh");
+    let calls = Mutex::new(Vec::new());
+    let fake = embedder(|texts, cancel| {
+        calls.lock().unwrap().push(texts.concat());
+        if texts.len() > 4 {
+            return Err(ApiErrorKind::HttpStatus(413).into());
+        }
+        good(texts, cancel)
+    });
+    let report = ran(db
+        .run_vector_step(
+            &[scope],
+            &fake,
+            &|_| true,
+            &VectorPolicy::default(),
+            &Cancel::new(),
+        )
+        .unwrap());
+    assert_eq!(report.outcome, saved(1));
+    assert_eq!(report.calls, 3);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "aaaabbbbccccddddeeeeffffgggghhhh",
+            "aaaabbbbccccdddd",
+            "eeeeffffgggghhhh"
+        ]
+    );
+    assert_eq!(db.count("memory_vector"), 8);
+}
+
+#[test]
+fn a_non_comparable_neighbor_cannot_confirm_an_input_rejection() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let _ = db.memory(scope, "bad");
+    let _ = db.memory(scope, "zero");
+    let fake = embedder(|texts, _| {
+        if texts.contains(&"bad") {
+            Err(ApiErrorKind::HttpStatus(422).into())
+        } else {
+            Ok(vec![vec![0.0; 2]; texts.len()])
+        }
+    });
+    let report = ran(db
+        .run_vector_step(
+            &[scope],
+            &fake,
+            &|_| true,
+            &VectorPolicy::default(),
+            &Cancel::new(),
+        )
+        .unwrap());
+    assert_eq!(report.calls, 4);
+    assert_eq!(
+        report.outcome,
+        VectorStepOutcome::ApiFailed(ApiErrorKind::HttpStatus(422).into())
+    );
+    assert_nothing_stored(&db);
+}
+
+#[test]
 fn unsuccessful_probe_preserves_the_first_error_and_leaves_every_record_pending() {
     let db = TestDb::new();
     let scope = db.scope("p");
@@ -325,6 +397,8 @@ fn unsuccessful_probe_preserves_the_first_error_and_leaves_every_record_pending(
         Err(ApiErrorKind::Timeout.into()),
         Ok(vec![]),
         Ok(vec![vec![1.0]]),
+        Ok(vec![vec![0.0, -0.0]]),
+        Ok(vec![vec![f32::NAN, 1.0]]),
     ] {
         let calls = Mutex::new(0);
         let fake = embedder(|texts, _| {
@@ -361,10 +435,13 @@ fn provider_failure_during_retry_discards_both_vectors_and_marks() {
     let calls = Mutex::new(0);
     let fake = embedder(|texts, cancel| {
         *calls.lock().unwrap() += 1;
-        if texts == ["down"] {
+        if texts.contains(&"bad") {
+            return Err(ApiErrorKind::HttpStatus(400).into());
+        }
+        if texts.contains(&"down") {
             return Err(ApiErrorKind::HttpStatus(500).into());
         }
-        reject_text(texts, cancel, "bad", 400)
+        good(texts, cancel)
     });
     let report = ran(db
         .run_vector_step(
@@ -379,7 +456,7 @@ fn provider_failure_during_retry_discards_both_vectors_and_marks() {
         report.outcome,
         VectorStepOutcome::ApiFailed(ApiErrorKind::HttpStatus(500).into())
     );
-    assert_eq!((report.calls, *calls.lock().unwrap()), (4, 4));
+    assert_eq!((report.calls, *calls.lock().unwrap()), (5, 5));
     assert_nothing_stored(&db);
 }
 

@@ -78,6 +78,19 @@ pub trait Embedder: Send + Sync {
         texts: &[&str],
         cancel: &Cancel,
     ) -> std::result::Result<Vec<Vec<f32>>, ApiError>;
+
+    /// Embeds texts for storage in the same order as [`Self::embed`]. May return
+    /// non-comparable Vectors so the core can mark only the affected records.
+    ///
+    /// # Errors
+    /// Returns the same request and response-shape errors as [`Self::embed`].
+    fn embed_for_storage(
+        &self,
+        texts: &[&str],
+        cancel: &Cancel,
+    ) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+        self.embed(texts, cancel)
+    }
 }
 
 /// What a generation call returned.
