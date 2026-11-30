@@ -15,11 +15,11 @@
 //! selects `claude-haiku-5-5` and requires `ANTHROPIC_API_KEY`.
 
 use memnive_core::{
-    ApiErrorKind, ApiKey, Cancel, ChunkVector, CompleteLlmOutcome, ConversationId, Core, Embedder,
+    ApiErrorKind, ApiKey, Cancel, CompleteLlmOutcome, ConversationId, Core, Embedder,
     GenerationModel, Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LeaseLlmRequests,
     LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, SaveInput,
-    SaveVectorsOutcome, ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage,
-    SubjectVectors, VectorRejection, VectorSubject, VectorTarget,
+    ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage, VectorPolicy, VectorStep,
+    VectorStepOutcome,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -164,7 +164,7 @@ fn main() {
     let target = embedder.target();
     run_stage(&core, &generator, LlmWorkQuery::Plan, scope, &cancel);
     run_stage(&core, &generator, LlmWorkQuery::Contents, scope, &cancel);
-    embed_missing(&core, &embedder, &target, scope, &cancel);
+    embed_missing(&core, &embedder, scope, &cancel);
     run_stage(
         &core,
         &generator,
@@ -363,64 +363,24 @@ fn run_stage(
 }
 
 /// Stores Vectors for every subject kind that lacks them.
-fn embed_missing(
-    core: &Core,
-    embedder: &HttpEmbedder,
-    target: &VectorTarget,
-    scope: ScopeId,
-    cancel: &Cancel,
-) {
-    for subject in [
-        VectorSubject::Memory,
-        VectorSubject::Claim,
-        VectorSubject::EntityName,
-        VectorSubject::EntityDescription,
-    ] {
-        let mut saved = 0;
-        loop {
-            let missing = core
-                .missing_vector_chunks(target, subject, &[scope], 100, cancel)
-                .unwrap();
-            if missing.is_empty() {
-                break;
-            }
-            let mut subjects = Vec::new();
-            for item in missing {
-                let texts: Vec<&str> = item
-                    .chunks
-                    .iter()
-                    .map(|chunk| chunk.text.as_str())
-                    .collect();
-                let vectors = embedder.embed(&texts, cancel).expect("embed chunks");
-                subjects.push(SubjectVectors {
-                    subject: item.subject,
-                    vectors: item
-                        .chunks
-                        .iter()
-                        .zip(vectors)
-                        .map(|(chunk, vector)| ChunkVector {
-                            index: chunk.index,
-                            vector,
-                        })
-                        .collect(),
-                });
-            }
-            let outcomes = core.save_vectors(target, &subjects, cancel).unwrap();
-            for (item, outcome) in subjects.iter().zip(outcomes) {
-                println!("vectors {subject:?}: {outcome:?}");
-                match outcome {
-                    SaveVectorsOutcome::Saved | SaveVectorsOutcome::AlreadySaved => saved += 1,
-                    SaveVectorsOutcome::Rejected(
-                        VectorRejection::ChunkMismatch
-                        | VectorRejection::DimensionMismatch
-                        | VectorRejection::NotComparable,
-                    ) => core
-                        .mark_vector_failed(target, item.subject, cancel)
-                        .unwrap(),
-                    SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing) => {}
-                }
-            }
+fn embed_missing(core: &Core, embedder: &HttpEmbedder, scope: ScopeId, cancel: &Cancel) {
+    while let VectorStep::Ran(report) = core
+        .run_vector_step(
+            &[scope],
+            embedder,
+            &|_| true,
+            &VectorPolicy::default(),
+            cancel,
+        )
+        .unwrap()
+    {
+        match report.outcome {
+            VectorStepOutcome::Saved { saved, marked } => println!(
+                "vectors {:?}: {saved} saved, marked {marked:?}",
+                report.subject
+            ),
+            VectorStepOutcome::ApiFailed(error) => panic!("embed {:?}: {error}", report.subject),
+            VectorStepOutcome::Stale | VectorStepOutcome::NotAdmitted => break,
         }
-        println!("vectors {subject:?}: {saved} subjects");
     }
 }

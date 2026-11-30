@@ -54,8 +54,8 @@
 | 呼び出し側がしていること | 新しい Memory から作られるもの | `search` で見つかるもの |
 | --- | --- | --- |
 | `save` だけ | 原文と全文索引 | 原文の字句検索。知識の条件を付けると原文は未確認になります |
-| さらに `save_vectors` | 上記に加えて、原文の Vector | 原文の字句・意味検索 |
-| さらに LLM の 4 つの段階と、公開した Claim・Entity の `save_vectors` | 上記に加えて、Claim・Topic・Entity とその Vector（Topic にはありません）、訂正・撤回の判断、共通プロフィールへの所属と知識の索引 | 原文と知識の字句・意味検索、関係をたどった候補、保存済みの値による条件判定 |
+| さらに `run_vector_step` | 上記に加えて、原文の Vector | 原文の字句・意味検索 |
+| さらに LLM の 4 つの段階と、公開した Claim・Entity の `run_vector_step` | 上記に加えて、Claim・Topic・Entity とその Vector（Topic にはありません）、訂正・撤回の判断、共通プロフィールへの所属と知識の索引 | 原文と知識の字句・意味検索、関係をたどった候補、保存済みの値による条件判定 |
 
 原文は保存した直後から字句で検索できます。Vector と知識は、呼び出し側が作って保存した後に加わります。
 
@@ -68,7 +68,7 @@
 ```mermaid
 flowchart TB
     M["Memory原文"] --> F["memory_fts（原文の字句索引）"]
-    M --> V["memory_vector（save_vectors）"]
+    M --> V["memory_vector（run_vector_step）"]
     M --> L["LLMの段階<br/>plan・contents"]
     L --> K["Claim・Topic・Entity"]
     K --> KF["knowledge_fts（知識の字句索引）"]

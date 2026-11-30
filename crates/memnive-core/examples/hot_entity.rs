@@ -11,9 +11,8 @@
 
 use memnive_core::testing::TestDb;
 use memnive_core::{
-    Cancel, ChunkVector, CompleteLlmOutcome, EntityId, InputId, KnowledgeRef, LeaseLlmRequests,
-    LlmWorkQuery, RecordKind, ScopeId, SearchInput, SearchScope, SubjectVectors, TargetId,
-    VectorSubject, VectorTarget,
+    Cancel, CompleteLlmOutcome, EntityId, InputId, KnowledgeRef, LeaseLlmRequests, LlmWorkQuery,
+    RecordKind, ScopeId, SearchInput, SearchScope, TargetId, VectorSubject, VectorTarget,
 };
 use std::time::{Duration, Instant};
 
@@ -72,30 +71,17 @@ fn save_vectors(db: &TestDb, scope: ScopeId, target: &VectorTarget, totals: &mut
     for field in [VectorSubject::EntityName, VectorSubject::EntityDescription] {
         loop {
             let missing = db
-                .missing_vector_chunks(target, field, &[scope], 100, &cancel)
+                .list_test_vectors(target, field, scope, 100, &cancel)
                 .expect("list the missing Vectors");
             if missing.is_empty() {
                 break;
             }
-            let vectors = missing
-                .into_iter()
-                .enumerate()
-                .map(|(offset, subject)| SubjectVectors {
-                    subject: subject.subject,
-                    vectors: subject
-                        .chunks
-                        .iter()
-                        .map(|chunk| ChunkVector {
-                            index: chunk.index,
-                            // Nearly identical Vectors: the same name and a similar description.
-                            vector: vec![1.0, 0.001 * (offset % 7) as f32, 0.0, 0.0],
-                        })
-                        .collect(),
-                })
-                .collect::<Vec<_>>();
+            // Nearly identical Vectors for the same name and similar descriptions.
+            let vectors =
+                missing.with_vectors(|offset| vec![1.0, 0.001 * (offset % 7) as f32, 0.0, 0.0]);
             let (_, time) = timed(|| {
-                db.save_vectors(target, &vectors, &cancel)
-                    .expect("save the Vectors")
+                db.save_test_vectors(target, &vectors, &cancel)
+                    .expect("save the Vectors");
             });
             totals.vectors += time;
         }

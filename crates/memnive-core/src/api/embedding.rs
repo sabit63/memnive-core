@@ -14,7 +14,7 @@ use crate::{Cancel, Error, Invalid, InvalidReason, TargetId, VectorTarget};
 
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 const DIMENSIONS: RangeInclusive<u32> = 1..=8192;
-const BATCH_SIZE: usize = 64;
+
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Sends texts to an OpenAI-compatible embeddings endpoint in batches of up to 64.
@@ -92,9 +92,9 @@ impl Embedder for HttpEmbedder {
 
     fn embed(&self, texts: &[&str], cancel: &Cancel) -> Result<Vec<Vec<f32>>, ApiError> {
         let dimensions = self.target.dimensions;
-        let embedded = texts.chunks(BATCH_SIZE).try_fold(
-            Vec::with_capacity(texts.len()),
-            |mut vectors, batch| {
+        let embedded = texts
+            .chunks(crate::vector::MAX_TEXTS_PER_CALL as usize)
+            .try_fold(Vec::with_capacity(texts.len()), |mut vectors, batch| {
                 vectors.extend(request_embeddings(
                     &self.endpoint,
                     &self.url,
@@ -103,8 +103,7 @@ impl Embedder for HttpEmbedder {
                     cancel,
                 )?);
                 Ok(vectors)
-            },
-        );
+            });
         unless_cancelled(cancel, embedded)
     }
 }

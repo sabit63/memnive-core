@@ -11,7 +11,7 @@ use super::{
     VectorRejection, VectorSubject, VectorSubjectId, VectorTarget,
 };
 
-fn target(value: u8) -> VectorTarget {
+pub(super) fn target(value: u8) -> VectorTarget {
     VectorTarget {
         id: TargetId::from_bytes([value; 32]),
         dimensions: 2,
@@ -19,7 +19,7 @@ fn target(value: u8) -> VectorTarget {
     }
 }
 
-fn subjects(
+pub(super) fn subjects(
     db: &TestDb,
     scope: ScopeId,
     [body, text, name, description]: [&str; 4],
