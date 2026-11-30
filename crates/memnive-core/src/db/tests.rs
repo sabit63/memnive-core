@@ -408,6 +408,114 @@ fn reopening_resumes_a_scope_with_a_partially_merged_index() {
     assert_eq!(db.get(keep, kept, &cancel).unwrap(), get_before);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_during_scope_merges_truncates_the_wal_before_the_retry() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let hidden = db.scope("delete");
+    let keep = db.scope("keep");
+    db.write(&cancel, |w| {
+        w.execute_batch(
+            "INSERT INTO memory_fts(memory_fts, rank) VALUES ('pgsz', 64);
+             INSERT INTO memory_fts(memory_fts, rank) VALUES ('automerge', 0);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let _deleted = db.memory(hidden, "xerasuremarker");
+    let inputs: Vec<_> = (0..5)
+        .map(|entry| SaveInput {
+            scope_id: keep,
+            body: (0..80)
+                .map(|word| format!("entry{entry:03}word{word:02}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            speaker: None,
+            occurred_at: None,
+            source_tag: None,
+            conversation_id: None,
+            dedupe_key: None,
+        })
+        .collect();
+    assert_eq!(db.save_many(&inputs, &cancel).unwrap().len(), inputs.len());
+    db.delete_scope(hidden, &cancel).unwrap();
+    assert!(matches!(sweep_batch(&db.db, &cancel, None).unwrap(), Batch::More(id) if id == hidden));
+    assert!(
+        matches!(sweep_batch(&db.db, &cancel, Some(hidden)).unwrap(), Batch::More(id) if id == hidden)
+    );
+    let wal = beside(&db.db_path(), "-wal");
+    assert!(
+        fs::metadata(&wal).unwrap().len() > 0,
+        "the merges leave the WAL in place"
+    );
+
+    // A page limit at the current size fails the next growth with SQLITE_FULL.
+    let limit = |pages: Option<i64>| {
+        let writer = db.db.writer.lock().unwrap();
+        let pages = pages.unwrap_or_else(|| {
+            writer
+                .db
+                .query_row("PRAGMA page_count", [], |row| row.get(0))
+                .unwrap()
+        });
+        writer
+            .db
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+    };
+    limit(None);
+    let error = loop {
+        match sweep_batch(&db.db, &cancel, Some(hidden)) {
+            Ok(Batch::More(id)) if id == hidden => {}
+            Ok(_) => panic!("the sweep finished without growing the database"),
+            Err(error) => break error,
+        }
+    };
+    assert!(error.is_disk_full(), "{error}");
+    assert_eq!(
+        fs::metadata(&wal).unwrap().len(),
+        0,
+        "a full disk truncates the WAL before the retry"
+    );
+
+    limit(Some(i64::from(u32::MAX)));
+    db.sweep_hidden_scopes(&cancel).unwrap();
+    assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 0);
+    assert!(!contains(&database_bytes(&db), b"xerasuremarker"));
+}
+
+#[test]
+fn a_foreground_write_after_a_scope_sweep_commits_with_a_full_sync() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let hidden = db.scope("delete");
+    let _memory = db.memory(hidden, "sweptmarker");
+    db.delete_scope(hidden, &cancel).unwrap();
+    assert!(matches!(
+        sweep_batch(&db.db, &cancel, None).unwrap(),
+        Batch::More(id) if id == hidden
+    ));
+    // NORMAL is 1 and FULL is 2.
+    let after_sweep: i64 = db
+        .db
+        .writer
+        .lock()
+        .unwrap()
+        .db
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(after_sweep, if cfg!(target_os = "linux") { 1 } else { 2 });
+    let foreground: i64 = db
+        .write(&cancel, |w| {
+            Ok(w.query_row("PRAGMA synchronous", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(foreground, 2);
+}
+
 #[test]
 fn an_empty_file_becomes_a_new_database_but_not_beside_a_stale_wal() {
     let mut db = TestDb::new();

@@ -374,6 +374,22 @@ enum WriteSource {
     ScopeSweep,
 }
 
+impl WriteSource {
+    /// On Linux `fsync` waits for the drive, and a Scope deletion commits once
+    /// per one-page index merge. A sweep commit lost to a power failure is
+    /// redone from the last durable batch, so the sweep skips the sync. The
+    /// Scope was hidden by a FULL commit.
+    fn synchronous(self) -> &'static str {
+        match self {
+            Self::Foreground => "FULL",
+            #[cfg(target_os = "linux")]
+            Self::ScopeSweep => "NORMAL",
+            #[cfg(not(target_os = "linux"))]
+            Self::ScopeSweep => "FULL",
+        }
+    }
+}
+
 impl Database {
     fn lease(&self, cancel: &Cancel) -> Result<Lease<'_>> {
         let mut readers = lock(&self.readers);
@@ -474,6 +490,10 @@ impl Database {
     ) -> Result<T> {
         cancel.check()?;
         conn.settle();
+        // Set on every write, so a foreground write commits with FULL even
+        // when the previous write was a Scope sweep.
+        conn.db
+            .pragma_update(None, "synchronous", source.synchronous())?;
         conn.arm(cancel);
         let result = self.write_in_transaction(conn, cancel, source, write);
         conn.settle();

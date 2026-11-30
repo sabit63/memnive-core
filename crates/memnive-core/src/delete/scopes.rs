@@ -230,6 +230,10 @@ pub(crate) fn purge_batch(w: &Writer<'_>, scope: ScopeId) -> Result<Batch> {
         return Ok(Batch::More(scope));
     }
     if merge_indexes(w)? {
+        // The deleted terms leave the file only when the merges finish, and the
+        // batch that removes the Scope truncates the WAL then. On Linux a
+        // truncation after every merge adds several `fsync` calls to each one.
+        #[cfg(not(target_os = "linux"))]
         w.mark_deleted();
         return Ok(Batch::More(scope));
     }
