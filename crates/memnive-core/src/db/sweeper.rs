@@ -100,7 +100,7 @@ fn sweep(db: &Database, cancel: &Cancel) -> Result<()> {
 
 pub(super) fn sweep_batch(db: &Database, cancel: &Cancel, scope: Option<ScopeId>) -> Result<Batch> {
     let writer = writer_for_sweep(db, cancel)?;
-    db.write_locked(&writer, cancel, WriteSource::ScopeSweep, |w| {
+    let batch = db.write_locked(&writer, cancel, WriteSource::ScopeSweep, |w| {
         let scope = match scope {
             Some(scope) => Some(scope),
             None => next_hidden_scope(w)?,
@@ -113,7 +113,15 @@ pub(super) fn sweep_batch(db: &Database, cancel: &Cancel, scope: Option<ScopeId>
         let batch = purge_batch(w, scope)?;
         set_fts_secure_delete(w, 1)?;
         Ok(batch)
-    })
+    });
+    // On Linux the index merges do not truncate the WAL, so it grows until
+    // SQLite's auto-checkpoint, which runs only after a commit. On a full disk
+    // no batch commits, so free the WAL before the retry.
+    #[cfg(target_os = "linux")]
+    if batch.as_ref().is_err_and(crate::error::Error::is_disk_full) {
+        db.truncate(&writer);
+    }
+    batch
 }
 
 fn set_fts_secure_delete(db: &rusqlite::Connection, enabled: i32) -> Result<()> {

@@ -187,6 +187,15 @@ impl Error {
             Self::Sqlite(error) if error.code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         )
     }
+
+    /// Whether SQLite could not write because the disk or the page limit is full.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_disk_full(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(error) if error.code() == Some(rusqlite::ErrorCode::DiskFull)
+        )
+    }
 }
 
 #[cfg(test)]
