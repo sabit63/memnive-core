@@ -9,7 +9,7 @@ use super::rank::{self, Channel, CorrectionPriority, OverlapScore, ProximityScor
 use super::relations::CorrectionEntry;
 use super::{
     DEFAULT_SIMILARITY, QueryVector, RankOptions, RecencyAxis, SearchInput, SearchOutput,
-    SearchValidity,
+    SearchValidity, SemanticSearch,
 };
 use crate::db::Reader;
 use crate::error::{Error, Result};
@@ -74,6 +74,7 @@ pub(super) struct Snapshot<'a> {
     pub(super) scopes: &'a str,
     pub(super) known_at: i64,
     pub(super) input: &'a SearchInput,
+    pub(super) query_vector: Option<&'a QueryVector>,
     pub(super) options: RankOptions,
 }
 
@@ -83,6 +84,7 @@ impl Snapshot<'_> {
         terms: &[String],
         expression: Option<&str>,
         limit: usize,
+        semantic: SemanticSearch,
     ) -> Result<SearchOutput> {
         let (hits, candidates) =
             self.search_hits(terms, expression, limit, |candidate, profiles| {
@@ -92,6 +94,7 @@ impl Snapshot<'_> {
             hits,
             candidates,
             known_at: self.known_at,
+            semantic,
         })
     }
 
@@ -101,6 +104,7 @@ impl Snapshot<'_> {
         terms: &[String],
         expression: Option<&str>,
         limit: usize,
+        semantic: SemanticSearch,
     ) -> Result<super::SearchExplainOutput> {
         let weights = Channel::ALL.map(Channel::weight);
         let (hits, candidates) =
@@ -120,6 +124,7 @@ impl Snapshot<'_> {
             hits,
             candidates,
             known_at: self.known_at,
+            semantic,
         })
     }
 
@@ -146,11 +151,9 @@ impl Snapshot<'_> {
         terms: &[String],
         expression: Option<&str>,
     ) -> Result<Vec<Candidate>> {
-        let query = self.input.query_vector.as_ref();
-        let minimum = query
-            .and_then(|q| q.min_similarity)
-            .unwrap_or(DEFAULT_SIMILARITY);
-        let query = query
+        let minimum = self.input.min_similarity.unwrap_or(DEFAULT_SIMILARITY);
+        let query = self
+            .query_vector
             .map(|query| {
                 crate::vector::target_registered(self.reader, &query.target)
                     .map(|registered| registered.then_some(query))

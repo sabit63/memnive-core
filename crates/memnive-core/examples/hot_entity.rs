@@ -245,7 +245,7 @@ fn main() {
             limit: Some(10),
             ..SearchInput::default()
         };
-        let (output, time) = timed(|| db.search(&input, &cancel).expect("search"));
+        let (output, time) = timed(|| db.search(&input, None, &cancel).expect("search"));
         println!(
             "{label:<25} {:>10.3} ms   hits {}",
             ms(time),

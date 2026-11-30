@@ -146,6 +146,7 @@ fn operations_from_many_threads_leave_a_sound_database() {
                             limit: Some(10),
                             ..SearchInput::default()
                         },
+                        None,
                         &cancel,
                     )
                     .unwrap();

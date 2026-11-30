@@ -13,16 +13,31 @@
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
-    AcceptedGenerators, CallId, Cancel, ClaimId, CompleteLlmOutcome, ConversationId, EntityId,
-    FindInput, FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef, LeaseLlmRequests,
-    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, RelatedInput,
-    SaveInput, SaveManyOutcome, ScopeId, SearchInput, SearchRef, Stage, TargetId, TargetKey,
-    VectorSubject, VectorTarget,
+    AcceptedGenerators, ApiError, CallId, Cancel, ClaimId, CompleteLlmOutcome, ConversationId,
+    Embedder, EntityId, FindInput, FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef,
+    LeaseLlmRequests, LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, RecordKind,
+    RelatedInput, SaveInput, SaveManyOutcome, ScopeId, SearchInput, SearchRef, Stage, TargetId,
+    TargetKey, VectorSubject, VectorTarget,
 };
 use memnive_core::{ProfileHistoryInput, ProfilesInput};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+struct FixedEmbedder {
+    target: VectorTarget,
+    vector: Vec<f32>,
+}
+
+impl Embedder for FixedEmbedder {
+    fn target(&self) -> VectorTarget {
+        self.target
+    }
+
+    fn embed(&self, texts: &[&str], _: &Cancel) -> Result<Vec<Vec<f32>>, ApiError> {
+        Ok(vec![self.vector.clone(); texts.len()])
+    }
+}
 
 const SYLLABLES: [&str; 20] = [
     "ka", "mi", "to", "re", "su", "no", "ha", "li", "ve", "do", "pa", "ru", "ne", "go", "shi",
@@ -518,19 +533,16 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
         find(None, everything(), None)
     });
 
-    let search = |query: &str, vector: Option<Vec<f32>>| {
+    let search = |query: &str, embedder: Option<&dyn Embedder>| {
         db.search(
             &SearchInput {
                 scope_ids: vec![scope],
                 query: query.to_owned(),
-                query_vector: vector.map(|vector| QueryVector {
-                    target: data.target,
-                    vector,
-                    min_similarity: Some(0.0),
-                }),
+                min_similarity: Some(0.0),
                 limit: Some(10),
                 ..SearchInput::default()
             },
+            embedder,
             &cancel,
         )
         .expect("search")
@@ -559,13 +571,16 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
         search(&common, None)
     });
     println!("    candidates: {}", output.candidates);
-    let vector = random.vector(dimensions);
+    let embedder = FixedEmbedder {
+        target: data.target,
+        vector: random.vector(dimensions),
+    };
     let output = measure("search: common words and a Vector", 3, || {
-        search(&common, Some(vector.clone()))
+        search(&common, Some(&embedder))
     });
     println!("    candidates: {}", output.candidates);
     let output = measure("search: rare words and a Vector", 3, || {
-        search(&rare, Some(vector.clone()))
+        search(&rare, Some(&embedder))
     });
     println!("    candidates: {}", output.candidates);
 }

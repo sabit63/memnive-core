@@ -17,7 +17,8 @@ fn input(scope: ScopeId, query: &str) -> SearchInput {
 }
 
 fn run(db: &TestDb, input: &SearchInput) -> SearchOutput {
-    db.search(input, &Cancel::new()).expect("search succeeds")
+    db.search(input, None, &Cancel::new())
+        .expect("search succeeds")
 }
 
 fn record(hit: &SearchHit) -> SearchRef {
@@ -45,12 +46,34 @@ fn target() -> VectorTarget {
     }
 }
 
-fn vector(target: VectorTarget) -> QueryVector {
-    QueryVector {
-        target,
-        vector: vec![1.0, 0.0],
-        min_similarity: None,
+type EmbedReply = std::result::Result<Vec<Vec<f32>>, ApiError>;
+
+struct FakeEmbedder<F>(VectorTarget, F);
+
+impl<F: Fn(&[&str], &Cancel) -> EmbedReply + Send + Sync> Embedder for FakeEmbedder<F> {
+    fn target(&self) -> VectorTarget {
+        self.0
     }
+
+    fn embed(&self, texts: &[&str], cancel: &Cancel) -> EmbedReply {
+        (self.1)(texts, cancel)
+    }
+}
+
+fn fake(
+    target: VectorTarget,
+    reply: impl Fn(&[&str], &Cancel) -> EmbedReply + Send + Sync,
+) -> impl Embedder {
+    FakeEmbedder(target, reply)
+}
+
+fn fixed(target: VectorTarget) -> impl Embedder {
+    fake(target, |_, _| Ok(vec![vec![1.0, 0.0]]))
+}
+
+fn run_with(db: &TestDb, input: &SearchInput, embedder: &dyn Embedder) -> SearchOutput {
+    db.search(input, Some(embedder), &Cancel::new())
+        .expect("search succeeds")
 }
 
 #[test]
@@ -113,9 +136,10 @@ fn validates_query_limit_period_scope_and_cancellation() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let cancel = Cancel::new();
+    let unused = fake(target(), |_, _| panic!("invalid input reached embed"));
     let invalid = |input: &SearchInput, expected| {
         assert!(matches!(
-            db.search(input, &cancel),
+            db.search(input, Some(&unused), &cancel),
             Err(Error::Invalid(error)) if error.field == expected
         ));
     };
@@ -143,14 +167,17 @@ fn validates_query_limit_period_scope_and_cancellation() {
     });
     invalid(&request, "valid_period");
     request.conditions.validity = None;
+    request.known_at = Some(-1);
+    invalid(&request, "known_at");
+    request.known_at = None;
     request.scope_ids.push(ScopeId::from_bytes([0; 16]));
     assert!(matches!(
-        db.search(&request, &cancel),
+        db.search(&request, Some(&unused), &cancel),
         Err(Error::UnknownScope)
     ));
     cancel.cancel();
     assert!(matches!(
-        db.search(&request, &cancel),
+        db.search(&request, Some(&unused), &cancel),
         Err(Error::Cancelled)
     ));
 }
@@ -162,10 +189,9 @@ fn zero_max_chars_is_invalid_for_registered_and_unregistered_targets() {
     let memory = db.memory(scope, "evidence");
     let registered = target();
     let invalid = |target| {
-        let mut request = input(scope, "query");
-        request.query_vector = Some(vector(target));
+        let embedder = fake(target, |_, _| panic!("invalid target reached embed"));
         assert!(matches!(
-            db.search(&request, &Cancel::new()),
+            db.search(&input(scope, "query"), Some(&embedder), &Cancel::new()),
             Err(Error::Invalid(error))
                 if error.field == "max_chars" && error.reason == InvalidReason::OutOfRange
         ));
@@ -183,68 +209,135 @@ fn zero_max_chars_is_invalid_for_registered_and_unregistered_targets() {
 }
 
 #[test]
-fn validates_query_vector_and_registered_target() {
+fn skips_embedding_for_whitespace() {
+    let db = TestDb::new();
+    let embedder = fake(target(), |_, _| panic!("whitespace reached embed"));
+    let output = run_with(&db, &input(db.global_scope(), " \t\n　"), &embedder);
+    assert_eq!(output.semantic, SemanticSearch::NotRequested);
+    assert_eq!(output.candidates, 0);
+}
+
+#[test]
+fn embedding_failure_preserves_the_error_and_lexical_results() {
     let db = TestDb::new();
     let scope = db.global_scope();
-    let mut request = input(scope, "needle");
-    let target = target();
-    for values in [
-        vec![1.0],
-        vec![0.0, -0.0],
-        vec![f32::NAN, 1.0],
-        vec![f32::INFINITY, 1.0],
-    ] {
-        request.query_vector = Some(QueryVector {
-            vector: values,
-            ..vector(target)
-        });
-        assert!(matches!(
-            db.search(&request, &Cancel::new()),
-            Err(Error::Invalid(error)) if error.field == "query_vector.vector"
-        ));
-    }
-    for minimum in [f64::NAN, -0.1, 1.01] {
-        request.query_vector = Some(QueryVector {
-            min_similarity: Some(minimum),
-            ..vector(target)
-        });
-        assert!(matches!(
-            db.search(&request, &Cancel::new()),
-            Err(Error::Invalid(error)) if error.field == "min_similarity"
-        ));
-    }
     let id = db.memory(scope, "needle");
-    request.query_vector = Some(vector(target));
-    assert_eq!(records(&run(&db, &request)), [SearchRef::Memory(id)]);
-    assert_eq!(
-        db.count("vector_target"),
-        0,
-        "search never registers targets"
+    let other = db.memory(scope, "unrelated");
+    db.vector(&target(), VectorSubjectId::Memory(other), &[1.0, 0.0]);
+    let request = input(scope, "needle");
+    let mut error = ApiError::new(ApiErrorKind::Timeout);
+    error.usage.input_tokens = Some(3);
+    let output = run_with(&db, &request, &fake(target(), |_, _| Err(error)));
+    assert_eq!(output.semantic, SemanticSearch::Failed(error));
+    assert_eq!(records(&output), [SearchRef::Memory(id)]);
+    for vectors in [
+        vec![],
+        vec![vec![1.0, 0.0]; 2],
+        vec![vec![1.0]],
+        vec![vec![0.0, -0.0]],
+        vec![vec![f32::NAN, 1.0]],
+        vec![vec![f32::INFINITY, 1.0]],
+    ] {
+        let output = run_with(&db, &request, &fake(target(), |_, _| Ok(vectors.clone())));
+        assert_eq!(
+            output.semantic,
+            SemanticSearch::Failed(ApiErrorKind::InvalidResponse.into()),
+            "{vectors:?}"
+        );
+        assert_eq!(records(&output), [SearchRef::Memory(id)]);
+        assert_eq!(output.hits[0].similarity, None);
+    }
+}
+
+#[test]
+fn validates_min_similarity_before_embedding_even_without_an_embedder() {
+    let db = TestDb::new();
+    let mut request = input(db.global_scope(), "needle");
+    let unused = fake(target(), |_, _| panic!("invalid threshold reached embed"));
+    for minimum in [f64::NAN, -0.1, 1.01] {
+        request.min_similarity = Some(minimum);
+        for embedder in [None, Some(&unused as &dyn Embedder)] {
+            assert!(matches!(
+                db.search(&request, embedder, &Cancel::new()),
+                Err(Error::Invalid(error)) if error.field == "min_similarity" && error.reason == InvalidReason::OutOfRange
+            ));
+        }
+    }
+}
+
+#[test]
+fn embeds_the_whole_query_once_without_registering_its_target() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let calls = AtomicUsize::new(0);
+    let request = input(scope, "  a needle  ");
+    let embedder = fake(
+        VectorTarget {
+            max_chars: 2,
+            ..target()
+        },
+        |texts, _| {
+            assert_eq!(texts, [request.query.as_str()]);
+            calls.fetch_add(1, Ordering::Relaxed);
+            let _ = db.memory(scope, "needle");
+            Ok(vec![vec![1.0, 0.0]])
+        },
     );
+    let output = run_with(&db, &request, &embedder);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(output.semantic, SemanticSearch::Used);
+    assert_eq!(
+        output.candidates, 1,
+        "search sees a write made during embedding"
+    );
+    assert_eq!(db.count("vector_target"), 0);
+}
+
+#[test]
+fn rejects_registered_target_mismatch_before_embedding() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let id = db.memory(scope, "needle");
+    let target = target();
     db.vector(&target, VectorSubjectId::Memory(id), &[1.0, 0.0]);
     for mismatch in [
-        QueryVector {
-            target: VectorTarget {
-                max_chars: 256,
-                ..target
-            },
-            ..vector(target)
+        VectorTarget {
+            max_chars: 256,
+            ..target
         },
-        QueryVector {
-            target: VectorTarget {
-                dimensions: 3,
-                ..target
-            },
-            vector: vec![1.0, 0.0, 0.0],
-            min_similarity: None,
+        VectorTarget {
+            dimensions: 3,
+            ..target
         },
     ] {
-        request.query_vector = Some(mismatch);
+        let embedder = fake(mismatch, |_, _| panic!("mismatched target reached embed"));
         assert!(matches!(
-            db.search(&request, &Cancel::new()),
+            db.search(&input(scope, "needle"), Some(&embedder), &Cancel::new()),
             Err(Error::VectorTargetMismatch)
         ));
     }
+}
+
+#[test]
+fn cancellation_during_embedding_stops_search() {
+    let db = TestDb::new();
+    let request = input(db.global_scope(), "needle");
+    for reply in [Ok(vec![vec![1.0, 0.0]]), Err(ApiErrorKind::Timeout.into())] {
+        let embedder = fake(target(), |_, cancel| {
+            cancel.cancel();
+            reply.clone()
+        });
+        assert!(matches!(
+            db.search(&request, Some(&embedder), &Cancel::new()),
+            Err(Error::Cancelled)
+        ));
+    }
+    let cancelled = fake(target(), |_, _| Err(ApiErrorKind::Cancelled.into()));
+    assert!(matches!(
+        db.search(&request, Some(&cancelled), &Cancel::new()),
+        Err(Error::Cancelled)
+    ));
 }
 
 #[test]
@@ -285,12 +378,15 @@ fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
         &[1.0, 0.0],
     );
     let mut request = input(scope, "aurora comet");
+    let lexical_only = run(&db, &request);
+    assert_eq!(lexical_only.semantic, SemanticSearch::NotRequested);
     assert_eq!(
-        records(&run(&db, &request)),
+        records(&lexical_only),
         [SearchRef::Memory(lexical), SearchRef::Memory(both)]
     );
-    request.query_vector = Some(vector(target));
-    let output = run(&db, &request);
+    let embedder = fixed(target);
+    let output = run_with(&db, &request, &embedder);
+    assert_eq!(output.semantic, SemanticSearch::Used);
     // RRF: both gets rank 2 twice; the other two have one rank 1 each.
     assert_eq!(
         records(&output),
@@ -305,8 +401,14 @@ fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
     assert!((output.hits[0].lexical - expected_both_lexical).abs() < 1e-12);
     assert_eq!(output.hits[0].similarity, Some(0.8));
     let baseline = db
-        .search_explain(&request, SearchEvalOptions::baseline(), &Cancel::new())
+        .search_explain(
+            &request,
+            Some(&embedder),
+            SearchEvalOptions::baseline(),
+            &Cancel::new(),
+        )
         .unwrap();
+    assert_eq!(baseline.semantic, SemanticSearch::Used);
     assert_eq!(
         (
             baseline.hits[0].hit.lexical,
@@ -334,13 +436,13 @@ fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
     assert_eq!(attributes.source_tag.as_deref(), Some("source"));
     assert_eq!(attributes.saved_time_zone, "Asia/Tokyo");
     assert_eq!(excerpt.text, "aurora comet. Comet elsewhere.");
-    request.query_vector.as_mut().unwrap().min_similarity = Some(0.5);
-    let output = run(&db, &request);
+    request.min_similarity = Some(0.5);
+    let output = run_with(&db, &request, &embedder);
     assert_eq!(output.candidates, 4);
     assert!(records(&output).contains(&SearchRef::Memory(weak)));
     request.limit = Some(1);
-    assert_eq!(run(&db, &request).candidates, 4);
-    assert_eq!(run(&db, &request).hits.len(), 1);
+    assert_eq!(run_with(&db, &request, &embedder).candidates, 4);
+    assert_eq!(run_with(&db, &request, &embedder).hits.len(), 1);
 }
 
 #[test]
@@ -381,8 +483,8 @@ fn excerpts_use_scalar_offsets_at_lexical_match_or_strongest_vector_chunk() {
         [SaveVectorsOutcome::Saved],
     );
     let mut request = input(scope, "unrelated");
-    request.query_vector = Some(vector(target));
-    let output = run(&db, &request);
+    let embedder = fixed(target);
+    let output = run_with(&db, &request, &embedder);
     let SearchRecord::Memory { excerpt, .. } = &output.hits[0].record else {
         panic!("expected semantic Memory");
     };
@@ -392,7 +494,7 @@ fn excerpts_use_scalar_offsets_at_lexical_match_or_strongest_vector_chunk() {
     assert_eq!(excerpt.end, excerpt.total);
     assert!(excerpt.omitted_before && !excerpt.omitted_after);
     request.query = "needle".into();
-    let output = run(&db, &request);
+    let output = run_with(&db, &request, &embedder);
     let SearchRecord::Memory { excerpt, .. } = &output.hits[0].record else {
         panic!("expected lexical Memory");
     };
@@ -638,9 +740,8 @@ fn vectors_find_claims_directly_and_through_entity_name_or_description() {
         VectorSubjectId::EntityDescription(entity),
         &[1.0, 0.0],
     );
-    let mut request = input(scope, "unrelated");
-    request.query_vector = Some(vector(target));
-    let output = run(&db, &request);
+    let request = input(scope, "unrelated");
+    let output = run_with(&db, &request, &fixed(target));
     assert_eq!(
         records(&output),
         [SearchRef::Claim(rel), SearchRef::Claim(direct)]
@@ -721,9 +822,14 @@ fn uses_half_open_correction_and_withdrawal_history() {
         [SearchRef::Claim(withdrawing)]
     );
     assert_eq!(
-        db.search_explain(&request, SearchEvalOptions::baseline(), &Cancel::new())
-            .unwrap()
-            .candidates,
+        db.search_explain(
+            &request,
+            None,
+            SearchEvalOptions::baseline(),
+            &Cancel::new()
+        )
+        .unwrap()
+        .candidates,
         0
     );
     request.known_at = Some(before);
@@ -957,7 +1063,7 @@ fn unknown_semantic_matches_do_not_change_verified_rank_or_top_hit() {
 
     let mut request = input(scope, "aurora comet harbor");
     request.conditions.position = Some(Position::Approved);
-    request.query_vector = Some(vector(target));
+    let embedder = fixed(target);
     let verified = [lexical_first, semantic_first, middle].map(SearchRef::Claim);
     for include_unknown in [false, true] {
         request.conditions.include_unknown = include_unknown;
@@ -967,7 +1073,7 @@ fn unknown_semantic_matches_do_not_change_verified_rank_or_top_hit() {
         }
 
         request.limit = None;
-        let output = run(&db, &request);
+        let output = run_with(&db, &request, &embedder);
         assert_eq!(records(&output), expected);
         assert_eq!(output.candidates, expected.len() as u64);
         assert!(output.hits[..3].iter().all(|hit| !hit.unverified));
@@ -976,7 +1082,7 @@ fn unknown_semantic_matches_do_not_change_verified_rank_or_top_hit() {
         }
 
         request.limit = Some(1);
-        let limited = run(&db, &request);
+        let limited = run_with(&db, &request, &embedder);
         assert_eq!(records(&limited), expected[..1]);
         assert_eq!(limited.candidates, output.candidates);
     }
@@ -1133,9 +1239,9 @@ fn equal_fused_scores_use_newest_evidence_then_kind_and_row_id() {
     );
     let target = target();
     db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
-    let mut request = input(scope, "needle");
-    request.query_vector = Some(vector(target));
-    let output = run(&db, &request);
+    let request = input(scope, "needle");
+    let embedder = fixed(target);
+    let output = run_with(&db, &request, &embedder);
     assert_eq!(
         records(&output),
         [
@@ -1146,7 +1252,12 @@ fn equal_fused_scores_use_newest_evidence_then_kind_and_row_id() {
     );
     assert!(output.hits.iter().all(|hit| hit.at == 30));
     let baseline = db
-        .search_explain(&request, SearchEvalOptions::baseline(), &Cancel::new())
+        .search_explain(
+            &request,
+            Some(&embedder),
+            SearchEvalOptions::baseline(),
+            &Cancel::new(),
+        )
         .unwrap();
     let baseline_records: Vec<_> = baseline
         .hits
@@ -1181,7 +1292,7 @@ fn counts_all_candidates_with_default_and_maximum_limits() {
 }
 
 fn explain(db: &TestDb, input: &SearchInput) -> SearchExplainOutput {
-    db.search_explain(input, SearchEvalOptions::default(), &Cancel::new())
+    db.search_explain(input, None, SearchEvalOptions::default(), &Cancel::new())
         .expect("search_explain succeeds")
 }
 
@@ -1259,13 +1370,13 @@ fn idf_is_stable_at_clamped_known_at_and_late_vectors_or_forget_still_affect_res
     let target = target();
     db.vector(&target, VectorSubjectId::Memory(common_a), &[1.0, 0.0]);
     db.vector(&target, VectorSubjectId::Memory(common_b), &[0.0, 1.0]);
-    let with_vec = run(
+    let with_vec = run_with(
         &db,
         &SearchInput {
-            query_vector: Some(vector(target)),
             known_at: Some(clamped),
             ..request_base.clone()
         },
+        &fixed(target),
     );
     assert_eq!(records(&with_vec)[0], SearchRef::Memory(common_a));
 
@@ -1360,6 +1471,7 @@ fn idf_preserves_invariants_entity_dedup_zero_df_and_rare_excerpts() {
     let single_base = db
         .search_explain(
             &input(scope, "rarebeacon"),
+            None,
             SearchEvalOptions::baseline(),
             &Cancel::new(),
         )
@@ -1705,13 +1817,19 @@ fn full_match_follows_an_open_chain_even_after_two_partial_entries() {
     req.scope.include_changed_claims = false;
     req.conditions.validity = Some(SearchValidity::At(0));
     req.conditions.include_unknown = true;
-    req.query_vector = Some(vector(target));
+    let embedder = fixed(target);
     let priorities = || {
-        explain(&db, &req)
-            .hits
-            .into_iter()
-            .map(|h| (record(&h.hit), h.correction_priority))
-            .collect::<std::collections::HashMap<_, _>>()
+        db.search_explain(
+            &req,
+            Some(&embedder),
+            SearchEvalOptions::default(),
+            &Cancel::new(),
+        )
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| (record(&h.hit), h.correction_priority))
+        .collect::<std::collections::HashMap<_, _>>()
     };
     // An unverified correction cannot change the order of verified results.
     assert_eq!(
@@ -1760,8 +1878,16 @@ fn a_successor_matching_every_term_keeps_the_correction_priority() {
     req.scope.kinds = vec![RecordKind::Claim];
     req.scope.include_changed_claims = false;
     req.conditions.validity = Some(SearchValidity::At(0));
-    req.query_vector = Some(vector(target));
-    let hits = explain(&db, &req).hits;
+    let embedder = fixed(target);
+    let hits = db
+        .search_explain(
+            &req,
+            Some(&embedder),
+            SearchEvalOptions::default(),
+            &Cancel::new(),
+        )
+        .unwrap()
+        .hits;
     let ranked: Vec<_> = hits
         .iter()
         .map(|h| (record(&h.hit), h.correction_priority))
@@ -1891,7 +2017,7 @@ fn known_since_filters_half_open_interval_and_validates_bounds() {
     let mut unknown_scope_req = input(ScopeId::from_bytes([9; 16]), "intervalword");
     unknown_scope_req.known_since = Some(current_last);
     assert!(matches!(
-        db.search(&unknown_scope_req, &Cancel::new()),
+        db.search(&unknown_scope_req, None, &Cancel::new()),
         Err(Error::UnknownScope)
     ));
 
@@ -1901,7 +2027,7 @@ fn known_since_filters_half_open_interval_and_validates_bounds() {
         bad.known_since = Some(since);
         bad.known_at = at;
         assert!(matches!(
-            db.search(&bad, &Cancel::new()),
+            db.search(&bad, None, &Cancel::new()),
             Err(Error::Invalid(err))
                 if err.field == "known_since" && err.reason == InvalidReason::OutOfRange
         ));

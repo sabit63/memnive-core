@@ -1396,10 +1396,10 @@ impl EvalWorkspace {
         options: SearchEvalOptions,
         cancel: &Cancel,
     ) -> Result<QueryEvalResult, String> {
-        let input = self.build_search_input(query)?;
+        let (input, vector) = self.build_search_input(query)?;
         let output: SearchExplainOutput = self
             .db
-            .search_explain(&input, options, cancel)
+            .search_explain_with_vector(&input, vector, options, cancel)
             .map_err(|error| format!("search {:?} failed: {error}", query.id))?;
 
         let mut ranked_ids = Vec::with_capacity(output.hits.len());
@@ -1536,7 +1536,10 @@ impl EvalWorkspace {
         })
     }
 
-    fn build_search_input(&self, query: &EvalQuery) -> Result<SearchInput, String> {
+    fn build_search_input(
+        &self,
+        query: &EvalQuery,
+    ) -> Result<(SearchInput, Option<QueryVector>), String> {
         let spec = &query.input;
         let scope_ids = spec.scopes.iter().map(|s| self.scopes[s]).collect();
         let kinds = match &spec.kinds {
@@ -1588,7 +1591,6 @@ impl EvalWorkspace {
                 Some(QueryVector {
                     target: *target,
                     vector,
-                    min_similarity: Some(spec.min_similarity.unwrap_or(cache.min_similarity)),
                 })
             } else {
                 None
@@ -1597,10 +1599,12 @@ impl EvalWorkspace {
             None
         };
 
-        Ok(SearchInput {
+        let input = SearchInput {
             scope_ids,
             query: spec.query.clone(),
-            query_vector,
+            min_similarity: spec
+                .min_similarity
+                .or_else(|| self.vector_cache.as_ref().map(|cache| cache.min_similarity)),
             period,
             scope: SearchScope {
                 kinds,
@@ -1619,7 +1623,8 @@ impl EvalWorkspace {
             known_since,
             known_at,
             limit: spec.limit,
-        })
+        };
+        Ok((input, query_vector))
     }
 }
 
@@ -2111,12 +2116,12 @@ mod tests {
             .iter()
             .find(|q| q.id == "corr-07-hybrid-now")
             .unwrap();
-        let mut input = workspace.build_search_input(query).unwrap();
-        assert!(input.query_vector.is_none());
+        let (mut input, vector) = workspace.build_search_input(query).unwrap();
+        assert!(vector.is_none());
         input.limit = Some(1);
         for (checkpoint, expected) in [("t1_initial", "c_ret_v1"), ("t3_closed", "c_ret_v2")] {
             input.known_at = Some(workspace.checkpoints[checkpoint]);
-            let result = workspace.db.search(&input, &Cancel::new()).unwrap();
+            let result = workspace.db.search(&input, None, &Cancel::new()).unwrap();
             assert_eq!(
                 search_ref_of(&result.hits[0].record),
                 workspace.refs[expected],

@@ -814,6 +814,7 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
             query: "harbor".into(),
             ..SearchInput::default()
         },
+        None,
         &cancel,
     ));
     unknown(db.export_memories(scope, 10, None, &cancel));
@@ -1492,6 +1493,7 @@ fn forgetting_the_profile_creator_erases_every_name_version_and_hands_over() {
                 },
                 ..SearchInput::default()
             },
+            None,
             &cancel,
         )
         .unwrap()

@@ -17,9 +17,8 @@
 use memnive_core::{
     ApiErrorKind, ApiKey, Cancel, CompleteLlmOutcome, ConversationId, Core, Embedder,
     GenerationModel, Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LeaseLlmRequests,
-    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind, SaveInput,
-    ScopeId, ScopeKind, SearchInput, SearchRecord, SearchScope, Stage, VectorPolicy, VectorStep,
-    VectorStepOutcome,
+    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, RecordKind, SaveInput, ScopeId, ScopeKind,
+    SearchInput, SearchRecord, SearchScope, Stage, VectorPolicy, VectorStep, VectorStepOutcome,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -181,20 +180,11 @@ fn main() {
     );
 
     let query = "打ち合わせはいつ、どこで？";
-    let vector = embedder
-        .embed(&[query], &cancel)
-        .expect("query vector")
-        .remove(0);
     let output = core
         .search(
             &SearchInput {
                 scope_ids: vec![scope],
                 query: query.to_owned(),
-                query_vector: Some(QueryVector {
-                    target,
-                    vector,
-                    min_similarity: None,
-                }),
                 scope: SearchScope {
                     kinds: vec![
                         RecordKind::Memory,
@@ -206,10 +196,14 @@ fn main() {
                 },
                 ..SearchInput::default()
             },
+            Some(&embedder),
             &cancel,
         )
         .unwrap();
-    println!("search {query:?}: {} candidates", output.candidates);
+    println!(
+        "search {query:?}: {} candidates ({:?})",
+        output.candidates, output.semantic
+    );
     for hit in &output.hits {
         let similarity = hit
             .similarity

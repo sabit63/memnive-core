@@ -1,6 +1,6 @@
 # Entity 候補の類似度下限を決める
 
-Entity の名前・説明を保存するときの既定値は **0.80** です。呼び出し側は Embedding 接続先ごとに `VectorPolicy::entity_min_similarity` を指定できます。値は `(cosine + 1) / 2` の尺度で、有限な `0.0..=1.0` を受け付け、下限と同じスコアも候補に含めます。検索時の `QueryVector::min_similarity` は独立した設定です。[候補を選ぶ仕様](../design/memory-and-knowledge-graph.md#候補の組と固定する理由)
+Entity の名前・説明を保存するときの既定値は **0.80** です。呼び出し側は Embedding 接続先ごとに `VectorPolicy::entity_min_similarity` を指定できます。値は `(cosine + 1) / 2` の尺度で、有限な `0.0..=1.0` を受け付け、下限と同じスコアも候補に含めます。検索時の `SearchInput::min_similarity` は独立した設定です。[候補を選ぶ仕様](../design/memory-and-knowledge-graph.md#候補の組と固定する理由)
 
 ## モデルと出力次元ごとの参考値
 

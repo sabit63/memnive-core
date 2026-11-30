@@ -84,6 +84,7 @@ fn related_to(db: &TestDb, scope: ScopeId, record: SearchRef) -> HashSet<SearchR
                 limit: Some(100),
                 ..SearchInput::default()
             },
+            None,
             &Cancel::new(),
         )
         .unwrap();
@@ -524,7 +525,9 @@ fn a_published_entity_without_an_open_membership_is_corrupt() {
         },
         ..SearchInput::default()
     };
-    assert!(corrupt(db.search(&search, &Cancel::new()).map(|_| ())));
+    assert!(corrupt(
+        db.search(&search, None, &Cancel::new()).map(|_| ())
+    ));
 }
 
 #[test]
