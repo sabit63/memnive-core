@@ -16,10 +16,12 @@ use crate::vector::math;
 mod candidates;
 mod conditions;
 mod hits;
+mod query_cache;
 mod rank;
 mod relations;
 
 pub(crate) use candidates::{table as record_table, visible as visible_at};
+pub(crate) use query_cache::QueryVectorCache;
 #[cfg(any(test, feature = "testing"))]
 pub use rank::CorrectionPriority;
 pub(crate) use relations::{neighbors_sql, require_membership};
@@ -208,6 +210,12 @@ pub struct SearchInput {
     pub scope_ids: Vec<ScopeId>,
     /// The query.
     pub query: String,
+    /// Whether to reuse and store query Vectors in memory. Defaults to `false`.
+    ///
+    /// [`Core::delete_vectors`] drops the entries of its target.
+    /// [`Core::forget`], [`Core::delete_scope`], [`Core::clear_scope`] and
+    /// [`Core::clear_query_vectors`] drop every entry.
+    pub query_vector_cache: bool,
     /// The lowest similarity (0 to 1) of a semantic candidate, defaulting to 0.78.
     pub min_similarity: Option<f64>,
     /// The period for utterance time, falling back to saved time. Claims use
@@ -333,8 +341,10 @@ pub struct SearchHit {
 pub enum SemanticSearch {
     /// No embedder was supplied or the query contained only whitespace.
     NotRequested,
-    /// The query was embedded successfully, even if no stored Vector matched.
+    /// The embedder produced the query Vector, even if no stored Vector matched.
     Used,
+    /// A query Vector from an earlier search was reused without calling the embedder.
+    Cached,
     /// Embedding failed. The search continued with lexical matches.
     Failed(ApiError),
 }
@@ -535,7 +545,7 @@ fn search_known_at(reader: &db::Reader<'_>, input: &SearchInput) -> Result<i64> 
 impl Core {
     /// Returns the closest records by combining lexical, semantic, relation,
     /// correction, period-overlap and optional temporal ranking preferences.
-    /// An embedder receives the whole query once, outside the search transaction.
+    /// When called, the embedder receives the whole query once, outside the search transaction.
     /// Embedding failures other than cancellation are reported in [`SearchOutput::semantic`].
     ///
     /// # Errors
@@ -625,6 +635,15 @@ impl Core {
         })
     }
 
+    /// Drops every cached query Vector. The next search for each query
+    /// calls the embedder again.
+    ///
+    /// Touches only memory: it reads and writes no database state.
+    pub fn clear_query_vectors(&self) {
+        let entries = self.lock_query_vector_cache().clear();
+        drop(entries);
+    }
+
     fn embed_query(
         &self,
         input: &SearchInput,
@@ -632,11 +651,21 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<(Option<QueryVector>, SemanticSearch)> {
         let target = embedder.target();
-        self.read(cancel, |reader| {
+        // A deletion after preflight begins must also invalidate an in-flight reply.
+        let clears_seen = input
+            .query_vector_cache
+            .then(|| self.lock_query_vector_cache().clears());
+        let registered = self.read(cancel, |reader| {
             search_known_at(reader, input)?;
             crate::vector::target_registered(reader, &target)
         })?;
         cancel.check()?;
+        let clears_seen = clears_seen.filter(|_| registered);
+        if clears_seen.is_some()
+            && let Some(vector) = self.lock_query_vector_cache().get(target, &input.query)
+        {
+            return Ok((Some(QueryVector { target, vector }), SemanticSearch::Cached));
+        }
         let reply = embedder.embed(&[&input.query], cancel);
         cancel.check()?;
         let query = reply.and_then(|vectors| {
@@ -651,7 +680,17 @@ impl Core {
             }
         });
         match query {
-            Ok(query) => Ok((Some(query), SemanticSearch::Used)),
+            Ok(query) => {
+                if let Some(clears_seen) = clears_seen {
+                    self.lock_query_vector_cache().insert(
+                        clears_seen,
+                        target,
+                        &input.query,
+                        &query.vector,
+                    );
+                }
+                Ok((Some(query), SemanticSearch::Used))
+            }
             Err(error) if error.kind == ApiErrorKind::Cancelled => Err(Error::Cancelled),
             Err(error) => Ok((None, SemanticSearch::Failed(error))),
         }

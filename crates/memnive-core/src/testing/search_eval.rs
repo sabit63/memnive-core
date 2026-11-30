@@ -1628,6 +1628,7 @@ impl EvalWorkspace {
         Ok(SearchInput {
             scope_ids,
             query: spec.query.clone(),
+            query_vector_cache: false,
             min_similarity: spec
                 .min_similarity
                 .or_else(|| self.vector_cache.as_ref().map(|cache| cache.min_similarity)),

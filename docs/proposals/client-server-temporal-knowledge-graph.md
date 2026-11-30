@@ -77,7 +77,7 @@
 - **横断 `find` の時系列ソートとステートレス cursor**: 複数環境の記録を 1 本の時系列として漏れなく辿れる。
 - **環境間のグラフ汚染が構造的にゼロ**: `claim_judgment`・`entity_profile`（検討当時の `entity_judgment` を含む）はすべて `(論理 Scope × 環境)` の Scope 内に閉じるため、別環境同士の誤撤回や Entity 汚染が起きない。
 - **結果への環境タグ付けが自明**: 各ヒットが属するサーバー側 `scope_id` から `(logical_scope, environment)` を引き直して返せる。
-- **協調的中断（`Cancel`）**: クライアント切断・タイムアウトをサーバー側のクエリ実行へ伝播できる（[db.rs](../../crates/memnive-core/src/db.rs#L86-L96)）。
+- **協調的中断（`Cancel`）**: クライアント切断・タイムアウトをサーバー側のクエリ実行へ伝播できる（[db.rs](../../crates/memnive-core/src/db.rs#L88-L98)）。
 
 ---
 

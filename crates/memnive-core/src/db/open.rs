@@ -264,6 +264,7 @@ impl Core {
             path: path.to_path_buf(),
             record_clock,
             vector_save: Mutex::new(()),
+            query_vector_cache: Mutex::default(),
             writer: Mutex::new(writer),
             waiting_writers: AtomicUsize::new(0),
             readers: Mutex::new(readers),

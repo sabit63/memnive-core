@@ -13,6 +13,7 @@
   - [候補の集め方](#候補の集め方)
   - [並べ方](#並べ方)
   - [意味の下限](#意味の下限)
+  - [検索語の Vector の使い回し](#検索語の-vector-の使い回し)
   - [知識の条件](#知識の条件)
   - [結果](#結果)
 - [たどる（`related`）](#たどるrelated)
@@ -197,6 +198,20 @@ cosine の値の帯は Embedding のモデルによって違います。同じ�
 Entity の保存時に候補の組を作る下限も同じ尺度を使います。保存時の既定は `0.80`（cosine `0.60`）で、検索時の下限とは独立に指定できます。[Entity 候補の参考値と検証方法](../evaluation/entity-thresholds.md)
 
 `find` は Vector を使わず、下限も持ちません。`find` は語をすべて含む記録を漏れなく返す操作であり、下限で切るとどの記録が入るかが Embedding のモデルで変わります。また、Vector は記録時点の対象ではなく（[記録時点](#記録時点)）、後から保存も削除もされるので、cursor で続きを辿る間に一致する記録が変わります。
+
+### 検索語の Vector の使い回し
+
+`SearchInput::query_vector_cache` を真にすると、`search` は検索語の Vector を `Core` のメモリに持ち、同じ接続先と同じ検索語の次の検索で使い回します。省略すると偽で、毎回 `Embedder` を呼びます。
+
+- **一致の条件**: 接続先（ID・次元・最大の字数）と検索語の完全一致です。
+- **当たったとき**: `Embedder` を呼ばず、`semantic` は `Cached` です。
+- **入れるもの**: 登録済みの接続先で、応答の検査を通った Vector だけです。失敗と不正な応答は入れません。未登録の接続先では引かず、入れません。
+- **上限**: 項目の大きさの合計を、`Core` 全体で 4 MiB に抑えます。項目の大きさは、Vector のバイト数、検索語の UTF-8 のバイト数、項目の固定分の和です。入れる前に、最後に使ってから一番長い項目から捨てます。1 件で上限を超える項目は入れません。
+- **消える時点**: `delete_vectors` は、その接続先の項目を消します。`forget`・`delete_scope`・`clear_scope` は、確定した後にすべての項目を消します。項目は Scope を持たず、どの検索語が消した内容を指すか分からないためです。`Core::clear_query_vectors` もすべての項目を消します。`Core` を閉じると、すべて消えます。
+- **消去と重なった検索**: 検索が始まった後に消去があると、その検索は得た Vector を入れません。検索そのものは成功します。
+- **DB に書きません。** `last_write_at` は進みません。
+
+偽で検索しても、入っている項目は消えません。メモリを放すには `clear_query_vectors` を呼びます。上限の 4 MiB は判断で決めた値で、同じ検索語が繰り返される割合を測って決めた値ではありません。
 
 ### 知識の条件
 
@@ -431,6 +446,7 @@ LLM の段階を Vector なしで進める構成は想定しません。LLM の�
 | --- | --- |
 | `Embedder` を省いた、または検索語が空白だけ | Embedding を呼ばず、`semantic` は `NotRequested` です。空文字列は入力の誤りです |
 | 渡した接続先が登録されていない（Vector の保存も失敗の印もない） | 検索語を送り、成功すれば `Used` です。検索では接続先を登録しません。同じ接続先の保存済み Vector がなければ意味の候補は空です |
+| `query_vector_cache` が真で、同じ接続先と検索語の Vector がメモリにある | Embedding を呼ばず、`semantic` は `Cached` です（[検索語の Vector の使い回し](#検索語の-vector-の使い回し)） |
 | 渡した接続先の次元か最大の字数が登録と違う | Embedding を呼ぶ前に `VectorTargetMismatch` で拒みます。失敗の印だけでも接続先は登録されるので、Vector を 1 度も保存していなくても拒みます |
 | 下限が不正、または使う接続先の次元か最大の字数が 0 | Embedding を呼ぶ前に `Invalid` で拒みます |
 | Embedding が失敗した | `Failed(error)` と字句の一致をもとにした結果を返します。応答が 1 本でない、次元が違う、有限でない値を含む、ノルムが 0 のときの理由は `InvalidResponse` です |
@@ -441,7 +457,7 @@ LLM の段階を Vector なしで進める構成は想定しません。LLM の�
 
 `profiles` と `profile_history` は保存済みの所属・名前・判断を読み、Vector や LLM を呼びません。同一性判断を進めていないときは、公開済みの Entity ごとに単独のプロフィールが返ります。
 
-`NotRequested` と `Failed` のときも、字句で見つけた記録から関係をたどります。`Used` は検索語の Vector を作れたことを表します。下限を満たす記録が 0 件でも `Used` です。
+`NotRequested` と `Failed` のときも、字句で見つけた記録から関係をたどります。`Used` は検索語の Vector を作れたことを表します。`Cached` は前の検索の Vector を使い回したことを表します。下限を満たす記録が 0 件でも `Used` か `Cached` です。
 
 ## 実装の入口
 
@@ -449,6 +465,7 @@ LLM の段階を Vector なしで進める構成は想定しません。LLM の�
 | --- | --- |
 | `find` | [find.rs](../../crates/memnive-core/src/find.rs)、[find/query.rs](../../crates/memnive-core/src/find/query.rs)、[find/cursor.rs](../../crates/memnive-core/src/find/cursor.rs) |
 | `search` の候補と順位 | [search.rs](../../crates/memnive-core/src/search.rs)、[search/candidates.rs](../../crates/memnive-core/src/search/candidates.rs)、[search/rank.rs](../../crates/memnive-core/src/search/rank.rs)、[search/relations.rs](../../crates/memnive-core/src/search/relations.rs) |
+| 検索語の Vector の使い回し | [search/query_cache.rs](../../crates/memnive-core/src/search/query_cache.rs)。引くのと入れるのは [search.rs](../../crates/memnive-core/src/search.rs) の `embed_query` |
 | `search` の条件と結果 | [search/conditions.rs](../../crates/memnive-core/src/search/conditions.rs)、[search/hits.rs](../../crates/memnive-core/src/search/hits.rs) |
 | `related` | [related.rs](../../crates/memnive-core/src/related.rs)、[related/cursor.rs](../../crates/memnive-core/src/related/cursor.rs)。1 歩先の SQL は `related_to` と共通の [search/relations.rs](../../crates/memnive-core/src/search/relations.rs) |
 | 語の抽出・索引・照合・抜粋 | [text/words.rs](../../crates/memnive-core/src/text/words.rs)、[text/index.rs](../../crates/memnive-core/src/text/index.rs)、[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs) |

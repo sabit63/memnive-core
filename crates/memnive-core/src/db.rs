@@ -11,6 +11,7 @@ mod sweeper;
 use crate::cancel::{CANCEL_POLL, Cancel};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::ScopeId;
+use crate::search::QueryVectorCache;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::Cell;
@@ -48,6 +49,7 @@ struct Database {
     path: PathBuf,
     record_clock: fn() -> i64,
     vector_save: Mutex<()>,
+    query_vector_cache: Mutex<QueryVectorCache>,
     writer: Mutex<Conn>,
     waiting_writers: AtomicUsize,
     readers: Mutex<Vec<Conn>>,
@@ -313,6 +315,10 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn stop_scope_sweeper(&mut self) {
         self.sweeper.stop();
+    }
+
+    pub(crate) fn lock_query_vector_cache(&self) -> MutexGuard<'_, QueryVectorCache> {
+        lock(&self.db.query_vector_cache)
     }
 
     /// Serializes Vector saves across their read and write transactions.

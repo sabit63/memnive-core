@@ -375,13 +375,14 @@ impl Core {
     }
 
     /// Deletes every Vector and failure mark of a target, in every Scope,
-    /// and the target's registration. Returns how many Vectors it deleted.
-    /// The count excludes rows in Scopes being deleted.
+    /// the target's registration, and the cached query Vectors of that target.
+    /// Returns how many Vectors it deleted. The count excludes rows in Scopes
+    /// being deleted.
     ///
     /// # Errors
     /// Returns an error if the write fails.
     pub fn delete_vectors(&self, target_id: TargetId, cancel: &Cancel) -> Result<u64> {
-        self.write(cancel, |writer| {
+        let deleted = self.write(cancel, |writer| {
             writer.execute(
                 "UPDATE core_state SET vector_deletions = vector_deletions + 1 WHERE id = 1",
                 [],
@@ -395,7 +396,9 @@ impl Core {
                 writer.mark_deleted();
             }
             Ok(deleted)
-        })
+        })?;
+        self.lock_query_vector_cache().remove_target(target_id);
+        Ok(deleted)
     }
 }
 

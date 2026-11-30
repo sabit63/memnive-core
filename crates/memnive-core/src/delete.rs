@@ -33,6 +33,8 @@ impl Core {
     /// made from them, in one transaction. Returns the input IDs it deleted;
     /// IDs that are not in the Scope are skipped.
     ///
+    /// Once the write commits, drops every cached query Vector.
+    ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
     pub fn forget(
@@ -41,10 +43,12 @@ impl Core {
         input_ids: &[InputId],
         cancel: &Cancel,
     ) -> Result<Vec<InputId>> {
-        self.write(cancel, |w| {
+        let deleted = self.write(cancel, |w| {
             require_scope(w, scope_id)?;
             forget::forget(w, scope_id, input_ids)
-        })
+        })?;
+        self.clear_query_vectors();
+        Ok(deleted)
     }
 
     /// Rebuilds the conversation a Topic belongs to. Returns the number of

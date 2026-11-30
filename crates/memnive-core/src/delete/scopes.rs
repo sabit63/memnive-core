@@ -15,6 +15,8 @@ impl Core {
     /// Hides a project Scope and schedules removal of its records and LLM usage.
     /// Returns the number of Memories in the Scope when it was hidden.
     ///
+    /// Once the write commits, drops every cached query Vector.
+    ///
     /// # Errors
     /// - [`Error::UnknownScope`] for an unknown Scope.
     /// - [`Error::GlobalScopeUndeletable`] for the Global Scope.
@@ -36,6 +38,7 @@ impl Core {
             w.mark_deleted();
             Ok(count)
         })?;
+        self.clear_query_vectors();
         self.wake_scope_sweeper();
         Ok(count)
     }
@@ -43,6 +46,8 @@ impl Core {
     /// Empties a Scope and schedules removal of its former contents.
     /// Its name, aliases and LLM usage stay available. Returns the number
     /// of Memories the Scope held.
+    ///
+    /// Once the write commits, drops every cached query Vector.
     ///
     /// # Errors
     /// Returns [`Error::UnknownScope`] for an unknown Scope.
@@ -80,6 +85,7 @@ impl Core {
             }
             Ok(count)
         })?;
+        self.clear_query_vectors();
         self.wake_scope_sweeper();
         Ok(count)
     }

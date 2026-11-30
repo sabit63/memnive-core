@@ -2733,3 +2733,403 @@ fn near_time_ranks_validity_occurred_memories_one_sided_bounds_and_extremes() {
         assert_eq!(explain(&db, &req), initial);
     }
 }
+
+mod query_cache {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn registered() -> (TestDb, SearchInput, VectorSubjectId) {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let subject = VectorSubjectId::Memory(db.memory(scope, "stored text"));
+        db.vector(&target(), subject, &[1.0, 0.0]);
+        let request = SearchInput {
+            query_vector_cache: true,
+            ..input(scope, "needle")
+        };
+        (db, request, subject)
+    }
+
+    #[track_caller]
+    fn check_search(
+        db: &TestDb,
+        request: &SearchInput,
+        target: VectorTarget,
+        expected: SemanticSearch,
+    ) -> SearchOutput {
+        let calls = AtomicUsize::new(0);
+        let embedder = fake(target, |texts, cancel| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            fixed(target).embed(texts, cancel)
+        });
+        let output = run_with(db, request, &embedder);
+        assert_eq!(output.semantic, expected);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            usize::from(expected == SemanticSearch::Used)
+        );
+        output
+    }
+
+    fn other_target() -> VectorTarget {
+        VectorTarget {
+            id: TargetId::from_bytes([2; 32]),
+            ..target()
+        }
+    }
+
+    #[test]
+    fn repeated_search_reuses_the_same_results() {
+        let (db, request, _) = registered();
+        let first = check_search(&db, &request, target(), SemanticSearch::Used);
+        assert_eq!(first.candidates, 1);
+        assert_eq!(first.hits[0].similarity, Some(1.0));
+        let second = check_search(&db, &request, target(), SemanticSearch::Cached);
+        assert_eq!(
+            second,
+            SearchOutput {
+                semantic: SemanticSearch::Cached,
+                ..first
+            }
+        );
+        let other_scope = SearchInput {
+            scope_ids: vec![db.scope("empty")],
+            ..request
+        };
+        assert_eq!(
+            check_search(&db, &other_scope, target(), SemanticSearch::Cached).candidates,
+            0
+        );
+    }
+
+    #[test]
+    fn query_and_target_must_match_exactly() {
+        let (db, mut request, subject) = registered();
+        db.vector(&other_target(), subject, &[1.0, 0.0]);
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        check_search(&db, &request, other_target(), SemanticSearch::Used);
+        request.query.push(' ');
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        request.query.pop();
+        check_search(&db, &request, target(), SemanticSearch::Cached);
+        for mismatch in [
+            VectorTarget {
+                dimensions: 3,
+                ..target()
+            },
+            VectorTarget {
+                max_chars: 129,
+                ..target()
+            },
+        ] {
+            assert!(matches!(
+                db.search(&request, Some(&fixed(mismatch)), &Cancel::new()),
+                Err(Error::VectorTargetMismatch)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_and_invalid_embeddings_are_retried() {
+        let (db, mut request, _) = registered();
+        for reply in [
+            Err(ApiErrorKind::Timeout.into()),
+            Ok(vec![]),
+            Ok(vec![vec![1.0, 0.0]; 2]),
+            Ok(vec![vec![1.0]]),
+            Ok(vec![vec![f32::NAN, 0.0]]),
+            Ok(vec![vec![f32::INFINITY, 0.0]]),
+            Ok(vec![vec![0.0, -0.0]]),
+        ] {
+            request.query.push('x');
+            let expected = reply
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or(ApiErrorKind::InvalidResponse.into());
+            let output = run_with(&db, &request, &fake(target(), |_, _| reply.clone()));
+            assert_eq!(output.semantic, SemanticSearch::Failed(expected));
+            check_search(&db, &request, target(), SemanticSearch::Used);
+        }
+    }
+
+    #[test]
+    fn oversized_embeddings_still_produce_semantic_results() {
+        let (db, request, subject) = registered();
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        let large = VectorTarget {
+            dimensions: 1024 * 1024 + 1,
+            ..other_target()
+        };
+        let vector = vec![1.0; large.dimensions as usize];
+        db.vector(&large, subject, &vector);
+        let calls = AtomicUsize::new(0);
+        let embedder = fake(large, |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![vector.clone()])
+        });
+        for _ in 0..2 {
+            let output = run_with(&db, &request, &embedder);
+            assert_eq!(output.semantic, SemanticSearch::Used);
+            assert_eq!(output.candidates, 1);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        check_search(&db, &request, target(), SemanticSearch::Cached);
+    }
+
+    #[test]
+    fn unregistered_target_always_embeds() {
+        let (db, request, subject) = registered();
+        for _ in 0..2 {
+            check_search(&db, &request, other_target(), SemanticSearch::Used);
+        }
+        db.vector(&other_target(), subject, &[1.0, 0.0]);
+        check_search(&db, &request, other_target(), SemanticSearch::Used);
+    }
+
+    #[test]
+    fn delete_vectors_evicts_only_the_deleted_target() {
+        let (db, request, subject) = registered();
+        db.vector(&other_target(), subject, &[1.0, 0.0]);
+        for target in [target(), other_target()] {
+            check_search(&db, &request, target, SemanticSearch::Used);
+        }
+        db.delete_vectors(target().id, &Cancel::new()).unwrap();
+        db.vector(&target(), subject, &[1.0, 0.0]);
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        check_search(&db, &request, other_target(), SemanticSearch::Cached);
+    }
+
+    #[test]
+    fn delete_vectors_during_embedding_discards_the_reply() {
+        let (db, request, subject) = registered();
+        let embedder = fake(target(), |texts, cancel| {
+            db.delete_vectors(target().id, cancel).unwrap();
+            db.vector(&target(), subject, &[1.0, 0.0]);
+            fixed(target()).embed(texts, cancel)
+        });
+        assert_eq!(
+            run_with(&db, &request, &embedder).semantic,
+            SemanticSearch::Used
+        );
+        check_search(&db, &request, target(), SemanticSearch::Used);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Erase {
+        Forget,
+        DeleteScope,
+        ClearScope,
+    }
+
+    impl Erase {
+        fn run(
+            self,
+            db: &TestDb,
+            scope: ScopeId,
+            ids: &[crate::InputId],
+            cancel: &Cancel,
+        ) -> Result<u64> {
+            match self {
+                Self::Forget => Ok(db.forget(scope, ids, cancel)?.len() as u64),
+                Self::DeleteScope => db.delete_scope(scope, cancel),
+                Self::ClearScope => db.clear_scope(scope, cancel),
+            }
+        }
+    }
+
+    #[test]
+    fn forget_and_scope_erasure_clear_queries_even_for_zero_records() {
+        for erase in [Erase::Forget, Erase::DeleteScope, Erase::ClearScope] {
+            for populated in [false, true] {
+                let (db, request, _) = registered();
+                let scope = db.scope("erased");
+                let ids = populated.then(|| db.memory(scope, "erase me"));
+                check_search(&db, &request, target(), SemanticSearch::Used);
+                assert_eq!(
+                    erase
+                        .run(&db, scope, ids.as_slice(), &Cancel::new())
+                        .unwrap(),
+                    u64::from(populated)
+                );
+                check_search(&db, &request, target(), SemanticSearch::Used);
+            }
+        }
+    }
+
+    #[test]
+    fn erasure_during_embedding_discards_the_reply_across_scopes() {
+        for erase in [Erase::Forget, Erase::DeleteScope, Erase::ClearScope] {
+            let (db, request, _) = registered();
+            let scope = db.scope("erased");
+            let other_request = SearchInput {
+                scope_ids: vec![db.scope("other")],
+                ..request.clone()
+            };
+            let embedder = fake(target(), |texts, cancel| {
+                erase.run(&db, scope, &[], cancel).unwrap();
+                fixed(target()).embed(texts, cancel)
+            });
+            assert_eq!(
+                run_with(&db, &request, &embedder).semantic,
+                SemanticSearch::Used
+            );
+            check_search(&db, &other_request, target(), SemanticSearch::Used);
+        }
+    }
+
+    #[test]
+    fn failed_deletions_preserve_cached_and_in_flight_queries() {
+        let (db, request, _) = registered();
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        let pending = SearchInput {
+            query: "pending".into(),
+            ..request.clone()
+        };
+        let embedder = fake(target(), |texts, cancel| {
+            let cancelled = Cancel::new();
+            cancelled.cancel();
+            let global = request.scope_ids[0];
+            for erase in [Erase::Forget, Erase::DeleteScope, Erase::ClearScope] {
+                assert!(matches!(
+                    erase.run(&db, ScopeId::random(), &[], cancel),
+                    Err(Error::UnknownScope)
+                ));
+                assert!(matches!(
+                    erase.run(&db, global, &[], &cancelled),
+                    Err(Error::Cancelled)
+                ));
+            }
+            assert!(matches!(
+                db.delete_scope(global, cancel),
+                Err(Error::GlobalScopeUndeletable)
+            ));
+            assert!(matches!(
+                db.delete_vectors(target().id, &cancelled),
+                Err(Error::Cancelled)
+            ));
+            // Make the writer reject the next transactions while reads still work.
+            db.write(cancel, |writer| {
+                Ok(writer.pragma_update(None, "query_only", true)?)
+            })
+            .unwrap();
+            for erase in [Erase::Forget, Erase::DeleteScope, Erase::ClearScope] {
+                assert!(matches!(
+                    erase.run(&db, global, &[], cancel),
+                    Err(Error::Sqlite(_))
+                ));
+            }
+            assert!(matches!(
+                db.delete_vectors(target().id, cancel),
+                Err(Error::Sqlite(_))
+            ));
+            fixed(target()).embed(texts, cancel)
+        });
+        assert_eq!(
+            run_with(&db, &pending, &embedder).semantic,
+            SemanticSearch::Used
+        );
+        for input in [&request, &pending] {
+            check_search(&db, input, target(), SemanticSearch::Cached);
+        }
+    }
+
+    #[test]
+    fn clear_query_vectors_evicts_every_target() {
+        let (db, request, subject) = registered();
+        db.vector(&other_target(), subject, &[1.0, 0.0]);
+        for target in [target(), other_target()] {
+            check_search(&db, &request, target, SemanticSearch::Used);
+        }
+        db.clear_query_vectors();
+        for target in [target(), other_target()] {
+            check_search(&db, &request, target, SemanticSearch::Used);
+        }
+    }
+
+    #[test]
+    fn clear_during_embedding_discards_the_reply() {
+        let (db, request, _) = registered();
+        let embedder = fake(target(), |texts, cancel| {
+            db.clear_query_vectors();
+            fixed(target()).embed(texts, cancel)
+        });
+        assert_eq!(
+            run_with(&db, &request, &embedder).semantic,
+            SemanticSearch::Used
+        );
+        check_search(&db, &request, target(), SemanticSearch::Used);
+    }
+
+    #[test]
+    fn concurrent_misses_cache_the_last_reply() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        let (db, request, _) = registered();
+        let (started, entered) = mpsc::channel();
+        let (finished, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let slow = fake(target(), |_, _| {
+            started.send(()).unwrap();
+            resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("second search finishes during embedding");
+            Ok(vec![vec![0.0, 1.0]])
+        });
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| run_with(&db, &request, &slow));
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            let second = check_search(&db, &request, target(), SemanticSearch::Used);
+            finished.send(()).unwrap();
+            assert_eq!(second.candidates, 1);
+            let first = first.join().unwrap();
+            assert_eq!(first.semantic, SemanticSearch::Used);
+            assert_eq!(first.candidates, 0);
+        });
+        assert_eq!(
+            check_search(&db, &request, target(), SemanticSearch::Cached).candidates,
+            0
+        );
+    }
+
+    #[test]
+    fn cache_hits_and_clears_preserve_last_write_at() {
+        let (db, request, _) = registered();
+        let before = last_write(&db);
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        check_search(&db, &request, target(), SemanticSearch::Cached);
+        assert_eq!(last_write(&db), before);
+        db.clear_query_vectors();
+        assert_eq!(last_write(&db), before);
+    }
+
+    #[test]
+    fn disabled_searches_neither_read_nor_store_queries() {
+        let (db, mut request, _) = registered();
+        request.query_vector_cache = SearchInput::default().query_vector_cache;
+        for _ in 0..2 {
+            check_search(&db, &request, target(), SemanticSearch::Used);
+        }
+        request.query_vector_cache = true;
+        check_search(&db, &request, target(), SemanticSearch::Used);
+    }
+
+    #[test]
+    fn disabled_search_keeps_the_previously_cached_vector() {
+        let (db, mut request, _) = registered();
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        request.query_vector_cache = false;
+        let different = fake(target(), |_, _| Ok(vec![vec![0.0, 1.0]]));
+        let disabled = run_with(&db, &request, &different);
+        assert_eq!(disabled.semantic, SemanticSearch::Used);
+        assert_eq!(disabled.candidates, 0);
+        request.query_vector_cache = true;
+        assert_eq!(
+            check_search(&db, &request, target(), SemanticSearch::Cached).candidates,
+            1
+        );
+    }
+}
