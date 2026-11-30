@@ -1,11 +1,12 @@
 //! Vectors of Memories, Claims and Entities.
 //!
-//! The caller calls the embedding API. The core lists what is missing,
-//! stores every chunk of a subject together and never rewrites a stored
-//! Vector.
+//! The core embeds missing subjects and stores their chunks together.
 
 pub(crate) mod math;
+mod step;
 mod storage;
+
+pub use step::{VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport};
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,8 @@ mod tests;
 pub(crate) use self::storage::target_registered;
 
 use rusqlite::{OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope};
@@ -29,6 +31,8 @@ use self::storage::{
     SubjectStorage, VectorCandidates, clear_failures, delete_embeddings, register_target,
     write_candidate_pairs,
 };
+
+pub(crate) const MAX_TEXTS_PER_CALL: u32 = 64;
 
 /// The subjects that must be ready before judgment work is listed.
 pub(crate) const JUDGMENT_VECTOR_SUBJECTS: [VectorSubject; 3] = [
@@ -73,20 +77,16 @@ impl VectorSubjectId {
 
 /// One chunk of a subject that needs a Vector.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VectorChunk {
+pub(crate) struct VectorChunk {
     /// The number of the chunk, from 0.
     pub index: u32,
-    /// The first scalar of the chunk in the subject's text.
-    pub start_char: u32,
-    /// The scalar after the chunk.
-    pub end_char: u32,
     /// The text of the chunk.
     pub text: String,
 }
 
 /// A subject without Vectors for a target, with all of its chunks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MissingVectors {
+pub(crate) struct MissingVectors {
     /// The subject.
     pub subject: VectorSubjectId,
     /// Every chunk, in order. Always non-empty.
@@ -95,7 +95,7 @@ pub struct MissingVectors {
 
 /// The Vector for one numbered chunk of a subject.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ChunkVector {
+pub(crate) struct ChunkVector {
     /// The chunk number returned in [`VectorChunk::index`].
     pub index: u32,
     /// The embedding of the chunk.
@@ -104,16 +104,17 @@ pub struct ChunkVector {
 
 /// The Vectors of every chunk of one subject. Chunks may arrive in any order.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SubjectVectors {
+pub(crate) struct SubjectVectors {
     /// The subject.
     pub subject: VectorSubjectId,
     /// Exactly one Vector for each chunk index.
     pub vectors: Vec<ChunkVector>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 /// Candidate selection for newly stored Vectors in one save call.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SaveVectorsOptions {
+pub(crate) struct SaveVectorsOptions {
     /// Inclusive minimum for Entity name and description matches, on the
     /// `(cosine + 1) / 2` scale. Defaults to 0.80 and accepts 0 through 1.
     pub entity_min_similarity: Option<f64>,
@@ -121,7 +122,7 @@ pub struct SaveVectorsOptions {
 
 /// What `save_vectors` did with one subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveVectorsOutcome {
+pub(crate) enum SaveVectorsOutcome {
     /// Every chunk was stored.
     Saved,
     /// The subject already has Vectors for the target; nothing changed.
@@ -132,7 +133,7 @@ pub enum SaveVectorsOutcome {
 
 /// Why the Vectors of a subject were not stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VectorRejection {
+pub(crate) enum VectorRejection {
     /// No published text exists for the subject.
     SubjectMissing,
     /// The chunk indices do not match the target's chunking.
@@ -210,7 +211,8 @@ impl Core {
     /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
     ///   with other parameters.
     /// - [`crate::Error::Invalid`] for an out-of-range limit or target.
-    pub fn missing_vector_chunks(
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn missing_vector_chunks(
         &self,
         target: &VectorTarget,
         subject: VectorSubject,
@@ -233,37 +235,14 @@ impl Core {
                 return Ok(Vec::new());
             }
 
-            let storage = SubjectStorage::for_subject(subject);
-            let mut statement = reader.prepare_cached(&storage.missing_sql())?;
-            let scope_json = serde_json::Value::Array(scopes).to_string();
-            let mut rows = statement.query(params![target.id, scope_json, limit])?;
-            let mut missing = Vec::new();
-            while let Some(row) = rows.next()? {
-                reader.check()?;
-                let subject = match subject {
-                    VectorSubject::Memory => VectorSubjectId::Memory(row.get(0)?),
-                    VectorSubject::Claim => VectorSubjectId::Claim(row.get(0)?),
-                    VectorSubject::EntityName => VectorSubjectId::EntityName(row.get(0)?),
-                    VectorSubject::EntityDescription => {
-                        VectorSubjectId::EntityDescription(row.get(0)?)
-                    }
-                };
-                let body: String = row.get(1)?;
-                let pieces = split_body(&body, target, || reader.check())?;
-                let mut chunks = Vec::with_capacity(pieces.len());
-                for span in chunk_spans(&pieces) {
-                    reader.check()?;
-                    let (piece, span) = span?;
-                    chunks.push(VectorChunk {
-                        index: span.index,
-                        start_char: span.start,
-                        end_char: span.end,
-                        text: piece.to_owned(),
-                    });
-                }
-                missing.push(MissingVectors { subject, chunks });
-            }
-            Ok(missing)
+            missing_chunks(
+                reader,
+                target,
+                subject,
+                &serde_json::Value::Array(scopes).to_string(),
+                limit,
+                usize::MAX,
+            )
         })
     }
 
@@ -276,7 +255,8 @@ impl Core {
     /// Returns [`crate::Error::VectorTargetMismatch`] if the target is
     /// registered with other parameters, or [`crate::Error::Invalid`] if
     /// either parameter is zero.
-    pub fn save_vectors(
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn save_vectors(
         &self,
         target: &VectorTarget,
         subjects: &[SubjectVectors],
@@ -295,7 +275,8 @@ impl Core {
     /// # Errors
     /// Returns the same errors as [`Self::save_vectors`], and [`Error::Invalid`]
     /// if the Entity similarity floor is outside the inclusive range 0 to 1 or is NaN.
-    pub fn save_vectors_with_options(
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn save_vectors_with_options(
         &self,
         target: &VectorTarget,
         subjects: &[SubjectVectors],
@@ -303,22 +284,55 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<Vec<SaveVectorsOutcome>> {
         cancel.check()?;
-        let entity_min_similarity = options.entity_min_similarity.unwrap_or(0.80);
-        if !(0.0..=1.0).contains(&entity_min_similarity) {
-            return Err(Invalid::new("entity_min_similarity", InvalidReason::OutOfRange).into());
-        }
+        self.save_vector_batch(
+            target,
+            subjects,
+            entity_similarity(options.entity_min_similarity)?,
+            None,
+            cancel,
+            |_, outcomes| Ok(outcomes),
+        )?
+        .ok_or(Error::Corrupt("unexpected Vector deletion check"))
+    }
+
+    fn save_vector_batch<T>(
+        &self,
+        target: &VectorTarget,
+        subjects: &[SubjectVectors],
+        entity_min_similarity: f64,
+        selected_at: Option<i64>,
+        cancel: &Cancel,
+        finish: impl Fn(&Writer<'_>, Vec<SaveVectorsOutcome>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let _save = self.lock_vector_save();
         loop {
             let prepared = self.read(cancel, |reader| {
-                prepare_save(reader, target, subjects, entity_min_similarity)
+                // The ID may already have been registered with different dimensions.
+                if let Some(before) = selected_at
+                    && before != vector_deletions(reader)?
+                {
+                    return Ok(None);
+                }
+                prepare_save(reader, target, subjects, entity_min_similarity).map(Some)
             })?;
+            let Some(prepared) = prepared else {
+                return Ok(None);
+            };
             #[cfg(test)]
             self.run_before_vector_write();
 
-            if let Some(outcomes) = self.write(cancel, |writer| {
-                write_prepared(writer, target, subjects, prepared)
+            if let ControlFlow::Break(result) = self.write(cancel, |writer| {
+                if let Some(before) = selected_at
+                    && before != vector_deletions(writer)?
+                {
+                    return Ok(ControlFlow::Break(None));
+                }
+                let Some(outcomes) = write_prepared(writer, target, subjects, prepared)? else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                Ok(ControlFlow::Break(Some(finish(writer, outcomes)?)))
             })? {
-                return Ok(outcomes);
+                return Ok(result);
             }
         }
     }
@@ -330,7 +344,8 @@ impl Core {
     /// - [`crate::Error::VectorTargetMismatch`] if the target is registered
     ///   with other parameters.
     /// - [`crate::Error::Invalid`] for a target with zero dimensions or chunk size.
-    pub fn mark_vector_failed(
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn mark_vector_failed(
         &self,
         target: &VectorTarget,
         subject: VectorSubjectId,
@@ -367,6 +382,10 @@ impl Core {
     /// Returns an error if the write fails.
     pub fn delete_vectors(&self, target_id: TargetId, cancel: &Cancel) -> Result<u64> {
         self.write(cancel, |writer| {
+            writer.execute(
+                "UPDATE core_state SET vector_deletions = vector_deletions + 1 WHERE id = 1",
+                [],
+            )?;
             let deleted = delete_embeddings(writer, target_id)?;
             clear_failures(writer, target_id)?;
             let removed = writer
@@ -380,10 +399,69 @@ impl Core {
     }
 }
 
+fn missing_chunks(
+    reader: &Reader<'_>,
+    target: &VectorTarget,
+    subject: VectorSubject,
+    scope_json: &str,
+    limit: u32,
+    text_budget: usize,
+) -> Result<Vec<MissingVectors>> {
+    let storage = SubjectStorage::for_subject(subject);
+    let mut statement = reader.prepare_cached(&storage.missing_sql())?;
+    let mut rows = statement.query(params![target.id, scope_json, limit])?;
+    let mut missing = Vec::new();
+    let mut remaining = text_budget;
+    while let Some(row) = rows.next()? {
+        reader.check()?;
+        let subject = match subject {
+            VectorSubject::Memory => VectorSubjectId::Memory(row.get(0)?),
+            VectorSubject::Claim => VectorSubjectId::Claim(row.get(0)?),
+            VectorSubject::EntityName => VectorSubjectId::EntityName(row.get(0)?),
+            VectorSubject::EntityDescription => VectorSubjectId::EntityDescription(row.get(0)?),
+        };
+        let body: String = row.get(1)?;
+        let pieces = split_body(&body, target, || reader.check())?;
+        if !missing.is_empty() && pieces.len() > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(pieces.len());
+        let mut chunks = Vec::with_capacity(pieces.len());
+        for (index, piece) in pieces.into_iter().enumerate() {
+            reader.check()?;
+            chunks.push(VectorChunk {
+                index: u32::try_from(index)
+                    .map_err(|_| Error::Corrupt("too many Vector chunks"))?,
+                text: piece.to_owned(),
+            });
+        }
+        missing.push(MissingVectors { subject, chunks });
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(missing)
+}
+
+fn entity_similarity(value: Option<f64>) -> Result<f64> {
+    let floor = value.unwrap_or(0.80);
+    if !(0.0..=1.0).contains(&floor) {
+        return Err(Invalid::new("entity_min_similarity", InvalidReason::OutOfRange).into());
+    }
+    Ok(floor)
+}
+
+fn vector_deletions(db: &rusqlite::Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT vector_deletions FROM core_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 enum PreparedSave<'a> {
     Rejected(VectorRejection),
     AlreadySaved,
-    Repeat(usize),
     Ready(PreparedSubject<'a>),
 }
 
@@ -395,7 +473,6 @@ struct PreparedSubject<'a> {
 }
 
 struct ChunkSpan {
-    index: u32,
     start: u32,
     end: u32,
 }
@@ -408,20 +485,10 @@ fn prepare_save<'a>(
 ) -> Result<Vec<PreparedSave<'a>>> {
     target_registered(reader, target)?;
     let mut candidates = VectorCandidates::new(entity_min_similarity);
-    let mut earlier_saves = HashMap::new();
     let mut prepared = Vec::with_capacity(subjects.len());
-    for (index, subject) in subjects.iter().enumerate() {
+    for subject in subjects {
         reader.check()?;
-        if let Some(&earlier) = earlier_saves.get(&subject.subject) {
-            // A repeat only counts as saved if the earlier write can still go ahead.
-            prepared.push(PreparedSave::Repeat(earlier));
-            continue;
-        }
-        let entry = prepare_subject(reader, target, subject, &mut candidates)?;
-        if matches!(entry, PreparedSave::Ready(_)) {
-            earlier_saves.insert(subject.subject, index);
-        }
-        prepared.push(entry);
+        prepared.push(prepare_subject(reader, target, subject, &mut candidates)?);
     }
     Ok(prepared)
 }
@@ -474,9 +541,13 @@ fn prepare_subject<'a>(
     }
 
     let mut chunks = Vec::with_capacity(pieces.len());
-    for span in chunk_spans(&pieces) {
+    let mut start = 0;
+    for piece in pieces {
         reader.check()?;
-        chunks.push(span?.1);
+        let end = u32::try_from(start as usize + scalar_len(piece))
+            .map_err(|_| Error::Corrupt("Vector subject exceeds the scalar range"))?;
+        chunks.push(ChunkSpan { start, end });
+        start = end;
     }
     let peers = candidates.select(
         reader,
@@ -522,10 +593,6 @@ fn write_prepared(
         let outcome = match prepared {
             PreparedSave::Rejected(reason) => SaveVectorsOutcome::Rejected(reason),
             PreparedSave::AlreadySaved => SaveVectorsOutcome::AlreadySaved,
-            PreparedSave::Repeat(earlier) => match outcomes[earlier] {
-                SaveVectorsOutcome::Saved => SaveVectorsOutcome::AlreadySaved,
-                outcome => outcome,
-            },
             PreparedSave::Ready(mut prepared) => {
                 let kind = subject.subject.subject();
                 let key = (kind, prepared.row_id);
@@ -573,7 +640,7 @@ fn write_subject(
         insert.execute(params![
             target.id,
             row_id,
-            span.index,
+            chunk.index,
             span.start,
             span.end,
             math::encode(&chunk.vector)
@@ -603,19 +670,4 @@ fn split_body<'a>(
     check()?;
     // The target was validated before splitting, so a zero size means corruption.
     pieces.map_err(|SplitError::DoesNotFit| Error::Corrupt("Vector target chunk size"))
-}
-
-fn chunk_spans<'a>(pieces: &'a [&'a str]) -> impl Iterator<Item = Result<(&'a str, ChunkSpan)>> {
-    let mut start = 0;
-    pieces.iter().enumerate().map(move |(index, &piece)| {
-        let end = start + scalar_len(piece);
-        let too_long = |_| Error::Corrupt("Vector subject exceeds the scalar range");
-        let span = ChunkSpan {
-            index: u32::try_from(index).map_err(too_long)?,
-            start: u32::try_from(start).map_err(too_long)?,
-            end: u32::try_from(end).map_err(too_long)?,
-        };
-        start = end;
-        Ok((piece, span))
-    })
 }

@@ -13,12 +13,12 @@
 | DB と実行制御 | パス解決・フォルダ権限・`spawn_blocking`・実行順と取消しの調整 | [DBを開く](#dbを開く) |
 | 認可と Scope | 接続の認可、読取り／書込み Scope の確定、Scope 管理と remote 正規化 | [接続とScope](#接続とscope) |
 | 保存の前処理 | 本文と Source の伏字化、重複判定キー・会話 ID の付与、Hook・取込み管理 | [保存の前処理](#保存の前処理) |
-| 読取りの入口 | MCP / Dashboard / CLI の整形・文字予算、参照札・cursor、`min_similarity` 設定 | [読取りの入口](#読取りの入口) |
+| 読取りの入口 | MCP / Dashboard / CLI の整形・文字予算、参照札・cursor、検索用の Embedding の許可と診断 | [読取りの入口](#読取りの入口) |
 | 忘却と作り直し | preview / execute、`rebuild_*` の実行 | [忘却と作り直し](#忘却と作り直し) |
 | LLM の実行 | 時機決定、準備〜呼出し〜保存、失敗判定と印付け、Embedding の接続先がないときの `entity`・`claim` の停止と通知、使用量の記録 | [LLMの実行](#llmの実行) |
 | 生成の接続先 | Provider 設定・API キー・`probe`・CLI や独自 `Generator` の実装 | [生成の接続先](#生成の接続先) |
 | モデル・プロンプト変更 | 古い会話の段階的な作り直し、`reopen_llm_judgments`、中断時の再開 | [生成やプロンプトを変えたとき](#生成やプロンプトを変えたとき) |
-| Vector の実行 | 接続先の選定、未計算 Vector の生成と保存、`entity`・`claim` の前の Claim・Entity の Vector の保存、接続先変更時の削除と下限再決定 | [Vectorの実行](#vectorの実行) |
+| Vector の実行 | 接続先と呼出し上限の設定、Scope の許可、試し直しの間隔とログ、接続先変更時の削除と下限再決定 | [Vectorの実行](#vectorの実行) |
 | 書き出しと取込み | JSONL の形式・Hash 検証、バックアップ・復元 | [書き出しと取込み](#書き出しと取込み) |
 
 ---
@@ -50,8 +50,9 @@
 - 参照（`ref`）は保存しません。記録の ID と、`core` が結果に付けて返した記録時点を入れた札にし、権限にはせず、使うときに Scope を確かめます。
 - cursor は保存しません。`find`・`related`・`profiles`・`profile_history` の cursor は `core` のものをそのまま使います。続きの要求には最初と同じ入力（記録時点は最初に渡した値）を渡します。
 - `get` の全文が API の 1 件の上限（256KiB）を超えるときは分けて返し、続きの位置を cursor で渡します。続きを返すたびに `core` から読み直し、前に読んだ本文を持ち越しません。
-- 検索語の Vector は Embedding の部品で作り、部品の接続先と一緒に `search` に渡します。Embedding の時間切れや失敗のときは、Vector を渡さずに字句の検索だけにするかどうかを決め、意味の候補がなかったことを利用者に伝えます。
-- 意味の下限（`min_similarity`）は Worker の設定で接続先ごとに持ち、`search` に渡します。MCP の入力にはしません。どの値なら近いと言えるかは Embedding のモデルで決まり、検索するエージェントには分からないためです。省略したときの 0.78 は、`core` でモデルに合わせて確かめた値ではありません（[検索構造の意味の下限](search.md#意味の下限)）。
+- 検索する Scope のうち 1 つでも Embedding を許可していれば、Worker は選んだ接続先の `Embedder` を `search` に渡します。接続先が停止中のときや試し直しを待つ間は省きます。
+- `search` が `semantic` に `Failed(error)` を返したときは、字句の一致をもとにした結果を利用者に返し、Worker が失敗の理由で試し直しの間隔を決めて診断に出します。
+- 意味の下限は Worker の設定で接続先ごとに持ち、`SearchInput::min_similarity` に渡します。MCP の入力にはしません。どの値なら近いと言えるかは Embedding のモデルで決まり、検索するエージェントには分からないためです。省略したときの 0.78 は、`core` でモデルに合わせて確かめた値ではありません（[検索構造の意味の下限](search.md#意味の下限)）。
 - `core` が返し終えた結果を持ち越しません。削除の直後に、消した内容を返さないためです。
 - 同じ会話の前後の発言を読む操作は、`core` の最初の版にはありません。
 
@@ -75,7 +76,7 @@ Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収
 - **Vector の前提**: LLM の段階を動かすときは、Embedding の接続先を必ず設定します。Vector がないと、同一性判断の候補が名前の一致だけになって表記で結果が振れ、訂正・撤回の候補はできないためです（[構成と検索対象](search.md#構成と検索対象)）。
   - **接続先の設定がないとき**: `entity`・`claim` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たないので、接続先を渡さないと判定の段階は一覧できません。設定を知っているのは Worker です。
   - `LlmWorkQuery::Entity(target)`・`LlmWorkQuery::Claim(target)` に Vector の接続先を渡します。未処理の対象があり Vector が揃わない Scope は `waiting_for_vectors` に入ります。
-  - **待ちの表示**: 状態の表示は `llm_work_status` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。件数を出すだけなら `missing_vector_chunks` は使いません（本文を読み込んで区切るためです）。
+  - **待ちの表示**: 状態の表示は `llm_work_status` の `waiting_for_vectors` を使います（`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れません）。`waiting_for_vectors` に入った Scope の `entity`・`claim` は、判定の対象があり Vector の保存が進むのを待っている状態として利用者に示します。判定の対象がない Scope は待ちに入らないので、Vector の保存がどれだけ残っているかは `count_missing_vectors` の件数で示します。件数の取得では本文を読み込んで区切る必要はありません。
 - **使用量**: `run_llm_step` が呼出しごとに記録します（呼出しの ID・時刻・時間は `core` が作り、Provider とモデルの ID は `Generator::provider_id`・`model_id` から取ります）。Worker が独自の `Generator` を実装するときは、この 2 つの ID を返します。部品の操作で自分で呼ぶときだけ、Worker が `record_llm_usage` で記録します。
 
 ### バッチの送信と再開
@@ -108,7 +109,7 @@ Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収
     - 1 回の書込みで全部を消すので、その間ほかの書込みは待ちます。読取りは止まりません。合成データでは、2,000 会話・Memory 約 1.4 万件の作り直しが約 2 秒でした。時間はほぼ会話の数に比例し、知識が多いほど延びます。
     - 確定する前に取り消したりエラーになったりすると、全体が元に戻ります。そのときは一覧から読み直します。
     - 一覧を読んでいる間に忘却で会話の先頭が変わると、その会話が一覧から漏れることがあります。漏れた会話は元の状態のまま残ります。作り直した後に一覧を読み直し、渡した ID に無い会話が `Done` か `Failed` で残っていれば、それも `rebuild_conversations` に渡します。
-- **Vector**: 作り直した会話の Claim・Entity の Vector を `missing_vector_chunks` で取って保存し直します。保存のたびに同じ Scope・同じ接続先の Vector と比べるので、Scope が大きいと時間がかかります。
+- **Vector**: 作り直した会話の Claim・Entity の Vector を `run_vector_step` で保存し直します。保存のたびに同じ Scope・同じ接続先の Vector と比べるので、Scope が大きいと時間がかかります。
 - **判断を進めるとき**: まとめて消した後は、残った Memory でいつもの抽出を進めます。`contents`・`plan` に進められる仕事が無いときだけ、`entity`・`claim` を進めます。待ち時間や失敗の印がある会話の抽出は後になります。判断の回は進めません。
 - **判断だけをやり直すとき**: 会話を作り直さず、`entity`・`claim` の段階の生成だけを替えたときは、生成を切り替えてから Scope ごとに `reopen_llm_judgments` を呼びます。回を進めた後は前の生成で呼び出しません。失敗した対象ももう一度試すときは `clear_llm_failures` も呼びます。
 - **試してから広げる**: 新しい生成で Scope を作り直す前に、いくつかの会話で試します。作り直した会話の `plan`・`contents` に失敗の印を付けると、前の知識は戻らないためです。
@@ -123,14 +124,15 @@ Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収
 
 ## Vectorの実行
 
-- 使う接続先を決め、Embedding の部品が返す接続先を Vector の操作のたびに渡します。`core` は「今の接続先」を持ちません。LLM の段階を動かすときは、接続先を必ず設定します（[LLMの実行](#llmの実行)）。
-- 公開した Claim・Entity の Vector の保存を進めます。その Scope の Claim・Entity の名前・Entity の説明がすべて Vector か失敗の印を持つまで、`entity`・`claim` の段階の一覧はその Scope を待ちとして返します（[LLMの実行](#llmの実行)）。
-- Embedding が一時的に失敗している間は、Vector が揃わないので `entity`・`claim` の段階は待ちのままです。通信の失敗や混雑のような一時的な失敗には印を付けません。Embedding が 1 つの記録を何度試しても拒むとき（片がモデルの入力の上限を超えるなど）は、その記録に `mark_vector_failed` で印を付けて先へ進めます。1 つの記録のために、その Scope の `entity`・`claim` を止め続けないためです。
-- Entity の名前・説明を保存する Core API は、接続先に応じた `SaveVectorsOptions::entity_min_similarity` を受け取れます。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
-- `missing_vector_chunks` で Vector のない記録を取り、Embedding を呼んで、1 つの記録のすべての片の Vector を `save_vectors` で渡します。失敗を記録に結び付けたいときは、1 つの記録ずつ Embedding に渡します。
-- `core` はどの本文も区切れるので、区切れないことを理由にした印はありません。
-- `save_vectors` が拒んだ記録に印を付けるかは Worker が決めます。`NotComparable`（Embedding がその本文に比べられない値を返した）は記録ごとの失敗なので、印を付けて先へ進めます。`ChunkMismatch`（片の番号が合わない）は Worker の不具合ですが、印を付けずに残すと次の一覧で同じ記録を取り、Embedding を呼び直して同じ理由で拒まれ続けるので、印を付けて記録に残します。`DimensionMismatch`（次元が接続先と違う）は記録ではなく接続先の失敗なので、記録に印を付けず、`HttpEmbedder` が長さの違う応答を返したとき（`InvalidResponse`）と同じように待つ長さを延ばして試し直し、状態に出します。接続先の設定を直すと、待たずに試し直します。なぜ諦めたかは Worker が自分の記録に残します。
-- 接続先を変えたときに、前の接続先の Vector をいつ `delete_vectors` で消すかを決めます。
+Worker は接続先と認証情報から `Embedder` を作り、対象の Scope、呼出し直前に許可を確かめる `admit`、`VectorPolicy` と一緒に `run_vector_step` に渡します。`admit` には Core が選んだ Scope と種類（`VectorSubject`）が渡るので、Worker は実行中の仕事を種類まで記録できます。
+
+- 1 回の Embedding 呼出しで送る片の上限は Worker の設定 `texts_per_call` で決めます（1〜64、既定 8）。Core は Memory、Claim、Entity の名前、Entity の説明の順に、種類ごとに渡された順で Scope を見ます。最初に見つけた種類と Scope から、上限に収まるところまで記録を取ります。先頭の記録だけで上限を超えたときは、呼出しを分け、すべての片が返ってから記録を丸ごと保存します。
+- `Idle` は仕事がないので待ちます。`Ran` には Scope、種類、実際に呼んだ回数、結果が入ります。`NotAdmitted` は次の呼出しの許可が下りず、何も保存せずに終えた結果です。
+- 接続先が複数の片をまとめた要求を拒んだとき（HTTP 400・413・422）は、その要求を二分して送り直します。成功した片の応答は保持し、片を単独で送っても拒まれたときに、その記録を失敗の印の対象にします。同じ記録の残りの片は送りません。印の対象があり、通常の片から比較可能な Vector が 1 本も返っていなければ、短い本文 `memnive` を 1 回送ります。確認でも正しい次元の比較可能な Vector が 1 本返れば印を付けます。確認に失敗したときは最初の拒否を `ApiFailed` で返し、何も保存しません。
+- `Saved` には新しく保存した記録の件数が入り、`marked` には印を付けた記録の ID と理由が入ります。接続先が動いていて個別に拒まれた記録は `InputRejected(状態コード)`、返った Vector に有限でない値があるかノルムが 0 の記録は `NotComparable` です。Worker は ID と理由をログに残せます。
+- `ApiFailed` のときは何も保存せず、記録に印を付けません。Worker が理由をログに残し、試し直す間隔を決めます。応答の本数や次元の違いも接続先の失敗です。
+- Entity の候補の下限は接続先ごとに `VectorPolicy::entity_min_similarity` で渡します。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
+- 前の接続先の Vector をいつ `delete_vectors` で消すかは Worker が決めます。記録を選んでから保存するまでに Vector の削除があれば、Core は何も書かずに `Stale` を返します。Worker は現在の設定で次の仕事を選び直します。
 - Embedding のモデルを替えて接続先を変えたときは、意味の下限も新しいモデルで決め直します。cosine の値の帯はモデルによって違うので、前の下限をそのまま使うと意味の候補が多すぎるかほとんどなくなります。検索語と出てほしい記録・出てほしくない記録の組で似ている度合いを測って下限を選び、両方の値が重なって分けられないときは見逃しと関係の薄い候補のどちらを減らすかを決めて選びます。
 
 ## 書き出しと取込み

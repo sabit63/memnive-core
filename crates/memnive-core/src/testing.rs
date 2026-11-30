@@ -25,6 +25,45 @@ use std::time::{Duration, Instant};
 
 pub mod search_eval;
 
+/// Whole records selected for a storage benchmark.
+pub struct TestMissingVectors(Vec<crate::vector::MissingVectors>);
+
+impl TestMissingVectors {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn chunk_count(&self) -> usize {
+        self.0.iter().map(|record| record.chunks.len()).sum()
+    }
+
+    /// Builds the inputs outside the timed save. The callback receives the record offset.
+    pub fn with_vectors(self, mut vector: impl FnMut(usize) -> Vec<f32>) -> TestVectors {
+        TestVectors(
+            self.0
+                .into_iter()
+                .enumerate()
+                .map(|(offset, record)| SubjectVectors {
+                    subject: record.subject,
+                    vectors: record
+                        .chunks
+                        .into_iter()
+                        .map(|chunk| ChunkVector {
+                            index: chunk.index,
+                            vector: vector(offset),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Prepared inputs for measuring a storage-only save.
+pub struct TestVectors(Vec<SubjectVectors>);
+
 /// A database in its own directory under `target/`, removed when dropped.
 ///
 /// Dereferences to the open [`Core`].
@@ -682,10 +721,40 @@ impl TestDb {
         .expect("write the Entity profile fixture");
     }
 
+    /// Lists whole records for a storage benchmark.
+    pub fn list_test_vectors(
+        &self,
+        target: &VectorTarget,
+        subject: crate::VectorSubject,
+        scope: ScopeId,
+        limit: u32,
+        cancel: &Cancel,
+    ) -> crate::Result<TestMissingVectors> {
+        self.missing_vector_chunks(target, subject, &[scope], limit, cancel)
+            .map(TestMissingVectors)
+    }
+
+    /// Stores the benchmark inputs. Panics if any record was skipped.
+    pub fn save_test_vectors(
+        &self,
+        target: &VectorTarget,
+        batch: &TestVectors,
+        cancel: &Cancel,
+    ) -> crate::Result<()> {
+        let outcomes = self.save_vectors(target, &batch.0, cancel)?;
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| *outcome == SaveVectorsOutcome::Saved),
+            "benchmark Vectors did not all save: {outcomes:?}"
+        );
+        Ok(())
+    }
+
     /// Stores one Vector for a subject whose text fits in a single chunk.
     ///
     /// # Panics
-    /// Panics unless [`Core::save_vectors`] saves the subject.
+    /// Panics if the subject cannot be saved.
     #[track_caller]
     pub fn vector(&self, target: &VectorTarget, subject: VectorSubjectId, vector: &[f32]) {
         let input = SubjectVectors {

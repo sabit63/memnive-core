@@ -76,9 +76,10 @@ CREATE INDEX scope_alias_by_scope ON scope_alias(scope_id);
 CREATE TABLE core_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_write_at INTEGER NOT NULL CHECK (last_write_at >= 0),
+    vector_deletions INTEGER NOT NULL DEFAULT 0 CHECK (vector_deletions >= 0),
     restore_id BLOB NOT NULL CHECK (length(restore_id) = 16)
 ) STRICT;
-INSERT INTO core_state VALUES (1, 0, randomblob(16));
+INSERT INTO core_state (id, last_write_at, restore_id) VALUES (1, 0, randomblob(16));
 
 CREATE TABLE llm_usage (
     batch INTEGER NOT NULL CHECK (batch IN (0, 1)),

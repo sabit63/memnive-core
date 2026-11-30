@@ -1,5 +1,6 @@
 //! Searches original text and published knowledge by text, Vectors and relations.
 
+use crate::api::{ApiError, ApiErrorKind, Embedder};
 use crate::cancel::Cancel;
 use crate::db::{self, Core};
 use crate::error::{Error, Invalid, InvalidReason, Result};
@@ -28,15 +29,16 @@ mod tests;
 
 const DEFAULT_SIMILARITY: f64 = 0.78;
 
-/// The Vector of the query, made by the caller.
 #[derive(Clone, Debug, PartialEq)]
-pub struct QueryVector {
-    /// The target the Vector was made for.
-    pub target: VectorTarget,
-    /// The Vector of the whole query.
-    pub vector: Vec<f32>,
-    /// The lowest similarity (0 to 1) of a semantic candidate, defaulting to 0.78.
-    pub min_similarity: Option<f64>,
+struct QueryVector {
+    target: VectorTarget,
+    vector: Vec<f32>,
+}
+
+impl QueryVector {
+    fn is_valid(&self) -> bool {
+        self.vector.len() == self.target.dimensions as usize && math::is_comparable(&self.vector)
+    }
 }
 
 /// The kinds and states eligible for search results.
@@ -206,8 +208,8 @@ pub struct SearchInput {
     pub scope_ids: Vec<ScopeId>,
     /// The query.
     pub query: String,
-    /// The Vector of the query, for semantic candidates.
-    pub query_vector: Option<QueryVector>,
+    /// The lowest similarity (0 to 1) of a semantic candidate, defaulting to 0.78.
+    pub min_similarity: Option<f64>,
     /// The period for utterance time, falling back to saved time. Claims use
     /// their newest evidence time, and Topics and Entities use publication time.
     pub period: Option<Period>,
@@ -326,9 +328,22 @@ pub struct SearchHit {
     pub unverified: bool,
 }
 
+/// How the search obtained semantic candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticSearch {
+    /// No embedder was supplied or the query contained only whitespace.
+    NotRequested,
+    /// The query was embedded successfully, even if no stored Vector matched.
+    Used,
+    /// Embedding failed. The search continued with lexical matches.
+    Failed(ApiError),
+}
+
 /// The results of one search, closest first within each verification state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchOutput {
+    /// The outcome of embedding the query.
+    pub semantic: SemanticSearch,
     /// The highest-ranked hits, up to the requested limit.
     pub hits: Vec<SearchHit>,
     /// The number of eligible candidates before the limit was applied.
@@ -471,6 +486,8 @@ pub struct SearchExplainHit {
 #[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchExplainOutput {
+    /// The outcome of embedding the query.
+    pub semantic: SemanticSearch,
     /// Hits in the same order as [`Core::search`], with rank breakdowns.
     pub hits: Vec<SearchExplainHit>,
     /// Eligible candidates before `limit`.
@@ -480,6 +497,8 @@ pub struct SearchExplainOutput {
 }
 
 struct PreparedSearch {
+    query_vector: Option<QueryVector>,
+    semantic: SemanticSearch,
     terms: Vec<String>,
     expression: Option<String>,
     scopes: String,
@@ -493,14 +512,11 @@ impl PreparedSearch {
         input: &'a SearchInput,
         options: RankOptions,
     ) -> Result<candidates::Snapshot<'a>> {
-        for &scope in &input.scope_ids {
-            reader.check()?;
-            db::require_scope(reader, scope)?;
-        }
-        let known_at = db::known_at(reader, input.known_at)?;
+        let known_at = search_known_at(reader, input)?;
         Ok(candidates::Snapshot {
             reader,
             scopes: &self.scopes,
+            query_vector: self.query_vector.as_ref(),
             known_at,
             input,
             options,
@@ -508,21 +524,37 @@ impl PreparedSearch {
     }
 }
 
+fn search_known_at(reader: &db::Reader<'_>, input: &SearchInput) -> Result<i64> {
+    for &scope in &input.scope_ids {
+        reader.check()?;
+        db::require_scope(reader, scope)?;
+    }
+    db::known_at(reader, input.known_at)
+}
+
 impl Core {
     /// Returns the closest records by combining lexical, semantic, relation,
     /// correction, period-overlap and optional temporal ranking preferences.
+    /// An embedder receives the whole query once, outside the search transaction.
+    /// Embedding failures other than cancellation are reported in [`SearchOutput::semantic`].
     ///
     /// # Errors
     /// Returns an error for invalid input, unknown Scopes, conflicting Vector
     /// target parameters, cancellation or a failure reading the database.
-    pub fn search(&self, input: &SearchInput, cancel: &Cancel) -> Result<SearchOutput> {
-        let prepared = self.prepare_search(input, cancel)?;
+    pub fn search(
+        &self,
+        input: &SearchInput,
+        embedder: Option<&dyn Embedder>,
+        cancel: &Cancel,
+    ) -> Result<SearchOutput> {
+        let prepared = self.prepare_search(input, embedder, cancel)?;
         self.read(cancel, |reader| {
             let snapshot = prepared.snapshot(reader, input, RankOptions::default())?;
             snapshot.search(
                 &prepared.terms,
                 prepared.expression.as_deref(),
                 prepared.limit,
+                prepared.semantic,
             )
         })
     }
@@ -536,22 +568,28 @@ impl Core {
     pub fn search_explain(
         &self,
         input: &SearchInput,
+        embedder: Option<&dyn Embedder>,
         options: SearchEvalOptions,
         cancel: &Cancel,
     ) -> Result<SearchExplainOutput> {
-        let prepared = self.prepare_search(input, cancel)?;
+        let prepared = self.prepare_search(input, embedder, cancel)?;
         self.read(cancel, |reader| {
             let snapshot = prepared.snapshot(reader, input, options.into())?;
             snapshot.search_explain(
                 &prepared.terms,
                 prepared.expression.as_deref(),
                 prepared.limit,
+                prepared.semantic,
             )
         })
     }
 
-    fn prepare_search(&self, input: &SearchInput, cancel: &Cancel) -> Result<PreparedSearch> {
-        let _ = self;
+    fn prepare_search(
+        &self,
+        input: &SearchInput,
+        embedder: Option<&dyn Embedder>,
+        cancel: &Cancel,
+    ) -> Result<PreparedSearch> {
         cancel.check()?;
         validate_text("query", &input.query, usize::MAX)?;
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
@@ -559,15 +597,8 @@ impl Core {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
         }
         conditions::validate(input)?;
-        if let Some(query) = &input.query_vector {
-            if query.vector.len() != query.target.dimensions as usize
-                || !math::is_comparable(&query.vector)
-            {
-                return Err(Invalid::new("query_vector.vector", InvalidReason::Malformed).into());
-            }
-            if !(0.0..=1.0).contains(&query.min_similarity.unwrap_or(DEFAULT_SIMILARITY)) {
-                return Err(Invalid::new("min_similarity", InvalidReason::OutOfRange).into());
-            }
+        if !(0.0..=1.0).contains(&input.min_similarity.unwrap_or(DEFAULT_SIMILARITY)) {
+            return Err(Invalid::new("min_similarity", InvalidReason::OutOfRange).into());
         }
         let terms = words(&input.query)?;
         let expression = match_expression(&terms, Combine::Any);
@@ -578,11 +609,51 @@ impl Core {
         }
         let scopes = serde_json::to_string(&scope_ids)
             .map_err(|_| Error::Corrupt("failed to encode search Scopes"))?;
+        let (query_vector, semantic) = match embedder {
+            Some(embedder) if !input.query.trim().is_empty() => {
+                self.embed_query(input, embedder, cancel)?
+            }
+            _ => (None, SemanticSearch::NotRequested),
+        };
         Ok(PreparedSearch {
+            query_vector,
+            semantic,
             terms,
             expression,
             scopes,
             limit: limit as usize,
         })
+    }
+
+    fn embed_query(
+        &self,
+        input: &SearchInput,
+        embedder: &dyn Embedder,
+        cancel: &Cancel,
+    ) -> Result<(Option<QueryVector>, SemanticSearch)> {
+        let target = embedder.target();
+        self.read(cancel, |reader| {
+            search_known_at(reader, input)?;
+            crate::vector::target_registered(reader, &target)
+        })?;
+        cancel.check()?;
+        let reply = embedder.embed(&[&input.query], cancel);
+        cancel.check()?;
+        let query = reply.and_then(|vectors| {
+            let [vector] = vectors
+                .try_into()
+                .map_err(|_| ApiErrorKind::InvalidResponse)?;
+            let query = QueryVector { target, vector };
+            if query.is_valid() {
+                Ok(query)
+            } else {
+                Err(ApiErrorKind::InvalidResponse.into())
+            }
+        });
+        match query {
+            Ok(query) => Ok((Some(query), SemanticSearch::Used)),
+            Err(error) if error.kind == ApiErrorKind::Cancelled => Err(Error::Cancelled),
+            Err(error) => Ok((None, SemanticSearch::Failed(error))),
+        }
     }
 }

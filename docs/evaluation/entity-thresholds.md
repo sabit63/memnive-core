@@ -1,6 +1,6 @@
 # Entity 候補の類似度下限を決める
 
-Entity の名前・説明を保存するときの既定値は **0.80** です。呼び出し側は Embedding 接続先ごとに `SaveVectorsOptions::entity_min_similarity` を指定できます。値は `(cosine + 1) / 2` の尺度で、有限な `0.0..=1.0` を受け付け、下限と同じスコアも候補に含めます。検索時の `QueryVector::min_similarity` は独立した設定です。[候補を選ぶ仕様](../design/memory-and-knowledge-graph.md#候補の組と固定する理由)
+Entity の名前・説明を保存するときの既定値は **0.80** です。呼び出し側は Embedding 接続先ごとに `VectorPolicy::entity_min_similarity` を指定できます。値は `(cosine + 1) / 2` の尺度で、有限な `0.0..=1.0` を受け付け、下限と同じスコアも候補に含めます。検索時の `SearchInput::min_similarity` は独立した設定です。[候補を選ぶ仕様](../design/memory-and-knowledge-graph.md#候補の組と固定する理由)
 
 ## モデルと出力次元ごとの参考値
 
@@ -26,15 +26,15 @@ Entity の名前・説明を保存するときの既定値は **0.80** です。
 
 2. 出力の `model` と `dimensions` を確認します。`original` は同梱20ケース（正解の結合先あり9件、なし11件）です。`background` は正解のある9ケースに、別ケースの背景プロフィールを8件ずつ追加します。背景には、結合先のないケースの先頭候補を名前の重複を除いて出現順に使います。元の比較対象は延べ25件、背景込みの9ケースでは延べ85件です。[同梱データ](../../crates/memnive-core/prompt-cases/entity.json)
 3. 各下限の `retained`（候補に残った正解数）、`missed`（取りこぼしたケース ID）、`candidates`（候補総数）を比較します。評価コードは名前・説明を個別に埋め込み、ケースと下限ごとに新しい DB を作り、既存プロフィールの後に比較元を保存します。同名一致と名前・説明の Vector 候補を合わせ、同じプロフィールを1回と数えます。既定値の `original` は全モデルで `retained=9/9`、候補総数は表の順に24・25・25件です。[検証コード](../../crates/memnive-core/src/llm/tests/entity_threshold.rs)
-4. 運用値を選ぶときは、実際に扱う略称・別言語表記の同一 Entity と、同名・別対象の例を含む別のデータでも比較します。上位5件が競合する数の背景プロフィールを入れ、必要な正解が残る値の中で比較候補数を見て選びます。既存 DB の保存済み Vector は再保存しても `AlreadySaved` になるため、下限ごとに同じ入力から評価用 DB を作ります。
+4. 運用値を選ぶときは、実際に扱う略称・別言語表記の同一 Entity と、同名・別対象の例を含む別のデータでも比較します。上位5件が競合する数の背景プロフィールを入れ、必要な正解が残る値の中で比較候補数を見て選びます。保存済みの記録は次の Vector の対象から外れるため、下限ごとに同じ入力から評価用 DB を作ります。
 
 ## Core に渡す
 
 ```rust
-use memnive_core::SaveVectorsOptions;
+use memnive_core::VectorPolicy;
 
-let options = SaveVectorsOptions { entity_min_similarity: Some(0.85) };
-let outcomes = core.save_vectors_with_options(&target, &subjects, options, &cancel)?;
+let policy = VectorPolicy { entity_min_similarity: Some(0.85), ..VectorPolicy::default() };
+let step = core.run_vector_step(&scope_ids, &embedder, &admit, &policy, &cancel)?;
 ```
 
-3引数の `save_vectors` と `SaveVectorsOptions::default()` はどちらも `0.80` を使います。変更した値は、その呼び出しで新しく保存する Entity の名前・説明に適用されます。既存の候補の組は保持されます。Worker 本体の接続先設定への組み込みは別リポジトリでの作業です。
+`entity_min_similarity` を省略したときは `0.80` を使います。変更した値は、その呼び出しで新しく保存する Entity の名前・説明に適用されます。既存の候補の組は保持されます。Worker 本体の接続先設定への組み込みは別リポジトリでの作業です。

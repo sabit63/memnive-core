@@ -159,6 +159,7 @@ impl SubjectStorage {
         )
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn subject_row_sql(&self) -> String {
         format!(
             "SELECT s.row_id FROM {} AS s JOIN scope ON scope.scope_id = s.scope_id \

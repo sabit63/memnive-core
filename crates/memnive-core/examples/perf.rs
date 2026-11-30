@@ -13,16 +13,31 @@
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
-    AcceptedGenerators, CallId, Cancel, ChunkVector, ClaimId, CompleteLlmOutcome, ConversationId,
-    EntityId, FindInput, FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef,
-    LeaseLlmRequests, LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, QueryVector, RecordKind,
-    RelatedInput, SaveInput, SaveManyOutcome, SaveVectorsOutcome, ScopeId, SearchInput, SearchRef,
-    Stage, SubjectVectors, TargetId, TargetKey, VectorSubject, VectorTarget,
+    AcceptedGenerators, ApiError, CallId, Cancel, ClaimId, CompleteLlmOutcome, ConversationId,
+    Embedder, EntityId, FindInput, FindTargets, GeneratorId, GroupId, InputId, KnowledgeRef,
+    LeaseLlmRequests, LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, RecordKind,
+    RelatedInput, SaveInput, SaveManyOutcome, ScopeId, SearchInput, SearchRef, Stage, TargetId,
+    TargetKey, VectorSubject, VectorTarget,
 };
 use memnive_core::{ProfileHistoryInput, ProfilesInput};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+struct FixedEmbedder {
+    target: VectorTarget,
+    vector: Vec<f32>,
+}
+
+impl Embedder for FixedEmbedder {
+    fn target(&self) -> VectorTarget {
+        self.target
+    }
+
+    fn embed(&self, texts: &[&str], _: &Cancel) -> Result<Vec<Vec<f32>>, ApiError> {
+        Ok(vec![self.vector.clone(); texts.len()])
+    }
+}
 
 const SYLLABLES: [&str; 20] = [
     "ka", "mi", "to", "re", "su", "no", "ha", "li", "ve", "do", "pa", "ru", "ne", "go", "shi",
@@ -309,34 +324,21 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
             .expect("record synthetic LLM usage");
     }
 
-    // Memory Vectors, the way a Worker fills them in.
+    // Time listing and saving Memory Vectors separately.
     let mut calls = Vec::new();
     let (_, time) = timed(|| {
         loop {
             let (missing, listed) = timed(|| {
-                db.missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 100, &cancel)
+                db.list_test_vectors(&target, VectorSubject::Memory, scope, 100, &cancel)
                     .expect("list the missing Vectors")
             });
             if missing.is_empty() {
                 break;
             }
-            let vectors = missing
-                .iter()
-                .map(|subject| SubjectVectors {
-                    subject: subject.subject,
-                    vectors: subject
-                        .chunks
-                        .iter()
-                        .map(|chunk| ChunkVector {
-                            index: chunk.index,
-                            vector: random.vector(dimensions),
-                        })
-                        .collect(),
-                })
-                .collect::<Vec<_>>();
+            let vectors = missing.with_vectors(|_| random.vector(dimensions));
             let (_, saved) = timed(|| {
-                db.save_vectors(&target, &vectors, &cancel)
-                    .expect("save the Vectors")
+                db.save_test_vectors(&target, &vectors, &cancel)
+                    .expect("save the Vectors");
             });
             calls.push((listed, saved));
         }
@@ -398,41 +400,22 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                 let mut times = Vec::new();
                 loop {
                     let missing = db
-                        .missing_vector_chunks(&target, field, &[scope], 100, &cancel)
+                        .list_test_vectors(&target, field, scope, 100, &cancel)
                         .expect("list the missing knowledge Vectors");
                     if missing.is_empty() {
                         break;
                     }
-                    let vectors = missing
-                        .into_iter()
-                        .map(|subject| SubjectVectors {
-                            subject: subject.subject,
-                            vectors: subject
-                                .chunks
-                                .iter()
-                                .map(|chunk| ChunkVector {
-                                    index: chunk.index,
-                                    vector: random.vector(dimensions),
-                                })
-                                .collect(),
-                        })
-                        .collect::<Vec<_>>();
+                    let vectors = missing.with_vectors(|_| random.vector(dimensions));
                     if field == VectorSubject::Claim && times.len() == concurrent_from {
                         let (stop, finished) = mpsc::channel();
                         let saves =
                             threads.spawn(move || measure_concurrent_saves(db, scope, &finished));
                         concurrent = Some((stop, saves));
                     }
-                    let (outcomes, saved) = timed(|| {
-                        db.save_vectors(&target, &vectors, &cancel)
-                            .expect("save the knowledge Vectors")
+                    let (_, saved) = timed(|| {
+                        db.save_test_vectors(&target, &vectors, &cancel)
+                            .expect("save the knowledge Vectors");
                     });
-                    assert!(
-                        outcomes
-                            .iter()
-                            .all(|outcome| *outcome == SaveVectorsOutcome::Saved),
-                        "{field:?} Vectors did not all save: {outcomes:?}"
-                    );
                     times.push(saved);
                     if let Some((stop, _)) = &concurrent
                         && times.len() == claim_batches
@@ -550,19 +533,16 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
         find(None, everything(), None)
     });
 
-    let search = |query: &str, vector: Option<Vec<f32>>| {
+    let search = |query: &str, embedder: Option<&dyn Embedder>| {
         db.search(
             &SearchInput {
                 scope_ids: vec![scope],
                 query: query.to_owned(),
-                query_vector: vector.map(|vector| QueryVector {
-                    target: data.target,
-                    vector,
-                    min_similarity: Some(0.0),
-                }),
+                min_similarity: Some(0.0),
                 limit: Some(10),
                 ..SearchInput::default()
             },
+            embedder,
             &cancel,
         )
         .expect("search")
@@ -591,13 +571,16 @@ fn reads(db: &TestDb, random: &mut Random, data: &Data, dimensions: usize) {
         search(&common, None)
     });
     println!("    candidates: {}", output.candidates);
-    let vector = random.vector(dimensions);
+    let embedder = FixedEmbedder {
+        target: data.target,
+        vector: random.vector(dimensions),
+    };
     let output = measure("search: common words and a Vector", 3, || {
-        search(&common, Some(vector.clone()))
+        search(&common, Some(&embedder))
     });
     println!("    candidates: {}", output.candidates);
     let output = measure("search: rare words and a Vector", 3, || {
-        search(&rare, Some(vector.clone()))
+        search(&rare, Some(&embedder))
     });
     println!("    candidates: {}", output.candidates);
 }
@@ -954,20 +937,14 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
     for length in [20_000, 80_000, 1_000_000] {
         let unbroken = db.memory_with(&TestMemory::new(scope, &"a".repeat(length)));
         let (missing, time) = timed(|| {
-            db.missing_vector_chunks(&data.target, VectorSubject::Memory, &[scope], 100, &cancel)
+            db.list_test_vectors(&data.target, VectorSubject::Memory, scope, 100, &cancel)
                 .expect("list the missing Vectors")
         });
         report(
             &format!("missing_vector_chunks: {length} letters without a break"),
             time,
         );
-        println!(
-            "    chunks: {}",
-            missing
-                .iter()
-                .map(|subject| subject.chunks.len())
-                .sum::<usize>()
-        );
+        println!("    chunks: {}", missing.chunk_count());
         let (_, time) = timed(|| db.forget(scope, &[unbroken], &cancel).expect("forget"));
         report("  forget it again", time);
     }

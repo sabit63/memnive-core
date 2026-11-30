@@ -356,7 +356,7 @@ fn reopening_resumes_a_scope_with_a_partially_merged_index() {
         words: Some("amethystmarker".into()),
         ..FindInput::default()
     };
-    let search_before = db.search(&search, &cancel).unwrap();
+    let search_before = db.search(&search, None, &cancel).unwrap();
     let find_before = db.find(&find, &cancel).unwrap();
     let get_before = db.get(keep, kept, &cancel).unwrap();
     assert_eq!(search_before.hits.len(), 1);
@@ -378,7 +378,7 @@ fn reopening_resumes_a_scope_with_a_partially_merged_index() {
     );
     assert_eq!(db.pending_scope_deletions(&cancel).unwrap(), 1);
     assert!(contains(&database_bytes(&db), b"xerasuremarker"));
-    assert_eq!(db.search(&search, &cancel).unwrap(), search_before);
+    assert_eq!(db.search(&search, None, &cancel).unwrap(), search_before);
     assert_eq!(db.find(&find, &cancel).unwrap(), find_before);
     assert_eq!(db.get(keep, kept, &cancel).unwrap(), get_before);
     db.close();
@@ -404,7 +404,7 @@ fn reopening_resumes_a_scope_with_a_partially_merged_index() {
     );
     assert!(!db.truncate_is_pending());
     assert!(!contains(&database_bytes(&db), b"xerasuremarker"));
-    assert_eq!(db.search(&search, &cancel).unwrap(), search_before);
+    assert_eq!(db.search(&search, None, &cancel).unwrap(), search_before);
     assert_eq!(db.get(keep, kept, &cancel).unwrap(), get_before);
 }
 

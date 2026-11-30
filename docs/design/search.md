@@ -42,7 +42,7 @@
 | `export_memories` | Scope の原文をすべて | Memory を `row_id` の順に、すべての属性と全文で。ページごと |
 | `list_conversations` | Scope にどの会話があり、抽出はどこまで済んだか | 最初の Memory の時刻順に、会話の ID・最初の入力 ID・最初と最後の時刻・件数・抽出の状態・古いかどうかをページで返します。選んだ会話は `rebuild_conversations` でまとめて作り直せます（[会話セッションの一覧](llm-execution.md#会話セッションの一覧)） |
 
-- `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さに使う検索語の Vector は呼び出し側が Embedding の部品で作って渡し、`core` は検索語を片に区切りません。
+- `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さを調べるときは、呼び出し側が `search` に `Embedder` を渡します。`core` は入力と接続先を確かめ、検索語を区切らずにそのまま 1 回送ります。通信中は読取り接続を占めず、応答の後に検索の読取りを始めます。
 - `core` は読取りの結果を保存しません。続きの位置は呼び出し側が持ち回ります。`find`・`related`・`profiles`・`profile_history` の cursor は文字列、`export_memories` と `list_conversations` は位置を表す値です。同じ会話の前後の発言を読む操作は最初の版には入れていません。
 
 ## 構成と検索対象
@@ -54,8 +54,8 @@
 | 呼び出し側がしていること | 新しい Memory から作られるもの | `search` で見つかるもの |
 | --- | --- | --- |
 | `save` だけ | 原文と全文索引 | 原文の字句検索。知識の条件を付けると原文は未確認になります |
-| さらに `save_vectors` | 上記に加えて、原文の Vector | 原文の字句・意味検索 |
-| さらに LLM の 4 つの段階と、公開した Claim・Entity の `save_vectors` | 上記に加えて、Claim・Topic・Entity とその Vector（Topic にはありません）、訂正・撤回の判断、共通プロフィールへの所属と知識の索引 | 原文と知識の字句・意味検索、関係をたどった候補、保存済みの値による条件判定 |
+| さらに `run_vector_step` | 上記に加えて、原文の Vector | 原文の字句・意味検索 |
+| さらに LLM の 4 つの段階と、公開した Claim・Entity の `run_vector_step` | 上記に加えて、Claim・Topic・Entity とその Vector（Topic にはありません）、訂正・撤回の判断、共通プロフィールへの所属と知識の索引 | 原文と知識の字句・意味検索、関係をたどった候補、保存済みの値による条件判定 |
 
 原文は保存した直後から字句で検索できます。Vector と知識は、呼び出し側が作って保存した後に加わります。
 
@@ -68,7 +68,7 @@
 ```mermaid
 flowchart TB
     M["Memory原文"] --> F["memory_fts（原文の字句索引）"]
-    M --> V["memory_vector（save_vectors）"]
+    M --> V["memory_vector（run_vector_step）"]
     M --> L["LLMの段階<br/>plan・contents"]
     L --> K["Claim・Topic・Entity"]
     K --> KF["knowledge_fts（知識の字句索引）"]
@@ -141,7 +141,7 @@ cursor は DB に保存せず、文字列にして返します（[find/cursor.rs
 | 経路 | 対象 |
 | --- | --- |
 | 字句で直接 | 検索語のどれかを含む記録（OR）。原文は `memory_fts`、Claim の本文・Topic の見出し・Entity の呼称と説明は `knowledge_fts`。共通プロフィールの名前に一致すると、記録時点でその名前が開いていて、そのプロフィールに所属している Entity が候補になります |
-| 意味で直接 | 検索語の Vector が渡されたとき、同じ接続先の Vector を持つ原文・Claim・Entity。片ごとに cosine を `(cos+1)/2` で 0〜1 に直し、記録の片のうち一番高い値を使います。下限（既定 0.78）以上が候補です |
+| 意味で直接 | 検索語の Embedding が成功したとき、同じ接続先の Vector を持つ原文・Claim・Entity。片ごとに cosine を `(cos+1)/2` で 0〜1 に直し、記録の片のうち一番高い値を使います。下限（既定 0.78）以上が候補です |
 | 関係をたどって | 検索の種類に Claim が入っているとき、直接で見つかった Topic と Entity を入口にし、所属・関係する Claim を候補に足します。Entity の入口は、記録時点で同じ共通プロフィールに所属する Entity の Claim まで広げます |
 | 訂正・撤回先へ | 検索の種類に Claim が入っているとき、直接で見つかった Claim を入口にし、記録時点で開いている訂正・撤回の判断（`corrects`・`withdraws`）の向きに沿って公開済みの訂正・撤回先 Claim を多段 BFS で最後までたどって候補に足します |
 
@@ -184,7 +184,7 @@ Topic と Entity は、検索の種類に入っていなくても Claim が入�
 
 ### 意味の下限
 
-意味の下限（`QueryVector::min_similarity`）は要求ごとに渡します。省略すると `0.78` です。値は `(cos+1)/2` で直した似ている度合いで、0.78 は cosine で約 0.56 です。
+意味の下限（`SearchInput::min_similarity`）は要求ごとに渡します。省略すると `0.78` です。`Embedder` を省いたときも下限は有限な 0〜1 の値に限ります。値は `(cos+1)/2` で直した似ている度合いで、0.78 は cosine で約 0.56 です。
 
 RRF は順位だけを使うので、似ている度合いの値そのものが効くのはこの下限だけです。下限で決まるのは次の 3 つです。
 
@@ -235,7 +235,7 @@ Entity の保存時に候補の組を作る下限も同じ尺度を使います�
 
 ### 結果
 
-結果（`SearchOutput`）は、ヒットの一覧・候補の数・使った記録時点（`known_at`）を持ちます。ヒット（`SearchHit`）は、Scope ID・同点の順に使った時刻・記録・字句の一致の値（IDF 重み付き被覆率）・似ている度合い（測ったときだけ）・未確認の印を持ちます。
+結果（`SearchOutput`）は、ヒットの一覧・候補の数・使った記録時点（`known_at`）・検索語の Embedding の結果（`semantic`）を持ちます。ヒット（`SearchHit`）は、Scope ID・同点の順に使った時刻・記録・字句の一致の値（IDF 重み付き被覆率）・似ている度合い（測ったときだけ）・未確認の印を持ちます。
 
 | 種類 | 記録の中身 |
 | --- | --- |
@@ -251,7 +251,7 @@ let output = core.search(
     &SearchInput {
         scope_ids: vec![scope],
         query: "本番ログの保持期間".into(),
-        query_vector: Some(QueryVector { target, vector, min_similarity: None }),
+        min_similarity: None,
         conditions: SearchConditions {
             position: Some(Position::Planned),
             validity: Some(SearchValidity::Period {
@@ -268,6 +268,7 @@ let output = core.search(
         known_at: Some(known_at),
         ..SearchInput::default()
     },
+    Some(&embedder),
     &cancel,
 )?;
 ```
@@ -424,26 +425,23 @@ if let Some(hit) = page.hits.first() {
 
 `core` は Vector と LLM を使うかどうかの設定を持ちません。呼び出し側が渡すものと保存したものだけで動きます。
 
-この節が扱うのは、次の 2 つの場合の挙動です。表には、渡した接続先や Vector が登録と合わないときの扱いも並べます。
-
-- Embedding の失敗などで、検索語の Vector を渡せないとき
-- LLM の段階を進めていないとき
-
 LLM の段階を Vector なしで進める構成は想定しません。LLM の段階を進めるなら、公開した Claim・Entity の Vector も保存します（[構成と検索対象](#構成と検索対象)）。
 
-| 呼び出し側の状態 | `search` の挙動 |
+| 条件 | `search` の挙動 |
 | --- | --- |
-| 検索語の Vector を渡さない | 字句と関係の候補だけで並べます。保存済みの Vector は使いません |
-| 渡した接続先が登録されていない（Vector の保存も失敗の印もない） | 意味の候補を作らず、字句と関係の候補だけで並べます。エラーにしません |
-| 渡した接続先の次元か最大の字数が登録と違う | `VectorTargetMismatch` で拒みます。失敗の印だけでも接続先は登録されるので、Vector を 1 度も保存していなくても拒みます |
-| 検索語の Vector や下限が不正 | 入力の誤り（`Invalid`）です。長さが次元と違う、有限でない値を含む、長さ（ノルム）が 0、下限が 0〜1 の外、最大の字数が 0 のときです |
+| `Embedder` を省いた、または検索語が空白だけ | Embedding を呼ばず、`semantic` は `NotRequested` です。空文字列は入力の誤りです |
+| 渡した接続先が登録されていない（Vector の保存も失敗の印もない） | 検索語を送り、成功すれば `Used` です。検索では接続先を登録しません。同じ接続先の保存済み Vector がなければ意味の候補は空です |
+| 渡した接続先の次元か最大の字数が登録と違う | Embedding を呼ぶ前に `VectorTargetMismatch` で拒みます。失敗の印だけでも接続先は登録されるので、Vector を 1 度も保存していなくても拒みます |
+| 下限が不正、または使う接続先の次元か最大の字数が 0 | Embedding を呼ぶ前に `Invalid` で拒みます |
+| Embedding が失敗した | `Failed(error)` と字句の一致をもとにした結果を返します。応答が 1 本でない、次元が違う、有限でない値を含む、ノルムが 0 のときの理由は `InvalidResponse` です |
+| Embedding が取消しを返した、または通信中に取消しの旗が立った | 検索全体を `Cancelled` で打ち切ります |
 | LLM の段階を進めない | 新しい原文から知識は増えません。保存済みの Claim・Topic・Entity・判断はそのまま検索できます |
 
 `related` は Vector を使いません。LLM の段階を進めていなければ知識がないので、原文を起点にした 1 歩先は空です。
 
 `profiles` と `profile_history` は保存済みの所属・名前・判断を読み、Vector や LLM を呼びません。同一性判断を進めていないときは、公開済みの Entity ごとに単独のプロフィールが返ります。
 
-意味の近さだけで見つかっていた記録は、検索語の Vector を渡さないと見つからなくなる場合があります。`core` は意味の候補を作れなかったことを結果の値では知らせません。呼び出し側が、Vector を渡したかどうかと Embedding の呼出しが失敗したかどうかを知っています。
+`NotRequested` と `Failed` のときも、字句で見つけた記録から関係をたどります。`Used` は検索語の Vector を作れたことを表します。下限を満たす記録が 0 件でも `Used` です。
 
 ## 実装の入口
 

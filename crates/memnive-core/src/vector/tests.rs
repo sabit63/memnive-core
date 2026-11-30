@@ -11,7 +11,7 @@ use super::{
     VectorRejection, VectorSubject, VectorSubjectId, VectorTarget,
 };
 
-fn target(value: u8) -> VectorTarget {
+pub(super) fn target(value: u8) -> VectorTarget {
     VectorTarget {
         id: TargetId::from_bytes([value; 32]),
         dimensions: 2,
@@ -19,7 +19,7 @@ fn target(value: u8) -> VectorTarget {
     }
 }
 
-fn subjects(
+pub(super) fn subjects(
     db: &TestDb,
     scope: ScopeId,
     [body, text, name, description]: [&str; 4],
@@ -140,7 +140,7 @@ fn missing_and_save_agree_on_lossless_scalar_ranges_and_save_never_rewrites() {
         ("one ", "two", 4, 7),
         ("abc", "a\u{301}d", 3, 6),
     ];
-    for ((subject, text), (first, last, middle, end)) in
+    for ((subject, text), (first, last, _, _)) in
         subjects.into_iter().zip(texts).zip(expected_pieces)
     {
         let expected = vec![MissingVectors {
@@ -148,14 +148,10 @@ fn missing_and_save_agree_on_lossless_scalar_ranges_and_save_never_rewrites() {
             chunks: vec![
                 VectorChunk {
                     index: 0,
-                    start_char: 0,
-                    end_char: middle,
                     text: first.to_owned(),
                 },
                 VectorChunk {
                     index: 1,
-                    start_char: middle,
-                    end_char: end,
                     text: last.to_owned(),
                 },
             ],
@@ -457,9 +453,9 @@ fn an_oversized_grapheme_is_listed_in_scalar_chunks_and_saved() {
             listed[0]
                 .chunks
                 .iter()
-                .map(|chunk| (chunk.text.as_str(), chunk.start_char, chunk.end_char))
+                .map(|chunk| chunk.text.as_str())
                 .collect::<Vec<_>>(),
-            [("a", 0, 1), ("\u{301}", 1, 2)]
+            ["a", "\u{301}"]
         );
         assert_eq!(db.count("vector_target"), targets, "listing reads only");
         assert_eq!(db.count("vector_failure"), 0, "listing reads only");
@@ -469,7 +465,13 @@ fn an_oversized_grapheme_is_listed_in_scalar_chunks_and_saved() {
             db.save_vectors(&target, &batch, &cancel).unwrap(),
             [SaveVectorsOutcome::Saved]
         );
-        assert_eq!(stored_chunks(&db, target.id, subject.subject()).len(), 2);
+        assert_eq!(
+            stored_chunks(&db, target.id, subject.subject())
+                .into_iter()
+                .map(|(index, start, end, _)| (index, start, end))
+                .collect::<Vec<_>>(),
+            [(0, 0, 1), (1, 1, 2)]
+        );
         assert!(pending(&db, &target, subject, &[scope], 10).is_empty());
     }
 }
@@ -1299,13 +1301,11 @@ fn forgetting_a_prepared_subject_leaves_no_vector_or_pair_for_it() {
 
     let batch = [
         input(missing, &[&[1.0, 0.0]]),
-        input(missing, &[]),
         input(surviving, &[&[1.0, 0.0]]),
     ];
     assert_eq!(
         db.save_vectors(&target, &batch, &Cancel::new()).unwrap(),
         [
-            SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing),
             SaveVectorsOutcome::Rejected(VectorRejection::SubjectMissing),
             SaveVectorsOutcome::Saved,
         ]
@@ -1425,28 +1425,6 @@ fn duplicate_missing_and_out_of_range_chunk_indices_store_nothing() {
         assert_eq!(db.count("memory_vector"), 0);
         assert_eq!(db.count("vector_target"), 0);
     }
-}
-
-#[test]
-fn repeated_subjects_see_only_successful_earlier_saves() {
-    let db = TestDb::new();
-    let scope = db.scope("local");
-    let subject = VectorSubjectId::Memory(db.memory(scope, "text"));
-    let batch = [
-        input(subject, &[]),
-        input(subject, &[&[1.0, 0.0]]),
-        input(subject, &[]),
-    ];
-
-    assert_eq!(
-        db.save_vectors(&target(1), &batch, &Cancel::new()).unwrap(),
-        [
-            SaveVectorsOutcome::Rejected(VectorRejection::ChunkMismatch),
-            SaveVectorsOutcome::Saved,
-            SaveVectorsOutcome::AlreadySaved,
-        ]
-    );
-    assert_eq!(db.count("memory_vector"), 1);
 }
 
 #[test]

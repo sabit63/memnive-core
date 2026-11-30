@@ -1,10 +1,12 @@
 //! Flows across operations, through the public API only.
 
+mod common;
+
+use common::FixedEmbedder;
 use memnive_core::{
-    AliasKind, CallId, Cancel, ChunkVector, Core, Error, FindInput, GeneratorId, InputId,
-    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, SaveInput, SaveManyOutcome,
-    SaveVectorsOutcome, ScopeAlias, ScopeId, ScopeKind, Stage, SubjectVectors, TargetId, TargetKey,
-    VectorSubject, VectorSubjectId, VectorTarget,
+    AliasKind, CallId, Cancel, Core, Error, FindInput, GeneratorId, LlmCallResult, LlmUsageRecord,
+    LlmWorkQuery, Period, SaveInput, SaveManyOutcome, ScopeAlias, ScopeId, ScopeKind, Stage,
+    TargetId, TargetKey, VectorPolicy, VectorStep, VectorStepOutcome, VectorSubject, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -90,38 +92,26 @@ fn target() -> VectorTarget {
 }
 
 /// Embeds every Memory the core reports as missing, the way a Worker would.
-fn embed_missing(core: &Core, scope: ScopeId) -> Vec<InputId> {
-    let cancel = Cancel::new();
-    let missing = core
-        .missing_vector_chunks(&target(), VectorSubject::Memory, &[scope], 100, &cancel)
-        .unwrap();
-    let vectors = missing
-        .iter()
-        .map(|subject| SubjectVectors {
-            subject: subject.subject,
-            vectors: subject
-                .chunks
-                .iter()
-                .map(|chunk| ChunkVector {
-                    index: chunk.index,
-                    vector: vec![1.0, chunk.text.chars().count() as f32],
-                })
-                .collect(),
-        })
-        .collect::<Vec<_>>();
-    let outcomes = core.save_vectors(&target(), &vectors, &cancel).unwrap();
-    assert!(
-        outcomes
-            .iter()
-            .all(|outcome| *outcome == SaveVectorsOutcome::Saved)
-    );
-    missing
-        .iter()
-        .map(|subject| match subject.subject {
-            VectorSubjectId::Memory(id) => id,
-            other => panic!("unexpected subject {other:?}"),
-        })
-        .collect()
+fn embed_missing(core: &Core, scope: ScopeId) -> u32 {
+    let mut count = 0;
+    while let VectorStep::Ran(report) = core
+        .run_vector_step(
+            &[scope],
+            &FixedEmbedder(target()),
+            &|_, _| true,
+            &VectorPolicy::default(),
+            &Cancel::new(),
+        )
+        .unwrap()
+    {
+        assert_eq!(report.subject, VectorSubject::Memory);
+        let VectorStepOutcome::Saved { saved, marked } = report.outcome else {
+            panic!("unexpected step {report:?}");
+        };
+        assert!(marked.is_empty());
+        count += saved;
+    }
+    count
 }
 
 #[test]
@@ -149,8 +139,8 @@ fn a_forgotten_memory_leaves_no_trace_and_its_key_can_be_used_again() {
 
     // The long body is cut into several chunks; both Memories get Vectors.
     let embedded = embed_missing(core, scope);
-    assert_eq!(embedded, [kept, forgotten]);
-    assert!(embed_missing(core, scope).is_empty());
+    assert_eq!(embedded, 2);
+    assert_eq!(embed_missing(core, scope), 0);
     assert!(db.files_contain(b"quillfeather"));
 
     assert_eq!(
@@ -177,15 +167,15 @@ fn a_forgotten_memory_leaves_no_trace_and_its_key_can_be_used_again() {
     // The key went with the row: the same request is a new input now.
     let again = core.save(&secret, &cancel).unwrap();
     assert_ne!(again, forgotten);
-    assert_eq!(embed_missing(core, scope), [again]);
+    assert_eq!(embed_missing(core, scope), 1);
 
     db.reopen();
     let core = db.core();
     assert!(core.get(scope, again, &cancel).unwrap().is_some());
-    assert!(embed_missing(core, scope).is_empty());
+    assert_eq!(embed_missing(core, scope), 0);
     // One chunk for the short body, two for the long one.
     assert_eq!(core.delete_vectors(target().id, &cancel).unwrap(), 3);
-    assert_eq!(embed_missing(core, scope).len(), 2);
+    assert_eq!(embed_missing(core, scope), 2);
 }
 
 #[test]

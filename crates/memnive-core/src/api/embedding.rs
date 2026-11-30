@@ -14,7 +14,13 @@ use crate::{Cancel, Error, Invalid, InvalidReason, TargetId, VectorTarget};
 
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 const DIMENSIONS: RangeInclusive<u32> = 1..=8192;
-const BATCH_SIZE: usize = 64;
+
+#[derive(Clone, Copy)]
+enum Validation {
+    Comparable,
+    ForStorage,
+}
+
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Sends texts to an OpenAI-compatible embeddings endpoint in batches of up to 64.
@@ -76,12 +82,42 @@ impl HttpEmbedder {
     /// a single valid Vector of 1–8192 dimensions.
     pub fn probe(endpoint: &HttpEndpoint, cancel: &Cancel) -> Result<u32, ApiError> {
         let url = embeddings_url(endpoint.parsed_url());
-        let vectors = request_embeddings(endpoint, &url, &["memnive"], DIMENSIONS, cancel);
+        let vectors = request_embeddings(
+            endpoint,
+            &url,
+            &["memnive"],
+            DIMENSIONS,
+            Validation::Comparable,
+            cancel,
+        );
         unless_cancelled(cancel, vectors).and_then(|vectors| {
             let vector = vectors.first().ok_or(ApiErrorKind::InvalidResponse)?;
             // The response validation bounds the length to DIMENSIONS.
             Ok(vector.len() as u32)
         })
+    }
+
+    fn embed_batches(
+        &self,
+        texts: &[&str],
+        cancel: &Cancel,
+        validation: Validation,
+    ) -> Result<Vec<Vec<f32>>, ApiError> {
+        let dimensions = self.target.dimensions;
+        let embedded = texts
+            .chunks(crate::vector::MAX_TEXTS_PER_CALL as usize)
+            .try_fold(Vec::with_capacity(texts.len()), |mut vectors, batch| {
+                vectors.extend(request_embeddings(
+                    &self.endpoint,
+                    &self.url,
+                    batch,
+                    dimensions..=dimensions,
+                    validation,
+                    cancel,
+                )?);
+                Ok(vectors)
+            });
+        unless_cancelled(cancel, embedded)
     }
 }
 
@@ -91,21 +127,15 @@ impl Embedder for HttpEmbedder {
     }
 
     fn embed(&self, texts: &[&str], cancel: &Cancel) -> Result<Vec<Vec<f32>>, ApiError> {
-        let dimensions = self.target.dimensions;
-        let embedded = texts.chunks(BATCH_SIZE).try_fold(
-            Vec::with_capacity(texts.len()),
-            |mut vectors, batch| {
-                vectors.extend(request_embeddings(
-                    &self.endpoint,
-                    &self.url,
-                    batch,
-                    dimensions..=dimensions,
-                    cancel,
-                )?);
-                Ok(vectors)
-            },
-        );
-        unless_cancelled(cancel, embedded)
+        self.embed_batches(texts, cancel, Validation::Comparable)
+    }
+
+    fn embed_for_storage(
+        &self,
+        texts: &[&str],
+        cancel: &Cancel,
+    ) -> Result<Vec<Vec<f32>>, ApiError> {
+        self.embed_batches(texts, cancel, Validation::ForStorage)
     }
 }
 
@@ -118,6 +148,7 @@ fn request_embeddings(
     url: &Url,
     texts: &[&str],
     dimensions: RangeInclusive<u32>,
+    validation: Validation,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<f32>>, ApiError> {
     let body = json!({
@@ -136,13 +167,19 @@ fn request_embeddings(
         },
         cancel,
     )?;
-    Ok(parse_embeddings(&bytes, texts.len(), dimensions)?)
+    Ok(parse_embeddings(
+        &bytes,
+        texts.len(),
+        dimensions,
+        validation,
+    )?)
 }
 
 fn parse_embeddings(
     bytes: &[u8],
     count: usize,
     dimensions: RangeInclusive<u32>,
+    validation: Validation,
 ) -> Result<Vec<Vec<f32>>, ApiErrorKind> {
     let invalid = ApiErrorKind::InvalidResponse;
     let text = std::str::from_utf8(bytes).map_err(|_| invalid)?;
@@ -160,7 +197,10 @@ fn parse_embeddings(
             .filter(|slot| slot.is_none())
             .ok_or(invalid)?;
         let length = u32::try_from(entry.embedding.len()).map_err(|_| invalid)?;
-        if !dimensions.contains(&length) || !math::is_comparable(&entry.embedding) {
+        if !dimensions.contains(&length)
+            || (matches!(validation, Validation::Comparable)
+                && !math::is_comparable(&entry.embedding))
+        {
             return Err(invalid);
         }
         *slot = Some(entry.embedding);
@@ -392,13 +432,13 @@ mod tests {
     fn parses_ordered_vectors_and_rejects_malformed_responses() {
         for &(case, body) in INVALID_RESPONSES {
             assert_eq!(
-                parse_embeddings(body.as_bytes(), 2, 1..=1),
+                parse_embeddings(body.as_bytes(), 2, 1..=1, Validation::Comparable),
                 Err(ApiErrorKind::InvalidResponse),
                 "{case}",
             );
         }
         assert_eq!(
-            parse_embeddings(INVALID_UTF8_RESPONSE, 1, 1..=1),
+            parse_embeddings(INVALID_UTF8_RESPONSE, 1, 1..=1, Validation::Comparable),
             Err(ApiErrorKind::InvalidResponse),
         );
         let bom = concat!(
@@ -406,7 +446,7 @@ mod tests {
             r#"{"data":[{"index":1,"embedding":[2]},{"index":0,"embedding":[1.25]}]}"#,
         );
         assert_eq!(
-            parse_embeddings(bom.as_bytes(), 2, 1..=1),
+            parse_embeddings(bom.as_bytes(), 2, 1..=1, Validation::Comparable),
             Ok(vec![vec![1.25], vec![2.0]]),
         );
     }
@@ -427,6 +467,45 @@ mod tests {
                 "{case}",
             );
         }
+    }
+
+    #[test]
+    fn vector_step_marks_only_the_record_with_a_zero_http_embedding() {
+        use crate::testing::TestDb;
+        use crate::{VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorSubjectId};
+
+        let db = TestDb::new();
+        let scope = db.scope("p");
+        let bad = db.memory(scope, "zero");
+        let _ = db.memory(scope, "good");
+        let response = Canned::json(
+            200,
+            r#"{"data":[{"index":1,"embedding":[1]},{"index":0,"embedding":[0]}]}"#,
+        );
+        let server = TestServer::start(vec![response]);
+        let embedder = embedder(&server, 1);
+        let run = || {
+            db.run_vector_step(
+                &[scope],
+                &embedder,
+                &|_, _| true,
+                &VectorPolicy::default(),
+                &Cancel::new(),
+            )
+            .unwrap()
+        };
+        let VectorStep::Ran(report) = run() else {
+            panic!("expected a Vector step")
+        };
+        assert_eq!(
+            report.outcome,
+            VectorStepOutcome::Saved {
+                saved: 1,
+                marked: vec![(VectorSubjectId::Memory(bad), VectorMark::NotComparable)],
+            }
+        );
+        assert_eq!(run(), VectorStep::Idle);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]

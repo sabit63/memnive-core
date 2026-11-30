@@ -1,9 +1,12 @@
 //! Reads, writes, deletions and a backup at the same time, through the
 //! public API, on a real file.
 
+mod common;
+
+use common::FixedEmbedder;
 use memnive_core::{
-    Cancel, ChunkVector, Core, FindInput, InputId, SaveInput, SaveVectorsOutcome, ScopeId,
-    ScopeKind, SearchInput, SubjectVectors, TargetId, VectorSubject, VectorTarget,
+    Cancel, Core, FindInput, InputId, SaveInput, ScopeId, ScopeKind, SearchInput, TargetId,
+    VectorPolicy, VectorStep, VectorStepOutcome, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -98,31 +101,8 @@ fn operations_from_many_threads_leave_a_sound_database() {
         // Embeds whatever is missing, the way a Worker would.
         threads.spawn(|| {
             while !done.load(Ordering::SeqCst) {
-                let missing = core
-                    .missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 20, &cancel)
-                    .unwrap();
-                let vectors = missing
-                    .iter()
-                    .map(|subject| SubjectVectors {
-                        subject: subject.subject,
-                        vectors: subject
-                            .chunks
-                            .iter()
-                            .map(|chunk| ChunkVector {
-                                index: chunk.index,
-                                vector: vec![1.0, 0.5],
-                            })
-                            .collect(),
-                    })
-                    .collect::<Vec<_>>();
-                for outcome in core.save_vectors(&target, &vectors, &cancel).unwrap() {
-                    // A subject forgotten since the list was read is rejected, not stored.
-                    assert!(matches!(
-                        outcome,
-                        SaveVectorsOutcome::Saved
-                            | SaveVectorsOutcome::AlreadySaved
-                            | SaveVectorsOutcome::Rejected(_)
-                    ));
+                if let VectorStep::Ran(report) = core.run_vector_step(&[scope], &FixedEmbedder(target), &|_, _| true, &VectorPolicy::default(), &cancel).unwrap() {
+                    assert!(matches!(report.outcome, VectorStepOutcome::Saved { marked, .. } if marked.is_empty()));
                 }
             }
         });
@@ -166,6 +146,7 @@ fn operations_from_many_threads_leave_a_sound_database() {
                             limit: Some(10),
                             ..SearchInput::default()
                         },
+                        None,
                         &cancel,
                     )
                     .unwrap();
