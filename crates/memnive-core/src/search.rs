@@ -30,9 +30,9 @@ mod tests;
 const DEFAULT_SIMILARITY: f64 = 0.78;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct QueryVector {
-    pub(crate) target: VectorTarget,
-    pub(crate) vector: Vec<f32>,
+struct QueryVector {
+    target: VectorTarget,
+    vector: Vec<f32>,
 }
 
 impl QueryVector {
@@ -573,36 +573,6 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<SearchExplainOutput> {
         let prepared = self.prepare_search(input, embedder, cancel)?;
-        self.explain_prepared(input, &prepared, options, cancel)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn search_explain_with_vector(
-        &self,
-        input: &SearchInput,
-        vector: Option<QueryVector>,
-        options: SearchEvalOptions,
-        cancel: &Cancel,
-    ) -> Result<SearchExplainOutput> {
-        let mut prepared = self.prepare_search(input, None, cancel)?;
-        if let Some(query) = vector {
-            if !query.is_valid() {
-                return Err(Invalid::new("query_vector.vector", InvalidReason::Malformed).into());
-            }
-            prepared.query_vector = Some(query);
-            prepared.semantic = SemanticSearch::Used;
-        }
-        self.explain_prepared(input, &prepared, options, cancel)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    fn explain_prepared(
-        &self,
-        input: &SearchInput,
-        prepared: &PreparedSearch,
-        options: SearchEvalOptions,
-        cancel: &Cancel,
-    ) -> Result<SearchExplainOutput> {
         self.read(cancel, |reader| {
             let snapshot = prepared.snapshot(reader, input, options.into())?;
             snapshot.search_explain(

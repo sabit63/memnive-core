@@ -13,15 +13,15 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::api::Embedder;
+use crate::api::{ApiError, ApiErrorKind, Embedder};
 use crate::cancel::Cancel;
 use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId, TopicId};
 use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
 use crate::search::{
-    ChannelContribution, CorrectionPriority, QueryVector, RecencyAxis, SearchConditions,
-    SearchEvalOptions, SearchExplainOutput, SearchHit, SearchInput, SearchRanking, SearchRecord,
-    SearchRef, SearchScope, SearchTimeRange, SearchValidity, ValidPeriodMode,
+    ChannelContribution, CorrectionPriority, RecencyAxis, SearchConditions, SearchEvalOptions,
+    SearchHit, SearchInput, SearchRanking, SearchRecord, SearchRef, SearchScope, SearchTimeRange,
+    SearchValidity, SemanticSearch, ValidPeriodMode,
 };
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::types::{Period, RecordKind, VectorTarget};
@@ -402,6 +402,31 @@ pub struct EmbedItem {
     pub text: String,
     /// Lowercase hex SHA-256 of `text`.
     pub sha256: String,
+}
+
+/// Serves the cached embedding for one evaluation query.
+struct CachedQueryEmbedder<'a> {
+    target: VectorTarget,
+    text: &'a str,
+    entry: &'a CachedVectorEntry,
+}
+
+impl Embedder for CachedQueryEmbedder<'_> {
+    fn target(&self) -> VectorTarget {
+        self.target
+    }
+
+    fn embed(&self, texts: &[&str], cancel: &Cancel) -> Result<Vec<Vec<f32>>, ApiError> {
+        if cancel.is_cancelled() {
+            return Err(ApiErrorKind::Cancelled.into());
+        }
+        if texts != [self.text] {
+            return Err(ApiErrorKind::InvalidResponse.into());
+        }
+        let vector = decode_f32_le_b64(&self.entry.vector_f32_le_b64)
+            .map_err(|_| ApiErrorKind::InvalidResponse)?;
+        Ok(vec![vector])
+    }
 }
 
 /// Built evaluation database plus symbolic-ID lookup tables.
@@ -1396,11 +1421,30 @@ impl EvalWorkspace {
         options: SearchEvalOptions,
         cancel: &Cancel,
     ) -> Result<QueryEvalResult, String> {
-        let (input, vector) = self.build_search_input(query)?;
-        let output: SearchExplainOutput = self
+        let input = self.build_search_input(query)?;
+        let cached = match (
+            query.input.use_vector,
+            &self.vector_cache,
+            self.vector_target,
+        ) {
+            (true, Some(cache), Some(target)) => Some(CachedQueryEmbedder {
+                target,
+                text: &input.query,
+                entry: &cache.entries[&format!("query:{}", query.id)],
+            }),
+            _ => None,
+        };
+        let embedder = cached.as_ref().map(|cached| cached as &dyn Embedder);
+        let output = self
             .db
-            .search_explain_with_vector(&input, vector, options, cancel)
+            .search_explain(&input, embedder, options, cancel)
             .map_err(|error| format!("search {:?} failed: {error}", query.id))?;
+        if let SemanticSearch::Failed(error) = output.semantic {
+            return Err(format!(
+                "cached embedding for query {:?} failed: {error}",
+                query.id
+            ));
+        }
 
         let mut ranked_ids = Vec::with_capacity(output.hits.len());
         let mut verified_ids = Vec::new();
@@ -1536,10 +1580,7 @@ impl EvalWorkspace {
         })
     }
 
-    fn build_search_input(
-        &self,
-        query: &EvalQuery,
-    ) -> Result<(SearchInput, Option<QueryVector>), String> {
+    fn build_search_input(&self, query: &EvalQuery) -> Result<SearchInput, String> {
         let spec = &query.input;
         let scope_ids = spec.scopes.iter().map(|s| self.scopes[s]).collect();
         let kinds = match &spec.kinds {
@@ -1584,22 +1625,7 @@ impl EvalWorkspace {
             .map(parse_timestamp_ms)
             .transpose()?;
 
-        let query_vector = if spec.use_vector {
-            if let (Some(cache), Some(target)) = (&self.vector_cache, &self.vector_target) {
-                let entry = &cache.entries[&format!("query:{}", query.id)];
-                let vector = decode_f32_le_b64(&entry.vector_f32_le_b64)?;
-                Some(QueryVector {
-                    target: *target,
-                    vector,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let input = SearchInput {
+        Ok(SearchInput {
             scope_ids,
             query: spec.query.clone(),
             min_similarity: spec
@@ -1623,8 +1649,7 @@ impl EvalWorkspace {
             known_since,
             known_at,
             limit: spec.limit,
-        };
-        Ok((input, query_vector))
+        })
     }
 }
 
@@ -2116,8 +2141,7 @@ mod tests {
             .iter()
             .find(|q| q.id == "corr-07-hybrid-now")
             .unwrap();
-        let (mut input, vector) = workspace.build_search_input(query).unwrap();
-        assert!(vector.is_none());
+        let mut input = workspace.build_search_input(query).unwrap();
         input.limit = Some(1);
         for (checkpoint, expected) in [("t1_initial", "c_ret_v1"), ("t3_closed", "c_ret_v2")] {
             input.known_at = Some(workspace.checkpoints[checkpoint]);

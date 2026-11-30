@@ -460,7 +460,7 @@ fn excerpts_use_scalar_offsets_at_lexical_match_or_strongest_vector_chunk() {
         .missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 1, &cancel)
         .unwrap();
     let chunks = &missing[0].chunks;
-    let last_start = chunks.last().unwrap().start_char as usize;
+    let last_start = body.chars().count() - chunks.last().unwrap().text.chars().count();
     assert!(last_start > 2_000);
     let mut vectors: Vec<_> = chunks
         .iter()

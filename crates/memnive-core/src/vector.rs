@@ -14,7 +14,7 @@ mod tests;
 pub(crate) use self::storage::target_registered;
 
 use rusqlite::{OptionalExtension, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use crate::cancel::Cancel;
@@ -80,10 +80,6 @@ impl VectorSubjectId {
 pub(crate) struct VectorChunk {
     /// The number of the chunk, from 0.
     pub index: u32,
-    /// The first scalar of the chunk in the subject's text.
-    pub start_char: u32,
-    /// The scalar after the chunk.
-    pub end_char: u32,
     /// The text of the chunk.
     pub text: String,
 }
@@ -431,13 +427,11 @@ fn missing_chunks(
         }
         remaining = remaining.saturating_sub(pieces.len());
         let mut chunks = Vec::with_capacity(pieces.len());
-        for span in chunk_spans(&pieces) {
+        for (index, piece) in pieces.into_iter().enumerate() {
             reader.check()?;
-            let (piece, span) = span?;
             chunks.push(VectorChunk {
-                index: span.index,
-                start_char: span.start,
-                end_char: span.end,
+                index: u32::try_from(index)
+                    .map_err(|_| Error::Corrupt("too many Vector chunks"))?,
                 text: piece.to_owned(),
             });
         }
@@ -468,7 +462,6 @@ fn vector_deletions(db: &rusqlite::Connection) -> Result<i64> {
 enum PreparedSave<'a> {
     Rejected(VectorRejection),
     AlreadySaved,
-    Repeat(usize),
     Ready(PreparedSubject<'a>),
 }
 
@@ -480,7 +473,6 @@ struct PreparedSubject<'a> {
 }
 
 struct ChunkSpan {
-    index: u32,
     start: u32,
     end: u32,
 }
@@ -493,20 +485,10 @@ fn prepare_save<'a>(
 ) -> Result<Vec<PreparedSave<'a>>> {
     target_registered(reader, target)?;
     let mut candidates = VectorCandidates::new(entity_min_similarity);
-    let mut earlier_saves = HashMap::new();
     let mut prepared = Vec::with_capacity(subjects.len());
-    for (index, subject) in subjects.iter().enumerate() {
+    for subject in subjects {
         reader.check()?;
-        if let Some(&earlier) = earlier_saves.get(&subject.subject) {
-            // A repeat only counts as saved if the earlier write can still go ahead.
-            prepared.push(PreparedSave::Repeat(earlier));
-            continue;
-        }
-        let entry = prepare_subject(reader, target, subject, &mut candidates)?;
-        if matches!(entry, PreparedSave::Ready(_)) {
-            earlier_saves.insert(subject.subject, index);
-        }
-        prepared.push(entry);
+        prepared.push(prepare_subject(reader, target, subject, &mut candidates)?);
     }
     Ok(prepared)
 }
@@ -559,9 +541,13 @@ fn prepare_subject<'a>(
     }
 
     let mut chunks = Vec::with_capacity(pieces.len());
-    for span in chunk_spans(&pieces) {
+    let mut start = 0;
+    for piece in pieces {
         reader.check()?;
-        chunks.push(span?.1);
+        let end = u32::try_from(start as usize + scalar_len(piece))
+            .map_err(|_| Error::Corrupt("Vector subject exceeds the scalar range"))?;
+        chunks.push(ChunkSpan { start, end });
+        start = end;
     }
     let peers = candidates.select(
         reader,
@@ -607,10 +593,6 @@ fn write_prepared(
         let outcome = match prepared {
             PreparedSave::Rejected(reason) => SaveVectorsOutcome::Rejected(reason),
             PreparedSave::AlreadySaved => SaveVectorsOutcome::AlreadySaved,
-            PreparedSave::Repeat(earlier) => match outcomes[earlier] {
-                SaveVectorsOutcome::Saved => SaveVectorsOutcome::AlreadySaved,
-                outcome => outcome,
-            },
             PreparedSave::Ready(mut prepared) => {
                 let kind = subject.subject.subject();
                 let key = (kind, prepared.row_id);
@@ -658,7 +640,7 @@ fn write_subject(
         insert.execute(params![
             target.id,
             row_id,
-            span.index,
+            chunk.index,
             span.start,
             span.end,
             math::encode(&chunk.vector)
@@ -688,19 +670,4 @@ fn split_body<'a>(
     check()?;
     // The target was validated before splitting, so a zero size means corruption.
     pieces.map_err(|SplitError::DoesNotFit| Error::Corrupt("Vector target chunk size"))
-}
-
-fn chunk_spans<'a>(pieces: &'a [&'a str]) -> impl Iterator<Item = Result<(&'a str, ChunkSpan)>> {
-    let mut start = 0;
-    pieces.iter().enumerate().map(move |(index, &piece)| {
-        let end = start + scalar_len(piece);
-        let too_long = |_| Error::Corrupt("Vector subject exceeds the scalar range");
-        let span = ChunkSpan {
-            index: u32::try_from(index).map_err(too_long)?,
-            start: u32::try_from(start).map_err(too_long)?,
-            end: u32::try_from(end).map_err(too_long)?,
-        };
-        start = end;
-        Ok((piece, span))
-    })
 }
