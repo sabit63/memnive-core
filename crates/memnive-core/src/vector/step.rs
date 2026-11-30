@@ -123,7 +123,8 @@ fn select(
 
 impl Core {
     /// Embeds a prefix of whole records of one kind in one Scope. Each call
-    /// requires fresh admission. After the last response, saving runs to completion.
+    /// requires fresh admission for the selected Scope and kind. After the last
+    /// response, saving runs to completion.
     ///
     /// # Errors
     /// Returns an error for invalid policy or target parameters, unknown Scopes,
@@ -132,7 +133,7 @@ impl Core {
         &self,
         scope_ids: &[ScopeId],
         embedder: &dyn Embedder,
-        admit: &dyn Fn(ScopeId) -> bool,
+        admit: &dyn Fn(ScopeId, VectorSubject) -> bool,
         policy: &VectorPolicy,
         cancel: &Cancel,
     ) -> Result<VectorStep> {
@@ -159,6 +160,7 @@ impl Core {
             embedder,
             admit,
             scope: selection.scope_id,
+            subject: selection.subject,
             cancel,
             dimensions: target.dimensions as usize,
             limit: policy.texts_per_call as usize,
@@ -214,8 +216,9 @@ impl CallFailure {
 
 struct EmbeddingCalls<'a> {
     embedder: &'a dyn Embedder,
-    admit: &'a dyn Fn(ScopeId) -> bool,
+    admit: &'a dyn Fn(ScopeId, VectorSubject) -> bool,
     scope: ScopeId,
+    subject: VectorSubject,
     cancel: &'a Cancel,
     dimensions: usize,
     limit: usize,
@@ -321,7 +324,7 @@ impl EmbeddingCalls<'_> {
         if self.cancel.is_cancelled() {
             return Err(CallFailure::Cancelled);
         }
-        if !(self.admit)(self.scope) {
+        if !(self.admit)(self.scope, self.subject) {
             return Err(CallFailure::NotAdmitted);
         }
         if self.cancel.is_cancelled() {

@@ -72,7 +72,7 @@ fn selects_kind_before_scope_and_preserves_the_given_scope_order() {
                 .run_vector_step(
                     &[first, second],
                     &embedder(good),
-                    &|scope| scope == scope_id,
+                    &|scope, kind| scope == scope_id && kind == subject,
                     &VectorPolicy::default(),
                     &Cancel::new(),
                 )
@@ -111,7 +111,7 @@ fn packs_a_prefix_and_splits_only_the_calls_for_an_oversized_record() {
     };
     let run = || {
         ran(db
-            .run_vector_step(&[scope], &fake, &|_| true, &policy, &Cancel::new())
+            .run_vector_step(&[scope], &fake, &|_, _| true, &policy, &Cancel::new())
             .unwrap())
     };
     for (expected_calls, records, chunks) in [(1, 2, 2), (2, 1, 5), (1, 1, 6)] {
@@ -153,7 +153,7 @@ fn checks_admission_before_each_call_and_never_partially_saves() {
             .run_vector_step(
                 &[scope],
                 &fake,
-                &|s| {
+                &|s, _| {
                     assert_eq!(s, scope);
                     checks.set(checks.get() + 1);
                     checks.get() <= allowed
@@ -201,7 +201,7 @@ fn provider_and_shape_errors_leave_the_batch_pending() {
             .run_vector_step(
                 &[scope],
                 &embedder(|_, _| reply.clone()),
-                &|_| true,
+                &|_, _| true,
                 &VectorPolicy::default(),
                 &Cancel::new(),
             )
@@ -243,7 +243,7 @@ fn isolates_one_rejected_record_and_advances_to_the_next_scope() {
         db.run_vector_step(
             &[first, second],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -294,7 +294,7 @@ fn a_comparable_chunk_confirms_the_provider_for_a_later_rejection() {
             .run_vector_step(
                 &[scope],
                 &fake,
-                &|_| true,
+                &|_, _| true,
                 &VectorPolicy {
                     texts_per_call: 1,
                     ..Default::default()
@@ -336,7 +336,7 @@ fn splits_a_rejected_eight_chunk_record_and_saves_both_halves() {
         .run_vector_step(
             &[scope],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -371,7 +371,7 @@ fn a_non_comparable_neighbor_cannot_confirm_an_input_rejection() {
         .run_vector_step(
             &[scope],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -414,7 +414,7 @@ fn unsuccessful_probe_preserves_the_first_error_and_leaves_every_record_pending(
             .run_vector_step(
                 &[scope],
                 &fake,
-                &|_| true,
+                &|_, _| true,
                 &VectorPolicy::default(),
                 &Cancel::new(),
             )
@@ -447,7 +447,7 @@ fn provider_failure_during_retry_discards_both_vectors_and_marks() {
         .run_vector_step(
             &[scope],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -473,8 +473,8 @@ fn admission_denied_before_retry_or_probe_leaves_every_record_pending() {
             *calls.lock().unwrap() += 1;
             Err(ApiErrorKind::HttpStatus(400).into())
         });
-        let admit = |id| {
-            assert_eq!(id, scope);
+        let admit = |id, kind| {
+            assert_eq!((id, kind), (scope, VectorSubject::Memory));
             checks.set(checks.get() + 1);
             checks.get() <= allowed
         };
@@ -517,7 +517,7 @@ fn marks_only_non_comparable_records_and_saves_healthy_neighbors() {
         db.run_vector_step(
             &[scope],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -557,7 +557,7 @@ fn deletion_during_embedding_prevents_registration_and_marks() {
         .run_vector_step(
             &[scope],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -581,7 +581,7 @@ fn deletion_after_preparation_is_checked_in_the_write_transaction() {
         .run_vector_step(
             &[scope],
             &embedder(good),
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -606,7 +606,7 @@ fn forgotten_and_already_saved_records_do_not_count_as_saved_or_marked() {
         .run_vector_step(
             &[scope],
             &fake,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
@@ -624,7 +624,7 @@ fn cancellation_stops_calls_but_preserves_a_completed_response() {
     let cancel = Cancel::new();
     let stopped = embedder(|_, _| Err(ApiErrorKind::Cancelled.into()));
     assert!(matches!(
-        db.run_vector_step(&[scope], &stopped, &|_| true, &policy, &cancel),
+        db.run_vector_step(&[scope], &stopped, &|_, _| true, &policy, &cancel),
         Err(Error::Cancelled)
     ));
     assert_eq!(db.count("vector_target"), 0);
@@ -634,7 +634,7 @@ fn cancellation_stops_calls_but_preserves_a_completed_response() {
     });
     assert_eq!(
         ran(db
-            .run_vector_step(&[scope], &completed, &|_| true, &policy, &cancel)
+            .run_vector_step(&[scope], &completed, &|_, _| true, &policy, &cancel)
             .unwrap())
         .outcome,
         saved(1)
@@ -651,7 +651,7 @@ fn idle_for_empty_scopes_or_no_work_and_validates_policy_before_calling() {
         db.run_vector_step(
             scopes,
             &fake,
-            &|_| panic!("no work to admit"),
+            &|_, _| panic!("no work to admit"),
             &policy,
             &Cancel::new(),
         )

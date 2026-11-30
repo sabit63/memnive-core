@@ -488,7 +488,7 @@ mod tests {
             db.run_vector_step(
                 &[scope],
                 &embedder,
-                &|_| true,
+                &|_, _| true,
                 &VectorPolicy::default(),
                 &Cancel::new(),
             )

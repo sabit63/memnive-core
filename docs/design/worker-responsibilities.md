@@ -124,7 +124,7 @@ Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収
 
 ## Vectorの実行
 
-Worker は接続先と認証情報から `Embedder` を作り、対象の Scope、呼出し直前に Scope の許可を確かめる `admit`、`VectorPolicy` と一緒に `run_vector_step` に渡します。
+Worker は接続先と認証情報から `Embedder` を作り、対象の Scope、呼出し直前に許可を確かめる `admit`、`VectorPolicy` と一緒に `run_vector_step` に渡します。`admit` には Core が選んだ Scope と種類（`VectorSubject`）が渡るので、Worker は実行中の仕事を種類まで記録できます。
 
 - 1 回の Embedding 呼出しで送る片の上限は Worker の設定 `texts_per_call` で決めます（1〜64、既定 8）。Core は Memory、Claim、Entity の名前、Entity の説明の順に、種類ごとに渡された順で Scope を見ます。最初に見つけた種類と Scope から、上限に収まるところまで記録を取ります。先頭の記録だけで上限を超えたときは、呼出しを分け、すべての片が返ってから記録を丸ごと保存します。
 - `Idle` は仕事がないので待ちます。`Ran` には Scope、種類、実際に呼んだ回数、結果が入ります。`NotAdmitted` は次の呼出しの許可が下りず、何も保存せずに終えた結果です。

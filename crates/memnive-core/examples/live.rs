@@ -362,7 +362,7 @@ fn embed_missing(core: &Core, embedder: &HttpEmbedder, scope: ScopeId, cancel: &
         .run_vector_step(
             &[scope],
             embedder,
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             cancel,
         )

@@ -101,7 +101,7 @@ fn operations_from_many_threads_leave_a_sound_database() {
         // Embeds whatever is missing, the way a Worker would.
         threads.spawn(|| {
             while !done.load(Ordering::SeqCst) {
-                if let VectorStep::Ran(report) = core.run_vector_step(&[scope], &FixedEmbedder(target), &|_| true, &VectorPolicy::default(), &cancel).unwrap() {
+                if let VectorStep::Ran(report) = core.run_vector_step(&[scope], &FixedEmbedder(target), &|_, _| true, &VectorPolicy::default(), &cancel).unwrap() {
                     assert!(matches!(report.outcome, VectorStepOutcome::Saved { marked, .. } if marked.is_empty()));
                 }
             }

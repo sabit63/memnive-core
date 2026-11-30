@@ -98,7 +98,7 @@ fn embed_missing(core: &Core, scope: ScopeId) -> u32 {
         .run_vector_step(
             &[scope],
             &FixedEmbedder(target()),
-            &|_| true,
+            &|_, _| true,
             &VectorPolicy::default(),
             &Cancel::new(),
         )
