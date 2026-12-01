@@ -200,7 +200,7 @@ fn lease_listed(
             entity_comparison: None,
             chunk: None,
         };
-        if let Some(at) = work.first_pending_saved_at
+        if let Some(at) = work.last_pending_saved_at
             && (spec.plan_ready_before.is_some_and(|cutoff| at > cutoff)
                 || leased.requests.len() >= spec.limit as usize)
         {
@@ -255,10 +255,10 @@ fn lease_listed(
             }
             if leased.requests.len() == spec.limit as usize {
                 if index + 1 < count
-                    && work.first_pending_saved_at.is_some()
+                    && work.last_pending_saved_at.is_some()
                     && available(&reader, t.scope_id, t.target_key, t.stage, now)? > 0
                 {
-                    leased.next_ready_at = work.first_pending_saved_at;
+                    leased.next_ready_at = work.last_pending_saved_at;
                 }
                 break;
             }
@@ -465,18 +465,18 @@ impl Core {
                 pending_unleased: 0,
                 active_requests: active_count(reader, &scopes, query.stage(), now)?,
                 waiting_for_vectors: list.waiting_for_vectors,
-                earliest_pending_saved_at: None,
+                earliest_last_saved_at: None,
             };
             for work in list.work {
                 reader.check()?;
                 let count = available(reader, work.scope_id, work.target_key, query.stage(), now)?;
                 status.pending_unleased += count;
                 if count > 0
-                    && let Some(at) = work.first_pending_saved_at
+                    && let Some(at) = work.last_pending_saved_at
                 {
-                    status.earliest_pending_saved_at = Some(
+                    status.earliest_last_saved_at = Some(
                         status
-                            .earliest_pending_saved_at
+                            .earliest_last_saved_at
                             .map_or(at, |other| other.min(at)),
                     );
                 }

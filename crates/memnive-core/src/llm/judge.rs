@@ -29,7 +29,7 @@ pub(in crate::llm) fn work(scope_id: ScopeId, target_key: TargetKey) -> LlmWork 
     LlmWork {
         scope_id,
         target_key,
-        first_pending_saved_at: None,
+        last_pending_saved_at: None,
     }
 }
 

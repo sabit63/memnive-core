@@ -28,7 +28,8 @@ pub struct LeaseLlmRequests<'a> {
     pub limit: u32,
     /// Lease lifetime in milliseconds (> 0).
     pub ttl_ms: i64,
-    /// For `Plan`: only lease groups whose `first_pending_saved_at <= cutoff`.
+    /// Only lease plan groups whose latest pending Memory save time is at or before
+    /// this cutoff (UTC Unix milliseconds). A draft uses its fixed input range.
     pub plan_ready_before: Option<i64>,
     /// Filter for `Contents`; ignored for other stages. Batch delivery treats
     /// `All` as `DraftOnly` and rejects `SectionRebuildOnly`.
@@ -40,7 +41,8 @@ pub struct LeaseLlmRequests<'a> {
 pub struct LeasedLlmRequests {
     pub requests: Vec<LeasedLlmRequest>,
     pub waiting_for_vectors: Vec<ScopeId>,
-    /// Earliest `first_pending_saved_at` among pending `Plan` work not yet leased, if any.
+    /// Earliest last save time among plan groups with unleased work, in UTC Unix
+    /// milliseconds, using each draft's fixed range. Add the quiet period to schedule a retry.
     pub next_ready_at: Option<i64>,
 }
 
@@ -161,5 +163,7 @@ pub struct LlmWorkStatus {
     pub pending_unleased: u64,
     pub active_requests: u64,
     pub waiting_for_vectors: Vec<ScopeId>,
-    pub earliest_pending_saved_at: Option<i64>,
+    /// Earliest last pending Memory save time among plan groups with unleased work,
+    /// in UTC Unix milliseconds, using each draft's fixed range.
+    pub earliest_last_saved_at: Option<i64>,
 }

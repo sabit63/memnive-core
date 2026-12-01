@@ -15,15 +15,16 @@ use crate::usage::{LlmCallResult, LlmUsageRecord};
 pub struct LlmPolicy {
     /// Consecutive invalid responses before the work is marked failed (1 or more).
     pub max_invalid: u32,
-    /// For `Plan`: how long after the first pending Memory was saved to wait (0 or more).
-    pub plan_min_age_ms: i64,
+    /// Milliseconds to wait after the latest pending Memory save in a plan group's
+    /// input range. Zero starts immediately. Negative values are invalid.
+    pub plan_quiet_ms: i64,
 }
 
 impl Default for LlmPolicy {
     fn default() -> Self {
         Self {
             max_invalid: 3,
-            plan_min_age_ms: 0,
+            plan_quiet_ms: 0,
         }
     }
 }
@@ -38,7 +39,7 @@ pub enum LlmStep {
     },
     /// `Plan` work exists but its wait has not passed.
     NotYet {
-        /// When it is ready, in UTC Unix milliseconds.
+        /// Earliest last pending save time plus the policy's quiet period, in UTC Unix milliseconds.
         ready_at: i64,
     },
     /// One unit was processed.
@@ -118,8 +119,8 @@ impl Core {
         if policy.max_invalid == 0 {
             return Err(Invalid::new("max_invalid", InvalidReason::OutOfRange).into());
         }
-        if policy.plan_min_age_ms < 0 {
-            return Err(Invalid::new("plan_min_age_ms", InvalidReason::OutOfRange).into());
+        if policy.plan_quiet_ms < 0 {
+            return Err(Invalid::new("plan_quiet_ms", InvalidReason::OutOfRange).into());
         }
         // Checked before any paid call, so the usage record cannot fail on them,
         // and recorded as checked even if the generator reports others later.
@@ -129,8 +130,8 @@ impl Core {
         validate_text("model_id", &model_id, 256)?;
 
         let stage = query.stage();
-        let cutoff = (policy.plan_min_age_ms > 0)
-            .then(|| system_now_ms().saturating_sub(policy.plan_min_age_ms));
+        let cutoff = (policy.plan_quiet_ms > 0)
+            .then(|| system_now_ms().saturating_sub(policy.plan_quiet_ms));
         let mut calls = 0;
         let mut responded = false;
         let mut first = None;
@@ -159,7 +160,7 @@ impl Core {
                 }
                 if let Some(at) = leased.next_ready_at {
                     return Ok(LlmStep::NotYet {
-                        ready_at: at.saturating_add(policy.plan_min_age_ms),
+                        ready_at: at.saturating_add(policy.plan_quiet_ms),
                     });
                 }
                 return Ok(LlmStep::Idle {

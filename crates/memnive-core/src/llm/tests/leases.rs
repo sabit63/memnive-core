@@ -3,7 +3,7 @@ mod claim_vectors;
 mod entity_evidence;
 mod extraction;
 
-use super::{claim, extracted, memory};
+use super::{claim, extracted, memory, set_saved_times};
 use crate::testing::TestDb;
 use crate::*;
 
@@ -460,6 +460,87 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
             .unwrap(),
         CompleteLlmOutcome::MarkedFailed
     );
+}
+
+#[test]
+fn plan_leases_a_quiet_group_past_recently_updated_groups() {
+    let db = TestDb::new();
+    let scopes = [db.scope("queue")];
+    let cancel = Cancel::new();
+    let plan = LeaseLlmRequests {
+        limit: 1,
+        plan_ready_before: Some(20),
+        ..spec(&scopes, LlmWorkQuery::Plan, 1000)
+    };
+    // With one lease requested and none active, only two groups will be listed.
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let group = ConversationId::random();
+        times.push((memory(&db, scopes[0], group, "early", None), 10));
+        times.push((memory(&db, scopes[0], group, "still talking", None), 30));
+    }
+    let quiet = db.memory(scopes[0], "quiet");
+    times.push((quiet, 20));
+    set_saved_times(&db, &times);
+
+    let status = || db.llm_work_status(plan.query, &scopes, &cancel).unwrap();
+    assert_eq!(status().earliest_last_saved_at, Some(20));
+    let leased = db.lease_llm_requests(&plan, &cancel).unwrap();
+    assert_eq!(leased.requests.len(), 1);
+    assert_eq!(
+        leased.requests[0].target_key,
+        TargetKey::of_group(quiet.into())
+    );
+    assert_eq!(leased.next_ready_at, Some(30));
+    assert_eq!(status().earliest_last_saved_at, Some(30));
+}
+
+#[test]
+fn new_memory_waits_for_the_next_plan_without_delaying_fixed_chunks() {
+    let db = TestDb::new();
+    let scopes = [db.scope("scope")];
+    let group = ConversationId::random();
+    let cancel = Cancel::new();
+    let first = memory(&db, scopes[0], group, &"first ".repeat(30), None);
+    let second = memory(&db, scopes[0], group, &"second ".repeat(30), None);
+    set_saved_times(&db, &[(first, 10), (second, 20)]);
+    let plan = LeaseLlmRequests {
+        limit: 1,
+        plan_ready_before: Some(20),
+        ..spec(&scopes, LlmWorkQuery::Plan, 400)
+    };
+    let lease = || db.lease_llm_requests(&plan, &cancel).unwrap();
+    let complete = |id| {
+        db.complete_llm_request(id, super::EMPTY_PLAN, None, &cancel)
+            .unwrap()
+    };
+    let first_lease = lease();
+    let [first_chunk] = first_lease.requests.as_slice() else {
+        panic!("expected the first plan chunk");
+    };
+    assert_eq!((first_chunk.chunk_index, first_chunk.chunk_count), (0, 2));
+    assert_eq!(complete(first_chunk.request_id), CompleteLlmOutcome::Saved);
+
+    let new = memory(&db, scopes[0], group, "next round", None);
+    set_saved_times(&db, &[(new, 30)]);
+    assert_eq!(
+        db.llm_work_status(plan.query, &scopes, &cancel)
+            .unwrap()
+            .earliest_last_saved_at,
+        Some(20)
+    );
+    let second_lease = lease();
+    let [second_chunk] = second_lease.requests.as_slice() else {
+        panic!("expected the remaining plan chunk");
+    };
+    assert_eq!((second_chunk.chunk_index, second_chunk.chunk_count), (1, 2));
+    assert_eq!(
+        complete(second_chunk.request_id),
+        CompleteLlmOutcome::Published
+    );
+    let next_round = lease();
+    assert!(next_round.requests.is_empty());
+    assert_eq!(next_round.next_ready_at, Some(30));
 }
 
 #[test]
