@@ -13,6 +13,7 @@ use super::{
 };
 use crate::db::Reader;
 use crate::error::{Error, Result};
+use crate::find::source_tag_sql;
 use crate::ids::ScopeId;
 use crate::knowledge::ProfileView;
 use crate::knowledge::visibility::{open_at, published_at};
@@ -446,6 +447,21 @@ impl Snapshot<'_> {
     ) -> Result<Option<Candidate>> {
         if !self.input.scope.kinds.contains(&key.kind) || !filters.allows_relation(key) {
             return Ok(None);
+        }
+        if let Some(tag) = &self.input.source_tag {
+            let sql = format!(
+                "SELECT EXISTS (SELECT 1 FROM {} AS r WHERE r.row_id = :row AND {} AND {})",
+                table(key.kind),
+                visible("r", key.kind),
+                source_tag_sql(key.kind, "r")
+            );
+            let matches: bool = self.reader.prepare_cached(&sql)?.query_row(
+                named_params! { ":row": key.row, ":source_tag": tag, ":known_at": self.known_at },
+                |row| row.get(0),
+            )?;
+            if !matches {
+                return Ok(None);
+            }
         }
         let Some(mut candidate) = self.candidate(key, scores.lexical, scores.semantic)? else {
             return Ok(None);

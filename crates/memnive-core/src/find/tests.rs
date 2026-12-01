@@ -32,7 +32,7 @@ fn memory_ids(page: &FindOutput) -> Vec<InputId> {
 }
 
 #[test]
-fn input_requires_words_or_period_and_limit_is_one_through_one_hundred() {
+fn input_requires_a_filter_and_limit_is_one_through_one_hundred() {
     let db = TestDb::new();
     let scope = db.scope("validation");
     let cancel = Cancel::new();
@@ -43,6 +43,15 @@ fn input_requires_words_or_period_and_limit_is_one_through_one_hundred() {
     assert!(
         matches!(db.find(&input, &cancel), Err(Error::Invalid(invalid)) if invalid.field == "words")
     );
+    for (tag, reason) in [
+        (String::new(), InvalidReason::Empty),
+        ("記".repeat(501), InvalidReason::TooLong),
+    ] {
+        input.source_tag = Some(tag);
+        assert!(matches!(db.find(&input, &cancel),
+            Err(Error::Invalid(error)) if error.field == "source_tag" && error.reason == reason));
+    }
+    input.source_tag = None;
     input.period = Some(Period::default());
     for limit in [0, 101] {
         input.limit = Some(limit);
@@ -65,6 +74,125 @@ fn input_requires_words_or_period_and_limit_is_one_through_one_hundred() {
     input.words = None;
     input.scope_ids.push(ScopeId::random());
     assert!(matches!(db.find(&input, &cancel), Err(Error::UnknownScope)));
+}
+
+#[test]
+fn source_tag_alone_pages_matching_memories_and_combines_with_words() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let save = |body, tag| {
+        db.memory_with(&TestMemory {
+            source_tag: tag,
+            occurred_at: Some(100),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let first = save("needle", Some("explicit"));
+    let _ = save("needle", Some("Explicit"));
+    let second = save("other words", Some("explicit"));
+    let _ = save("needle", None);
+    let _ = save("needle", Some("explicitly"));
+
+    let cancel = Cancel::new();
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        source_tag: Some("explicit".into()),
+        limit: Some(1),
+        ..FindInput::default()
+    };
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&page), [second]);
+    input.cursor = Some(page.next_cursor.expect("another tagged Memory"));
+    input.source_tag = Some("Explicit".into());
+    assert!(matches!(
+        db.find(&input, &cancel),
+        Err(Error::InvalidCursor)
+    ));
+    input.source_tag = Some("explicit".into());
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&page), [first]);
+    assert!(page.next_cursor.is_none());
+
+    input.cursor = None;
+    input.words = Some("needle".into());
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&page), [first]);
+    assert!(page.next_cursor.is_none());
+}
+
+#[test]
+fn source_tag_matches_knowledge_through_any_supporting_memory() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let plain = db.memory(scope, "plain evidence");
+    let tagged = db.memory_with(&TestMemory {
+        source_tag: Some("explicit"),
+        ..TestMemory::new(scope, "tagged evidence")
+    });
+    let plain_claim = db.claim(scope, "plain claim", &[plain]);
+    let claim = db.claim(scope, "mixed claim", &[plain, tagged]);
+    let _ = db.topic(scope, "plain topic", &[plain_claim]);
+    let topic = db.topic(scope, "mixed topic", &[plain_claim, claim]);
+    let _ = db.entity(scope, "plain entity", None, &[(plain_claim, true)]);
+    let entity = db.entity(
+        scope,
+        "mixed entity",
+        None,
+        &[(plain_claim, true), (claim, false)],
+    );
+
+    let input = FindInput {
+        scope_ids: vec![scope],
+        source_tag: Some("explicit".into()),
+        targets: FindTargets {
+            memory: false,
+            ..ALL
+        },
+        ..FindInput::default()
+    };
+    let hits = db.find(&input, &Cancel::new()).unwrap().hits;
+    assert_eq!(hits.len(), 3);
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(hit.record, FindRecord::Claim { id, .. } if id == claim))
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(hit.record, FindRecord::Topic { id, .. } if id == topic))
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(hit.record, FindRecord::Entity { id } if id == entity))
+    );
+}
+
+#[test]
+fn source_tag_ignores_unpublished_claims() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let plain = db.memory(scope, "plain evidence");
+    let tagged = db.memory_with(&TestMemory {
+        source_tag: Some("explicit"),
+        ..TestMemory::new(scope, "tagged evidence")
+    });
+    let published = db.claim(scope, "published", &[plain]);
+    let draft = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "draft", &[plain, tagged])
+    });
+    let _ = db.topic(scope, "topic", &[published, draft]);
+    let _ = db.entity(scope, "entity", None, &[(published, true), (draft, false)]);
+
+    let input = FindInput {
+        scope_ids: vec![scope],
+        source_tag: Some("explicit".into()),
+        targets: FindTargets {
+            memory: false,
+            ..ALL
+        },
+        ..FindInput::default()
+    };
+    assert!(db.find(&input, &Cancel::new()).unwrap().hits.is_empty());
 }
 
 #[test]

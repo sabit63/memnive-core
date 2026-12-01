@@ -6,9 +6,13 @@ use super::{
 };
 use crate::error::{Invalid, InvalidReason, Result};
 use crate::model::TimeBound;
+use crate::text::validate_text;
 use crate::types::RecordKind;
 
 pub(super) fn validate(input: &SearchInput) -> Result<()> {
+    if let Some(tag) = &input.source_tag {
+        validate_text("source_tag", tag, 500)?;
+    }
     if let Some(since) = input.known_since {
         if since < 0 {
             return Err(Invalid::new("known_since", InvalidReason::OutOfRange).into());

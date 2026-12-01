@@ -129,5 +129,10 @@ pub(super) fn fingerprint(input: &FindInput, cancel: &Cancel) -> Result<[u8; 32]
         u8::from(input.targets.topic),
         u8::from(input.targets.entity),
     ]);
-    Ok(hash.optional_int(input.known_at).finish())
+    hash.optional_int(input.known_at);
+    // Keep cursors issued before source tags could be filtered.
+    if let Some(tag) = &input.source_tag {
+        hash.text(tag);
+    }
+    Ok(hash.finish())
 }

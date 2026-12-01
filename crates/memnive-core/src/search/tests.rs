@@ -147,6 +147,11 @@ fn validates_query_limit_period_scope_and_cancellation() {
         invalid(&input(scope, query), "query");
     }
     let mut request = input(scope, "needle");
+    for tag in [String::new(), "記".repeat(501)] {
+        request.source_tag = Some(tag);
+        invalid(&request, "source_tag");
+    }
+    request.source_tag = None;
     for limit in [0, 101] {
         request.limit = Some(limit);
         invalid(&request, "limit");
@@ -180,6 +185,120 @@ fn validates_query_limit_period_scope_and_cancellation() {
         db.search(&request, Some(&unused), &cancel),
         Err(Error::Cancelled)
     ));
+}
+
+#[test]
+fn source_tag_filters_memories_and_knowledge_in_search_and_explain() {
+    use std::collections::HashSet;
+
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let plain = db.memory(scope, "needle");
+    let tagged = db.memory_with(&TestMemory {
+        source_tag: Some("explicit"),
+        ..TestMemory::new(scope, "needle")
+    });
+    let other = db.memory_with(&TestMemory {
+        source_tag: Some("Explicit"),
+        ..TestMemory::new(scope, "needle")
+    });
+    let plain_claim = db.claim(scope, "needle", &[plain]);
+    let claim = db.claim(scope, "needle", &[plain, tagged]);
+    let plain_topic = db.topic(scope, "needle", &[plain_claim]);
+    let topic = db.topic(scope, "needle", &[plain_claim, claim]);
+    let plain_entity = db.entity(scope, "needle", None, &[(plain_claim, true)]);
+    let entity = db.entity(
+        scope,
+        "needle",
+        None,
+        &[(plain_claim, true), (claim, false)],
+    );
+    let mut request = input(scope, "needle");
+    request.scope.kinds = vec![
+        RecordKind::Memory,
+        RecordKind::Claim,
+        RecordKind::Topic,
+        RecordKind::Entity,
+    ];
+    request.scope.include_represented = true;
+    let matching = HashSet::from([
+        SearchRef::Memory(tagged),
+        SearchRef::Claim(claim),
+        SearchRef::Topic(topic),
+        SearchRef::Entity(entity),
+    ]);
+    let mut all = matching.clone();
+    all.extend([
+        SearchRef::Memory(plain),
+        SearchRef::Memory(other),
+        SearchRef::Claim(plain_claim),
+        SearchRef::Topic(plain_topic),
+        SearchRef::Entity(plain_entity),
+    ]);
+    assert_eq!(
+        records(&run(&db, &request))
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        all
+    );
+
+    request.source_tag = Some("explicit".into());
+    let output = run(&db, &request);
+    assert_eq!(output.candidates, 4);
+    assert_eq!(
+        records(&output).into_iter().collect::<HashSet<_>>(),
+        matching
+    );
+    let explained = explain(&db, &request);
+    assert_eq!(explained.candidates, output.candidates);
+    assert_eq!(
+        explained
+            .hits
+            .into_iter()
+            .map(|entry| entry.hit)
+            .collect::<Vec<_>>(),
+        output.hits
+    );
+}
+
+#[test]
+fn source_tag_ignores_unpublished_claims() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let plain = db.memory(scope, "plain evidence");
+    let tagged = db.memory_with(&TestMemory {
+        source_tag: Some("explicit"),
+        ..TestMemory::new(scope, "tagged evidence")
+    });
+    let published = db.claim(scope, "published", &[plain]);
+    let draft = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "draft", &[plain, tagged])
+    });
+    let _ = db.topic(scope, "needle", &[published, draft]);
+    let _ = db.entity(scope, "needle", None, &[(published, true), (draft, false)]);
+
+    let mut request = input(scope, "needle");
+    request.scope.kinds = vec![RecordKind::Topic, RecordKind::Entity];
+    request.source_tag = Some("explicit".into());
+    assert_eq!(run(&db, &request).candidates, 0);
+}
+
+#[test]
+fn source_tag_keeps_an_untagged_entry_for_a_tagged_correction() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let plain = db.memory(scope, "old evidence");
+    let tagged = db.memory_with(&TestMemory {
+        source_tag: Some("explicit"),
+        ..TestMemory::new(scope, "new evidence")
+    });
+    let old = db.claim(scope, "needle", &[plain]);
+    let new = db.claim(scope, "replacement", &[tagged]);
+    db.claim_judgment(new, old, ClaimDecision::Corrects);
+    let mut request = input(scope, "needle");
+    request.source_tag = Some("explicit".into());
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(new)]);
 }
 
 #[test]
@@ -681,6 +800,10 @@ fn topic_hit_lists_visible_claim_ids_in_claim_row_order() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let evidence = db.memory(scope, "evidence");
+    let tagged = db.memory_with(&TestMemory {
+        source_tag: Some("explicit"),
+        ..TestMemory::new(scope, "tagged evidence")
+    });
     let first = db.claim(scope, "first statement", &[evidence]);
     let second = db.claim(scope, "second statement", &[evidence]);
     let draft = db.claim_with(&TestClaim {
@@ -689,7 +812,7 @@ fn topic_hit_lists_visible_claim_ids_in_claim_row_order() {
     });
     let topic_id = db.topic(scope, "aurora", &[second, draft, first]);
     let before_later_claim = last_write(&db);
-    let later = db.claim(scope, "later statement", &[evidence]);
+    let later = db.claim(scope, "later statement", &[evidence, tagged]);
     db.write(&Cancel::new(), |writer| {
         let inserted = writer.execute(
             "INSERT INTO topic_member(topic_row_id, claim_row_id)
@@ -723,6 +846,11 @@ fn topic_hit_lists_visible_claim_ids_in_claim_row_order() {
         assert_eq!(topic.known_from, before_later_claim);
         assert_eq!(topic.claims, expected);
     }
+    request.source_tag = Some("explicit".into());
+    request.known_at = Some(before_later_claim);
+    assert!(run(&db, &request).hits.is_empty());
+    request.known_at = None;
+    assert_eq!(records(&run(&db, &request)), [SearchRef::Topic(topic_id)]);
 }
 
 #[test]

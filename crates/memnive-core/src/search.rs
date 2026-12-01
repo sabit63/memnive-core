@@ -221,6 +221,8 @@ pub struct SearchInput {
     /// The period for utterance time, falling back to saved time. Claims use
     /// their newest evidence time, and Topics and Entities use publication time.
     pub period: Option<Period>,
+    /// The exact source tag of a Memory or of evidence for a knowledge record.
+    pub source_tag: Option<String>,
     /// The kinds and states eligible for results.
     pub scope: SearchScope,
     /// The knowledge conditions.

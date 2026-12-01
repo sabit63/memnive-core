@@ -1633,6 +1633,7 @@ impl EvalWorkspace {
                 .min_similarity
                 .or_else(|| self.vector_cache.as_ref().map(|cache| cache.min_similarity)),
             period,
+            source_tag: None,
             scope: SearchScope {
                 kinds,
                 include_represented: spec.include_represented,

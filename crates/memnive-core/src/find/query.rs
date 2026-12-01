@@ -15,6 +15,7 @@ use crate::types::{Period, RecordKind};
 pub(super) struct Query<'a> {
     pub(super) scopes: &'a str,
     pub(super) period: Period,
+    pub(super) source_tag: Option<&'a str>,
     pub(super) known_at: i64,
     pub(super) memory_max: i64,
     pub(super) after: Option<PageKey>,
@@ -92,6 +93,12 @@ impl Query<'_> {
         } else {
             String::new()
         };
+        let tag_filter = if self.source_tag.is_some() {
+            params.push((":source_tag", &self.source_tag));
+            format!("AND {}", source_tag_sql(kind, "r"))
+        } else {
+            String::new()
+        };
         // Each kind contributes at most `take` keys. No kind can contribute
         // more than that to the globally ordered page or its extra row.
         let sql = format!(
@@ -101,7 +108,7 @@ impl Query<'_> {
                      SELECT scope.scope_id FROM json_each(:scopes)
                      JOIN scope ON scope.scope_id = unhex(value, '-') AND scope.name IS NOT NULL
                  )
-                   AND {visible} {match_filter}
+                   AND {visible} {match_filter} {tag_filter}
              )
              WHERE at IS NOT NULL AND (:from IS NULL OR at >= :from) AND (:to IS NULL OR at < :to)
                AND (:last_at IS NULL OR (at, -:kind, row_id) < (:last_at, -:last_kind, :last_row))
@@ -137,6 +144,31 @@ pub(crate) const fn ordered_by(kind: RecordKind) -> (&'static str, &'static str)
         RecordKind::Topic => ("topic", "r.known_from"),
         RecordKind::Entity => ("entity", "r.known_from"),
     }
+}
+
+/// Matches `:source_tag` on a Memory or on evidence for a Claim visible at `:known_at`.
+pub(crate) fn source_tag_sql(kind: RecordKind, alias: &str) -> String {
+    let (relation, owner) = match kind {
+        RecordKind::Memory => return format!("{alias}.source_tag = :source_tag"),
+        RecordKind::Claim => {
+            return format!(
+                "EXISTS (SELECT 1 FROM claim_evidence AS e
+                    CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
+                    WHERE e.claim_row_id = {alias}.row_id AND m.scope_id = {alias}.scope_id
+                      AND m.source_tag = :source_tag)"
+            );
+        }
+        RecordKind::Topic => ("topic_member", "topic_row_id"),
+        RecordKind::Entity => ("entity_claim", "entity_row_id"),
+    };
+    let evidence = source_tag_sql(RecordKind::Claim, "c");
+    let published = published_at("c");
+    format!(
+        "EXISTS (SELECT 1 FROM {relation} AS link
+            CROSS JOIN claim AS c ON c.row_id = link.claim_row_id
+            WHERE link.{owner} = {alias}.row_id AND c.scope_id = {alias}.scope_id
+              AND {published} AND {evidence})"
+    )
 }
 
 fn knowledge_index_fields(kind: RecordKind) -> String {

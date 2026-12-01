@@ -14,7 +14,7 @@ mod cursor;
 mod query;
 
 pub(crate) use cursor::{PageKey, deserialize_restore_id, serialize_restore_id};
-pub(crate) use query::{entity_terms_json, matching_entities_sql, ordered_by};
+pub(crate) use query::{entity_terms_json, matching_entities_sql, ordered_by, source_tag_sql};
 
 #[cfg(test)]
 mod tests;
@@ -44,7 +44,7 @@ impl Default for FindTargets {
     }
 }
 
-/// The input of `find`. Words or a period, at least one, must be given.
+/// The input of `find`. At least one of words, period or source tag is required.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FindInput {
     /// The Scopes to read.
@@ -53,6 +53,8 @@ pub struct FindInput {
     pub words: Option<String>,
     /// The period for the time used to order each hit.
     pub period: Option<Period>,
+    /// The exact source tag of a Memory or of evidence for a knowledge record.
+    pub source_tag: Option<String>,
     /// The kinds of records to look through.
     pub targets: FindTargets,
     /// The record time for knowledge; the time of the last write when absent.
@@ -145,6 +147,9 @@ impl Core {
         }
         let period = input.period.unwrap_or_default();
         period.require_ordered()?;
+        if let Some(tag) = &input.source_tag {
+            validate_text("source_tag", tag, 500)?;
+        }
         let cursor = input
             .cursor
             .as_deref()
@@ -159,7 +164,7 @@ impl Core {
                 return Err(Error::InvalidCursor);
             }
         }
-        if input.words.is_none() && input.period.is_none() {
+        if input.words.is_none() && input.period.is_none() && input.source_tag.is_none() {
             return Err(Invalid::new("words", InvalidReason::Empty).into());
         }
 
@@ -212,6 +217,7 @@ impl Core {
             let query = query::Query {
                 scopes: &scopes,
                 period,
+                source_tag: input.source_tag.as_deref(),
                 known_at,
                 memory_max,
                 after: cursor.as_ref().map(|cursor| cursor.last),
