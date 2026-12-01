@@ -70,9 +70,9 @@ pub(crate) struct LlmWork {
     pub scope_id: ScopeId,
     /// The target shared by preparation, failure marking and usage records.
     pub target_key: TargetKey,
-    /// For `plan`: when the first unprocessed Memory was saved, in UTC Unix
-    /// milliseconds. The caller decides how long to wait before it starts.
-    pub first_pending_saved_at: Option<i64>,
+    /// Latest pending Memory save time for this plan group, in UTC Unix milliseconds.
+    /// An existing draft uses the pending Memories within its fixed input range.
+    pub last_pending_saved_at: Option<i64>,
 }
 
 /// Which work to list or prepare.

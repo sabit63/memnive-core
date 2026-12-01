@@ -82,7 +82,7 @@ pub(super) fn publish_chunks(
             }
         } else {
             let policy = LlmPolicy {
-                plan_min_age_ms: 0,
+                plan_quiet_ms: 0,
                 ..LlmPolicy::default()
             };
             for _ in 0..count {

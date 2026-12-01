@@ -2,13 +2,13 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use super::{
     EMPTY_CONTENTS, EMPTY_PLAN, LIMIT, assert_extracted, claim, extracted, judgment_subjects,
-    target,
+    memory, set_saved_times, target,
 };
 use crate::testing::TestDb;
 use crate::{
-    ApiError, ApiErrorKind, Cancel, Error, Generator, GeneratorId, Invalid, InvalidReason,
-    LlmMarkReason, LlmPolicy, LlmRequest, LlmStep, LlmStepOutcome, LlmStepReport, LlmWorkQuery,
-    Reply, ScopeId, Stage, TargetKey, TokenUsage,
+    ApiError, ApiErrorKind, Cancel, ConversationId, Error, Generator, GeneratorId, Invalid,
+    InvalidReason, LlmMarkReason, LlmPolicy, LlmRequest, LlmStep, LlmStepOutcome, LlmStepReport,
+    LlmWorkQuery, Reply, ScopeId, Stage, TargetKey, TokenUsage,
 };
 use rusqlite::params;
 
@@ -180,14 +180,17 @@ fn idle_reports_scopes_waiting_for_vectors() {
 }
 
 #[test]
-fn plan_waits_from_the_first_pending_memory_saved_at() {
+fn plan_waits_from_the_last_pending_memory_saved_at() {
     let db = TestDb::new();
     let scope = db.scope("scope");
-    let _ = db.memory(scope, "pending");
-    let saved_at = db.query_i64("SELECT saved_at FROM memory_input");
+    let group = ConversationId::random();
+    let first = memory(&db, scope, group, "old", None);
+    let last = memory(&db, scope, group, "recent", None);
+    set_saved_times(&db, &[(first, 1)]);
+    let last_saved_at = db.query_i64("SELECT max(saved_at) FROM memory_input");
     let generator = Fake::new(unexpected_call);
     let policy = LlmPolicy {
-        plan_min_age_ms: 3_600_000,
+        plan_quiet_ms: 3_600_000,
         ..LlmPolicy::default()
     };
 
@@ -202,13 +205,33 @@ fn plan_waits_from_the_first_pending_memory_saved_at() {
         )
         .unwrap(),
         LlmStep::NotYet {
-            ready_at: saved_at + policy.plan_min_age_ms
+            ready_at: last_saved_at + policy.plan_quiet_ms
         }
     );
     assert_eq!(generator.calls.load(Relaxed), 0);
     assert_eq!(db.count("llm_request"), 0);
     assert_eq!(db.count("extraction_chunk"), 0);
     assert_eq!(db.count("llm_usage"), 0);
+
+    set_saved_times(&db, &[(last, 2)]);
+    let generator = Fake::new(|_, _| Ok(reply(EMPTY_PLAN)));
+    assert_eq!(
+        db.run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &admit_all,
+            &policy,
+            &Cancel::new()
+        )
+        .unwrap(),
+        ran(
+            scope,
+            TargetKey::of_group(group.into()),
+            1,
+            LlmStepOutcome::Published
+        )
+    );
 }
 
 #[test]
@@ -494,7 +517,7 @@ fn validates_policy_even_without_work() {
         default,
         LlmPolicy {
             max_invalid: 3,
-            plan_min_age_ms: 0
+            plan_quiet_ms: 0
         }
     );
     for (policy, field) in [
@@ -507,10 +530,10 @@ fn validates_policy_even_without_work() {
         ),
         (
             LlmPolicy {
-                plan_min_age_ms: -1,
+                plan_quiet_ms: -1,
                 ..default
             },
-            "plan_min_age_ms",
+            "plan_quiet_ms",
         ),
     ] {
         assert!(matches!(

@@ -70,7 +70,7 @@ sequenceDiagram
 1. `lease_llm_requests` は指定した Scope から 1〜100 件を同じ書込みで予約します。各項目には `request_id`、課金記録用の `call_id`、チャンク番号、期限、要求が付きます。最小入力が上限を超える項目は `request: None` です。
 2. Worker は `record_llm_usage` に借出し時の `call_id` と経路を渡します。重複する結果を回収しても使用量は一度だけ記録されます。取消しを返した項目は記録を省きます。
 3. `complete_llm_request` は入力を再検証し、応答全体を検証してから保存します。途中なら `Saved`、会話を公開したら `Published` です。失効した項目は `Stale`、バッチ内で処理済みの項目は `AlreadyProcessed` を返します。
-4. `llm_work_status` で未貸出数、貸出中の数、Vector 待ちの Scope、最も早い未処理 Memory の保存時刻を取得できます。`plan_ready_before` はこの保存時刻を基準に貸出しを絞ります。`entity`・`claim` には Vector 接続先を指定します。
+4. `llm_work_status` で未貸出数、貸出中の数、Vector 待ちの Scope を取得できます。`plan` の基準時刻は、まとまりに含まれる未処理の Memory の最後の保存時刻です。チャンクの処理中は初回の貸出しで固定した範囲を使います。`earliest_last_saved_at` は未貸出の仕事があるまとまりのうち最も早い基準時刻を返します。`plan_ready_before` を指定すると、基準時刻がその値以下のまとまりだけを貸し出します。`entity`・`claim` には Vector 接続先を指定します。
 
 ### 失敗の印の扱い
 

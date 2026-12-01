@@ -132,6 +132,19 @@ fn work_query(stage: Stage) -> LlmWorkQuery {
     }
 }
 
+fn set_saved_times(db: &TestDb, rows: &[(InputId, i64)]) {
+    db.write(&Cancel::new(), |writer| {
+        for &(id, saved_at) in rows {
+            writer.execute(
+                "UPDATE memory_input SET saved_at = ? WHERE input_id = ?",
+                params![saved_at, id],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn list(db: &TestDb, stage: Stage, scopes: &[ScopeId], limit: u32) -> Vec<LlmWork> {
     let query = work_query(stage);
     let listed = db
@@ -372,8 +385,9 @@ fn list_is_scope_qualified_ordered_limited_and_uses_standalone_groups() {
     let b = db.scope("beta");
     let conversation = ConversationId::from_bytes([1; 16]);
     let first = memory(&db, a, conversation, "first in alpha", Some(20));
-    memory(&db, a, conversation, "second in alpha", Some(10));
+    let second = memory(&db, a, conversation, "second in alpha", Some(10));
     let standalone = db.memory(a, "no conversation");
+    set_saved_times(&db, &[(first, 1), (second, 2), (standalone, 3)]);
     memory(&db, b, conversation, "first in beta", None);
     let extracted = db.memory(b, "already finished");
     db.mark_extracted(&[extracted]);
@@ -388,16 +402,7 @@ fn list_is_scope_qualified_ordered_limited_and_uses_standalone_groups() {
         [group, standalone_key]
     );
     assert_eq!(list(&db, Stage::Plan, &[b], 100)[0].target_key, group);
-    let saved_at = db
-        .read(&Cancel::new(), |reader| {
-            Ok(reader.query_row(
-                "SELECT saved_at FROM memory_input WHERE input_id = ?",
-                [first],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(alpha[0].first_pending_saved_at, Some(saved_at));
+    assert_eq!(alpha[0].last_pending_saved_at, Some(2));
     assert!(list(&db, Stage::Contents, &[a, b], 100).is_empty());
     assert!(matches!(
         db.list_llm_work(LlmWorkQuery::Plan, &[a], 0, &Cancel::new()),
@@ -857,24 +862,13 @@ fn plan_applies_the_limit_after_ordering_by_saved_time_scope_and_group() {
         (memory(&db, a, group(1), "tied first", Some(4)), 20),
         (memory(&db, b, group(2), "tied across scopes", Some(3)), 20),
     ];
-    // TestDb saves with the writer clock. Set fixed timestamps to cover ties.
-    db.write(&Cancel::new(), |writer| {
-        for (id, saved_at) in rows {
-            writer.check()?;
-            writer.execute(
-                "UPDATE memory_input SET saved_at = ? WHERE input_id = ?",
-                params![saved_at, id],
-            )?;
-        }
-        Ok(())
-    })
-    .unwrap();
+    set_saved_times(&db, &rows);
 
     let selected = list(&db, Stage::Plan, &[b, a, b], 4);
     assert_eq!(
         selected
             .iter()
-            .map(|work| (work.scope_id, work.target_key, work.first_pending_saved_at))
+            .map(|work| (work.scope_id, work.target_key, work.last_pending_saved_at))
             .collect::<Vec<_>>(),
         [
             (b, TargetKey::of_group(group(1).into()), Some(10)),
@@ -955,7 +949,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
         [LlmWork {
             scope_id: scope,
             target_key: key,
-            first_pending_saved_at: None
+            last_pending_saved_at: None
         }]
     );
     let first_claim = db.query_i64("SELECT min(row_id) FROM claim");
@@ -2142,7 +2136,7 @@ fn contents_prioritizes_all_section_repairs_before_drafts_and_respects_limit() {
             .map(|target_key| LlmWork {
                 scope_id: scope,
                 target_key,
-                first_pending_saved_at: None,
+                last_pending_saved_at: None,
             })
             .collect::<Vec<_>>()
     });
@@ -2181,7 +2175,7 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
     let mark = LlmWork {
         scope_id: scope,
         target_key: key,
-        first_pending_saved_at: None,
+        last_pending_saved_at: None,
     };
     assert_eq!(
         list(&db, Stage::Contents, &[scope], 100),
@@ -2362,7 +2356,7 @@ fn rebuilding_an_older_conversation_keeps_the_later_claim_as_the_source() {
         [LlmWork {
             scope_id: scope,
             target_key: TargetKey::of_claim_source(later_row),
-            first_pending_saved_at: None,
+            last_pending_saved_at: None,
         }]
     );
 }
