@@ -5,7 +5,9 @@ use super::{
 use crate::db::known_at;
 use crate::testing::{TestDb, TestMemory};
 use crate::time::zone::system_time_zone;
-use crate::{Cancel, ConversationId, Error, InputId, Invalid, InvalidReason, ScopeId};
+use crate::{
+    Cancel, ConversationId, Error, InputId, Invalid, InvalidReason, MAX_DEDUPE_KEYS, ScopeId,
+};
 use rusqlite::params;
 
 fn input(scope_id: ScopeId, body: impl Into<String>) -> SaveInput {
@@ -279,6 +281,100 @@ fn save_dedupes_by_scope_and_hashes_every_content_field() {
     assert_ne!(db.save(&cross_scope, &cancel).unwrap(), id);
     assert_eq!(db.count("memory_input"), 2);
     assert_eq!(db.count("memory_fts"), 2);
+}
+
+#[test]
+fn dedupe_scopes_returns_live_scopes_in_order_for_each_input_key() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let cancel = Cancel::new();
+    let mut scopes = [db.scope("project"), db.scope("other")];
+    scopes.sort_unstable();
+    let [first, second] = scopes;
+    let shared = vec![0, 255];
+    let unique = Vec::new();
+    for (scope, key) in [(second, &shared), (first, &shared), (second, &unique)] {
+        db.save(
+            &SaveInput {
+                dedupe_key: Some(key.clone()),
+                ..input(scope, "note")
+            },
+            &cancel,
+        )
+        .unwrap();
+    }
+    let keys = [unique, shared.clone(), vec![42], shared];
+    assert_eq!(
+        db.dedupe_scopes(&keys, &cancel).unwrap(),
+        [vec![second], scopes.to_vec(), vec![], scopes.to_vec()]
+    );
+    db.delete_scope(second, &cancel).unwrap();
+    assert_eq!(db.count("memory_input"), 3);
+    assert_eq!(
+        db.dedupe_scopes(&keys, &cancel).unwrap(),
+        [vec![], vec![first], vec![], vec![first]]
+    );
+}
+
+#[test]
+fn dedupe_scopes_checks_the_batch_limit_and_cancellation() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let keys = vec![vec![42]; MAX_DEDUPE_KEYS + 1];
+    assert!(db.dedupe_scopes(&[], &cancel).unwrap().is_empty());
+    assert_eq!(
+        db.dedupe_scopes(&keys[..MAX_DEDUPE_KEYS], &cancel).unwrap(),
+        vec![Vec::<ScopeId>::new(); MAX_DEDUPE_KEYS]
+    );
+    assert!(matches!(
+        db.dedupe_scopes(&keys, &cancel),
+        Err(Error::Invalid(Invalid {
+            field: "keys",
+            reason: InvalidReason::TooLong
+        }))
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        db.dedupe_scopes(&keys[..1], &cancel),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+#[ignore = "times 50,000 dedupe keys across 30 Scopes"]
+fn dedupe_scopes_perf() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scopes: Vec<_> = (0..30).map(|i| db.scope(&format!("scope-{i}"))).collect();
+    let keys: Vec<_> = (0..50_000_u32).map(|i| i.to_le_bytes().to_vec()).collect();
+    let inputs: Vec<_> = keys
+        .iter()
+        .zip(scopes.iter().cycle())
+        .map(|(key, &scope)| SaveInput {
+            dedupe_key: Some(key.clone()),
+            ..input(scope, "note")
+        })
+        .collect();
+    for batch in inputs.chunks(MAX_DEDUPE_KEYS) {
+        db.save_many(batch, &cancel).unwrap();
+    }
+    let rows = db.count("memory_input");
+    assert_eq!(rows, 50_000);
+    let start = std::time::Instant::now();
+    let mut results = Vec::with_capacity(keys.len());
+    for batch in keys.chunks(MAX_DEDUPE_KEYS) {
+        results.extend(db.dedupe_scopes(batch, &cancel).unwrap());
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "dedupe_scopes: {} keys, {} scopes, {rows} memory_input rows, {elapsed:?}",
+        keys.len(),
+        scopes.len()
+    );
+    assert_eq!(results.len(), keys.len());
+    for (found, scope) in results.iter().zip(scopes.iter().cycle()) {
+        assert_eq!(found.as_slice(), std::slice::from_ref(scope));
+    }
 }
 
 #[test]

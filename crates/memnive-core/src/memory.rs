@@ -20,6 +20,9 @@ const EXPORT_MEMORIES_SQL: &str = "SELECT input_id, owner, occurred_at, saved_at
      source_tag, body, conversation_id, row_id FROM memory_input NOT INDEXED \
      WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?";
 
+/// Maximum number of raw keys accepted by [`Core::dedupe_scopes`] per call.
+pub const MAX_DEDUPE_KEYS: usize = 1000;
+
 /// One input to save. Only `scope_id` and `body` are required.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveInput {
@@ -141,6 +144,37 @@ impl Core {
                 outcomes.push(save_one(writer, input, &zone)?);
             }
             Ok(outcomes)
+        })
+    }
+
+    /// Returns the live Scopes holding each raw dedupe key, hashed as in [`Self::save`].
+    /// Results follow the input order, with matching Scope IDs in ascending order.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for more than [`MAX_DEDUPE_KEYS`] keys or
+    /// [`Error::Cancelled`] if the read is cancelled.
+    pub fn dedupe_scopes(&self, keys: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Vec<ScopeId>>> {
+        if keys.len() > MAX_DEDUPE_KEYS {
+            return Err(Invalid::new("keys", InvalidReason::TooLong).into());
+        }
+        self.read(cancel, |reader| {
+            let mut statement = reader.prepare_cached(
+                "SELECT s.scope_id FROM scope AS s CROSS JOIN memory_input AS m
+                 ON m.scope_id = s.scope_id AND m.dedupe_key = ?
+                 WHERE s.name IS NOT NULL ORDER BY s.scope_id",
+            )?;
+            let mut matches = Vec::with_capacity(keys.len());
+            for key in keys {
+                reader.check()?;
+                let mut rows = statement.query([sha256(key)])?;
+                let mut scopes = Vec::new();
+                while let Some(row) = rows.next()? {
+                    reader.check()?;
+                    scopes.push(row.get(0)?);
+                }
+                matches.push(scopes);
+            }
+            Ok(matches)
         })
     }
 
