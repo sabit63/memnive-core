@@ -344,7 +344,7 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
     assert_eq!(
         db.complete_llm_request(same.request_id, "{}", None, &cancel)
             .unwrap(),
-        CompleteLlmOutcome::Invalid
+        CompleteLlmOutcome::Invalid(LlmRejection::JsonInvalid)
     );
     assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
     let stale = lease(&big).pop().unwrap();
@@ -379,9 +379,14 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
     );
     let last = lease(&big).pop().unwrap();
     assert_eq!(
-        db.complete_llm_request(last.request_id, "{}", Some(2), &cancel)
-            .unwrap(),
-        CompleteLlmOutcome::MarkedFailed
+        db.complete_llm_request(
+            last.request_id,
+            &extracted(&[claim("c0", "claim", &["m1"])]),
+            Some(2),
+            &cancel
+        )
+        .unwrap(),
+        CompleteLlmOutcome::MarkedFailed(LlmRejection::IdInvalid)
     );
 }
 

@@ -18,6 +18,7 @@ use super::{
     SaveLlmOutcome::{Invalid, Published, Saved, Stale},
     Ticket,
 };
+use crate::LlmRejection::*;
 use crate::ids::{ConversationId, GroupId, InputId, ScopeId, TargetKey};
 use crate::testing::{TestDb, TestMemory};
 use crate::time::bounds::timestamp;
@@ -31,6 +32,26 @@ use serde_json::{Value, json};
 const LIMIT: u32 = 65_536;
 const EMPTY_PLAN: &str = r#"{"claims":[]}"#;
 const EMPTY_CONTENTS: &str = r#"{"topics":[],"entities":[]}"#;
+
+#[test]
+fn rejection_codes_are_stable() {
+    for (reason, code) in [
+        (NoInput, "NO_INPUT"),
+        (JsonInvalid, "JSON_INVALID"),
+        (IdInvalid, "ID_INVALID"),
+        (TextInvalid, "TEXT_INVALID"),
+        (UnlistedValue, "UNLISTED_VALUE"),
+        (TimeInvalid, "TIME_INVALID"),
+        (ChoiceInvalid, "CHOICE_INVALID"),
+        (EmptyReferences, "EMPTY_REFERENCES"),
+        (UnknownReference, "UNKNOWN_REFERENCE"),
+        (DuplicateReference, "DUPLICATE_REFERENCE"),
+        (UnrelatedReference, "UNRELATED_REFERENCE"),
+        (NameNotGrounded, "NAME_NOT_GROUNDED"),
+    ] {
+        assert_eq!(reason.code(), code, "{reason:?}");
+    }
+}
 
 #[test]
 fn reopening_judgments_is_local_to_the_scope() {
@@ -1168,7 +1189,10 @@ fn rejects_carryover_field_without_invalidating_a_nonfinal_ticket() {
     let claims = [claim("c1", "supported", &["m1"])];
     for carryover in [json!([]), json!(["m1"])] {
         let response = json!({"claims":claims,"carryoverMemoryIds":carryover});
-        assert_eq!(save(&db, &initial.ticket, response.to_string()), Invalid);
+        assert_eq!(
+            save(&db, &initial.ticket, response.to_string()),
+            Invalid(JsonInvalid)
+        );
         assert_eq!(db.count("extraction_draft"), 1);
         assert_eq!(
             db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
@@ -1370,7 +1394,7 @@ fn plan_cuts_a_grapheme_wider_than_the_limit_at_scalars() {
     assert!(too_small.request.is_none());
     assert_eq!(too_small.ticket.stage, Stage::Plan);
     assert_eq!(too_small.ticket.target_key, key);
-    assert_eq!(save(&db, &too_small.ticket, EMPTY_PLAN), Invalid);
+    assert_eq!(save(&db, &too_small.ticket, EMPTY_PLAN), Invalid(NoInput));
     assert_eq!(db.count("extraction_draft"), 1);
     assert_eq!(
         db.query_i64("SELECT count(*) FROM extraction_chunk WHERE status='done'"),
@@ -1419,7 +1443,7 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
     );
     assert_eq!(
         save(&db, &first.ticket, organized("c2", "Wrong section")),
-        Invalid
+        Invalid(UnknownReference)
     );
     assert_eq!(
         save(&db, &first.ticket, organized("c1", "First section")),
@@ -1455,7 +1479,7 @@ fn contents_groups_are_private_until_the_last_response_and_do_not_share_claims()
     assert_eq!(model_value(&db, &second)["claims"][0]["id"], "c2");
     assert_eq!(
         save(&db, &second.ticket, organized("c1", "Wrong section")),
-        Invalid
+        Invalid(UnknownReference)
     );
     assert_eq!(
         save(&db, &second.ticket, organized("c2", "Second section")),
@@ -1612,49 +1636,103 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         LIMIT,
     );
     let good = claim("c1", "supported", &["m1"]);
+    let mut missing_occurrence_basis = good.clone();
+    missing_occurrence_basis["occurredTime"] =
+        json!({"from":"2026-03-01","to":"2026-03-02","basisMemoryId":"m2"});
     let mut cases = vec![
-        "{".to_owned(),
-        "[[],[]]".to_owned(),
-        extracted(&[json!(["c1", "text", null, good["validTime"], null, ["m1"]])]),
-        extracted(&[claim("c0", "bad ID", &["m1"])]),
-        extracted(&[good.clone(), good.clone()]),
-        extracted(&[claim("c1", "unknown evidence", &["m2"])]),
-        extracted(&[claim("c1", "duplicated evidence", &["m1", "m1"])]),
-        extracted(&[claim("c1", "empty evidence", &[])]),
-        extracted(&[claim("c1", "", &["m1"])]),
-        extracted(&[claim("c1", &"界".repeat(5462), &["m1"])]),
-        extracted(&[claim("c1", "text\0text", &["m1"])]),
-        r#"{"claims":[],"carryoverMemoryIds":["m1"]}"#.to_owned(),
+        ("{".to_owned(), JsonInvalid),
+        ("[[],[]]".to_owned(), JsonInvalid),
+        (
+            extracted(&[json!(["c1", "text", null, good["validTime"], null, ["m1"]])]),
+            JsonInvalid,
+        ),
+        (extracted(&[claim("c0", "bad ID", &["m1"])]), IdInvalid),
+        (extracted(&[good.clone(), good.clone()]), IdInvalid),
+        (
+            extracted(&[claim("c1", "unknown evidence", &["m2"])]),
+            UnknownReference,
+        ),
+        (extracted(&[missing_occurrence_basis]), UnknownReference),
+        (
+            extracted(&[claim("c1", "duplicated evidence", &["m1", "m1"])]),
+            DuplicateReference,
+        ),
+        (
+            extracted(&[claim("c1", "empty evidence", &[])]),
+            EmptyReferences,
+        ),
+        (extracted(&[claim("c1", "", &["m1"])]), TextInvalid),
+        (
+            extracted(&[claim("c1", &"界".repeat(5462), &["m1"])]),
+            TextInvalid,
+        ),
+        (
+            extracted(&[claim("c1", "text\0text", &["m1"])]),
+            TextInvalid,
+        ),
+        (
+            r#"{"claims":[],"carryoverMemoryIds":["m1"]}"#.to_owned(),
+            JsonInvalid,
+        ),
     ];
     for removed in ["position", "occurredTime"] {
         let mut bad = good.clone();
         bad.as_object_mut().unwrap().remove(removed);
-        cases.push(extracted(&[bad]));
+        cases.push((extracted(&[bad]), JsonInvalid));
     }
-    for (field, invalid) in [
-        ("position", json!("rumored")),
-        ("validTime", json!([{"kind":"unknown"},{"kind":"unknown"}])),
-        ("occurredTime", json!(["2026-11-01", "2026-11-02", "m1"])),
+    for (field, invalid, reason) in [
+        ("position", json!("rumored"), UnlistedValue),
+        (
+            "validTime",
+            json!([{"kind":"unknown"},{"kind":"unknown"}]),
+            JsonInvalid,
+        ),
+        (
+            "occurredTime",
+            json!(["2026-11-01", "2026-11-02", "m1"]),
+            JsonInvalid,
+        ),
     ] {
         let mut bad = good.clone();
         bad[field] = invalid;
-        cases.push(extracted(&[bad]));
+        cases.push((extracted(&[bad]), reason));
     }
-    for invalid_bound in [
-        json!(["unknown"]),
-        json!({"kind":"unknown","extra":true}),
-        json!({"kind":"relative","basisMemoryId":"m2","offsetDays":1}),
-        json!({"kind":"relative","basisMemoryId":"m1","offsetDays":"1"}),
-        json!({"kind":"relative","basisMemoryId":"m1","offsetDays":1.5}),
-        json!({"kind":"relative","basisMemoryId":"m1","offsetDays":9_007_199_254_740_992_i64}),
-        json!({"kind":"absolute","value":"2026-02-30"}),
-        json!({"kind":"absolute","value":"2026-03-01t08:00:00z"}),
-        json!({"kind":"absolute","value":"2026-03-01T08:00:00Z"}),
-        json!({"kind":"absolute","value":"2026-03-01T08:00:00.125+09:00"}),
+    for (invalid_bound, reason) in [
+        (json!(["unknown"]), JsonInvalid),
+        (json!({"kind":"unknown","extra":true}), JsonInvalid),
+        (
+            json!({"kind":"relative","basisMemoryId":"m2","offsetDays":1}),
+            UnknownReference,
+        ),
+        (
+            json!({"kind":"relative","basisMemoryId":"m1","offsetDays":"1"}),
+            JsonInvalid,
+        ),
+        (
+            json!({"kind":"relative","basisMemoryId":"m1","offsetDays":1.5}),
+            JsonInvalid,
+        ),
+        (
+            json!({"kind":"relative","basisMemoryId":"m1","offsetDays":9_007_199_254_740_992_i64}),
+            JsonInvalid,
+        ),
+        (json!({"kind":"absolute","value":"2026-02-30"}), TimeInvalid),
+        (
+            json!({"kind":"absolute","value":"2026-03-01t08:00:00z"}),
+            TimeInvalid,
+        ),
+        (
+            json!({"kind":"absolute","value":"2026-03-01T08:00:00Z"}),
+            TimeInvalid,
+        ),
+        (
+            json!({"kind":"absolute","value":"2026-03-01T08:00:00.125+09:00"}),
+            TimeInvalid,
+        ),
     ] {
         let mut bad = good.clone();
         bad["validTime"]["from"] = invalid_bound;
-        cases.push(extracted(&[bad]));
+        cases.push((extracted(&[bad]), reason));
     }
     for (from, to) in [
         ("2026-03-01T08:00:00Z", "2026-03-02"),
@@ -1663,12 +1741,12 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
     ] {
         let mut bad = good.clone();
         bad["occurredTime"] = json!({"from":from,"to":to,"basisMemoryId":"m1"});
-        cases.push(extracted(&[bad]));
+        cases.push((extracted(&[bad]), TimeInvalid));
     }
-    for response in cases {
+    for (response, reason) in cases {
         assert_eq!(
             save(&db, &prepared.ticket, &response),
-            Invalid,
+            Invalid(reason),
             "{response}"
         );
         assert_eq!(db.count("extraction_draft"), 1);
@@ -1707,7 +1785,7 @@ fn plan_rejects_time_bases_in_the_input_but_outside_the_claim_evidence() {
                 &prepared.ticket,
                 extracted(std::slice::from_ref(&response))
             ),
-            Invalid,
+            Invalid(UnrelatedReference),
             "{response}"
         );
         assert_eq!(db.count("extraction_draft"), 1);
@@ -1839,57 +1917,79 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
     let prepared = prepare(&db, Stage::Contents, scope, key, LIMIT);
     let good: Value = serde_json::from_str(&organized("c1", "title")).unwrap();
     let mut bad = vec![
-        json!([[], []]),
-        json!({"topics":[["d1","title","semantic",["c1"]]],"entities":[]}),
-        json!({"topics":[],"entities":[["e1","name",null,["c1"],[]]]}),
+        (json!([[], []]), JsonInvalid),
+        (
+            json!({"topics":[["d1","title","semantic",["c1"]]],"entities":[]}),
+            JsonInvalid,
+        ),
+        (
+            json!({"topics":[],"entities":[["e1","name",null,["c1"],[]]]}),
+            JsonInvalid,
+        ),
     ];
-    for (pointer, value) in [
-        ("/topics/0/title", json!("😀".repeat(513))),
-        ("/topics/0/title", json!("")),
-        ("/topics/0/title", json!("one\0two")),
-        ("/topics/0/category", json!("unknown")),
-        ("/topics/0/claimIds", json!([])),
-        ("/topics/0/claimIds", json!(["c1", "c1"])),
-        ("/topics/0/id", json!("d0")),
-        ("/topics/0/id", json!("x1")),
-        ("/entities/0/name", json!("😀".repeat(513))),
-        ("/entities/0/name", json!("")),
-        ("/entities/0/name", json!("one\0two")),
-        ("/entities/0/description", json!("界".repeat(5462))),
-        ("/entities/0/description", json!("")),
-        ("/entities/0/description", json!("one\0two")),
-        ("/entities/0/targetClaimIds", json!(["c2"])),
-        ("/entities/0/targetClaimIds", json!(["c1", "c1"])),
-        ("/entities/0/claimIds", json!(["c9"])),
-        ("/entities/0/id", json!("e00")),
+    for (pointer, value, reason) in [
+        ("/topics/0/title", json!("😀".repeat(513)), TextInvalid),
+        ("/topics/0/title", json!(""), TextInvalid),
+        ("/topics/0/title", json!("one\0two"), TextInvalid),
+        ("/topics/0/category", json!("unknown"), UnlistedValue),
+        ("/topics/0/claimIds", json!([]), EmptyReferences),
+        (
+            "/topics/0/claimIds",
+            json!(["c1", "c1"]),
+            DuplicateReference,
+        ),
+        ("/topics/0/id", json!("d0"), IdInvalid),
+        ("/topics/0/id", json!("x1"), IdInvalid),
+        ("/entities/0/name", json!("😀".repeat(513)), TextInvalid),
+        ("/entities/0/name", json!(""), TextInvalid),
+        ("/entities/0/name", json!("one\0two"), TextInvalid),
+        (
+            "/entities/0/description",
+            json!("界".repeat(5462)),
+            TextInvalid,
+        ),
+        ("/entities/0/description", json!(""), TextInvalid),
+        ("/entities/0/description", json!("one\0two"), TextInvalid),
+        (
+            "/entities/0/targetClaimIds",
+            json!(["c2"]),
+            UnrelatedReference,
+        ),
+        (
+            "/entities/0/targetClaimIds",
+            json!(["c1", "c1"]),
+            DuplicateReference,
+        ),
+        ("/entities/0/claimIds", json!(["c9"]), UnknownReference),
+        ("/entities/0/id", json!("e00"), IdInvalid),
     ] {
         let mut response = good.clone();
         *response.pointer_mut(pointer).unwrap() = value;
-        bad.push(response);
+        bad.push((response, reason));
     }
     let mut missing_nullable = good.clone();
     missing_nullable["entities"][0]
         .as_object_mut()
         .unwrap()
         .remove("description");
-    bad.push(missing_nullable);
+    bad.push((missing_nullable, JsonInvalid));
     let mut extra_field = good.clone();
     extra_field["topics"][0]["body"] = json!("not in the schema");
-    bad.push(extra_field);
+    bad.push((extra_field, JsonInvalid));
     let mut duplicate = good.clone();
     duplicate["topics"] = json!([good["topics"][0], good["topics"][0]]);
-    bad.push(duplicate);
+    bad.push((duplicate, IdInvalid));
     let mut duplicate = good.clone();
     duplicate["entities"] = json!([good["entities"][0], good["entities"][0]]);
-    bad.push(duplicate);
+    bad.push((duplicate, IdInvalid));
     let mut empty_claims = good.clone();
     empty_claims["entities"][0]["claimIds"] = json!([]);
     empty_claims["entities"][0]["targetClaimIds"] = json!([]);
-    bad.push(empty_claims);
-    for response in bad {
+    bad.push((empty_claims, EmptyReferences));
+    for (response, reason) in bad {
         assert_eq!(
             save(&db, &prepared.ticket, response.to_string()),
-            Invalid,
+            Invalid(reason),
             "{response}"
         );
         assert_eq!(db.count("section"), 0);
@@ -1940,11 +2040,11 @@ fn contents_entity_names_must_share_alphanumeric_characters_with_referenced_clai
         .unwrap()
     };
 
-    for (name, claim_id) in [
-        ("x", "c1"),
-        (" \t\u{2003}", "c1"),
-        ("q", "c3"),
-        ("９", "c3"),
+    for (name, claim_id, reason) in [
+        ("x", "c1", NameNotGrounded),
+        (" \t\u{2003}", "c1", TextInvalid),
+        ("q", "c3", NameNotGrounded),
+        ("９", "c3", NameNotGrounded),
     ] {
         let response = json!({
             "topics": [],
@@ -1955,7 +2055,7 @@ fn contents_entity_names_must_share_alphanumeric_characters_with_referenced_clai
         assert!(!accepted(&response), "{response}");
         assert_eq!(
             save(&db, &prepared.ticket, &response),
-            Invalid,
+            Invalid(reason),
             "{response}"
         );
         assert_eq!(db.count("section"), 0);
@@ -2247,7 +2347,7 @@ fn failed_marks_validate_the_ticket_and_clear_only_one_stage_and_scope() {
     let prepared = prepare(&db, Stage::Plan, a, alpha, 1);
     assert_eq!(prepared, prepare(&db, Stage::Plan, a, alpha, 1));
     assert!(prepared.request.is_none());
-    assert_eq!(save(&db, &prepared.ticket, EMPTY_PLAN), Invalid);
+    assert_eq!(save(&db, &prepared.ticket, EMPTY_PLAN), Invalid(NoInput));
     assert_eq!(db.count("llm_failure"), 0);
     let mut wrong_fingerprint = prepared.ticket.clone();
     wrong_fingerprint.input_fingerprint = [0; 32];
@@ -2363,7 +2463,7 @@ fn relative_boundary_without_utterance_stays_unresolved() {
                 &prepared.ticket,
                 extracted(std::slice::from_ref(&result))
             ),
-            Invalid
+            Invalid(TimeInvalid)
         );
         assert_eq!(db.count("extraction_draft"), 1);
         assert_eq!(
@@ -2646,7 +2746,7 @@ fn plan_rejects_a_relative_boundary_outside_the_utc_range() {
             json!({"kind":"relative","basisMemoryId":"m1","offsetDays":days});
         assert_eq!(
             save(&db, &prepared.ticket, extracted(&[response])),
-            Invalid,
+            Invalid(TimeInvalid),
             "{zone}"
         );
         assert_eq!(db.count("extraction_draft"), index as i64 + 1);

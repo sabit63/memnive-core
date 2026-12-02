@@ -14,6 +14,7 @@ Worker は逐次経路では `run_llm_step` に Generator を渡します。バ�
 - [共通事項](#共通事項)
   - [呼出しの流れ](#呼出しの流れ)
   - [失敗の印の扱い](#失敗の印の扱い)
+  - [断った理由](#断った理由)
   - [準備の札と指紋](#準備の札と指紋)
   - [対象の鍵](#対象の鍵)
   - [入力の整形](#入力の整形)
@@ -53,7 +54,7 @@ sequenceDiagram
         L-->>W: 応答の文字列と生成の識別子
         W->>C: record_llm_usage（成功も失敗も）
         W->>C: complete_llm_request（request_id・応答・不正応答の上限）
-        C-->>W: Saved・Published・Stale・Invalid
+        C-->>W: Saved・Published・Stale・Invalid（断った理由）
     end
 ```
 
@@ -69,12 +70,41 @@ Worker は複数のスレッドから同時に `run_llm_step` を呼べます。
 
 1. `lease_llm_requests` は指定した Scope から 1〜100 件を同じ書込みで予約します。各項目には `request_id`、課金記録用の `call_id`、チャンク番号、期限、要求が付きます。最小入力が上限を超える項目は `request: None` です。
 2. Worker は `record_llm_usage` に借出し時の `call_id` と経路を渡します。重複する結果を回収しても使用量は一度だけ記録されます。取消しを返した項目は記録を省きます。
-3. `complete_llm_request` は入力を再検証し、応答全体を検証してから保存します。途中なら `Saved`、会話を公開したら `Published` です。失効した項目は `Stale`、バッチ内で処理済みの項目は `AlreadyProcessed` を返します。
+3. `complete_llm_request` は入力を再検証し、応答全体を検証してから保存します。途中なら `Saved`、会話を公開したら `Published` です。失効した項目は `Stale`、バッチ内で処理済みの項目は `AlreadyProcessed` を返します。検証で断った応答には `Invalid` を、それで失敗の印を付けたときは `MarkedFailed` を返し、どちらにも断った理由を付けます（[断った理由](#断った理由)）。
 4. `llm_work_status` で未貸出数、貸出中の数、Vector 待ちの Scope を取得できます。`plan` の基準時刻は、まとまりに含まれる未処理の Memory の最後の保存時刻です。チャンクの処理中は初回の貸出しで固定した範囲を使います。`earliest_last_saved_at` は未貸出の仕事があるまとまりのうち最も早い基準時刻を返します。`plan_ready_before` を指定すると、基準時刻がその値以下のまとまりだけを貸し出します。`entity` には Vector 接続先を指定します。
 
 ### 失敗の印の扱い
 
 不正な応答または拒否を数える場合は、実行許可を確かめて `complete_llm_request` または `fail_llm_request` の `max_invalid` に閾値を渡します。同じ入力・生成での連続回数は再起動をまたいで保持し、閾値で対象に失敗の印を付けます。一時エラーや許可変更では `None` を渡します。`clear_llm_failures` は印と該当する回数を解除します。あるチャンクの失敗後に同じ会話の別チャンクが成功しても、会話の印は残ります。
+
+### 断った理由
+
+`core` は保存の検証で応答を断ると、どの条件に当たったかを `LlmRejection` で返します。1 つの応答が複数の条件に当たるときは、検証の順で最初に当たった条件の理由だけを返します。理由は値だけで、応答の本文や入力の文を含みません。`code()` はログに書くための符号（`JSON_INVALID` など）を返します。
+
+- **`complete_llm_request`**: `Invalid` と `MarkedFailed` に、その応答の理由を付けます。
+- **`run_llm_step`**: `LlmStepReport::rejections` に、その回の呼出しのうち、断って失敗の回数に数えた応答の理由を呼出し順に並べます。`Marked(InvalidResponse)` のときは、最後の 1 件が印を付けた応答です。回数は回をまたいで続くので、同じ仕事の前の回数の理由は前の回の報告に出ています。ただし前の回がエラーで終わっていれば、その理由はどこにも返っていません。
+- **並ばない応答**: 実行許可が印を断った最後の応答と、断った後に仕事が変わって `Stale` になった応答は、回数に数えないので並びません。取消しなどのエラーで終わった回は報告を返さないので、その回の理由も返りません。
+
+`core` は理由を DB に残しません。応答の本文も残しません。理由を記録するかどうかは呼び出し側が決めます。`core` に残さない理由は次のとおりです。
+
+- 使用量の記録（`llm_usage`）は呼出しの結果です。断った応答も Provider からは返っているので、その呼出しは `completed` のままです。`failure_reason` は `failed` の呼出しだけが持ちます。
+- 失敗の印には以前は理由の欄がありましたが、読む処理がなかったので外しました。
+- 欄を足すとスキーマが変わります。移行を持たない今は、既存の DB を開けなくなります。
+
+| 理由（`code()`） | `plan` | `contents` | `entity` |
+| --- | --- | --- | --- |
+| `NoInput`（`NO_INPUT`） | 入力が上限を超えて要求を作らなかったリース | 同じ | 同じ |
+| `JsonInvalid`（`JSON_INVALID`） | JSON でない、または応答 Schema の形でない（項目の不足や余分、型の違い、安全な整数でない `offsetDays` を含む） | 同じ | 同じ |
+| `IdInvalid`（`ID_INVALID`） | `cN` の形でないか重なる ID | `dN`・`eN` の形でないか重なる ID | なし |
+| `TextInvalid`（`TEXT_INVALID`） | 16KiB を超えるか空か NUL を含む本文 | 512 字を超えるか空か NUL を含む見出しと呼称、空白だけの呼称、不正な説明 | 空白だけか NUL を含むか 512 字を超える新しい名前 |
+| `UnlistedValue`（`UNLISTED_VALUE`） | 列挙にない `position` | 列挙にない `category` | なし |
+| `TimeInvalid`（`TIME_INVALID`） | 読めないか存在しない日時（時差や `Z` の付いた値を含む）、表せる範囲を超える日数の差や日付、両端が解決できないか開始が終わり以降の発生時刻 | なし | なし |
+| `ChoiceInvalid`（`CHOICE_INVALID`） | なし | なし | `profileId` と `name` の両方がある、またはどちらも `null` |
+| `EmptyReferences`（`EMPTY_REFERENCES`） | 空の `memoryIds` | 空の `claimIds` | なし |
+| `UnknownReference`（`UNKNOWN_REFERENCE`） | `memoryIds` や `basisMemoryId` の、入力にない `mN` | 入力にない `cN` | 入力にない `profileId` |
+| `DuplicateReference`（`DUPLICATE_REFERENCE`） | 1 つの Claim の中で重なる `mN` | 1 つの参照配列の中で重なる `cN` | なし |
+| `UnrelatedReference`（`UNRELATED_REFERENCE`） | 入力にはあるが、その Claim の `memoryIds` にない `basisMemoryId` | `claimIds` の部分集合でない `targetClaimIds` | なし |
+| `NameNotGrounded`（`NAME_NOT_GROUNDED`） | なし | 文字や数字を含むのに、`claimIds` の Claim の本文とそれを 1 字も共有しない呼称 | 比較元の名前・説明・Claim の本文のどれにも現れない新しい名前 |
 
 ### 準備の札と指紋
 
@@ -301,7 +331,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 
 ### 検証と保存（`plan`）
 
-1. **形式と参照を検証します（[plan.rs](../../crates/memnive-core/src/llm/plan.rs) の `validate_claims`）。** Schema に合わない応答、`cN` の形でないか重なる ID、16KiB を超えるか空か NUL を含む本文、空の `memoryIds`、入力にない `mN` や重なる `mN` は `Invalid` です。`position` は列挙にある文字列か `null` です。
+1. **形式と参照を検証します（[plan.rs](../../crates/memnive-core/src/llm/plan.rs) の `validate_claims`）。** Schema に合わない応答、`cN` の形でないか重なる ID、16KiB を超えるか空か NUL を含む本文、空の `memoryIds`、入力にない `mN` や重なる `mN` は `Invalid` です。`position` は列挙にある文字列か `null` です。この段階とほかの段階で返す理由は [断った理由](#断った理由) の表にまとめています。
 2. **日時を解決します（[time/bounds.rs](../../crates/memnive-core/src/time/bounds.rs)）。**
    - **絶対の境界**: `YYYY-MM-DD` か `YYYY-MM-DDTHH:MM:SS`（小数秒は任意）。時差や `Z` が付いた値・存在しない日時は `Invalid` です。適用期間の絶対境界は `memoryIds` の先頭の Memory、発生時刻の開始と終わりは `basisMemoryId` の Memory の `saved_time_zone` を使います（日時はその現地時刻、日付だけならその日の 0 時。同じ現地時刻が 2 回あるときは早い方、飛んでいるときは飛んだ区間の終わり）。
    - **相対の境界**: 基準の Memory の発言日時を現地の日付に直して `offsetDays` を足し、その日の 0 時に解決します（発言日時がなければ未解決のまま保存）。
@@ -392,7 +422,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 
 ### 検証と保存（`contents`）
 
-1. **所属と参照を検証します（[contents.rs](../../crates/memnive-core/src/llm/contents.rs) の `Accepted::validate`）。**
+1. **所属と参照を検証します（[contents.rs](../../crates/memnive-core/src/llm/contents.rs) の `Accepted::validate`）。** 返す理由は [断った理由](#断った理由) の表のとおりです。
    - `dN`・`eN` の形でないか重なる ID、512 字を超えるか空か NUL を含む見出しと呼称、`null` でも空でなく NUL を含まない 16KiB 以内の文字列でもない説明、列挙にない `category`、空の `claimIds`、参照配列内の未知または重複した `cN`、`claimIds` の部分集合でない `targetClaimIds` は `Invalid` です。
    - 空白だけの Entity の呼称と、文字や数字（Rust の `char::is_alphanumeric`）を含むのにその `claimIds` の Claim の本文とそれを 1 文字も共有しない呼称も `Invalid` です（大文字と小文字は区別せず、全角の英数字は半角とみなし、ほかの正規化はしません。文字や数字を含まない記号だけの呼称は本文と照らさずに受け付けます。`claude-haiku-5-5` がまれに返す呼称「x」の Entity 1 行だけの応答を止めるためです）。
    - どの Topic にも属さない Claim、複数の Topic に属する Claim、どの Entity にも参照されない Claim、Topic が 0 件・Entity が 0 件の応答は受け付けます。
@@ -572,7 +602,7 @@ Entity は公開した後に書き換えません。同じ対象であること�
 ### 検証と保存（`entity`）
 
 1. **札を確かめます。** 復元の ID と比較元の所属を準備時の値と比べます。入力に見せたプロフィールでは、準備時に当たった組がすべて未処理で、相手の所属とプロフィールの名前の版が同じかを確かめます。入力上限で相手の名前・説明を省いた組も対象です。組の相手以外では、名前・説明だけでも入力に載せたメンバーが同じプロフィールにいるかを確かめます。どれかが変われば `Stale` です。要求を作らなかった札は、準備時の未処理の組をすべて照合します。準備後に新しい組やメンバーが加わっただけなら保存できるため、別々の Entity が同じプロフィールへ並行して結合できます。
-2. **応答を検証します。** `profileId` と `name` の項目はどちらも必ず書きます。次の応答は `Invalid` です。
+2. **応答を検証します。** `profileId` と `name` の項目はどちらも必ず書きます。次の応答は `Invalid` です（返す理由は [断った理由](#断った理由) の表のとおりです）。
    - 項目がない、または入力にない `profileId`
    - `profileId` があるのに `name` が `null` でない
    - `profileId` が `null` なのに `name` が `null`・空白だけ・NUL を含む・512 字を超える

@@ -342,7 +342,7 @@ fn run_stage(
             "{stage:?}: {outcome:?} ({} ms, in {:?} out {:?})",
             duration_ms, usage.input_tokens, usage.output_tokens
         );
-        if outcome == CompleteLlmOutcome::MarkedFailed {
+        if matches!(outcome, CompleteLlmOutcome::MarkedFailed(_)) {
             let shown: String = reply.text.chars().take(2_000).collect();
             println!("{stage:?}: invalid response:\n{shown}");
         }

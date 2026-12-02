@@ -100,6 +100,7 @@ Core は DB の所有者として `llm_request`、`llm_batch`、`llm_retry_count
 | `name_key`（旧 `normalize_name`）および `grounding_chars` での語末シグマ `ς` → `σ` 統一・追加 Unicode 正規化 | [llm/entity.rs:25-30](../../crates/memnive-core/src/llm/entity.rs#L25-L30), [llm/contents.rs:337-350](../../crates/memnive-core/src/llm/contents.rs#L337-L350) | `name_key` は候補抽出の補助ルールで漏れても Vector 候補で拾え、`grounding_chars` も無根拠な 1 文字出力等の抑止が目的。ICU 連携や特殊フォールディングの導入は過剰。 |
 | `HttpEmbedder::embed` 先頭への早期キャンセル確認追加 | [api/embedding.rs:93-109](../../crates/memnive-core/src/api/embedding.rs#L93-L109) | `post_json` が送信前にキャンセルを確認するため HTTP 送信は既に防がれており、`HttpGenerator::generate` との見た目揃えのためだけに手を入れる実益が薄い。 |
 | `record_llm_usage` の `call_id` 重複時の Scope・入力再検証 | [usage.rs:95-104](../../crates/memnive-core/src/usage.rs#L95-L104) | `CallId` は呼出し単位の UUIDv4 前提であり、別 Scope への誤再送を検知する仕様要求もない。 |
+| 応答を断った理由（`LlmRejection`）を再試行の回数と一緒に DB に残し、失敗の印から一連の理由を取り出せるようにする | [llm/step.rs](../../crates/memnive-core/src/llm/step.rs), [llm/request.rs](../../crates/memnive-core/src/llm/request.rs), [知識グラフ構築時のLLM呼出し](../design/llm-execution.md#断った理由) | 理由は戻り値だけで返す（2026-12-02 にユーザーが判断）。理由が欠けるのは、回数を数えた後に `run_llm_step` が取消しなどのエラーで終わったときだけ。残すにはスキーマを変えて既存の DB を作り直す必要があり、失敗の印の理由の欄は読む処理がなく外した経緯もある。 |
 
 ---
 

@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use super::{CompleteLlmOutcome, LlmWorkQuery};
+use super::{CompleteLlmOutcome, LlmRejection, LlmWorkQuery};
 use crate::api::{ApiError, ApiErrorKind, Generator};
 use crate::cancel::Cancel;
 use crate::db::Core;
@@ -58,6 +58,14 @@ pub struct LlmStepReport {
     /// Whether the last call returned a response, so the Provider answered.
     /// `false` when no call was made or the last one failed, whatever the outcome.
     pub responded: bool,
+    /// Reasons for responses counted toward the invalid limit in this step, in call order.
+    /// Each entry corresponds to [`CompleteLlmOutcome::Invalid`] or [`CompleteLlmOutcome::MarkedFailed`].
+    /// For [`LlmMarkReason::InvalidResponse`], the last entry triggered the mark.
+    /// The count carries over between steps, so earlier rejections of the same work
+    /// are in earlier reports, except those of a step that returned an error.
+    /// A declined final mark or a response that became stale before it could be
+    /// counted contributes no entry.
+    pub rejections: Vec<LlmRejection>,
     /// How processing ended.
     pub outcome: LlmStepOutcome,
 }
@@ -85,7 +93,7 @@ pub enum LlmStepOutcome {
 pub enum LlmMarkReason {
     /// The input exceeded the generator's limit.
     InputTooLarge,
-    /// The responses reached the policy's invalid limit.
+    /// Rejected responses reached the policy's limit. See [`LlmStepReport::rejections`].
     InvalidResponse,
 }
 
@@ -133,6 +141,7 @@ impl Core {
         let cutoff = (policy.plan_quiet_ms > 0)
             .then(|| system_now_ms().saturating_sub(policy.plan_quiet_ms));
         let mut calls = 0;
+        let mut rejections = Vec::new();
         let mut responded = false;
         let mut first = None;
         let mut previous = None;
@@ -266,8 +275,12 @@ impl Core {
                         Some(CompleteLlmOutcome::Stale | CompleteLlmOutcome::AlreadyProcessed) => {
                             LlmStepOutcome::Stale
                         }
-                        Some(CompleteLlmOutcome::Invalid) => continue,
-                        Some(CompleteLlmOutcome::MarkedFailed) => {
+                        Some(CompleteLlmOutcome::Invalid(reason)) => {
+                            rejections.push(reason);
+                            continue;
+                        }
+                        Some(CompleteLlmOutcome::MarkedFailed(reason)) => {
+                            rejections.push(reason);
                             LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse)
                         }
                         None => LlmStepOutcome::NotAdmitted,
@@ -290,6 +303,7 @@ impl Core {
             target_key,
             calls,
             responded,
+            rejections,
             outcome,
         }))
     }

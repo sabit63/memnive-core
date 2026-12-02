@@ -11,7 +11,9 @@ mod tests;
 
 pub(crate) use candidates::{insert_pair, write_name_candidates};
 
-use super::{LlmWork, Object, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, nullable};
+use super::{
+    LlmRejection, LlmWork, Object, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, nullable,
+};
 use crate::db::{Reader, Writer};
 use crate::entity_profiles::{self, Membership};
 use crate::error::Result;
@@ -325,23 +327,29 @@ enum Choice {
     New(String),
 }
 
-fn choice(response: &str, candidates: usize) -> Option<Choice> {
-    let Object(response) = serde_json::from_str::<Object<EntityResponse>>(response).ok()?;
+fn choice(response: &str, candidates: usize) -> std::result::Result<Choice, LlmRejection> {
+    let Object(response) = serde_json::from_str::<Object<EntityResponse>>(response)
+        .map_err(|_| LlmRejection::JsonInvalid)?;
     match (response.profile_id, response.name) {
         (Some(id), None) => {
-            let index = id
-                .strip_prefix('p')?
+            if !super::short_id(&id, 'p') {
+                return Err(LlmRejection::UnknownReference);
+            }
+            let index = id[1..]
                 .parse::<usize>()
-                .ok()?
-                .checked_sub(1)?;
-            (index < candidates && super::short_id(&id, 'p')).then_some(Choice::Existing(index))
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .filter(|&index| index < candidates)
+                .ok_or(LlmRejection::UnknownReference)?;
+            Ok(Choice::Existing(index))
         }
-        (None, Some(name))
-            if !name.trim().is_empty() && !name.contains('\0') && name.chars().count() <= 512 =>
-        {
-            Some(Choice::New(name))
+        (None, Some(name)) => {
+            if name.trim().is_empty() || name.contains('\0') || name.chars().count() > 512 {
+                return Err(LlmRejection::TextInvalid);
+            }
+            Ok(Choice::New(name))
         }
-        _ => None,
+        _ => Err(LlmRejection::ChoiceInvalid),
     }
 }
 
@@ -350,19 +358,20 @@ fn validated_choice(
     data: &ComparisonTicket,
     source: i64,
     response: &str,
-) -> Result<Option<Choice>> {
+) -> Result<std::result::Result<Choice, LlmRejection>> {
     let Some(source_claims) = data.source_claims.as_deref() else {
-        return Ok(None);
+        return Ok(Err(LlmRejection::NoInput));
     };
-    let Some(choice) = choice(response, data.matches.len()) else {
-        return Ok(None);
+    let choice = match choice(response, data.matches.len()) {
+        Ok(choice) => choice,
+        Err(reason) => return Ok(Err(reason)),
     };
     if let Choice::New(name) = &choice
         && !input::source_contains(writer, source, source_claims, name)?
     {
-        return Ok(None);
+        return Ok(Err(LlmRejection::NameNotGrounded));
     }
-    Ok(Some(choice))
+    Ok(Ok(choice))
 }
 
 #[cfg(test)]
@@ -373,21 +382,21 @@ pub(in crate::llm) fn accepts_prepared_response(
 ) -> Result<bool> {
     let data = ticket.entity_comparison.as_ref().expect("Entity ticket");
     let source = ticket.target_key.entity_source().expect("Entity source");
-    Ok(validated_choice(writer, data, source, response)?.is_some())
+    Ok(validated_choice(writer, data, source, response)?.is_ok())
 }
 
 #[cfg(test)]
 pub(in crate::llm) fn accepts_response(input: &input::EntityInput, response: &str) -> bool {
     match choice(response, input.candidates.len()) {
-        Some(Choice::Existing(_)) => true,
-        Some(Choice::New(name)) => {
+        Ok(Choice::Existing(_)) => true,
+        Ok(Choice::New(name)) => {
             let source = &input.source;
             let contains = |text: &str| text.contains(&name);
             contains(&source.name)
                 || source.description.as_deref().is_some_and(contains)
                 || source.context_texts.iter().any(|text| contains(text))
         }
-        None => false,
+        Err(_) => false,
     }
 }
 
@@ -400,8 +409,9 @@ pub(super) fn save_validated(
     else {
         return Err(crate::Error::Corrupt("Entity comparison ticket"));
     };
-    let Some(choice) = validated_choice(writer, data, source, response)? else {
-        return Ok(SaveLlmOutcome::Invalid);
+    let choice = match validated_choice(writer, data, source, response)? {
+        Ok(choice) => choice,
+        Err(reason) => return Ok(SaveLlmOutcome::Invalid(reason)),
     };
 
     let mut mark =

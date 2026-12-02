@@ -1,4 +1,5 @@
 use super::{Invalid, Published, Saved, claim, list, model_value, prepare, save, work_query};
+use crate::LlmRejection::JsonInvalid;
 use crate::llm::entity::judge::fixtures::target;
 use crate::llm::prompt;
 use crate::testing::TestDb;
@@ -188,7 +189,7 @@ fn assert_stage_contract(
         object.as_object_mut().unwrap().remove(key).unwrap();
         assert_eq!(
             save(db, &prepared.ticket, invalid.to_string()),
-            Invalid,
+            Invalid(JsonInvalid),
             "{stage:?} accepted a missing {key} at {path:?}"
         );
     });

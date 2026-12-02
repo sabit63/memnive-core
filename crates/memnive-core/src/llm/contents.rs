@@ -2,8 +2,8 @@
 
 use super::extraction::{Publication, publish_topics_and_entities};
 use super::{
-    Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket, input_hasher, markdown, nullable,
-    origin, prompt, short_id,
+    LlmRejection, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket, input_hasher,
+    markdown, nullable, origin, prompt, short_id,
     validity::{self, ClaimValidity, serialize_position},
 };
 use crate::db::Writer;
@@ -284,9 +284,9 @@ pub(super) fn save(
     response: &str,
     generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
-    let Some(response) = Accepted::validate(writer, &prepared.input, &prepared.claims, response)?
-    else {
-        return Ok(SaveLlmOutcome::Invalid);
+    let response = match Accepted::validate(writer, &prepared.input, &prepared.claims, response)? {
+        Ok(response) => response,
+        Err(reason) => return Ok(SaveLlmOutcome::Invalid(reason)),
     };
     let scope = ticket.scope_id;
     let group = match &prepared.context {
@@ -338,7 +338,7 @@ pub(in crate::llm) fn accepts_response(
     response: &str,
 ) -> Result<bool> {
     let rows: Vec<_> = (0..input.claims.len() as i64).collect();
-    Ok(Accepted::validate(writer, input, &rows, response)?.is_some())
+    Ok(Accepted::validate(writer, input, &rows, response)?.is_ok())
 }
 
 /// The lowercase letters and digits of `texts`, with full-width ASCII forms
@@ -376,10 +376,10 @@ impl Accepted {
         input: &ContentsInput,
         rows: &[i64],
         response: &str,
-    ) -> Result<Option<Self>> {
+    ) -> Result<std::result::Result<Self, LlmRejection>> {
         let Ok(Object(response)) = serde_json::from_str::<Object<ContentsResponse>>(response)
         else {
-            return Ok(None);
+            return Ok(Err(LlmRejection::JsonInvalid));
         };
         let claim_ids: HashMap<&str, i64> = input
             .claims
@@ -387,38 +387,41 @@ impl Accepted {
             .map(|claim| claim.id.as_str())
             .zip(rows.iter().copied())
             .collect();
-        let references = |ids: &[String]| -> Result<Option<Vec<i64>>> {
+        let references = |ids: &[String]| -> Result<std::result::Result<Vec<i64>, LlmRejection>> {
             let mut seen = HashSet::new();
             let mut rows = Vec::new();
             for id in ids {
                 writer.check()?;
                 let Some(&row) = claim_ids.get(id.as_str()) else {
-                    return Ok(None);
+                    return Ok(Err(LlmRejection::UnknownReference));
                 };
                 if !seen.insert(row) {
-                    return Ok(None);
+                    return Ok(Err(LlmRejection::DuplicateReference));
                 }
                 rows.push(row);
             }
-            Ok(Some(rows))
+            Ok(Ok(rows))
         };
 
         let mut seen = HashSet::new();
         let mut topics = Vec::new();
         for Object(topic) in response.topics {
             writer.check()?;
-            if !short_id(&topic.id, 'd')
-                || !seen.insert(topic.id)
-                || validate_text("title", &topic.title, TITLE_CHARS).is_err()
-                || topic.claim_ids.is_empty()
-            {
-                return Ok(None);
+            if !short_id(&topic.id, 'd') || !seen.insert(topic.id) {
+                return Ok(Err(LlmRejection::IdInvalid));
+            }
+            if validate_text("title", &topic.title, TITLE_CHARS).is_err() {
+                return Ok(Err(LlmRejection::TextInvalid));
+            }
+            if topic.claim_ids.is_empty() {
+                return Ok(Err(LlmRejection::EmptyReferences));
             }
             let Some(category) = TopicCategory::from_stored(&topic.category) else {
-                return Ok(None);
+                return Ok(Err(LlmRejection::UnlistedValue));
             };
-            let Some(claims) = references(&topic.claim_ids)? else {
-                return Ok(None);
+            let claims = match references(&topic.claim_ids)? {
+                Ok(claims) => claims,
+                Err(reason) => return Ok(Err(reason)),
             };
             topics.push((topic.title, category, claims));
         }
@@ -432,39 +435,46 @@ impl Accepted {
         let mut entities = Vec::new();
         for Object(entity) in response.entities {
             writer.check()?;
-            if !short_id(&entity.id, 'e')
-                || !seen.insert(entity.id)
-                || validate_text("name", &entity.name, NAME_CHARS).is_err()
+            if !short_id(&entity.id, 'e') || !seen.insert(entity.id) {
+                return Ok(Err(LlmRejection::IdInvalid));
+            }
+            if validate_text("name", &entity.name, NAME_CHARS).is_err()
                 || entity.description.as_ref().is_some_and(|description| {
                     description.len() > DESCRIPTION_BYTES
                         || validate_text("description", description, DESCRIPTION_BYTES).is_err()
                 })
-                || entity.claim_ids.is_empty()
             {
-                return Ok(None);
+                return Ok(Err(LlmRejection::TextInvalid));
             }
-            let Some(claims) = references(&entity.claim_ids)? else {
-                return Ok(None);
+            if entity.claim_ids.is_empty() {
+                return Ok(Err(LlmRejection::EmptyReferences));
+            }
+            let claims = match references(&entity.claim_ids)? {
+                Ok(claims) => claims,
+                Err(reason) => return Ok(Err(reason)),
             };
-            let Some(targets) = references(&entity.target_claim_ids)? else {
-                return Ok(None);
+            let targets = match references(&entity.target_claim_ids)? {
+                Ok(targets) => targets,
+                Err(reason) => return Ok(Err(reason)),
             };
             let claims_set: HashSet<_> = claims.iter().copied().collect();
             let targets: HashSet<_> = targets.into_iter().collect();
             if !targets.is_subset(&claims_set) {
-                return Ok(None);
+                return Ok(Err(LlmRejection::UnrelatedReference));
             }
             // A name must be grounded in its Claims: a blank name, or a name with
             // letters or digits that share none with the Claims' text, rejects the
             // response. Names of symbols alone are kept as written.
+            if entity.name.trim().is_empty() {
+                return Ok(Err(LlmRejection::TextInvalid));
+            }
             let name_chars = grounding_chars([entity.name.as_str()]);
-            if entity.name.trim().is_empty()
-                || (!name_chars.is_empty()
-                    && name_chars.is_disjoint(&grounding_chars(
-                        entity.claim_ids.iter().map(|id| claim_texts[id.as_str()]),
-                    )))
+            if !name_chars.is_empty()
+                && name_chars.is_disjoint(&grounding_chars(
+                    entity.claim_ids.iter().map(|id| claim_texts[id.as_str()]),
+                ))
             {
-                return Ok(None);
+                return Ok(Err(LlmRejection::NameNotGrounded));
             }
             entities.push(AcceptedEntity {
                 name: entity.name,
@@ -473,7 +483,7 @@ impl Accepted {
                 targets,
             });
         }
-        Ok(Some(Self { topics, entities }))
+        Ok(Ok(Self { topics, entities }))
     }
 
     fn store(self, writer: &Writer<'_>, scope: ScopeId, section: i64) -> Result<()> {

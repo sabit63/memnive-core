@@ -64,15 +64,66 @@ pub struct LeasedLlmRequest {
     pub request: Option<LlmRequest>,
 }
 
+/// The first validation failure that prevented a leased response from being saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LlmRejection {
+    /// The lease has no input because it exceeded the request size limit.
+    NoInput,
+    /// The response could not be decoded according to the stage's JSON schema.
+    JsonInvalid,
+    /// An item's short ID is malformed or repeated.
+    IdInvalid,
+    /// A text field is empty, blank where prohibited, too long, or contains NUL.
+    TextInvalid,
+    /// A position or category is outside its allowed set.
+    UnlistedValue,
+    /// A time boundary or day offset is invalid, or an occurrence ends at or before its start.
+    TimeInvalid,
+    /// An Entity response must choose exactly one of a profile ID and a new name.
+    ChoiceInvalid,
+    /// A required list of Memory or Claim references is empty.
+    EmptyReferences,
+    /// A reference identifies no item in the input.
+    UnknownReference,
+    /// An ID occurs more than once in a single reference list.
+    DuplicateReference,
+    /// A time basis or target Claim is absent from the item's own references.
+    UnrelatedReference,
+    /// The referenced input text does not support the proposed name.
+    NameNotGrounded,
+}
+
+impl LlmRejection {
+    /// Returns the stable code for logging this rejection.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NoInput => "NO_INPUT",
+            Self::JsonInvalid => "JSON_INVALID",
+            Self::IdInvalid => "ID_INVALID",
+            Self::TextInvalid => "TEXT_INVALID",
+            Self::UnlistedValue => "UNLISTED_VALUE",
+            Self::TimeInvalid => "TIME_INVALID",
+            Self::ChoiceInvalid => "CHOICE_INVALID",
+            Self::EmptyReferences => "EMPTY_REFERENCES",
+            Self::UnknownReference => "UNKNOWN_REFERENCE",
+            Self::DuplicateReference => "DUPLICATE_REFERENCE",
+            Self::UnrelatedReference => "UNRELATED_REFERENCE",
+            Self::NameNotGrounded => "NAME_NOT_GROUNDED",
+        }
+    }
+}
+
 /// Result of consuming a lease with a provider response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompleteLlmOutcome {
     Saved,
     Published,
     Stale,
-    Invalid,
-    /// Consecutive invalid replies reached `max_invalid` and `llm_failure` was marked.
-    MarkedFailed,
+    /// Validation rejected this response and released the lease.
+    Invalid(LlmRejection),
+    /// This rejection brought consecutive invalid replies to `max_invalid` and marked the work failed.
+    MarkedFailed(LlmRejection),
     AlreadyProcessed,
 }
 

@@ -2,8 +2,8 @@
 
 use super::extraction::body_hash;
 use super::{
-    LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket,
-    input_hasher, markdown, nullable, object, origin, prompt, short_id,
+    LlmRejection, LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered,
+    SaveLlmOutcome, Ticket, input_hasher, markdown, nullable, object, origin, prompt, short_id,
 };
 use crate::db::Writer;
 use crate::error::{Error, Result};
@@ -399,8 +399,9 @@ pub(super) fn save(
     generator: GeneratorId,
 ) -> Result<SaveLlmOutcome> {
     let scope = ticket.scope_id;
-    let Some(claims) = validate_claims(writer, &prepared.spans, scope, response)? else {
-        return Ok(SaveLlmOutcome::Invalid);
+    let claims = match validate_claims(writer, &prepared.spans, scope, response)? {
+        Ok(claims) => claims,
+        Err(reason) => return Ok(SaveLlmOutcome::Invalid(reason)),
     };
     let group = prepared.group;
     let chunk = ticket.chunk.ok_or(Error::Corrupt("missing plan chunk"))?;
@@ -445,7 +446,7 @@ pub(in crate::llm) fn accepts_response(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(validate_claims(writer, &spans, scope, response)?.is_some())
+    Ok(validate_claims(writer, &spans, scope, response)?.is_ok())
 }
 
 fn validate_claims<'a>(
@@ -453,23 +454,23 @@ fn validate_claims<'a>(
     spans: &'a [Span],
     scope: ScopeId,
     response: &str,
-) -> Result<Option<Vec<AcceptedClaim<'a>>>> {
+) -> Result<std::result::Result<Vec<AcceptedClaim<'a>>, LlmRejection>> {
     let Ok(Object(response)) = serde_json::from_str::<Object<PlanResponse>>(response) else {
-        return Ok(None);
+        return Ok(Err(LlmRejection::JsonInvalid));
     };
     let mut ids = HashSet::new();
     let mut claims = Vec::new();
     for Object(claim) in response.claims {
         writer.check()?;
         if !short_id(&claim.id, 'c') || !ids.insert(claim.id.clone()) {
-            return Ok(None);
+            return Ok(Err(LlmRejection::IdInvalid));
         }
-        let Some(claim) = AcceptedClaim::validate(writer, spans, scope, claim)? else {
-            return Ok(None);
-        };
-        claims.push(claim);
+        match AcceptedClaim::validate(writer, spans, scope, claim)? {
+            Ok(claim) => claims.push(claim),
+            Err(reason) => return Ok(Err(reason)),
+        }
     }
-    Ok(Some(claims))
+    Ok(Ok(claims))
 }
 
 fn span<'a>(spans: &'a [Span], id: &str) -> Option<&'a Span> {
@@ -493,18 +494,20 @@ impl<'a> AcceptedClaim<'a> {
         spans: &'a [Span],
         scope: ScopeId,
         claim: PlanClaim,
-    ) -> Result<Option<Self>> {
+    ) -> Result<std::result::Result<Self, LlmRejection>> {
         if claim.text.len() > CLAIM_TEXT_BYTES
             || validate_text("text", &claim.text, CLAIM_TEXT_BYTES).is_err()
-            || claim.memory_ids.is_empty()
         {
-            return Ok(None);
+            return Ok(Err(LlmRejection::TextInvalid));
+        }
+        if claim.memory_ids.is_empty() {
+            return Ok(Err(LlmRejection::EmptyReferences));
         }
         let position = match claim.position {
             None => None,
             Some(position) => {
                 let Some(value) = Position::from_stored(&position) else {
-                    return Ok(None);
+                    return Ok(Err(LlmRejection::UnlistedValue));
                 };
                 Some(value)
             }
@@ -514,26 +517,27 @@ impl<'a> AcceptedClaim<'a> {
         for id in &claim.memory_ids {
             writer.check()?;
             let Some(span) = span(spans, id) else {
-                return Ok(None);
+                return Ok(Err(LlmRejection::UnknownReference));
             };
-            if !seen.insert(id)
-                || span.scope != scope
-                || span.start >= span.end
-                || span.end > span.scalar_count
-            {
-                return Ok(None);
+            if !seen.insert(id) {
+                return Ok(Err(LlmRejection::DuplicateReference));
+            }
+            if span.scope != scope || span.start >= span.end || span.end > span.scalar_count {
+                return Ok(Err(LlmRejection::UnknownReference));
             }
             evidence.push(span);
         }
-        let Some(times) = resolve_times(
+        let times = match resolve_times(
             claim.valid_time,
             claim.occurred_time.map(|Object(occurrence)| occurrence),
+            spans,
             &claim.memory_ids,
             &evidence,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(times) => times,
+            Err(reason) => return Ok(Err(reason)),
         };
-        Ok(Some(Self {
+        Ok(Ok(Self {
             text: claim.text,
             position,
             evidence,
@@ -587,16 +591,29 @@ impl<'a> AcceptedClaim<'a> {
 fn resolve_times(
     validity: LlmValidTime,
     occurrence: Option<Occurrence>,
+    spans: &[Span],
     ids: &[String],
     evidence: &[&Span],
-) -> Option<Vec<(TimeAxis, TimeBound)>> {
+) -> std::result::Result<Vec<(TimeAxis, TimeBound)>, LlmRejection> {
     let basis = |id: &str| {
-        let position = ids.iter().position(|candidate| candidate == id)?;
-        Some((u32::try_from(position).ok()?, evidence[position]))
+        let position = ids
+            .iter()
+            .position(|candidate| candidate == id)
+            .ok_or_else(|| {
+                if span(spans, id).is_none() {
+                    LlmRejection::UnknownReference
+                } else {
+                    LlmRejection::UnrelatedReference
+                }
+            })?;
+        Ok((
+            u32::try_from(position).map_err(|_| LlmRejection::TimeInvalid)?,
+            evidence[position],
+        ))
     };
     let resolve = |bound: LlmTimeBoundary| match bound {
-        LlmTimeBoundary::Unknown {} => Some(TimeBound::Unknown),
-        LlmTimeBoundary::Unbounded {} => Some(TimeBound::Unbounded),
+        LlmTimeBoundary::Unknown {} => Ok(TimeBound::Unknown),
+        LlmTimeBoundary::Unbounded {} => Ok(TimeBound::Unbounded),
         LlmTimeBoundary::Absolute { value } => absolute(value, 0, evidence[0]),
         LlmTimeBoundary::Relative {
             basis_memory_id,
@@ -609,14 +626,15 @@ fn resolve_times(
                 .signed_duration_since(NaiveDate::MIN)
                 .num_days();
             if !(-max_days..=max_days).contains(&offset_days) {
-                return None;
+                return Err(LlmRejection::TimeInvalid);
             }
             // Match preparation by treating times invalid in the saved zone as missing.
             let basis_at = span
                 .occurred_at
                 .filter(|&at| local_time(at, &span.zone).is_ok());
-            let resolved_at = resolve_relative(basis_at, Some(&span.zone), offset_days).ok()?;
-            Some(TimeBound::Relative {
+            let resolved_at = resolve_relative(basis_at, Some(&span.zone), offset_days)
+                .map_err(|_| LlmRejection::TimeInvalid)?;
+            Ok(TimeBound::Relative {
                 basis,
                 offset_days,
                 resolved_at,
@@ -631,17 +649,24 @@ fn resolve_times(
         let (basis, span) = basis(&occurrence.basis_memory_id)?;
         let from = absolute(occurrence.from, basis, span)?;
         let to = absolute(occurrence.to, basis, span)?;
-        if from.resolved_at()? >= to.resolved_at()? {
-            return None;
+        if from.resolved_at().ok_or(LlmRejection::TimeInvalid)?
+            >= to.resolved_at().ok_or(LlmRejection::TimeInvalid)?
+        {
+            return Err(LlmRejection::TimeInvalid);
         }
         times.extend([(TimeAxis::OccurredFrom, from), (TimeAxis::OccurredTo, to)]);
     }
-    Some(times)
+    Ok(times)
 }
 
-fn absolute(value: String, basis: u32, span: &Span) -> Option<TimeBound> {
-    let resolved_at = resolve_absolute(&value, &span.zone).ok()?;
-    Some(TimeBound::Absolute {
+fn absolute(
+    value: String,
+    basis: u32,
+    span: &Span,
+) -> std::result::Result<TimeBound, LlmRejection> {
+    let resolved_at =
+        resolve_absolute(&value, &span.zone).map_err(|_| LlmRejection::TimeInvalid)?;
+    Ok(TimeBound::Absolute {
         value,
         basis,
         resolved_at: Some(resolved_at),

@@ -14,7 +14,7 @@ mod request_types;
 pub use request_types::{
     ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome,
     LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmBatchItemView, LlmBatchState,
-    LlmBatchView, LlmRequestStatus, LlmWorkStatus,
+    LlmBatchView, LlmRejection, LlmRequestStatus, LlmWorkStatus,
 };
 mod contents;
 mod conversations;
@@ -209,9 +209,8 @@ pub(crate) enum SaveLlmOutcome {
     Published,
     /// The ticket no longer matches the data; prepare again.
     Stale,
-    /// The response breaks the schema or refers to something not in the
-    /// input; nothing was stored.
-    Invalid,
+    /// Validation rejected the response before storage.
+    Invalid(LlmRejection),
 }
 
 impl Core {
@@ -368,7 +367,7 @@ impl CheckedWork {
             Self::Ready(Built::Contents(input)) => {
                 contents::save(writer, ticket, input, response, generator)?
             }
-            Self::Oversized => SaveLlmOutcome::Invalid,
+            Self::Oversized => SaveLlmOutcome::Invalid(LlmRejection::NoInput),
         };
         if ticket.chunk.is_none()
             && matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published)

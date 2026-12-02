@@ -4,6 +4,7 @@ use super::{
     EMPTY_CONTENTS, EMPTY_PLAN, LIMIT, assert_extracted, claim, extracted, judgment_subjects,
     memory, set_saved_times, target,
 };
+use crate::LlmRejection::{self, IdInvalid, JsonInvalid};
 use crate::testing::TestDb;
 use crate::{
     ApiError, ApiErrorKind, Cancel, ConversationId, Error, Generator, GeneratorId, Invalid,
@@ -86,9 +87,15 @@ fn reply(text: &str) -> Reply {
     }
 }
 
-fn ran(scope_id: ScopeId, target_key: TargetKey, calls: u32, outcome: LlmStepOutcome) -> LlmStep {
+fn ran(
+    scope_id: ScopeId,
+    target_key: TargetKey,
+    calls: u32,
+    rejections: &[LlmRejection],
+    outcome: LlmStepOutcome,
+) -> LlmStep {
     let responded = calls > 0 && !matches!(outcome, LlmStepOutcome::ApiFailed(_));
-    ran_with(scope_id, target_key, calls, responded, outcome)
+    ran_with(scope_id, target_key, calls, responded, rejections, outcome)
 }
 
 fn ran_with(
@@ -96,6 +103,7 @@ fn ran_with(
     target_key: TargetKey,
     calls: u32,
     responded: bool,
+    rejections: &[LlmRejection],
     outcome: LlmStepOutcome,
 ) -> LlmStep {
     LlmStep::Ran(LlmStepReport {
@@ -103,6 +111,7 @@ fn ran_with(
         target_key,
         calls,
         responded,
+        rejections: rejections.to_vec(),
         outcome,
     })
 }
@@ -229,6 +238,7 @@ fn plan_waits_from_the_last_pending_memory_saved_at() {
             scope,
             TargetKey::of_group(group.into()),
             1,
+            &[],
             LlmStepOutcome::Published
         )
     );
@@ -261,7 +271,7 @@ fn saves_plan_and_publishes_contents_with_usage_for_each_call() {
         assert_eq!(
             db.run_llm_step(query, &[scope], &generator, &admit, &policy, &cancel)
                 .unwrap(),
-            ran(scope, key, 1, outcome)
+            ran(scope, key, 1, &[], outcome)
         );
         assert_eq!(generator.calls.load(Relaxed), 1);
         assert_eq!(admissions.load(Relaxed), 1);
@@ -296,6 +306,7 @@ fn marks_an_oversized_input_without_a_call() {
             scope,
             key,
             0,
+            &[],
             LlmStepOutcome::Marked(LlmMarkReason::InputTooLarge)
         )
     );
@@ -305,13 +316,15 @@ fn marks_an_oversized_input_without_a_call() {
 
 #[test]
 fn invalid_responses_are_prepared_again_until_marked_or_saved() {
-    for (second_response, outcome, marks) in [
+    let bad_id = extracted(&[claim("c0", "claim", &["m1"])]);
+    for (second_response, outcome, rejections, marks) in [
         (
-            "{}",
+            bad_id.as_str(),
             LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse),
+            &[JsonInvalid, IdInvalid][..],
             1,
         ),
-        (EMPTY_PLAN, LlmStepOutcome::Published, 0),
+        (EMPTY_PLAN, LlmStepOutcome::Published, &[JsonInvalid][..], 0),
     ] {
         let db = TestDb::new();
         let scope = db.scope("scope");
@@ -336,7 +349,7 @@ fn invalid_responses_are_prepared_again_until_marked_or_saved() {
                 &Cancel::new()
             )
             .unwrap(),
-            ran(scope, key, 2, outcome)
+            ran(scope, key, 2, rejections, outcome)
         );
         assert_eq!(generator.calls.load(Relaxed), 2);
         assert_eq!(generator.preparations.load(Relaxed), 2);
@@ -380,7 +393,7 @@ fn api_errors_record_failure_codes_and_leave_work_pending() {
                 &cancel
             )
             .unwrap(),
-            ran(scope, key, 1, LlmStepOutcome::ApiFailed(error))
+            ran(scope, key, 1, &[], LlmStepOutcome::ApiFailed(error))
         );
         assert_eq!(db.count("llm_usage"), 1);
         assert_usage(&db, Stage::Plan, scope, key, 1, Some(reason));
@@ -468,7 +481,7 @@ fn a_reply_returned_after_cancellation_still_records_usage_and_saves() {
             &cancel
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Published)
+        ran(scope, key, 1, &[], LlmStepOutcome::Published)
     );
     assert!(cancel.is_cancelled());
     assert_eq!(db.count("llm_usage"), 1);
@@ -499,7 +512,7 @@ fn stale_reply_records_usage_and_leaves_the_next_unit_for_another_step() {
             &Cancel::new(),
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
+        ran(scope, key, 1, &[], LlmStepOutcome::Stale)
     );
     assert_eq!(generator.calls.load(Relaxed), 1);
     assert_eq!(db.count("llm_usage"), 1);
@@ -612,7 +625,7 @@ fn a_scope_deleted_during_the_call_is_stale_work() {
             &Cancel::new()
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
+        ran(scope, key, 1, &[], LlmStepOutcome::Stale)
     );
 }
 
@@ -683,7 +696,7 @@ fn a_rebuilt_round_starts_with_a_fresh_invalid_count() {
     assert_eq!(
         db.run_llm_step(query, &[scope], &generator, &admit_all, &policy, &cancel)
             .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
+        ran(scope, key, 1, &[JsonInvalid], LlmStepOutcome::Stale)
     );
     assert_eq!(
         db.list_llm_work(query, &[scope], 1, &cancel).unwrap().work[0].target_key,
@@ -727,6 +740,7 @@ fn saves_elsewhere_do_not_reset_the_invalid_count_of_a_first_plan() {
             scope,
             key,
             2,
+            &[JsonInvalid, JsonInvalid],
             LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse)
         )
     );
@@ -768,7 +782,7 @@ fn a_target_marked_by_another_caller_is_not_called_again() {
             &Cancel::new()
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
+        ran(scope, key, 1, &[JsonInvalid], LlmStepOutcome::Stale)
     );
     assert_eq!(db.count("llm_usage"), 1);
 }
@@ -791,7 +805,7 @@ fn a_refused_admission_makes_no_call_and_leaves_the_work_pending() {
             &cancel
         )
         .unwrap(),
-        ran(scope, key, 0, LlmStepOutcome::NotAdmitted)
+        ran(scope, key, 0, &[], LlmStepOutcome::NotAdmitted)
     );
     assert_eq!(db.count("llm_usage"), 0);
     assert_eq!(db.count("llm_failure"), 0);
@@ -831,7 +845,7 @@ fn admission_is_checked_again_before_each_retry() {
             &Cancel::new()
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::NotAdmitted)
+        ran(scope, key, 1, &[JsonInvalid], LlmStepOutcome::NotAdmitted)
     );
     assert_eq!(admissions.load(Relaxed), 2);
     assert_usage(&db, Stage::Plan, scope, key, 1, None);
@@ -861,7 +875,7 @@ fn admission_is_asked_for_the_scope_of_the_selected_work() {
             &Cancel::new()
         )
         .unwrap(),
-        ran(busy, key, 1, LlmStepOutcome::Published)
+        ran(busy, key, 1, &[], LlmStepOutcome::Published)
     );
     assert_eq!(*asked.lock().unwrap(), [busy]);
 }
@@ -886,7 +900,7 @@ fn a_refused_generator_does_not_mark_an_oversized_input() {
             &Cancel::new(),
         )
         .unwrap(),
-        ran(scope, key, 0, LlmStepOutcome::NotAdmitted)
+        ran(scope, key, 0, &[], LlmStepOutcome::NotAdmitted)
     );
     assert_eq!(db.count("llm_failure"), 0);
 }
@@ -914,7 +928,7 @@ fn an_api_failure_in_a_scope_deleted_during_the_call_is_stale_work() {
             &Cancel::new()
         )
         .unwrap(),
-        ran_with(scope, key, 1, false, LlmStepOutcome::Stale)
+        ran_with(scope, key, 1, false, &[], LlmStepOutcome::Stale)
     );
 }
 
@@ -942,7 +956,7 @@ fn a_refused_generator_does_not_mark_its_last_invalid_reply() {
             &Cancel::new()
         )
         .unwrap(),
-        ran(scope, key, 2, LlmStepOutcome::NotAdmitted)
+        ran(scope, key, 2, &[JsonInvalid], LlmStepOutcome::NotAdmitted)
     );
     assert_usage(&db, Stage::Plan, scope, key, 2, None);
     assert_eq!(db.count("llm_failure"), 0);
@@ -1000,7 +1014,7 @@ fn a_retry_that_no_longer_fits_is_other_work_and_is_not_marked() {
             &Cancel::new()
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
+        ran(scope, key, 1, &[JsonInvalid], LlmStepOutcome::Stale)
     );
     assert_eq!(db.count("llm_failure"), 0);
 }
@@ -1045,7 +1059,10 @@ fn a_persisted_invalid_attempt_requires_admission_before_the_final_mark() {
             &cancel,
         )
         .unwrap();
-    assert_eq!(outcome, ran(scope, key, 1, LlmStepOutcome::NotAdmitted));
+    assert_eq!(
+        outcome,
+        ran(scope, key, 1, &[], LlmStepOutcome::NotAdmitted)
+    );
     assert_eq!(db.count("llm_failure"), 0);
     assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
 }
@@ -1079,7 +1096,7 @@ fn rebuilding_during_final_admission_leaves_the_new_round_pending() {
             &cancel
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
+        ran(scope, key, 1, &[], LlmStepOutcome::Stale)
     );
     assert_eq!(admissions.load(Relaxed), 2);
     assert_eq!(db.count("llm_failure"), 0);
@@ -1116,6 +1133,7 @@ fn mismatched_generator_keeps_usage_and_releases_work_without_saving() {
             key,
             1,
             true,
+            &[],
             LlmStepOutcome::ApiFailed(ApiError {
                 kind: ApiErrorKind::InvalidResponse,
                 usage: USAGE,
@@ -1137,6 +1155,6 @@ fn mismatched_generator_keeps_usage_and_releases_work_without_saving() {
             &cancel
         )
         .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Published)
+        ran(scope, key, 1, &[], LlmStepOutcome::Published)
     );
 }

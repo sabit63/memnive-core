@@ -1291,7 +1291,7 @@ mod tests {
     use crate::llm::entity::judge::fixtures::{built, target};
     use crate::testing::TestMemory;
     use crate::time::bounds::timestamp;
-    use crate::{SaveLlmOutcome, ScopeId};
+    use crate::{LlmRejection, SaveLlmOutcome, ScopeId};
 
     use super::super::{Invalid, Published, Saved, claim as plan_claim, list, prepare, save};
 
@@ -1300,7 +1300,7 @@ mod tests {
         scope: ScopeId,
         stage: Stage,
         valid: &Value,
-        invalid: &[Value],
+        invalid: &[(Value, LlmRejection)],
         expected: SaveLlmOutcome,
     ) {
         let work = list(db, stage, &[scope], 10);
@@ -1313,7 +1313,7 @@ mod tests {
         });
         for (response, wanted) in invalid
             .iter()
-            .map(|response| (response, Invalid))
+            .map(|(response, reason)| (response, Invalid(*reason)))
             .chain([(valid, expected)])
         {
             let response = response.to_string();
@@ -1337,6 +1337,8 @@ mod tests {
 
     #[test]
     fn saveability_matches_save_llm_response_for_all_stages() {
+        use LlmRejection::{ChoiceInvalid, TimeInvalid, UnknownReference, UnrelatedReference};
+
         let db = TestDb::new();
         let scope = db.scope("prompt-eval-contract");
         let _ = db.memory_with(&TestMemory {
@@ -1365,9 +1367,12 @@ mod tests {
             Stage::Plan,
             &json!({"claims":[first, second]}),
             &[
-                json!({"claims":[plan_claim("c1", "unknown evidence", &["m2"])]}),
-                json!({"claims":[wrong_time]}),
-                json!({"claims":[wrong_offset]}),
+                (
+                    json!({"claims":[plan_claim("c1", "unknown evidence", &["m2"])]}),
+                    UnknownReference,
+                ),
+                (json!({"claims":[wrong_time]}), TimeInvalid),
+                (json!({"claims":[wrong_offset]}), TimeInvalid),
             ],
             Saved,
         );
@@ -1387,7 +1392,10 @@ mod tests {
             scope,
             Stage::Contents,
             &contents,
-            &[unknown_claim, wrong_target],
+            &[
+                (unknown_claim, UnknownReference),
+                (wrong_target, UnrelatedReference),
+            ],
             Published,
         );
         db.mark_judgment_vectors_failed(&target(1), scope);
@@ -1397,8 +1405,8 @@ mod tests {
             Stage::Entity,
             &json!({"profileId":"p1","name":null}),
             &[
-                json!({"profileId":"p2","name":null}),
-                json!({"profileId":null,"name":null}),
+                (json!({"profileId":"p2","name":null}), UnknownReference),
+                (json!({"profileId":null,"name":null}), ChoiceInvalid),
             ],
             Published,
         );

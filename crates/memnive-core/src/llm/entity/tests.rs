@@ -1,4 +1,5 @@
 use super::judge::fixtures::{entity, list, row, save, target, total_limit};
+use crate::LlmRejection::*;
 use crate::api::GenerationModel;
 use crate::testing::TestDb;
 use crate::{
@@ -322,22 +323,34 @@ fn new_profile_requires_a_verbatim_source_name_and_both_fields() {
     let (_, _, source) = entity(&db, scope, "Beacon", Some("Eastern Beacon Workshop"));
     db.mark_judgment_vectors_failed(&VECTOR_TARGET, scope);
     let ready = prepare(&db, scope, source);
-    for response in [
-        json!({"profileId":null}),
-        json!({"name":"Beacon"}),
-        json!({"profileId":"p1","name":"Beacon"}),
-        json!({"profileId":"p2","name":null}),
-        json!({"profileId":"p01","name":null}),
-        json!({"profileId":null,"name":null}),
-        json!({"profileId":null,"name":" \t　"}),
-        json!({"profileId":null,"name":"界".repeat(513)}),
-        json!({"profileId":null,"name":"Candidate-only"}),
-        json!({"profileId":null,"name":"Eastern beacon"}),
-        json!({"profileId":null,"name":"Beacon","extra":true}),
+    for (response, reason) in [
+        (json!({"profileId":null}), JsonInvalid),
+        (json!({"name":"Beacon"}), JsonInvalid),
+        (json!({"profileId":"p1","name":"Beacon"}), ChoiceInvalid),
+        (json!({"profileId":"p2","name":null}), UnknownReference),
+        (json!({"profileId":"p01","name":null}), UnknownReference),
+        (json!({"profileId":null,"name":null}), ChoiceInvalid),
+        (json!({"profileId":null,"name":" \t　"}), TextInvalid),
+        (
+            json!({"profileId":null,"name":"界".repeat(513)}),
+            TextInvalid,
+        ),
+        (
+            json!({"profileId":null,"name":"Candidate-only"}),
+            NameNotGrounded,
+        ),
+        (
+            json!({"profileId":null,"name":"Eastern beacon"}),
+            NameNotGrounded,
+        ),
+        (
+            json!({"profileId":null,"name":"Beacon","extra":true}),
+            JsonInvalid,
+        ),
     ] {
         assert_eq!(
             save(&db, &ready.ticket, &response.to_string()),
-            Invalid,
+            Invalid(reason),
             "{response}"
         );
         assert_eq!(pending_pairs(&db), 1);
@@ -635,7 +648,7 @@ fn context_prioritizes_targets_within_the_evidence_budget() {
     assert!(text.contains("source allowed extra"));
     assert_eq!(
         save(&db, &ready.ticket, &new_name("source omitted extra")),
-        Invalid
+        Invalid(NameNotGrounded)
     );
     assert_eq!(
         save(&db, &ready.ticket, &new_name("source allowed extra")),
@@ -973,8 +986,11 @@ fn oversized_source_returns_a_ticket_for_failure_marking() {
     assert!(list(&db, ENTITY_QUERY, scope).is_empty());
 
     let before = db.query_i64("SELECT last_write_at FROM core_state");
-    assert_eq!(save(&db, &prepared.ticket, EXISTING), Invalid);
-    assert_eq!(save(&db, &prepared.ticket, &new_name("Source")), Invalid);
+    assert_eq!(save(&db, &prepared.ticket, EXISTING), Invalid(NoInput));
+    assert_eq!(
+        save(&db, &prepared.ticket, &new_name("Source")),
+        Invalid(NoInput)
+    );
     assert_eq!(db.query_i64("SELECT last_write_at FROM core_state"), before);
     assert_eq!(pending_pairs(&db), 1);
     assert_eq!(db.count("llm_failure"), 1);
@@ -1136,7 +1152,10 @@ fn no_candidate_fits_returns_a_ticket_without_a_request() {
         .unwrap()
         .unwrap();
     assert!(prepared.request.is_none());
-    assert_eq!(save(&db, &prepared.ticket, &new_name("Beacon")), Invalid);
+    assert_eq!(
+        save(&db, &prepared.ticket, &new_name("Beacon")),
+        Invalid(NoInput)
+    );
     assert_eq!(pending_pairs(&db), 1);
 }
 

@@ -2,6 +2,7 @@ use super::{
     EMPTY_CONTENTS, EMPTY_PLAN, GENERATOR, Invalid, LIMIT, Published, Saved, Stale, access_paths,
     claim, extracted, memory, organized, prepare, save,
 };
+use crate::LlmRejection::JsonInvalid;
 use crate::llm::{origin_row, outdated, prompt};
 use crate::testing::TestDb;
 use crate::{
@@ -115,7 +116,7 @@ fn successful_extraction_saves_record_origins_even_for_empty_responses() {
     assert_eq!(
         db.save_llm_response(&plan.ticket, "{}", ALTERNATE, &cancel)
             .unwrap(),
-        Invalid
+        Invalid(JsonInvalid)
     );
     assert!(origins(&db, scope, input.into()).is_empty());
     assert_eq!(save(&db, &plan.ticket, response), Saved);
@@ -129,7 +130,7 @@ fn successful_extraction_saves_record_origins_even_for_empty_responses() {
     assert_eq!(
         db.save_llm_response(&contents.ticket, "{}", ALTERNATE, &cancel)
             .unwrap(),
-        Invalid
+        Invalid(JsonInvalid)
     );
     assert_eq!(db.count("llm_origin"), 1);
     assert_eq!(save(&db, &contents.ticket, EMPTY_CONTENTS), Published);

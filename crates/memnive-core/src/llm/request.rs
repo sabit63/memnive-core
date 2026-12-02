@@ -1,9 +1,9 @@
 //! SQLite leases shared by sequential and batch delivery.
 use super::{
     CheckedWork, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome, FailureTarget,
-    LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmWork, LlmWorkQuery, LlmWorkStatus,
-    PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, chunks, entity, input_hasher, list_work,
-    prompt, rebuild,
+    LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmRejection, LlmWork, LlmWorkQuery,
+    LlmWorkStatus, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, chunks, entity,
+    input_hasher, list_work, prompt, rebuild,
 };
 use crate::db::{Reader, Writer};
 use crate::time::system_now_ms;
@@ -13,6 +13,7 @@ use crate::{
     ScopeId, Stage, TargetKey,
 };
 use rusqlite::{Params, params};
+use std::ops::ControlFlow;
 
 /// Bump when Markdown layout or the interpretation of model responses changes.
 pub const INPUT_FORMAT_REVISION: i64 = 1;
@@ -344,10 +345,10 @@ impl Core {
         }
         self.write(cancel, |w| match save_leased_reply(w, id, response)? {
             LeasedReply::Finished(outcome) => Ok(outcome),
-            LeasedReply::Invalid(target) => {
+            LeasedReply::Invalid(target, reason) => {
                 let outcome = record_failure(w, id, &target, max_invalid)?;
                 processed(w, id)?;
-                Ok(completed_failure(outcome))
+                Ok(completed_failure(outcome, reason))
             }
         })
     }
@@ -361,10 +362,10 @@ impl Core {
         admit_mark: impl FnOnce() -> bool,
         cancel: &Cancel,
     ) -> Result<Option<CompleteLlmOutcome>> {
-        let finished = self.write(cancel, |w| {
-            let target = match save_leased_reply(w, id, response)? {
-                LeasedReply::Finished(outcome) => return Ok(Some(outcome)),
-                LeasedReply::Invalid(target) => target,
+        let decision = self.write(cancel, |w| {
+            let (target, reason) = match save_leased_reply(w, id, response)? {
+                LeasedReply::Finished(outcome) => return Ok(ControlFlow::Break(outcome)),
+                LeasedReply::Invalid(target, reason) => (target, reason),
             };
             if max_invalid == 1
                 || w.prepare_cached(
@@ -375,21 +376,22 @@ impl Core {
                 .exists(params![id, max_invalid - 1])?
             {
                 // Keep this lease and its previous count while the caller decides.
-                return Ok(None);
+                return Ok(ControlFlow::Continue(reason));
             }
             let outcome = record_failure(w, id, &target, Some(max_invalid))?;
             processed(w, id)?;
-            Ok(Some(completed_failure(outcome)))
+            Ok(ControlFlow::Break(completed_failure(outcome, reason)))
         })?;
-        if finished.is_some() {
-            return Ok(finished);
-        }
+        let reason = match decision {
+            ControlFlow::Break(outcome) => return Ok(Some(outcome)),
+            ControlFlow::Continue(reason) => reason,
+        };
         let admitted = admit_mark();
         let outcome = self.fail_llm_request(id, admitted.then_some(max_invalid), cancel)?;
         if !admitted && outcome == FailLlmOutcome::Released {
             return Ok(None);
         }
-        Ok(Some(completed_failure(outcome)))
+        Ok(Some(completed_failure(outcome, reason)))
     }
 
     /// Releases an attempt and optionally counts it toward the consecutive invalid limit.
@@ -644,7 +646,7 @@ fn load(w: &Writer<'_>, id: RequestId) -> Result<Loaded> {
 }
 enum LeasedReply {
     Finished(CompleteLlmOutcome),
-    Invalid(FailureTarget),
+    Invalid(FailureTarget, LlmRejection),
 }
 
 fn save_leased_reply(w: &Writer<'_>, id: RequestId, response: &str) -> Result<LeasedReply> {
@@ -657,9 +659,9 @@ fn save_leased_reply(w: &Writer<'_>, id: RequestId, response: &str) -> Result<Le
         Loaded::Active(t, generator) => {
             let work = CheckedWork::load(w, &t)?;
             match work.save(w, &t, response, generator)? {
-                SaveLlmOutcome::Invalid => {
+                SaveLlmOutcome::Invalid(reason) => {
                     if let Some(target) = work.failure_target(w, &t)? {
-                        return Ok(LeasedReply::Invalid(target));
+                        return Ok(LeasedReply::Invalid(target, reason));
                     }
                     CompleteLlmOutcome::Stale
                 }
@@ -679,11 +681,11 @@ fn save_leased_reply(w: &Writer<'_>, id: RequestId, response: &str) -> Result<Le
     Ok(LeasedReply::Finished(outcome))
 }
 
-fn completed_failure(outcome: FailLlmOutcome) -> CompleteLlmOutcome {
+fn completed_failure(outcome: FailLlmOutcome, reason: LlmRejection) -> CompleteLlmOutcome {
     match outcome {
-        FailLlmOutcome::Released => CompleteLlmOutcome::Invalid,
+        FailLlmOutcome::Released => CompleteLlmOutcome::Invalid(reason),
         FailLlmOutcome::Stale => CompleteLlmOutcome::Stale,
-        FailLlmOutcome::MarkedFailed => CompleteLlmOutcome::MarkedFailed,
+        FailLlmOutcome::MarkedFailed => CompleteLlmOutcome::MarkedFailed(reason),
         FailLlmOutcome::AlreadyProcessed => CompleteLlmOutcome::AlreadyProcessed,
     }
 }
