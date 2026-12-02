@@ -69,11 +69,12 @@
 
 ## LLMの実行
 
-Worker は逐次処理に `run_llm_step` を使い、バッチの送信・回収には同じリースを使います。
+Worker は `run_llm_step` を呼ぶスレッドの数で並列度を決めます。各スレッドが `contents` を先に試し、仕事がないときに `plan` を試すと、`plan` を終えた会話から公開が進みます。バッチの送信・回収にも同じリースを使います。
 
 - **時機**: 段階ごとに、いつ `run_llm_step` を呼ぶかを Worker が決めます。`plan` では、会話の未処理の Memory が最後に保存されてから待つ長さを `LlmPolicy::plan_quiet_ms` で渡します（Worker の既定は 1 時間）。どの会話を貸し出すかは `core` が決めます。`NotYet` が返ったら `ready_at` まで待ちます。
 - **生成を渡す**: 呼ぶたびに `&dyn Generator` を渡します。普段は `core` の検証済みの組（`HttpGenerator::new`）です。Provider が止まっていないか、設定が変わっていないか、その Scope に送ってよいかの確かめは、`admit` の関数で渡します。`core` は選んだ仕事の Scope を渡して、`Invalid` のやり直しも含めて生成を呼ぶたびに直前と、上限に収まらない入力や `Invalid` が続いた応答に印を付ける前にこれを呼び、`false` なら呼ばず印も付けずに `NotAdmitted` を返します。予備の生成に切り替えるときは、渡す生成を替えます。
-- **戻り値の扱い**: `Saved`・`Published` は進んだものとして数えます。`Stale` は次の回で一覧を取り直します。`NotAdmitted` は `admit` が拒んだので、許可や設定が戻るまで待ちます。`Marked` は、なぜ諦めたか（`InputTooLarge`・`InvalidResponse`）を Worker の記録に残して利用者に知らせます。`ApiFailed` は通信の失敗や混雑のような一時的な失敗で、印は付かないので、時間を置いて試し直し、認証の失敗なら設定が変わるまで止めます。Provider が応答を返したかは `responded` で見ます（最後の呼出しが応答を返したか）。結果だけでは決めません。たとえば通信の失敗の間に Scope が消えると、結果は `Stale` でも `responded` は `false` です。
+- **戻り値の扱い**: `Saved`・`Published` は進んだものとして数えます。`Stale` は次の回で一覧を取り直します。`NotAdmitted` は `admit` が拒んだので、許可や設定が戻るまで待ちます。`Marked` は、なぜ諦めたか（`InputTooLarge`・`InvalidResponse`）を Worker の記録に残して利用者に知らせます。Provider が応答を返したかは `responded` で見ます（最後の呼出しが応答を返したか）。結果だけでは決めません。たとえば通信の失敗の間に Scope が消えると、結果は `Stale` でも `responded` は `false` です。
+- **試し直し**: HTTP 429 などの一時エラーでは、`core` は失敗の印を付けずに貸出しを解きます。その場では試し直さず、`LlmStepOutcome::ApiFailed` を返します。Worker はその Provider をいつ試し直すかを決め、全スレッドで待ち時間を共有します。認証の失敗なら設定が変わるまで止めます。
 - **方針**: `Invalid` が何回続いたら諦めるかは `LlmPolicy::max_invalid` で渡します（今は 3 回）。
   - **印が付く対象**: 同一性判断（`entity`）では比較元の Entity です。
   - **失敗の一覧の表示**: `core` が印を付けてから Worker が `Marked` を受け取るまでの間に「再試行」で印を外すと、Worker の失敗の一覧に古い失敗が残ることがあります。表示が古くなるだけで、次の回で解消します。
