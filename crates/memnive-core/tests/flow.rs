@@ -523,7 +523,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     )
     .unwrap();
     assert_eq!(
-        core.llm_work_status(LlmWorkQuery::Plan, &[scope], &cancel)
+        core.llm_work_status(LlmWorkQuery::Plan, &[scope], 100, &cancel)
             .unwrap()
             .pending_unleased,
         1,

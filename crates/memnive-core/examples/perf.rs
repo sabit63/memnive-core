@@ -615,9 +615,9 @@ fn llm(db: &TestDb, data: &Data) {
     let scope = data.scope;
     for query in [LlmWorkQuery::Plan, LlmWorkQuery::Contents] {
         let status = measure(&format!("llm_work_status: {:?}", query.stage()), 3, || {
-            db.llm_work_status(query, &[scope], &cancel).unwrap()
+            db.llm_work_status(query, &[scope], 100, &cancel).unwrap()
         });
-        println!("    pending: {}", status.pending_unleased);
+        println!("    pending (up to 100): {}", status.pending_unleased);
     }
 
     fn entity_name(input: &str) -> &str {
@@ -743,7 +743,7 @@ fn empty_judgment_queue() {
         query.stage()
     );
     let listed = measure(&label, 5, || {
-        db.llm_work_status(query, &[scope], &cancel)
+        db.llm_work_status(query, &[scope], 100, &cancel)
             .expect("list the judgment queue")
     });
     assert!(listed.pending_unleased == 0 && listed.waiting_for_vectors.is_empty());

@@ -441,29 +441,38 @@ impl Core {
     }
 
     /// Counts ready and active requests without splitting or leasing work.
+    /// The pending count is capped at `limit`, which must be between 1 and 100.
     ///
     /// # Errors
-    /// Returns an error if the scope or vector lookup fails, the scan is cancelled, or the database cannot be read.
+    /// Returns [`Error::Invalid`] if `limit` is outside 1..=100. Scope or vector lookup,
+    /// cancellation, and database errors also propagate.
     pub fn llm_work_status(
         &self,
         query: LlmWorkQuery,
         scope_ids: &[ScopeId],
+        limit: u32,
         cancel: &Cancel,
     ) -> Result<LlmWorkStatus> {
+        if !LIMIT_RANGE.contains(&limit) {
+            return Err(invalid("limit"));
+        }
         let scopes = scopes(scope_ids);
         self.read(cancel, |reader| {
             let now = system_now_ms();
-            let list = list_work(reader, query, &scopes, u32::MAX, ContentsWorkKind::All)?;
+            let active = active_count(reader, &scopes, query.stage(), now)?;
+            let listed_limit = limit.saturating_add(u32::try_from(active).unwrap_or(u32::MAX));
+            // Each active request blocks at most one listed target.
+            let list = list_work(reader, query, &scopes, listed_limit, ContentsWorkKind::All)?;
             let mut status = LlmWorkStatus {
                 pending_unleased: 0,
-                active_requests: active_count(reader, &scopes, query.stage(), now)?,
+                active_requests: active,
                 waiting_for_vectors: list.waiting_for_vectors,
                 earliest_last_saved_at: None,
             };
             for work in list.work {
                 reader.check()?;
                 let count = available(reader, work.scope_id, work.target_key, query.stage(), now)?;
-                status.pending_unleased += count;
+                status.pending_unleased = (status.pending_unleased + count).min(u64::from(limit));
                 if count > 0
                     && let Some(at) = work.last_pending_saved_at
                 {
@@ -472,6 +481,9 @@ impl Core {
                             .earliest_last_saved_at
                             .map_or(at, |other| other.min(at)),
                     );
+                }
+                if status.pending_unleased == u64::from(limit) {
+                    break;
                 }
             }
             Ok(status)

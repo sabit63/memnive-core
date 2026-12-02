@@ -694,6 +694,21 @@ fn judgment_listing_reports_all_waiting_scopes_even_at_the_limit() {
         limited.waiting_for_vectors, full.waiting_for_vectors,
         "{query:?}"
     );
+
+    let limited_status = db.llm_work_status(query, &requested, 1, &cancel).unwrap();
+    assert_eq!(limited_status.pending_unleased, 1, "{query:?}");
+    assert_eq!(
+        limited_status.waiting_for_vectors,
+        [before, after],
+        "{query:?}"
+    );
+    let full_status = db.llm_work_status(query, &requested, 100, &cancel).unwrap();
+    assert_eq!(full_status.pending_unleased, 2, "{query:?}");
+    assert_eq!(
+        full_status.waiting_for_vectors,
+        [before, after],
+        "{query:?}"
+    );
 }
 
 #[test]

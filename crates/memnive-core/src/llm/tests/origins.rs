@@ -372,7 +372,7 @@ fn outdated_rebuild_resets_groups_with_old_contents_or_prompt() {
         }
         assert_eq!(db.count("extraction_draft"), 0);
         assert_eq!(
-            db.llm_work_status(crate::LlmWorkQuery::Plan, &[scope], &cancel)
+            db.llm_work_status(crate::LlmWorkQuery::Plan, &[scope], 100, &cancel)
                 .unwrap()
                 .pending_unleased,
             1

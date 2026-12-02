@@ -137,7 +137,7 @@ fn parallel_chunks_publish_together_in_conversation_order_after_a_partial_failur
         [(0, 3), (1, 3), (2, 3)]
     );
     assert_eq!(
-        db.llm_work_status(plan.query, &scopes, &cancel)
+        db.llm_work_status(plan.query, &scopes, 100, &cancel)
             .unwrap()
             .pending_unleased,
         0
@@ -411,7 +411,10 @@ fn plan_leases_a_quiet_group_past_recently_updated_groups() {
     times.push((quiet, 20));
     set_saved_times(&db, &times);
 
-    let status = || db.llm_work_status(plan.query, &scopes, &cancel).unwrap();
+    let status = || {
+        db.llm_work_status(plan.query, &scopes, 100, &cancel)
+            .unwrap()
+    };
     assert_eq!(status().earliest_last_saved_at, Some(20));
     let leased = db.lease_llm_requests(&plan, &cancel).unwrap();
     assert_eq!(leased.requests.len(), 1);
@@ -421,6 +424,81 @@ fn plan_leases_a_quiet_group_past_recently_updated_groups() {
     );
     assert_eq!(leased.next_ready_at, Some(30));
     assert_eq!(status().earliest_last_saved_at, Some(30));
+}
+
+#[test]
+fn work_status_limits_unleased_work_while_skipping_active_targets() {
+    let db = TestDb::new();
+    let scopes = [db.scope("queue")];
+    let cancel = Cancel::new();
+    let times: Vec<_> = (10..=40)
+        .step_by(10)
+        .map(|saved_at| {
+            let id = memory(
+                &db,
+                scopes[0],
+                ConversationId::random(),
+                "one quiet conversation",
+                None,
+            );
+            (id, saved_at)
+        })
+        .collect();
+    set_saved_times(&db, &times);
+    let query = LlmWorkQuery::Plan;
+    let status = |limit| db.llm_work_status(query, &scopes, limit, &cancel).unwrap();
+
+    assert_eq!(status(1).pending_unleased, 1);
+    assert_eq!(status(1).earliest_last_saved_at, Some(10));
+    assert_eq!(status(3).pending_unleased, 3);
+    assert_eq!(status(100).pending_unleased, 4);
+
+    let lease = LeaseLlmRequests {
+        limit: 2,
+        ..spec(&scopes, query, 1000)
+    };
+    assert_eq!(
+        db.lease_llm_requests(&lease, &cancel)
+            .unwrap()
+            .requests
+            .len(),
+        2
+    );
+    let limited = status(1);
+    assert_eq!(
+        (
+            limited.active_requests,
+            limited.pending_unleased,
+            limited.earliest_last_saved_at,
+        ),
+        (2, 1, Some(30))
+    );
+    let full = status(100);
+    assert_eq!(
+        (
+            full.active_requests,
+            full.pending_unleased,
+            full.earliest_last_saved_at,
+        ),
+        (2, 2, Some(30))
+    );
+}
+
+#[test]
+fn work_status_rejects_limits_outside_the_supported_range() {
+    let db = TestDb::new();
+    let scopes = [db.scope("queue")];
+    let cancel = Cancel::new();
+
+    for limit in [0, 101] {
+        assert!(matches!(
+            db.llm_work_status(LlmWorkQuery::Plan, &scopes, limit, &cancel),
+            Err(Error::Invalid(Invalid {
+                field: "limit",
+                reason: InvalidReason::OutOfRange
+            }))
+        ));
+    }
 }
 
 #[test]
@@ -452,7 +530,7 @@ fn new_memory_waits_for_the_next_plan_without_delaying_fixed_chunks() {
     let new = memory(&db, scopes[0], group, "next round", None);
     set_saved_times(&db, &[(new, 30)]);
     assert_eq!(
-        db.llm_work_status(plan.query, &scopes, &cancel)
+        db.llm_work_status(plan.query, &scopes, 100, &cancel)
             .unwrap()
             .earliest_last_saved_at,
         Some(20)
@@ -1026,7 +1104,7 @@ fn status_reads_expired_leases_while_the_writer_is_busy() {
             .write(cancel, |_| {
                 threads.spawn(move || {
                     let status = db
-                        .llm_work_status(LlmWorkQuery::Plan, &scopes, cancel)
+                        .llm_work_status(LlmWorkQuery::Plan, &scopes, 100, cancel)
                         .unwrap();
                     let active = db.list_active_llm_requests(&scopes, cancel).unwrap();
                     let batches = db.list_llm_batches(cancel).unwrap();

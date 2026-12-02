@@ -95,7 +95,7 @@ fn judge(db: &TestDb, scope: ScopeId, target: &VectorTarget, totals: &mut Totals
     let mut judged = 0;
     loop {
         let (listed, time) = timed(|| {
-            db.llm_work_status(query, &[scope], &cancel)
+            db.llm_work_status(query, &[scope], 100, &cancel)
                 .expect("list the work")
         });
         totals.list += time;

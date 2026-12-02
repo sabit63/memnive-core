@@ -212,6 +212,7 @@ pub struct LlmBatchView {
 /// Unreserved work, active leases and vector readiness for the selected scopes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmWorkStatus {
+    /// Unleased work units, capped at the requested limit.
     pub pending_unleased: u64,
     pub active_requests: u64,
     pub waiting_for_vectors: Vec<ScopeId>,
