@@ -2,11 +2,9 @@ use std::collections::BTreeMap;
 
 use rusqlite::named_params;
 
-use super::{
-    HistoryRead, JudgmentHistory, OtherEntity, PageClaim, RecordPeriod, TopicHistory, period,
-};
+use super::{HistoryRead, OtherEntity, PageClaim, TopicHistory, period};
 use crate::knowledge::visibility::{open_at, published_at};
-use crate::{ClaimDecision, Error, Result, TopicCategory};
+use crate::{Error, Result, TopicCategory};
 
 impl HistoryRead<'_, '_> {
     /// Membership in the center is tested across the whole profile, independently of pagination.
@@ -39,16 +37,9 @@ impl HistoryRead<'_, '_> {
         Ok(others)
     }
 
-    pub(super) fn relations(
-        &self,
-        claims: &BTreeMap<i64, PageClaim>,
-    ) -> Result<(Vec<TopicHistory>, Vec<JudgmentHistory>)> {
+    pub(super) fn topics(&self, claims: &BTreeMap<i64, PageClaim>) -> Result<Vec<TopicHistory>> {
         let keys = serde_json::to_string(&claims.keys().collect::<Vec<_>>())
             .map_err(|_| Error::Corrupt("failed to encode page Claims"))?;
-        Ok((self.topics(claims, &keys)?, self.judgments(claims, &keys)?))
-    }
-
-    fn topics(&self, claims: &BTreeMap<i64, PageClaim>, keys: &str) -> Result<Vec<TopicHistory>> {
         let sql = format!(
             "SELECT t.row_id,t.topic_id,t.title,t.category,t.known_from,m.claim_row_id
             FROM json_each(:keys) k CROSS JOIN topic_member m ON m.claim_row_id=k.value
@@ -91,65 +82,5 @@ impl HistoryRead<'_, '_> {
             period::merge(&mut topic.present);
         }
         Ok(topics.into_values().collect())
-    }
-
-    fn judgments(
-        &self,
-        claims: &BTreeMap<i64, PageClaim>,
-        keys: &str,
-    ) -> Result<Vec<JudgmentHistory>> {
-        // UNION identifies a stored judgment once even if both endpoints occur on the page.
-        let sql = format!(
-            "WITH touched AS (
-            SELECT j.row_id FROM json_each(:keys) k CROSS JOIN claim_judgment j ON j.source_claim_row_id=k.value
-            UNION SELECT j.row_id FROM json_each(:keys) k CROSS JOIN claim_judgment j ON j.candidate_claim_row_id=k.value)
-            SELECT s.row_id,c.row_id,s.claim_id,c.claim_id,j.decision,j.known_from,j.known_to FROM touched
-            CROSS JOIN claim_judgment j ON j.row_id=touched.row_id
-            JOIN claim s ON s.row_id=j.source_claim_row_id JOIN claim c ON c.row_id=j.candidate_claim_row_id
-            WHERE j.decision IN ('corrects','withdraws') AND s.scope_id=:scope AND c.scope_id=:scope AND {} AND {} AND {}
-            ORDER BY s.row_id,c.row_id,j.decision,j.known_from",
-            published_at("j"), published_at("s"), published_at("c"),
-        );
-        let mut stmt = self.reader.prepare_cached(&sql)?;
-        let mut rows =
-            stmt.query(named_params! {":keys":keys,":scope":self.scope,":known_at":self.known_at})?;
-        let mut judgments = Vec::new();
-        let mut previous = None;
-        while let Some(r) = rows.next()? {
-            self.reader.check()?;
-            let Some(span) = RecordPeriod::at(r.get(5)?, r.get(6)?, self.known_at) else {
-                continue;
-            };
-            let source = r.get::<_, i64>(0)?;
-            let candidate = r.get::<_, i64>(1)?;
-            let decision = ClaimDecision::from_stored(&r.get::<_, String>(4)?)
-                .ok_or(Error::Corrupt("unknown Claim decision"))?;
-            let key = (source, candidate, decision);
-            let mut periods = [source, candidate]
-                .into_iter()
-                .filter_map(|id| claims.get(&id))
-                .flat_map(|c| &c.present)
-                .filter_map(|p| p.overlap(span))
-                .peekable();
-            if periods.peek().is_none() {
-                continue;
-            }
-            if previous != Some(key) {
-                judgments.push(JudgmentHistory {
-                    source: r.get(2)?,
-                    candidate: r.get(3)?,
-                    decision,
-                    present: Vec::new(),
-                });
-                previous = Some(key);
-            }
-            if let Some(j) = judgments.last_mut() {
-                j.present.extend(periods);
-            }
-        }
-        for judgment in &mut judgments {
-            period::merge(&mut judgment.present);
-        }
-        Ok(judgments)
     }
 }

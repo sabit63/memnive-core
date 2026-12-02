@@ -33,7 +33,7 @@
 2. **構造化出力の差**: 構造化出力が受け付ける Schema は Provider ごとに違います。
 3. **評価の単位**: 指示文の出来は、指示文とモデルの組でしか評価できません。
 
-表に入れるのは、指示文の評価の対象にする組（現在は `gpt-6-luna` と `claude-haiku-5-5` の 2 つ）です。モデルを入れ替えるときは `core` の版を変えます。モデルはプロンプトの指紋に入れないので、モデルを変えても同一性判断と訂正・撤回の調査は比べ直しません。
+表に入れるのは、指示文の評価の対象にする組（現在は `gpt-6-luna` と `claude-haiku-5-5` の 2 つ）です。モデルを入れ替えるときは `core` の版を変えます。モデルはプロンプトの指紋に入れないので、モデルを変えても同一性判断は比べ直しません。
 
 - **Ollama の `/api/chat` を持たない理由**: Ollama は文脈の長さを超えた入力を既定では黙って切り詰め、応答に印を出しません。応答を保存すると読まれなかった Memory まで読んだことになるためです。表にない接続先を `Generator` として実装する呼び出し側は、接続先が入力を切り詰めないことを自分で確かめます。
 
@@ -46,9 +46,9 @@ effort と入力・出力の上限は表の組ごとに固定しており、呼�
 | 項目 | `gpt-6-luna`（OpenAI） | `claude-haiku-5-5`（Anthropic） |
 | --- | --- | --- |
 | effort（`plan`） | `medium`（`reasoning_effort`） | `xhigh`（`output_config.effort`） |
-| effort（`contents`・`entity`・`claim`） | `medium`（`reasoning_effort`） | `medium`（`output_config.effort`） |
+| effort（`contents`・`entity`） | `medium`（`reasoning_effort`） | `medium`（`output_config.effort`） |
 | 入力の上限（`plan`） | 128KiB | 48KiB |
-| 入力の上限（`contents`・`entity`・`claim`） | 256KiB | 48KiB |
+| 入力の上限（`contents`・`entity`） | 256KiB | 48KiB |
 | 出力の上限 | API に任せる（`max_completion_tokens` を送らない） | `max_tokens: 128,000` |
 | thinking | — | `thinking: {type: "adaptive"}` を明示 |
 | キャッシュ | 自動 | 指示文の text block に `cache_control: {type: "ephemeral"}` |

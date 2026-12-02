@@ -13,7 +13,6 @@
 - [`plan`（Claim抽出）](#planclaim抽出)
 - [`contents`（Topic・Entityの作成）](#contentstopicentityの作成)
 - [`entity`（同一性判断）](#entity同一性判断)
-- [`claim`（訂正と撤回の調査）](#claim訂正と撤回の調査)
 - [まだ決めていないこと](#まだ決めていないこと)
 
 ---
@@ -27,7 +26,6 @@
 | `plan` | `medium` | `xhigh` | 128KiB | 48KiB | 両方の組とも、effort を比べる評価で決めた |
 | `contents` | `medium` | `medium` | 256KiB | 48KiB | Haiku は `medium` と `xhigh` を比べて決めた。luna は比べていない |
 | `entity` | `medium` | `medium` | 256KiB | 48KiB | 両方の組とも `medium` で評価して決めた。luna は `high` とも一部で比べた |
-| `claim` | `medium` | `medium` | 256KiB | 48KiB | 両方の組とも、effort を比べ、指示文を直した後の評価で決めた |
 
 Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしています。全段階で共通の値は次のとおりです。
 
@@ -46,7 +44,7 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
 
 - **組は 2 つに限ります。** 指示文の出来は指示文とモデルの組でしか評価できないので、`core` の表（`GenerationModel`）に入れた組だけを呼びます（`ac10e8a`、[api-clients.md](../design/api-clients.md#生成の接続先は表の組だけ)）。この 2 つのモデルを選んだ理由は、調べた範囲のコミットと `reports/` の記録には見つかりませんでした。
 - **effort は組ごとに固定します。** 呼び出し側からは変えられません。評価のときだけ `MEMNIVE_PROMPT_EVAL_EFFORT` で上書きできます（`7517eb5`）。
-- **段階ごとに値を変えるのは、必要が出たところだけです。** effort は表の組が 4 つの段階の値をそれぞれ持ちます。入力の上限は、組の値と段階ごとの上書き（luna の `plan`）だけを持ちます。
+- **段階ごとに値を変えるのは、必要が出たところだけです。** effort は表の組が 3 つの段階の値をそれぞれ持ちます。入力の上限は、組の値と段階ごとの上書き（luna の `plan`）だけを持ちます。
 - **入力の上限の物差し。** 指示文・入力の本文・応答の Schema の UTF-8 のバイト数の合計です。組の上限を超える評価の入力は、その組では呼ばずに飛ばします（`e645803`）。
 
 ## `plan`（Claim抽出）
@@ -102,7 +100,7 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
    | `medium` | 2 | 約 $0.102 | 36 秒 |
    | `xhigh` | 2 | 約 $0.417 | 177 秒 |
 
-3. 崩れの数が同じで費用が約 76% 少ないため、`contents` だけ `medium` にしました。このときは表に `contents` 専用の effort の欄を足し（`73033db`）、今は表の組が 4 つの段階の effort をそれぞれ持つ形です（`0b791fb`）。
+3. 崩れの数が同じで費用が約 76% 少ないため、`contents` だけ `medium` にしました。このときは表に `contents` 専用の effort の欄を足し（`73033db`）、今は表の組が 3 つの段階の effort をそれぞれ持つ形です（`0b791fb`）。
 4. 崩れの質は違います。`xhigh` の 2 件はどちらも中身のない応答で保存の検証で止まり（やり直すかどうかは呼び出し側が決めます）、`medium` の 2 件（報告者に直接対象を付けた、点検の行を作らなかった）はそのまま保存されます。
 
 ## `entity`（同一性判断）
@@ -126,27 +124,7 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
 
 `2f06248` より前には Entity のプロフィールを作る `profile` 段階がありました。Haiku の `high`・`medium` で 1 回ずつ呼んだ記録だけがあり（`all-claude-haiku-5-5-*-x1-effort-20261123/`）、その段階はもうありません。
 
-## `claim`（訂正と撤回の調査）
-
-両方の組とも `medium` です。2026-11-23 に、下の 1 文を足す前の指示文（指紋 `fb663905`）で 11 入力を各条件 10 回ずつ呼びました（`claim-gpt-6-luna-claude-haiku-5-5-20261123.md`）。
-
-| 組・effort | 期待外れ | 出力の中央値 | 時間の中央値 |
-| --- | ---: | ---: | ---: |
-| luna `medium` | 4/110（`claim-05`） | 107 Token | 2.0 秒 |
-| luna `high` | 7/110（`claim-05`） | 116 Token | 1.8 秒 |
-| Haiku `medium` | 10/110（`claim-04`） | 178 Token | 1.7 秒 |
-| Haiku `high` | 0/110 | 297 Token | 2.4 秒 |
-| Haiku `xhigh` | 0/110 | 405 Token | 2.8 秒 |
-
-- luna の `claim-05` は、どれを撤回したのか特定できない 2 件の候補の片方を `withdraws` に決め打ちする重い誤りで、`high` で増えたため effort では直りません。
-- Haiku の `medium` の `claim-04` は値が食い違うだけの候補を `outside` ではなく `indeterminate` にする誤りで 10 回とも出ました（`high` と `xhigh` では出ません。前の記録 `all-claude-haiku-5-5-*-x1-effort-20261123/` の `medium` の 1 回の期待外れも同じ `claim-04` でした）。
-- この結果から Haiku の `claim` を一度 `high` にしました（110 回の費用の見積もりは `medium` 約 $0.014・`high` 約 $0.020・`xhigh` 約 $0.028 でどれも小さいです）。
-- 続けて指示文に「当てはまる候補が複数あり、文面がどれかを決めないときは、1 つを選ばずにすべて `indeterminate` にする」1 文を足しました（指紋 `c47347d2`）。luna の `medium` の `claim-05` は 40 回中 24 回から 40 回中 4 回に減り、ほかの 10 入力は 10 回ずつ全部通りました（`claim-luna-medium-x10-target-H*-20261123/`）。
-- この 1 文の後は Haiku の `medium` も 110 回すべて通り `claim-04` のずれも出なかったため（`claim-claude-haiku-5-5-{high,medium}-x10-target-H-20261123/`）、`high` と合格の数が同じ Haiku の `claim` を `medium` に戻しました。
-- luna は `high` で良くならなかったので `medium` のままです。
-
 ## まだ決めていないこと
 
 1. **Haiku の `plan` の effort。** `medium` にすると費用が約 66% 減りますが、全件での比較は 1 回ずつしかありません（一方、7 入力×10 回の確認では不合格が増えたため、費用削減策としてバッチ送信を先に実装しました。[バッチ生成](../design/api-clients.md#バッチ生成)）。
-2. **luna の `claim-05` の決め打ちの残り。** 指示文の直しの後も 40 回中 4 回残っています。
-3. **luna の `contents` の effort。** `medium` 以外と比べていません。
+2. **luna の `contents` の effort。** `medium` 以外と比べていません。

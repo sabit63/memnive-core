@@ -109,6 +109,6 @@ Core は DB の所有者として `llm_request`、`llm_batch`、`llm_retry_count
 
 | 項目 | 経過 |
 | --- | --- |
-| `Stage::Claim` の `claim_candidate` 全走査および `SELECT DISTINCT` → `GROUP BY` 変更 | 2026-11-23 の再検討（2 万 Claim・20 万組で空一覧約 160 ms）を受け、`92a4b2e` で `claim_candidate(scope_id, judged_fingerprint, source_claim_row_id)` 索引を導入し解消済み。 |
+| `Stage::Claim` の `claim_candidate` 全走査および `SELECT DISTINCT` → `GROUP BY` 変更 | 2026-11-23 の再検討（2 万 Claim・20 万組で空一覧約 160 ms）を受け、`92a4b2e` で `claim_candidate(scope_id, judged_fingerprint, source_claim_row_id)` 索引を導入し解消済み。（※検討当時は `claim` の段階があったが現行では廃止） |
 | `profile::list` 向けの状態表・状態列追加、`entity_peers` の `UNION ALL` 分割 | `2f06248` の共通プロフィール導入により `profile` 段階は廃止、`entity_peers` は `profile_members` に置換済み。 |
 | `LlmTimeBoundary::Absolute` の内部 doc コメント修正 | 軽微な 1 行修正として `841c5b4` で対応済み。 |

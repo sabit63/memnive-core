@@ -298,7 +298,6 @@
       "occurredAt": "2026-03-01T09:00:00Z",
       "body": "Redis と PostgreSQL の監視アラート設定を会議で確認済み。本番環境の運用負荷を毎週報告する。"
     },
-
     {
       "type": "memory",
       "id": "m_idf_pgbouncer",
@@ -410,7 +409,6 @@
       "entity": "e_idf_kinmokusei",
       "name": "金木犀サービス"
     },
-
     {
       "type": "memory",
       "id": "m_ret_v1",
@@ -485,7 +483,6 @@
       "validFrom": "2026-01-01T00:00:00Z",
       "validTo": "unbounded"
     },
-
     {
       "type": "memory",
       "id": "m_ovl_exact",
@@ -612,7 +609,6 @@
       "validFrom": "unknown",
       "validTo": "unknown"
     },
-
     {
       "type": "memory",
       "id": "m_occ_short",
@@ -667,7 +663,6 @@
       "occurredFrom": "2026-06-25T00:00:00Z",
       "occurredTo": "2026-07-10T00:00:00Z"
     },
-
     {
       "type": "memory",
       "id": "m_hyb_oncall",
@@ -723,7 +718,6 @@
       "category": "semantic",
       "claims": ["c_ret_v1", "c_hyb_oncall"]
     },
-
     {
       "type": "memory",
       "id": "m_guard_runbook",
@@ -808,12 +802,10 @@
       "occurredFrom": "2026-05-15T14:00:00Z",
       "occurredTo": "2026-05-15T15:00:00Z"
     },
-
     {
       "type": "checkpoint",
       "name": "t1_initial"
     },
-
     {
       "type": "memory",
       "id": "m_ret_v2",
@@ -831,12 +823,6 @@
       "position": "approved",
       "validFrom": "2026-04-01T00:00:00Z",
       "validTo": "unbounded"
-    },
-    {
-      "type": "judgment",
-      "source": "c_ret_v2",
-      "candidate": "c_ret_v1",
-      "decision": "corrects"
     },
     {
       "type": "memory",
@@ -857,12 +843,6 @@
       "validTo": "unbounded"
     },
     {
-      "type": "judgment",
-      "source": "c_port_v2",
-      "candidate": "c_port_v1",
-      "decision": "corrects"
-    },
-    {
       "type": "memory",
       "id": "m_port_v3",
       "scope": "project",
@@ -879,12 +859,6 @@
       "position": "approved",
       "validFrom": "2026-05-01T00:00:00Z",
       "validTo": "unbounded"
-    },
-    {
-      "type": "judgment",
-      "source": "c_port_v3",
-      "candidate": "c_port_v2",
-      "decision": "corrects"
     },
     {
       "type": "memory",
@@ -905,12 +879,6 @@
       "validTo": "unbounded"
     },
     {
-      "type": "judgment",
-      "source": "c_trip_cancel",
-      "candidate": "c_trip_plan",
-      "decision": "withdraws"
-    },
-    {
       "type": "memory",
       "id": "m_temp_corr_v2",
       "scope": "project",
@@ -928,13 +896,6 @@
       "validFrom": "2026-04-12T00:00:00Z",
       "validTo": "unbounded"
     },
-    {
-      "type": "judgment",
-      "source": "c_temp_corr_v2",
-      "candidate": "c_temp_corr_v1",
-      "decision": "corrects"
-    },
-
     {
       "type": "memory",
       "id": "m_hokusei_new",
@@ -1010,23 +971,14 @@
       "occurredAt": "2026-10-20T15:00:00Z",
       "body": "新機能 HNSW インデックスの検証メモを起票した。"
     },
-
     {
       "type": "checkpoint",
       "name": "t2_updates"
     },
-
-    {
-      "type": "closeJudgment",
-      "source": "c_temp_corr_v2",
-      "candidate": "c_temp_corr_v1"
-    },
-
     {
       "type": "checkpoint",
       "name": "t3_closed"
     },
-
     {
       "type": "memory",
       "id": "m_other_01",
@@ -1149,7 +1101,6 @@
       "validFrom": "2026-03-04T14:00:00Z",
       "validTo": "unbounded"
     },
-
     {
       "type": "checkpoint",
       "name": "t4_final"

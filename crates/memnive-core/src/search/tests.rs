@@ -1,7 +1,7 @@
 use rusqlite::{named_params, params};
 
 use super::*;
-use crate::model::{ClaimDecision, TimeAxis, TimeBound};
+use crate::model::{TimeAxis, TimeBound};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::{
     ChunkVector, ConversationId, SaveVectorsOutcome, SubjectVectors, TargetId, VectorSubject,
@@ -107,7 +107,7 @@ fn relation_steps_keep_the_root_to_peer_query_plan() {
             Ok(plans)
         })
         .unwrap();
-    assert_eq!(plans.len(), 10, "every step of the related_to table");
+    assert_eq!(plans.len(), 9, "every step of the related_to table");
 
     let forbidden = [
         "topic_by_scope",
@@ -282,23 +282,6 @@ fn source_tag_ignores_unpublished_claims() {
     request.scope.kinds = vec![RecordKind::Topic, RecordKind::Entity];
     request.source_tag = Some("explicit".into());
     assert_eq!(run(&db, &request).candidates, 0);
-}
-
-#[test]
-fn source_tag_keeps_an_untagged_entry_for_a_tagged_correction() {
-    let db = TestDb::new();
-    let scope = db.global_scope();
-    let plain = db.memory(scope, "old evidence");
-    let tagged = db.memory_with(&TestMemory {
-        source_tag: Some("explicit"),
-        ..TestMemory::new(scope, "new evidence")
-    });
-    let old = db.claim(scope, "needle", &[plain]);
-    let new = db.claim(scope, "replacement", &[tagged]);
-    db.claim_judgment(new, old, ClaimDecision::Corrects);
-    let mut request = input(scope, "needle");
-    request.source_tag = Some("explicit".into());
-    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(new)]);
 }
 
 #[test]
@@ -879,92 +862,6 @@ fn vectors_find_claims_directly_and_through_entity_name_or_description() {
 }
 
 #[test]
-fn uses_half_open_correction_and_withdrawal_history() {
-    let db = TestDb::new();
-    let scope = db.global_scope();
-    let old = db.claim(
-        scope,
-        "needle original advice",
-        &[db.memory(scope, "original")],
-    );
-    let correcting = db.claim(scope, "replacement", &[db.memory(scope, "newer")]);
-    let withdrawing = db.claim(scope, "retraction", &[db.memory(scope, "other")]);
-    let before = last_write(&db);
-    db.claim_judgment(correcting, old, ClaimDecision::Corrects);
-    let corrected_at = last_write(&db);
-    db.claim_judgment(withdrawing, old, ClaimDecision::Withdraws);
-    let withdrawn_at = last_write(&db);
-    // TestDb can insert judgments. Close one at a later write to exercise its history.
-    db.write(&Cancel::new(), |writer| {
-        writer.execute(
-            "UPDATE claim_judgment SET known_to = ?
-             WHERE source_claim_row_id = (SELECT row_id FROM claim WHERE claim_id = ?)",
-            params![writer.now(), correcting],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    let closed_at = last_write(&db);
-    let mut request = input(scope, "needle");
-    for (at, expected_records, expected_changes) in [
-        (before, vec![SearchRef::Claim(old)], vec![]),
-        (
-            corrected_at,
-            vec![SearchRef::Claim(correcting), SearchRef::Claim(old)],
-            vec![ClaimChange::CorrectedBy(correcting)],
-        ),
-        (
-            withdrawn_at,
-            vec![
-                SearchRef::Claim(withdrawing),
-                SearchRef::Claim(correcting),
-                SearchRef::Claim(old),
-            ],
-            vec![
-                ClaimChange::WithdrawnBy(withdrawing),
-                ClaimChange::CorrectedBy(correcting),
-            ],
-        ),
-        (
-            closed_at,
-            vec![SearchRef::Claim(withdrawing), SearchRef::Claim(old)],
-            vec![ClaimChange::WithdrawnBy(withdrawing)],
-        ),
-    ] {
-        request.known_at = Some(at);
-        let output = run(&db, &request);
-        assert_eq!(records(&output), expected_records);
-        let old_hit = output
-            .hits
-            .iter()
-            .find(|hit| record(hit) == SearchRef::Claim(old))
-            .expect("expected old Claim in results");
-        let SearchRecord::Claim { changes, .. } = &old_hit.record else {
-            panic!("expected changed Claim");
-        };
-        assert_eq!(*changes, expected_changes);
-    }
-    request.scope.include_changed_claims = false;
-    assert_eq!(
-        records(&run(&db, &request)),
-        [SearchRef::Claim(withdrawing)]
-    );
-    assert_eq!(
-        db.search_explain(
-            &request,
-            None,
-            SearchEvalOptions::baseline(),
-            &Cancel::new()
-        )
-        .unwrap()
-        .candidates,
-        0
-    );
-    request.known_at = Some(before);
-    assert_eq!(records(&run(&db, &request)), [SearchRef::Claim(old)]);
-}
-
-#[test]
 fn searches_and_displays_shared_profile_only_during_its_open_history() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -1441,20 +1338,19 @@ fn weighted_rrf_sums_largest_contributions_first_and_skips_zero_weights() {
         recency: None,
         proximity: None,
         ranks,
-        correction_priority: super::CorrectionPriority::Ordinary,
         fused: 0.0,
         unverified: false,
     };
 
-    let mut a = make([Some(3), Some(30), Some(30), None, None, None, None]);
-    let mut b = make([Some(10), Some(18), Some(31), None, None, None, None]);
+    let mut a = make([Some(3), Some(30), Some(30), None, None, None]);
+    let mut b = make([Some(10), Some(18), Some(31), None, None, None]);
     a.fuse();
     b.fuse();
     assert_eq!(a.fused.to_bits(), 0.038_095_238_095_238_1_f64.to_bits());
     assert_eq!(a.fused.to_bits(), b.fused.to_bits());
 
-    let mut c = make([Some(5), Some(1), Some(10), Some(2), Some(1), None, None]);
-    c.fuse_with([1.0, 0.0, 2.0, 0.0, 0.5, 0.0, 0.0]);
+    let mut c = make([Some(5), Some(1), Some(10), Some(1), None, None]);
+    c.fuse_with([1.0, 0.0, 2.0, 0.5, 0.0, 0.0]);
     // Active contributions sorted descending: 2.0/70, 1.0/65, 0.5/61.
     let expected: f64 = (2.0 / 70.0) + (1.0 / 65.0) + (0.5 / 61.0);
     assert_eq!(c.fused.to_bits(), expected.to_bits());
@@ -1780,292 +1676,6 @@ fn overlap_ranking_orders_overlap_and_covers_shares_ties_and_handles_extreme_bou
 }
 
 #[test]
-fn correction_propagation_follows_forward_chains_cycles_filters_and_preserves_relation() {
-    let db = TestDb::new();
-    // Query plan for correction_targets_sql avoids table scans.
-    db.read(&Cancel::new(), |reader| {
-        let sql = super::relations::correction_targets_sql();
-        let mut stmt = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-        let details: Vec<String> = stmt
-            .query_map(
-                named_params! {
-                    ":row": 1_i64,
-                    ":known_at": i64::MAX,
-                    ":corrects": ClaimDecision::Corrects.as_str(),
-                    ":withdraws": ClaimDecision::Withdraws.as_str(),
-                },
-                |row| row.get(3),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        assert!(!details.is_empty());
-        assert!(
-            details.iter().all(|d| !d.starts_with("SCAN ")),
-            "{details:?}"
-        );
-        assert!(
-            details
-                .iter()
-                .any(|d| d.contains("claim_judgment_by_candidate")),
-            "{details:?}"
-        );
-        Ok(())
-    })
-    .unwrap();
-
-    let scope = db.global_scope();
-    let m_a = db.memory_with(&TestMemory {
-        occurred_at: Some(100),
-        ..TestMemory::new(scope, "ev a")
-    });
-    let m_b = db.memory_with(&TestMemory {
-        occurred_at: Some(200),
-        ..TestMemory::new(scope, "ev b")
-    });
-    let m_c = db.memory_with(&TestMemory {
-        occurred_at: Some(300),
-        ..TestMemory::new(scope, "ev c")
-    });
-    let c_a = db.claim_with(&TestClaim {
-        position: Some(Position::Asserted),
-        ..TestClaim::new(scope, "anchorleaf initial", &[m_a])
-    });
-    let c_b = db.claim_with(&TestClaim {
-        position: Some(Position::Asserted),
-        ..TestClaim::new(scope, "middle replacement", &[m_b])
-    });
-    let c_c = db.claim_with(&TestClaim {
-        position: Some(Position::Approved),
-        ..TestClaim::new(scope, "final verified", &[m_c])
-    });
-    db.claim_judgment(c_b, c_a, ClaimDecision::Corrects);
-    db.claim_judgment(c_c, c_b, ClaimDecision::Corrects);
-
-    // Multi-hop chain A <- B <- C reaches C with include_changed_claims = false.
-    let mut req = input(scope, "anchorleaf");
-    req.scope.include_changed_claims = false;
-    let out = run(&db, &req);
-    assert_eq!(out.candidates, 1);
-    assert_eq!(records(&out), [SearchRef::Claim(c_c)]);
-
-    // Propagated Claim filtered out by period or condition reduces `candidates` to 0.
-    let mut filtered = req.clone();
-    filtered.period = Some(Period {
-        from: Some(0),
-        to: Some(250),
-    });
-    assert_eq!(run(&db, &filtered).candidates, 0);
-    let mut pos_filtered = req.clone();
-    pos_filtered.conditions.position = Some(Position::Proposed);
-    pos_filtered.conditions.include_unknown = false;
-    assert_eq!(run(&db, &pos_filtered).candidates, 0);
-
-    // Reverse direction does not propagate from C back to B or A.
-    let mut rev_req = input(scope, "final");
-    rev_req.scope.include_changed_claims = true;
-    assert_eq!(records(&run(&db, &rev_req)), [SearchRef::Claim(c_c)]);
-
-    // Topic Relation channel stays independent and a Claim reachable via both gets both channels.
-    let topic_other = db.claim(scope, "topic sibling", &[m_a]);
-    let _topic = db.topic(scope, "anchorleaf topic", &[topic_other, c_c]);
-    let both_out = explain(&db, &req);
-    assert_eq!(record(&both_out.hits[0].hit), SearchRef::Claim(c_c));
-    assert!(
-        both_out.hits[0]
-            .channels
-            .iter()
-            .any(|c| c.channel == ExplainChannel::Relation)
-    );
-    assert!(
-        both_out.hits[0]
-            .channels
-            .iter()
-            .any(|c| c.channel == ExplainChannel::Correction)
-    );
-    let sibling_hit = both_out
-        .hits
-        .iter()
-        .find(|h| record(&h.hit) == SearchRef::Claim(topic_other))
-        .expect("topic sibling returned");
-    let sibling_rel = sibling_hit
-        .channels
-        .iter()
-        .find(|c| c.channel == ExplainChannel::Relation)
-        .expect("sibling Relation channel");
-    let c_rel = both_out.hits[0]
-        .channels
-        .iter()
-        .find(|c| c.channel == ExplainChannel::Relation)
-        .expect("c_c Relation channel");
-    assert_eq!(sibling_rel.rank, 1);
-    assert_eq!(c_rel.rank, 1);
-
-    // Cycle A <-> B terminates cleanly.
-    let cyc_db = TestDb::new();
-    let cyc_scope = cyc_db.global_scope();
-    let cyc_a = cyc_db.claim(
-        cyc_scope,
-        "cyclenode one",
-        &[cyc_db.memory(cyc_scope, "e1")],
-    );
-    let cyc_b = cyc_db.claim(cyc_scope, "other node", &[cyc_db.memory(cyc_scope, "e2")]);
-    cyc_db.claim_judgment(cyc_b, cyc_a, ClaimDecision::Corrects);
-    cyc_db.claim_judgment(cyc_a, cyc_b, ClaimDecision::Corrects);
-    let mut cyc_req = input(cyc_scope, "cyclenode");
-    cyc_req.scope.include_changed_claims = true;
-    assert_eq!(run(&cyc_db, &cyc_req).candidates, 2);
-    cyc_req.scope.include_changed_claims = false;
-    assert_eq!(run(&cyc_db, &cyc_req).candidates, 0);
-}
-
-#[test]
-fn full_match_follows_an_open_chain_even_after_two_partial_entries() {
-    let db = TestDb::new();
-    let scope = db.global_scope();
-    let evidence = [db.memory(scope, "evidence")];
-    let exact = db.claim(scope, "retention policy", &evidence);
-    let middle = db.claim(scope, "intermediate", &evidence);
-    let latest = db.claim(scope, "replacement", &evidence);
-    let direct = db.claim(scope, "other retention policy", &evidence);
-    db.claim_judgment(middle, exact, ClaimDecision::Corrects);
-    db.claim_judgment(latest, middle, ClaimDecision::Corrects);
-    // Both partial entries outrank the lexical-only root in entry RRF and
-    // expand the shared intermediate before the full match reaches it.
-    let target = target();
-    for text in ["retention archive", "policy revision"] {
-        let partial = db.claim(scope, text, &evidence);
-        db.vector(&target, VectorSubjectId::Claim(partial), &[1.0, 0.0]);
-        db.claim_judgment(middle, partial, ClaimDecision::Corrects);
-    }
-    let verify = |claim| {
-        db.claim_time(claim, TimeAxis::ValidFrom, &TimeBound::Unbounded);
-        db.claim_time(claim, TimeAxis::ValidTo, &TimeBound::Unbounded);
-    };
-    verify(direct);
-    let mut req = input(scope, "retention policy");
-    req.scope.include_changed_claims = false;
-    req.conditions.validity = Some(SearchValidity::At(0));
-    req.conditions.include_unknown = true;
-    let embedder = fixed(target);
-    let priorities = || {
-        db.search_explain(
-            &req,
-            Some(&embedder),
-            SearchEvalOptions::default(),
-            &Cancel::new(),
-        )
-        .unwrap()
-        .hits
-        .into_iter()
-        .map(|h| (record(&h.hit), h.correction_priority))
-        .collect::<std::collections::HashMap<_, _>>()
-    };
-    // An unverified correction cannot change the order of verified results.
-    assert_eq!(
-        priorities()[&SearchRef::Claim(direct)],
-        CorrectionPriority::Ordinary
-    );
-    verify(latest);
-    let open = priorities();
-    assert_eq!(open[&SearchRef::Claim(direct)], CorrectionPriority::Direct);
-    assert_eq!(
-        open[&SearchRef::Claim(latest)],
-        CorrectionPriority::Predecessor
-    );
-    db.close_claim_judgment(middle, exact);
-    let closed = priorities();
-    assert_eq!(
-        closed[&SearchRef::Claim(latest)],
-        CorrectionPriority::Ordinary
-    );
-    assert_eq!(
-        closed[&SearchRef::Claim(direct)],
-        CorrectionPriority::Ordinary
-    );
-}
-
-#[test]
-fn a_successor_matching_every_term_keeps_the_correction_priority() {
-    let db = TestDb::new();
-    let scope = db.global_scope();
-    let evidence = [db.memory(scope, "evidence")];
-    let old = db.claim(scope, "retention policy thirty", &evidence);
-    let successor = db.claim(scope, "retention policy ninety", &evidence);
-    db.claim_judgment(successor, old, ClaimDecision::Corrects);
-    // Plain RRF puts this partial match first: lexical 2nd, semantic 1st and
-    // relation 1st outweigh the successor's lexical 1st and correction 1st.
-    let partial = db.claim(scope, "retention archive", &evidence);
-    let target = target();
-    db.vector(&target, VectorSubjectId::Claim(partial), &[1.0, 0.0]);
-    let _ = db.topic(scope, "retention", &[partial]);
-    for claim in [successor, partial] {
-        db.claim_time(claim, TimeAxis::ValidFrom, &TimeBound::Unbounded);
-        db.claim_time(claim, TimeAxis::ValidTo, &TimeBound::Unbounded);
-    }
-
-    let mut req = input(scope, "retention policy");
-    req.scope.kinds = vec![RecordKind::Claim];
-    req.scope.include_changed_claims = false;
-    req.conditions.validity = Some(SearchValidity::At(0));
-    let embedder = fixed(target);
-    let hits = db
-        .search_explain(
-            &req,
-            Some(&embedder),
-            SearchEvalOptions::default(),
-            &Cancel::new(),
-        )
-        .unwrap()
-        .hits;
-    let ranked: Vec<_> = hits
-        .iter()
-        .map(|h| (record(&h.hit), h.correction_priority))
-        .collect();
-    // Matching every term must not rank the successor below where a
-    // successor without any match (a `Predecessor`) would be placed.
-    assert_eq!(
-        ranked,
-        [
-            (SearchRef::Claim(successor), CorrectionPriority::Direct),
-            (SearchRef::Claim(partial), CorrectionPriority::Ordinary),
-        ]
-    );
-    assert!(hits[1].fused > hits[0].fused);
-}
-
-#[test]
-fn correction_ranks_use_the_best_other_entry_in_a_cycle() {
-    let db = TestDb::new();
-    let scope = db.global_scope();
-    let evidence = [db.memory(scope, "evidence")];
-    let a = db.claim(scope, "cycle anchor", &evidence);
-    let b = db.claim(scope, "cycle", &evidence);
-    let c = db.claim(scope, "replacement", &evidence);
-    db.claim_judgment(b, a, ClaimDecision::Corrects);
-    db.claim_judgment(c, b, ClaimDecision::Corrects);
-    db.claim_judgment(a, c, ClaimDecision::Corrects);
-
-    let correction_ranks = |query| {
-        explain(&db, &input(scope, query))
-            .hits
-            .into_iter()
-            .filter_map(|hit| {
-                let channel = hit
-                    .channels
-                    .iter()
-                    .find(|channel| channel.channel == ExplainChannel::Correction)?;
-                Some((record(&hit.hit), channel.rank))
-            })
-            .collect::<std::collections::HashMap<_, _>>()
-    };
-    let from_a = correction_ranks("anchor");
-    assert_eq!(from_a.get(&SearchRef::Claim(a)), None);
-    let from_both = correction_ranks("cycle anchor");
-    assert_eq!(from_both.get(&SearchRef::Claim(a)), Some(&2));
-    assert_eq!(from_both.get(&SearchRef::Claim(b)), Some(&1));
-    assert_eq!(from_both.get(&SearchRef::Claim(c)), Some(&1));
-}
-
-#[test]
 fn known_since_filters_half_open_interval_and_validates_bounds() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -2083,8 +1693,6 @@ fn known_since_filters_half_open_interval_and_validates_bounds() {
     let t_new = db.topic(scope, "newtopic", &[c_new]);
     let t_old_link_topic = db.topic(scope, "onlyoldlink", &[c_old]);
     let _ = t_old_link_topic;
-    let c_fix = db.claim(scope, "fresh correction", &[m_new]);
-    db.claim_judgment(c_fix, c_old, ClaimDecision::Corrects);
     let t_end = last_write(&db);
 
     // Later record after `t_end` should be excluded when `known_at = Some(t_end)`.
@@ -2104,7 +1712,6 @@ fn known_since_filters_half_open_interval_and_validates_bounds() {
     let all_hits = records(&run(&db, &all_req));
     assert!(all_hits.contains(&SearchRef::Memory(m_new)));
     assert!(all_hits.contains(&SearchRef::Claim(c_new)));
-    assert!(all_hits.contains(&SearchRef::Claim(c_fix)));
     assert!(all_hits.contains(&SearchRef::Topic(t_new)));
     assert!(all_hits.contains(&SearchRef::Entity(e_new)));
     assert!(!all_hits.contains(&SearchRef::Memory(m_old)));

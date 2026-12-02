@@ -2,8 +2,8 @@ use super::judge::fixtures::{entity, list, row, save, target, total_limit};
 use crate::api::GenerationModel;
 use crate::testing::TestDb;
 use crate::{
-    Cancel, ClaimDecision, EntityId, Knowledge, KnowledgeRef, LlmInputRequest, LlmWorkQuery,
-    PreparedLlmInput, SaveLlmOutcome::*, ScopeId, Stage, TargetKey, VectorSubjectId, VectorTarget,
+    Cancel, EntityId, Knowledge, KnowledgeRef, LlmInputRequest, LlmWorkQuery, PreparedLlmInput,
+    SaveLlmOutcome::*, ScopeId, Stage, TargetKey, VectorSubjectId, VectorTarget,
 };
 use rusqlite::named_params;
 use serde_json::json;
@@ -588,23 +588,19 @@ fn tickets_allow_other_members_to_join_and_new_pairs_do_not_shift_ids() {
 }
 
 #[test]
-fn context_prioritizes_targets_and_excludes_corrected_or_withdrawn_text() {
+fn context_prioritizes_targets_within_the_evidence_budget() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let memory = db.memory(scope, "Evidence");
     let claim = |text: &str| db.claim(scope, text, &[memory]);
     let source_related = claim("source related first row");
     let source_target = claim("source target first");
-    let corrected = claim("source obsolete corrected");
-    let withdrawn = claim("candidate obsolete withdrawn");
     let profile_related = claim("candidate related first row");
     let profile_target = claim("candidate target first");
     let source_any = claim(&format!("source allowed extra {}", "s".repeat(9_000)));
     let source_omitted = claim(&format!("source omitted extra {}", "t".repeat(9_000)));
     let member_any = claim(&format!("candidate allowed extra {}", "u".repeat(9_000)));
     let member_omitted = claim(&format!("candidate omitted extra {}", "v".repeat(9_000)));
-    db.claim_judgment(source_target, corrected, ClaimDecision::Corrects);
-    db.claim_judgment(profile_target, withdrawn, ClaimDecision::Withdraws);
     let _ = db.entity(
         scope,
         "Needle",
@@ -612,7 +608,6 @@ fn context_prioritizes_targets_and_excludes_corrected_or_withdrawn_text() {
         &[
             (profile_related, false),
             (profile_target, true),
-            (withdrawn, true),
             (member_any, true),
             (member_omitted, true),
         ],
@@ -624,7 +619,6 @@ fn context_prioritizes_targets_and_excludes_corrected_or_withdrawn_text() {
         &[
             (source_related, false),
             (source_target, true),
-            (corrected, true),
             (source_any, false),
             (source_omitted, false),
         ],
@@ -635,12 +629,7 @@ fn context_prioritizes_targets_and_excludes_corrected_or_withdrawn_text() {
     let at = |part| text.find(part).expect(part);
     assert!(at("source target first") < at("source related first row"));
     assert!(at("candidate target first") < at("candidate allowed extra"));
-    for omitted in [
-        "obsolete corrected",
-        "obsolete withdrawn",
-        "source omitted extra",
-        "candidate omitted extra",
-    ] {
+    for omitted in ["source omitted extra", "candidate omitted extra"] {
         assert!(!text.contains(omitted), "{omitted}");
     }
     assert!(text.contains("source allowed extra"));

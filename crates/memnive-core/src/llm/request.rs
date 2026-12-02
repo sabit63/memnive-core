@@ -1,6 +1,6 @@
 //! SQLite leases shared by sequential and batch delivery.
 use super::{
-    Built, CheckedWork, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome, FailureTarget,
+    CheckedWork, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome, FailureTarget,
     LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmWork, LlmWorkQuery, LlmWorkStatus,
     PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, chunks, entity, input_hasher, list_work,
     prompt, rebuild,
@@ -231,19 +231,10 @@ fn lease_listed(
         )? {
             t.chunk = chunk;
             let db = ReadView::Writer(w);
-            let mut candidates = Vec::new();
             let prepared = if stage == Stage::Entity {
                 entity::prepare(&db, t.clone())?
             } else {
                 rebuild(&db, &t)?.map(|built| {
-                    if let Some(Built::Claim(input)) = built
-                        .input
-                        .as_ref()
-                        .map(|r| &r.input)
-                        .or(built.oversized_input.as_ref())
-                    {
-                        candidates.extend_from_slice(&input.candidate_rows);
-                    }
                     t.input_fingerprint = built.fingerprint;
                     PreparedLlmInput::new(t.clone(), built.input.map(|r| r.markdown))
                 })
@@ -251,7 +242,7 @@ fn lease_listed(
             if let Some(p) = prepared {
                 leased
                     .requests
-                    .push(store(w, p, index, count, spec, lifetime, &candidates)?);
+                    .push(store(w, p, index, count, spec, lifetime)?);
             }
             if leased.requests.len() == spec.limit as usize {
                 if index + 1 < count
@@ -289,7 +280,7 @@ impl Core {
         }
         let stage = spec.query.stage();
         if spec.batch
-            && (matches!(stage, Stage::Entity | Stage::Claim)
+            && (stage == Stage::Entity
                 || stage == Stage::Contents
                     && spec.contents_kind == ContentsWorkKind::SectionRebuildOnly)
         {
@@ -493,7 +484,6 @@ fn store(
     count: u32,
     spec: &LeaseLlmRequests<'_>,
     lifetime: LeaseLifetime,
-    candidates: &[i64],
 ) -> Result<LeasedLlmRequest> {
     let t = p.ticket;
     let entity = t
@@ -544,14 +534,6 @@ fn store(
         "INSERT INTO llm_request_input(request_id, fingerprint, entity_comparison) VALUES(?,?,?)",
         params![id, t.input_fingerprint, entity],
     )?;
-    if let Some(source) = t.target_key.claim_source() {
-        references(
-            w,
-            id,
-            "claim",
-            std::iter::once(source).chain(candidates.iter().copied()),
-        )?;
-    }
     if let (Some(source), Some(data)) = (t.target_key.entity_source(), t.entity_comparison.as_ref())
     {
         references(w, id, "entity", data.entity_rows(w, source)?.into_iter())?;

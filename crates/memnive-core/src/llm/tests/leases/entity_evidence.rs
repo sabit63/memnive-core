@@ -47,7 +47,6 @@ fn entity_step(
                 .expect("one Entity call");
             r#"{"profileId":"p1","name":null}"#.to_owned()
         }
-        Stage::Claim => panic!("unexpected Claim judgment"),
     });
 
     publish_chunks(&db, &scopes, 2, swap, &generator);

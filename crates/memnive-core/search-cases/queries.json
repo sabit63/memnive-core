@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Search ranking evaluation queries covering baseline, Phase 0 (known_since), Phase 3 (correction, overlap, IDF), hybrid vectors, bitemporal snapshots, and Phase 4 guards.",
+  "description": "Search ranking evaluation queries covering baseline, Phase 0 (known_since), Phase 3 (overlap, IDF), hybrid vectors, bitemporal snapshots, and Phase 4 guards.",
   "queries": [
     {
       "id": "idf-01",
@@ -176,192 +176,6 @@
         ]
       }
     },
-
-    {
-      "id": "corr-01",
-      "category": "correction",
-      "targetPhase": "phase3_correction",
-      "description": "1段訂正: 検索語（北星・本番ログ）を含まない新 Claim c_ret_v2 が、include_changed_claims=false で訂正元 c_ret_v1 から伝播して返る。",
-      "input": {
-        "scopes": ["project"],
-        "query": "北星 本番ログ 保持期間",
-        "useVector": false,
-        "includeChangedClaims": false,
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_ret_v2", "grade": 3 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_ret_v2"],
-        "mustExclude": ["c_ret_v1"]
-      }
-    },
-    {
-      "id": "corr-02",
-      "category": "correction",
-      "targetPhase": "phase3_correction",
-      "description": "2段多段訂正（v1 ← v2 ← v3）: include_changed_claims=false で v1・v2 が外れても最終版 v3 に届く。",
-      "input": {
-        "scopes": ["project"],
-        "query": "青灯 8080",
-        "useVector": false,
-        "includeChangedClaims": false,
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_port_v3", "grade": 3 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_port_v3"],
-        "mustExclude": ["c_port_v1", "c_port_v2"]
-      }
-    },
-    {
-      "id": "corr-03",
-      "category": "correction",
-      "targetPhase": "phase3_correction",
-      "description": "撤回（withdraws）: 『那覇』を含まない撤回 Claim c_trip_cancel が、include_changed_claims=false で出張予定から伝播して返る。",
-      "input": {
-        "scopes": ["project"],
-        "query": "那覇 カンファレンス 出張",
-        "useVector": false,
-        "includeChangedClaims": false,
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_trip_cancel", "grade": 3 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_trip_cancel"],
-        "mustExclude": ["c_trip_plan"]
-      }
-    },
-    {
-      "id": "corr-04",
-      "category": "correction",
-      "targetPhase": "phase3_correction",
-      "description": "通常検索（include_changed_claims=true）でも、既定オンの訂正伝播により訂正先 c_ret_v2 が候補に入る。",
-      "input": {
-        "scopes": ["project"],
-        "query": "北星 本番ログ 保持期間",
-        "useVector": false,
-        "includeChangedClaims": true,
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_ret_v2", "grade": 3 },
-        { "id": "c_ret_v1", "grade": 1 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_ret_v2", "c_ret_v1"]
-      }
-    },
-    {
-      "id": "corr-05-open",
-      "category": "correction",
-      "targetPhase": "phase3_correction",
-      "description": "判断が開いている時点 t2_updates では、c_temp_corr_v1 から c_temp_corr_v2 へ伝播する。",
-      "input": {
-        "scopes": ["project"],
-        "query": "白樺 午前 2時",
-        "useVector": false,
-        "includeChangedClaims": false,
-        "knownAt": "t2_updates"
-      },
-      "judgments": [
-        { "id": "c_temp_corr_v2", "grade": 3 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_temp_corr_v2"],
-        "mustExclude": ["c_temp_corr_v1"]
-      }
-    },
-    {
-      "id": "corr-05-closed",
-      "category": "correction",
-      "targetPhase": "baseline",
-      "description": "判断が閉じた時点 t3_closed では、c_temp_corr_v1 が訂正済み扱いにならずそのまま返り、c_temp_corr_v2 は伝播しない。",
-      "input": {
-        "scopes": ["project"],
-        "query": "白樺 午前 2時",
-        "useVector": false,
-        "includeChangedClaims": false,
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_temp_corr_v1", "grade": 3 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_temp_corr_v1"],
-        "mustExclude": ["c_temp_corr_v2"]
-      }
-    },
-    {
-      "id": "corr-06-reverse",
-      "category": "correction",
-      "targetPhase": "baseline",
-      "description": "逆向き非伝播: 最終版 v3 にだけ一致する検索語『9443』では、古い v1・v2 へ逆向きに伝播しない。",
-      "input": {
-        "scopes": ["project"],
-        "query": "9443",
-        "useVector": false,
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_port_v3", "grade": 3 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_port_v3"],
-        "mustExclude": ["c_port_v1", "c_port_v2"]
-      }
-    },
-    {
-      "id": "corr-07-hybrid-now",
-      "category": "correction",
-      "targetPhase": "phase3_correction",
-      "description": "方式 B（現在有効な情報: validity=At + include_changed_claims=false + 実 Vector）で最新の保持期間 90 日が 1 位に来る。",
-      "input": {
-        "scopes": ["project"],
-        "query": "北星 本番ログ 保持期間",
-        "useVector": true,
-        "includeChangedClaims": false,
-        "validity": { "at": "2026-06-15T00:00:00Z" },
-        "knownAt": "t3_closed"
-      },
-      "judgments": [
-        { "id": "c_ret_v2", "grade": 3 }
-      ],
-      "assertions": {
-        "firstHit": "c_ret_v2",
-        "mustExclude": ["c_ret_v1"]
-      }
-    },
-    {
-      "id": "corr-08-old-value",
-      "category": "correction",
-      "targetPhase": "correction_ranking",
-      "description": "旧値「30日」で現在有効な情報を探すと、30日周期の証明書が訂正先の90日保持より上に来る。旧版の30日保持は結果から外れる。",
-      "input": {
-        "scopes": ["project"],
-        "query": "30日",
-        "useVector": false,
-        "includeChangedClaims": false,
-        "includeUnknown": false,
-        "validity": { "at": "2026-06-15T00:00:00Z" },
-        "knownAt": "t4_final"
-      },
-      "judgments": [
-        { "id": "c_cert_rotation", "grade": 3 },
-        { "id": "c_ret_v2", "grade": 1 }
-      ],
-      "assertions": {
-        "mustInclude": ["c_cert_rotation", "c_ret_v2"],
-        "mustExclude": ["c_ret_v1"],
-        "preferOrder": [["c_cert_rotation", "c_ret_v2"]]
-      }
-    },
-
     {
       "id": "ovl-01",
       "category": "overlap",
@@ -484,7 +298,6 @@
         ]
       }
     },
-
     {
       "id": "bt-01",
       "category": "bitemporal",
@@ -584,7 +397,6 @@
         "mustInclude": ["c_hokusei_new"]
       }
     },
-
     {
       "id": "since-01",
       "category": "known_since",
@@ -660,7 +472,6 @@
         "expectEmpty": true
       }
     },
-
     {
       "id": "hyb-01",
       "category": "vector_hybrid",
@@ -720,7 +531,6 @@
         ]
       }
     },
-
     {
       "id": "guard-01",
       "category": "guard",
@@ -792,7 +602,6 @@
         "verifiedPrefixMatches": "guard-02-with-unknown"
       }
     },
-
     {
       "id": "time-01",
       "category": "recency",

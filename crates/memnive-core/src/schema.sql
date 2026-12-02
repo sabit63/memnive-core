@@ -86,7 +86,7 @@ CREATE TABLE llm_usage (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     call_id BLOB NOT NULL UNIQUE CHECK (length(call_id) = 16),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity')),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     provider_id TEXT NOT NULL CHECK (length(provider_id) BETWEEN 1 AND 256),
     model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 256),
@@ -237,35 +237,6 @@ CREATE TABLE extraction_origin (
 
 CREATE INDEX extraction_origin_by_origin ON extraction_origin(origin_row_id, scope_id, group_id);
 
-CREATE TABLE claim_judgment (
-    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    candidate_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    decision TEXT NOT NULL CHECK (decision IN
-        ('corrects', 'withdraws', 'outside', 'indeterminate')),
-    known_from INTEGER NOT NULL CHECK (known_from >= 0),
-    known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from),
-    CHECK (source_claim_row_id <> candidate_claim_row_id)
-) STRICT;
-
-CREATE UNIQUE INDEX claim_judgment_current
-    ON claim_judgment(source_claim_row_id, candidate_claim_row_id) WHERE known_to IS NULL;
-CREATE INDEX claim_judgment_by_source ON claim_judgment(source_claim_row_id);
-CREATE INDEX claim_judgment_by_candidate ON claim_judgment(candidate_claim_row_id);
-
-CREATE TABLE claim_candidate (
-    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
-    source_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    candidate_claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
-    judged_mark BLOB CHECK (judged_mark IS NULL OR length(judged_mark) = 32),
-    PRIMARY KEY (source_claim_row_id, candidate_claim_row_id),
-    CHECK (source_claim_row_id <> candidate_claim_row_id)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX claim_candidate_by_candidate ON claim_candidate(candidate_claim_row_id);
-CREATE INDEX claim_candidate_by_mark
-    ON claim_candidate(scope_id, judged_mark, source_claim_row_id);
-
 CREATE TABLE entity_profile (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_id BLOB NOT NULL REFERENCES scope(scope_id)
@@ -362,7 +333,7 @@ CREATE TABLE llm_batch (
 CREATE TABLE llm_request (
     request_id BLOB PRIMARY KEY CHECK (length(request_id) = 16),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity')),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
     chunk_row_id INTEGER REFERENCES extraction_chunk(chunk_row_id) ON DELETE SET NULL,
@@ -390,7 +361,7 @@ CREATE INDEX llm_request_by_chunk ON llm_request(chunk_row_id) WHERE chunk_row_i
 CREATE INDEX llm_request_by_expiry ON llm_request(expires_at) WHERE status = 'active';
 
 CREATE TABLE llm_retry_count (
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity')),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
@@ -433,7 +404,7 @@ CREATE TABLE section_rebuild (
 ) STRICT;
 
 CREATE TABLE llm_failure (
-    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity', 'claim')),
+    stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity')),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     PRIMARY KEY (stage, scope_id, target_key)
@@ -441,7 +412,7 @@ CREATE TABLE llm_failure (
 
 CREATE TABLE llm_judgment_round (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
-    stage TEXT NOT NULL CHECK (stage IN ('entity', 'claim')),
+    stage TEXT NOT NULL CHECK (stage = 'entity'),
     round INTEGER NOT NULL CHECK (round >= 1),
     PRIMARY KEY (scope_id, stage)
 ) STRICT, WITHOUT ROWID;

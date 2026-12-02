@@ -10,7 +10,6 @@ fn markdown_limit(stage: Stage) -> u32 {
         Stage::Plan => 400,
         Stage::Contents => 3000,
         Stage::Entity => 800,
-        Stage::Claim => 1200,
     }
 }
 

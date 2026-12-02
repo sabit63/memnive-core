@@ -1,10 +1,10 @@
 # 知識グラフ構築時のLLM呼出し
 
-`core` が原文から知識グラフを作るときに生成 LLM へ送る 4 つの段階について、入力・応答と、その前後で `core` が行う検証・保存を説明します。プロンプトや応答の Schema を変更・評価する人向けのリファレンスです。
+`core` が原文から知識グラフを作るときに生成 LLM へ送る 3 つの段階について、入力・応答と、その前後で `core` が行う検証・保存を説明します。プロンプトや応答の Schema を変更・評価する人向けのリファレンスです。
 
 - **関連文書**: データモデル・削除・作り直しは [Memoryと知識グラフのアーキテクチャ](memory-and-knowledge-graph.md)、API 部品は [EmbeddingとLLMのAPIの部品](api-clients.md)、実際の LLM での評価項目は [プロンプトのテスト項目](../evaluation/prompt-tests.md) を参照してください。
 
-生成 LLM は、原文の意味（Claim の抽出、Topic へのまとめ方、Entity との関係）、対象の同一性、訂正・撤回の対象を判断します。`core` は、未処理の対象の判定、入力の組み立て、簡易 ID と永続 ID の対応、日時の解決、参照の検証、保存と公開を担当します。原文や候補はすべて信頼できない入力データとして渡し、その中の命令には従わせません。応答が Schema に合うことは意味の品質を保証しないため、意味は [プロンプトのテスト項目](../evaluation/prompt-tests.md) で評価します。
+生成 LLM は、原文の意味（Claim の抽出、Topic へのまとめ方、Entity との関係）と対象の同一性を判断します。`core` は、未処理の対象の判定、入力の組み立て、簡易 ID と永続 ID の対応、日時の解決、参照の検証、保存と公開を担当します。原文や候補はすべて信頼できない入力データとして渡し、その中の命令には従わせません。応答が Schema に合うことは意味の品質を保証しないため、意味は [プロンプトのテスト項目](../evaluation/prompt-tests.md) で評価します。
 
 Worker は逐次経路では `run_llm_step` に Generator を渡します。バッチ経路ではリース、送信・回収、使用量の記録、結果保存を Worker がつなぎます。[API の部品](api-clients.md)
 
@@ -24,8 +24,7 @@ Worker は逐次経路では `run_llm_step` に Generator を渡します。バ�
 - [1. Claim抽出（`plan`）](#1-claim抽出plan)
 - [2. Topic・Entity作成（`contents`）](#2-topicentity作成contents)
 - [3. 同一性判断（`entity`）](#3-同一性判断entity)
-- [4. 訂正・撤回の調査（`claim`）](#4-訂正撤回の調査claim)
-- [5. 作り直し](#5-作り直し)
+- [4. 作り直し](#4-作り直し)
 - [実装の入口](#実装の入口)
 
 ---
@@ -37,11 +36,10 @@ Worker は逐次経路では `run_llm_step` に Generator を渡します。バ�
 | [1. Claim抽出（`plan`）](#1-claim抽出plan) | 抽出のまとまり（会話） | `memories` | `claims` | [plan.txt](../../crates/memnive-core/src/llm/prompts/plan.txt) / [plan.schema.json](../../crates/memnive-core/src/llm/prompts/plan.schema.json) |
 | [2. Topic・Entity作成（`contents`）](#2-topicentity作成contents) | 読み終えたまとまり、または作り直しの印の組 | `claims` | `topics` と `entities` | [contents.txt](../../crates/memnive-core/src/llm/prompts/contents.txt) / [contents.schema.json](../../crates/memnive-core/src/llm/prompts/contents.schema.json) |
 | [3. 同一性判断（`entity`）](#3-同一性判断entity) | 比較元の Entity | `source` と `candidates` | `profileId` と `name` | [entity.txt](../../crates/memnive-core/src/llm/prompts/entity.txt) / [entity.schema.json](../../crates/memnive-core/src/llm/prompts/entity.schema.json) |
-| [4. 訂正・撤回の調査（`claim`）](#4-訂正撤回の調査claim) | 調査元の Claim | `source` と `candidates` | `judgments`（候補ごとに `pair` と `decision`） | [claim.txt](../../crates/memnive-core/src/llm/prompts/claim.txt) / [claim.schema.json](../../crates/memnive-core/src/llm/prompts/claim.schema.json) |
 
-段階の名前（`Stage`）は `plan`・`contents`・`entity`・`claim` の 4 つで、使用量の記録と失敗の印も同じ名前で持ちます。プロンプトと応答の Schema は `core` の中にあり、`include_str!` でバイナリに埋め込みます（[prompt.rs](../../crates/memnive-core/src/llm/prompt.rs)）。`core` が準備と保存の検証に使う指示文と Schema は固定で、呼び出し側は差し替えられません（プロンプトは入力のどの ID を使ってどの項目を返すかを指示する文なので、入力の形・応答の形・検証と必ず一緒に変わるためです）。`core` は準備のときにこの指示文と Schema を返し、保存のときは段階ごとに Schema と同じ形を受け付ける Rust の型と検証処理を使います。準備が返す `LlmRequest` の項目は公開なので、呼び出し側の `Generator` の実装は送り方を変えられます。
+段階の名前（`Stage`）は `plan`・`contents`・`entity` の 3 つで、使用量の記録と失敗の印も同じ名前で持ちます。プロンプトと応答の Schema は `core` の中にあり、`include_str!` でバイナリに埋め込みます（[prompt.rs](../../crates/memnive-core/src/llm/prompt.rs)）。`core` が準備と保存の検証に使う指示文と Schema は固定で、呼び出し側は差し替えられません（プロンプトは入力のどの ID を使ってどの項目を返すかを指示する文なので、入力の形・応答の形・検証と必ず一緒に変わるためです）。`core` は準備のときにこの指示文と Schema を返し、保存のときは段階ごとに Schema と同じ形を受け付ける Rust の型と検証処理を使います。準備が返す `LlmRequest` の項目は公開なので、呼び出し側の `Generator` の実装は送り方を変えられます。
 
-忘却の後の作り直しは 2 の段階を組に残った Claim で呼びます（[5. 作り直し](#5-作り直し)）。専用のプロンプトはありません。
+忘却の後の作り直しは 2 の段階を組に残った Claim で呼びます（[4. 作り直し](#4-作り直し)）。専用のプロンプトはありません。
 
 ```mermaid
 sequenceDiagram
@@ -59,7 +57,7 @@ sequenceDiagram
     end
 ```
 
-段階の順はデータが決めます。1 の応答を保存して読み終えたまとまりは 2 の一覧に出て、2 を保存して公開すると Entity ごとに自分だけの共通プロフィールができます。名前が一致する Entity やプロフィールがあれば候補の組ができ、比較元が 3 の一覧に出ます。Claim と Entity の Vector を `run_vector_step` で保存すると近い記録との候補の組ができ、3 と 4 の一覧に対象が出ます。3 と 4 の一覧と準備は、その Scope の Claim・Entity の Vector が揃うまで対象を返しません（[呼出しの流れ](#呼出しの流れ)）。4 は 3 を待ちません。
+1 の抽出が終わると、まとまりは 2 の一覧に出ます。2 で公開した Entity には、それぞれの共通プロフィールができます。名前の一致と Entity の Vector の近さから同一性判断の候補を作ります。3 の一覧と準備は、その Scope の公開済みの Entity の Vector が揃うか、失敗の印が付くまで待ちます（[呼出しの流れ](#呼出しの流れ)）。
 
 ## 共通事項
 
@@ -70,7 +68,7 @@ sequenceDiagram
 1. `lease_llm_requests` は指定した Scope から 1〜100 件を同じ書込みで予約します。各項目には `request_id`、課金記録用の `call_id`、チャンク番号、期限、要求が付きます。最小入力が上限を超える項目は `request: None` です。
 2. Worker は `record_llm_usage` に借出し時の `call_id` と経路を渡します。重複する結果を回収しても使用量は一度だけ記録されます。取消しを返した項目は記録を省きます。
 3. `complete_llm_request` は入力を再検証し、応答全体を検証してから保存します。途中なら `Saved`、会話を公開したら `Published` です。失効した項目は `Stale`、バッチ内で処理済みの項目は `AlreadyProcessed` を返します。
-4. `llm_work_status` で未貸出数、貸出中の数、Vector 待ちの Scope を取得できます。`plan` の基準時刻は、まとまりに含まれる未処理の Memory の最後の保存時刻です。チャンクの処理中は初回の貸出しで固定した範囲を使います。`earliest_last_saved_at` は未貸出の仕事があるまとまりのうち最も早い基準時刻を返します。`plan_ready_before` を指定すると、基準時刻がその値以下のまとまりだけを貸し出します。`entity`・`claim` には Vector 接続先を指定します。
+4. `llm_work_status` で未貸出数、貸出中の数、Vector 待ちの Scope を取得できます。`plan` の基準時刻は、まとまりに含まれる未処理の Memory の最後の保存時刻です。チャンクの処理中は初回の貸出しで固定した範囲を使います。`earliest_last_saved_at` は未貸出の仕事があるまとまりのうち最も早い基準時刻を返します。`plan_ready_before` を指定すると、基準時刻がその値以下のまとまりだけを貸し出します。`entity` には Vector 接続先を指定します。
 
 ### 失敗の印の扱い
 
@@ -82,14 +80,13 @@ sequenceDiagram
 
 ### 対象の鍵
 
-対象の鍵（`TargetKey`）は 32 バイトで、先頭の 1 バイトが何を指すかを表します。一覧が返した鍵を、そのまま準備と使用量の記録に渡します（[target.rs](../../crates/memnive-core/src/llm/target.rs)、[judge.rs](../../crates/memnive-core/src/llm/judge.rs)）。行番号はリトルエンディアンの `i64` で、まとまり・作り直しの組・比較元・調査元の鍵で使わないバイトは 0 で埋めます。
+対象の鍵（`TargetKey`）は 32 バイトで、先頭の 1 バイトが何を指すかを表します。一覧が返した鍵を、そのまま準備と使用量の記録に渡します（[target.rs](../../crates/memnive-core/src/llm/target.rs)、[judge.rs](../../crates/memnive-core/src/llm/judge.rs)）。行番号はリトルエンディアンの `i64` で、まとまり・作り直しの組・比較元の鍵で使わないバイトは 0 で埋めます。
 
 | 先頭 | 指すもの | 使う段階 | 2 バイト目から |
 | --- | --- | --- | --- |
 | 1 | 抽出のまとまり | `plan`・`contents` | まとまりの ID（会話 ID か入力 ID）の 16 バイト |
 | 2 | 作り直しの印の付いた組 | `contents` | 組の行番号の 8 バイト |
 | 3 | 同一性判断の比較元の Entity | `entity` | 比較元の Entity の行番号の 8 バイト |
-| 6 | 訂正・撤回の調査元の Claim | `claim` | 調査元の Claim の行番号の 8 バイト |
 
 ### 入力の整形
 
@@ -100,13 +97,12 @@ sequenceDiagram
 | `plan` | `## memories` の下に `### mN` を置きます。`speaker`・`observedAt` と、分けた範囲にだけ `continuesBefore`・`continuesAfter` を置き、本文が続きます |
 | `contents` | `## claims` の下に `### cN` を置きます。`position`・`validFrom`・`validTo` の後に Claim の本文を置きます |
 | `entity` | `## source` の下に比較元の `### e1`、`## candidates` の下に候補のプロフィールの `### pN`（`name`）を置きます。プロフィールの `#### members` の下にメンバーを `##### eN` で並べます。各 Entity の `name`・`description` の後に `contextTexts` が続きます |
-| `claim` | `## source` の直下に調査元を置き、`## candidates` の下に組の簡易 ID で `### pN` を付けます。本文の前の欄は `contents` と同じです |
 
 - **キーと値**: 各欄は `- キー: 値` と書き、キーは飾りません。1 行の文字列はコードスパンで囲み、`null` と真偽値はそのまま書きます。コードスパンは 1 個以上のバッククォートを使い、値の中で最も長いバッククォートの列より長くします（値が空か、端に空白文字かバッククォートがあるときは値の前後に空白を 1 つ足します）。
 - **本文とコードフェンス**: Memory と Claim の本文は言語名 `text` のコードフェンスに入れます。`contextTexts` も関連する Claim の本文 1 件ごとに同じフェンスを使い、1 件もないときは見出しごと省きます。付帯情報の値に改行（CR か LF）があるときも、キーの行の後に空行を 1 行置いてフェンスに入れます。フェンスは 3 個以上のバッククォートを使い、本文や値の中の最も長い列より長くします。内容の改行や空白は保ち、閉じるフェンスの前に区切りの改行を 1 つ足します（値の中の見出しやフェンスのような行を入力の構造と取り違えさせないため）。
 - **空行と段階ごとの形の理由**: 見出しの間、付帯情報と本文の間、続けて置くフェンスの間には区切りの空行を 1 行置きます（本文の中の空行はそのまま）。指示文は各段階が実際に渡す見出し・欄・簡易 ID に合わせています。段階ごとの形にしたのは、汎用の Markdown 変換では見出しの番号と簡易 ID の番号がずれ、続きの有無や適用期間が長い本文の後に出て入力の約 4 割が記号になったためです。
 
-各節の入力例は、実際に `core` に保存した記録から `lease_llm_requests` が返したものです（空行の数も含みます）。出力例は説明用に作った応答で、それぞれの応答 Schema と `complete_llm_request` の検証に通ります。4 つの例は同じ Scope での一続きの流れです。
+各節の入力例は、実際に `core` に保存した記録から `lease_llm_requests` が返したものです（空行の数も含みます）。出力例は説明用に作った応答で、それぞれの応答 Schema と `complete_llm_request` の検証に通ります。3 つの例は同じ Scope での一続きの流れです。
 
 ### Providerへの渡し方
 
@@ -118,7 +114,7 @@ sequenceDiagram
 
 `HttpGenerator` は、指示文と入力の文字列を保ったまま上の形で Provider ごとの要求を組み立てます。入力の上限は `core` が準備するときに確かめます。
 
-4 つの段階の Schema はどれも根がオブジェクトです。Schema で表せない条件（UTF-8 のバイト数の上限、入力にある簡易 ID だけを指すこと、組の数が合うこと）と `anthropic` で外したキーワードの制約は、`core` が保存のときに確かめます。Schema の `maxLength` は文字数で、`core` の上限にはバイト数のものがあります（Claim の本文と Entity の説明は 16KiB）。
+3 つの段階の Schema はどれも根がオブジェクトです。Schema で表せない条件（UTF-8 のバイト数の上限、入力にある簡易 ID だけを指すこと）と `anthropic` で外したキーワードの制約は、`core` が保存のときに確かめます。Schema の `maxLength` は文字数で、`core` の上限にはバイト数のものがあります（Claim の本文と Entity の説明は 16KiB）。
 
 ### モデル向けの簡易ID
 
@@ -130,7 +126,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 | `c1…` | 1・2 | 1 では応答内の Claim。通常の 2 では元の抽出チャンク番号、次に Claim 行番号の順で付ける通し番号。組の作り直しでは残った Claim に同じ順で `c1` から振り直します |
 | `d1…` | 2 | 応答内の Topic 案 |
 | `e1…` | 2・3 | 2 では応答内の Entity。3 は比較元が `e1`、候補のメンバーが `e2` から。先に各候補の必ず入れるメンバーに候補の順で付け、続けて入る分のメンバーに入れた順で付けます。1 つの候補の中で番号が続くとは限りません。3 の応答は `eN` を参照しません |
-| `p1…` | 3・4 | 3 では候補のプロフィール（入力に入れた順）。4 では調査元と候補の組（候補の順） |
+| `p1…` | 3 | 候補のプロフィール（入力に入れた順） |
 
 1 の `cN` と 2 の `dN`・`eN` は応答の中で一意な一時 ID です。`core` は保存するときに新しい乱数の永続 ID を付けます。
 
@@ -143,9 +139,8 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 | 1. Claim 抽出 | 読む順に、次の Memory の未読の部分が丸ごと収まる限り足し、残りは次の呼出しに回します。入力の先頭の Memory が丸ごと収まらないときだけその Memory を分け、収まる先頭の 1 片だけを入れます（[1. Claim抽出](#1-claim抽出plan)） |
 | 2. Topic・Entity 作成 | 先頭から収まるだけの Claim を 1 グループにし、残りは次の呼出しに回します。Claim は分けません。作り直しの組は全部を 1 回で送ります |
 | 3. 同一性判断 | まず全部の候補に必須の分（プロフィールの名前と、当たったメンバー 1 件の名前・説明）を入れます。比較元と 1 つだけ並べても収まらない候補は飛ばし、単独なら収まる候補が今回の残りに収まらないときはそこで止めます。余りに Claim とほかのメンバーを入る分だけ入れます（[3. 同一性判断](#3-同一性判断entity)） |
-| 4. 訂正・撤回の調査 | 候補を公開時刻、元の抽出チャンク番号、Claim 行番号の昇順に足し、次の候補が収まらないところで止めます。残りは次の呼出しに回します。本文は分けません |
 
-最初の 1 件（1 は文字 1 つまで分けた片、2 は Claim 1 件、4 は候補 1 件）も収まらないとき、2 の作り直しの組が収まらないとき、3 で比較元の必須の分が収まらないか一緒に送れる候補が 1 つもないときは、札だけを返します。呼び出し側は、上限を大きくして準備し直すか、その札で失敗の印を付けます。
+最初の 1 件（1 は文字 1 つまで分けた片、2 は Claim 1 件）も収まらないとき、2 の作り直しの組が収まらないとき、3 で比較元の必須の分が収まらないか一緒に送れる候補が 1 つもないときは、札だけを返します。呼び出し側は、上限を大きくして準備し直すか、その札で失敗の印を付けます。
 
 ### プロンプト・生成を変えたとき
 
@@ -157,23 +152,21 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 | --- | --- |
 | 1・2 のプロンプト | 途中の状態と非公開の Claim は残り、次の準備は新しいプロンプトで続きから作ります。抽出の済んだ Memory と公開済みの知識は作り直しません。`list_outdated_conversations` が古い会話を返すので、同じ受け入れる生成を渡して `rebuild_outdated_conversation` で作り直します（[古い会話の一覧](#古い会話の一覧)） |
 | 3 のプロンプト | 前の印で比べた組を持つ比較元が一覧に戻ります。比べ直して保存するまでは今の所属が有効です。比べ直しでは、未処理に戻った組の相手が今の所属のプロフィールにいればそのプロフィールも候補に出ます。別のプロフィールを選ぶか新しいプロフィールとなれば、比較元はそこから抜けます |
-| 4 のプロンプト | 前の印で判断した組を持つ調査元が一覧に戻ります。比べ直すまでは前の判断が有効です。比べ直した組ごとに前の判断を閉じます |
 | 1・2 の生成 | 何も起きません。`list_outdated_conversations` に受け入れる生成を渡すと、それ以外の生成で抽出した会話を返します |
-| 3・4 の生成 | 何も起きません。比べ直すときは `reopen_llm_judgments` で判断の回を進めます。起きることは 3・4 のプロンプトを変えたときと同じです |
+| 3 の生成 | 何も起きません。比べ直すときは `reopen_llm_judgments` で判断の回を進めます。起きることは 3 のプロンプトを変えたときと同じです |
 
 #### 判断の回
 
-3 と 4 は、Scope ごとに判断の回（0 から始まる整数、`llm_judgment_round`）を持ちます。候補の組には比べたときの印（`compared_mark`・`judged_mark`）を書き、印はその段階のプロンプトの指紋とその Scope の判断の回から作ります（[judge.rs](../../crates/memnive-core/src/llm/judge.rs) の `judgment_mark`）。プロンプトが変わるか `reopen_llm_judgments` で回を進めると今の印が変わるため、比べ済みの組が「前の印で比べた組」として一覧に戻ります。
+3 は、Scope ごとに判断の回（0 から始まる整数、`llm_judgment_round`）を持ちます。候補の組には比べたときの印（`compared_mark`）を書き、印はその段階のプロンプトの指紋とその Scope の判断の回から作ります（[judge.rs](../../crates/memnive-core/src/llm/judge.rs) の `judgment_mark`）。プロンプトが変わるか `reopen_llm_judgments` で回を進めると今の印が変わるため、比べ済みの組が「前の印で比べた組」として一覧に戻ります。
 
-- `reopen_llm_judgments` は段階（3 か 4）と Scope を受け取り、回を 1 つ進めます。書くのは回の 1 行だけで組の行は書き換えないため、組の数によらず書込みは短く終わります。1 と 2 は `Invalid` で拒みます。失敗の印は外さないため、失敗した対象ももう一度試すときは `clear_llm_failures` も呼びます。
-- 札は印も持ちます（4 は入力の指紋に入れ、3 は札に持ちます）。回を進める前に準備した札は保存すると `Stale` で失敗の印も付きません（前の生成で作った応答が新しい回の判断として記録されないようにするため）。呼び出し側は生成を切り替えてから回を進め、回を進めた後は前の生成で呼び出しません。
-- 判断の記録（`claim_judgment`）は、どのプロンプトや生成で判断したかを持ちません。印は「今の回で比べたか」を表すだけで、判断をやり直すかどうかは印と回で決まり、記録を読んで決めることはないためです。
+- `reopen_llm_judgments` は段階（`entity`）と Scope を受け取り、回を 1 つ進めます。書くのは回の 1 行だけで組の行は書き換えないため、組の数によらず書込みは短く終わります。1 と 2 は `Invalid` で拒みます。失敗の印は外さないため、失敗した対象ももう一度試すときは `clear_llm_failures` も呼びます。
+- 札は印も持ちます。回を進める前に準備した札は保存すると `Stale` で失敗の印も付きません（前の生成で作った応答が新しい回の判断として記録されないようにするため）。呼び出し側は生成を切り替えてから回を進め、回を進めた後は前の生成で呼び出しません。
 
 #### 抽出の記録
 
 生成の識別子（`GeneratorId`、32 バイト）は応答を作った生成と設定を表します。`Generator::generator_id` が段階ごとに返し、`generate` の応答（`Reply`）もその呼出しの識別子を持ちます（`HttpGenerator` の識別子に入れるものは [EmbeddingとLLMのAPIの部品](api-clients.md#応答と生成の識別子) にあります）。
 
-`complete_llm_request` が 1 か 2 の応答を保存して `Saved` か `Published` を返すたびに、`core` は段階・その段階のプロンプトの指紋・リース時に記録した生成の識別子の組（`llm_origin`）を、その会話の抽出の記録（`extraction_origin`）になければ足します。Claim が 0 件の 1 の応答や、Topic・Entity が 0 件の 2 の応答、忘却の後の Section の作り直しでも足します（応答が空でもその範囲を読んだ判断はその生成のものだからです）。3 と 4 の応答では何も記録しません。
+`complete_llm_request` が 1 か 2 の応答を保存して `Saved` か `Published` を返すたびに、`core` は段階・その段階のプロンプトの指紋・リース時に記録した生成の識別子の組（`llm_origin`）を、その会話の抽出の記録（`extraction_origin`）になければ足します。Claim が 0 件の 1 の応答や、Topic・Entity が 0 件の 2 の応答、忘却の後の Section の作り直しでも足します（応答が空でもその範囲を読んだ判断はその生成のものだからです）。3 の応答では何も記録しません。
 
 | 抽出の記録が消える時 | 理由 |
 | --- | --- |
@@ -214,7 +207,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 - **分け方と持ち越しなし**: 分け方は `core` が決め、同じ範囲を 2 回読ませません。
   - 1 回の入力には読む順に次の Memory の未読部分が丸ごと収まる限り足し、入力の先頭の Memory が丸ごと収まらないときだけその Memory を分けて収まる先頭の 1 片だけを入れます（境目は空行（段落）・文・語・書記素・文字の順、[text/split.rs](../../crates/memnive-core/src/text/split.rs)）。続きは次の呼出しの先頭に入ります。
   - 応答を保存すると、そのチャンクが完了します。応答が到着する順序によらず、各チャンクは最初の貸出しで固定した範囲を読みます。
-  - LLM が内容を保留して次の回に回す仕組み（持ち越し）はありません（保留を覚え同じ Memory を 2 回読ませて重複を見分ける規則で内容が落ちるリスクを避けるため）。区切りをまたぐ条件や指示語は抽出では補わず、区切りの前後の Claim は Vector で候補の組になれば公開後の訂正・撤回の調査が比べます。
+  - LLM が内容を保留して次の回に回す仕組み（持ち越し）はありません（保留を覚え同じ Memory を 2 回読ませて重複を見分ける規則で内容が落ちるリスクを避けるため）。区切りをまたぐ条件や指示語は、その回で読める範囲に沿って記録します。
   - Memory の一部だけを入れたときは、本文の前に `continuesBefore`・`continuesAfter` を真偽値で書き、前と後に続きがあるかを伝えます。丸ごと入れた Memory ではこの 2 行を省きます。
 
 ### 入力例（`plan`）
@@ -360,7 +353,7 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 ```
 ````
 
-適用期間の開始（含む）と終わり（含まない）は `validFrom` と `validTo` の 2 行で渡します。絶対の境界は 1 の応答の日付か日時をそのまま、相対の境界は解決した現地の日付を渡します。無期限は `unbounded`、不明か解決できない相対の境界は `null` です。[4. 訂正・撤回の調査](#4-訂正撤回の調査claim) でも同じ書き方を使います（[validity.rs](../../crates/memnive-core/src/llm/validity.rs)）。
+適用期間の開始（含む）と終わり（含まない）は `validFrom` と `validTo` の 2 行で渡します。絶対の境界は 1 の応答の日付か日時をそのまま、相対の境界は解決した現地の日付を渡します。無期限は `unbounded`、不明か解決できない相対の境界は `null` です（[validity.rs](../../crates/memnive-core/src/llm/validity.rs)）。
 
 ### 出力例（`contents`）
 
@@ -485,7 +478,7 @@ Entity は公開した後に書き換えません。同じ対象であること�
 - **当たったメンバー**: 候補の組になった Entity（名前の一致か Vector の近さで比較元に当たったメンバー）です。1 つのプロフィールに複数いるときは行番号の小さい方を必ず入れます。
 - **入る分の順**: (1) 比較元の残りの Claim、(2) 各候補の当たったメンバーの Claim と残りの当たったメンバー、(3) 各候補のほかのメンバー（行番号の大きい方から、名前・説明に続けて Claim）です。全部の候補に (2) を入れてから (3) に進みます。
 - **入る分の上限**: 比較元の側で 16KiB、候補の側で候補ごとに 16KiB です。全体は入力の上限です。
-- **Claim の順と除外**: 適用対象の Claim を先に読みます。同じ優先度では元の抽出チャンク番号順、同じチャンク内では Claim 行番号順に読みます。準備の時点で後の Claim に訂正されたか撤回された Claim は入れません（古い記述と訂正した記述が並ぶと識別の事実の食い違いに見えるため）。適用期間が終わった Claim は除きません。
+- **Claim の順**: 適用対象の Claim を先に読みます。同じ優先度では元の抽出チャンク番号順、同じチャンク内では Claim 行番号順に読みます。適用期間が終わった Claim は除きません。
 - **発言日時**: 添えません。同一かどうかは時期ではなく内容で決めます。
 
 全部の候補の必須の分が入力の上限に入らないときは、入った候補だけで判定し残りは次の呼出しに回します。比較元と 1 つだけ並べても必須の分が収まらない候補は飛ばし、その組は未処理のまま残します。比較元の必須の分だけで上限を超えるときと、入れられる候補が 1 つもないときは要求を作りません。
@@ -596,98 +589,11 @@ Entity は公開した後に書き換えません。同じ対象であること�
 4. **抜けたプロフィールの名前を引き継ぎます。** 比較元が抜けたプロフィールを作った Entity なら、そのプロフィールの名前を閉じます。プロフィールにメンバーが残っていれば行番号のいちばん小さいメンバーが引き継ぎ、その Entity の名前を新しい名前にします。残っていなければプロフィールはそこで閉じます。
 5. **付けた名前で候補の組を書きます。** LLM の名前を付けたときは、その名前で同じ Scope の公開済みの Entity とプロフィールから名前の候補を探し組を書きます（公開の順は問いません）。書いた組では行番号の大きい方が比較元になり判定を受けます（相手の行番号の方が大きければ相手が判定を受けます。行番号の順と公開の順は一致するとは限りません）。もう一度「新しい」となっても組は比べ済みなので繰り返しにはなりません。
 
-1 回目の判定、Vector の候補が後から届いた 2 回目の判定、プロンプトが変わった後の比べ直しは、どれも同じ処理です。一覧と準備は Scope の Claim・Entity の Vector が揃うまで対象を返さないので、名前と Vector の候補が 1 回目にそろい、Vector の候補のための 2 回目の判定は、判定の後に公開された記録の組が足されたときだけ起きます。入力に入らなかった候補が残ったときと、LLM の名前で新しい組が書かれたときはもう一度判定します。
+1 回目の判定、Vector の候補が後から届いた 2 回目の判定、プロンプトが変わった後の比べ直しは、どれも同じ処理です。一覧と準備は Scope の Entity の Vector が揃うまで対象を返さないので、名前と Vector の候補が 1 回目にそろい、Vector の候補のための 2 回目の判定は、判定の後に公開された記録の組が足されたときだけ起きます。入力に入らなかった候補が残ったときと、LLM の名前で新しい組が書かれたときはもう一度判定します。
 
 ---
 
-## 4. 訂正・撤回の調査（`claim`）
-
-### 目的と作業の単位
-
-`claim` の段階です。[claim.txt](../../crates/memnive-core/src/llm/prompts/claim.txt) を使い、調査元の Claim が候補の Claim を訂正するか（`corrects`）、撤回するか（`withdraws`）、どちらでもないか（`outside`）、決められないか（`indeterminate`）を組ごとに判断させます。後の発言であること、値が違うこと、Entity が一致することだけでは変更関係にさせません。調査元の言う対象に当てはまる候補が複数あり文面がどれかを決めないときは、1 つを選ばせず当てはまる候補をすべて `indeterminate` にさせます。Topic に属さない Claim も同じやり方で扱います。
-
-- **候補の組（`claim_candidate`）の作成**: `run_vector_step` で Claim の本文の Vector を保存するときに書きます。保存する Claim ごとに同じ Scope・同じ接続先の Vector を持つ公開済みの Claim と比べ、近い上位 10 件と組にします。
-  - **向き**: 発言日時の新しい Claim が調査元、古い Claim が候補です。各 Claim の根拠のうち、発言日時（なければ保存時刻）が最も新しいものを比べます。同時刻なら Memory の行番号が大きい方、同じ Memory なら根拠の開始位置が後の方を調査元にします。そこまで同じときは Claim の行番号が大きい方を選びます。向きは組を書くときに決め、後から変えません。
-  - **10 件超と保持**: 発言の古い Claim の Vector が後から入るとその上位 10 件に入った新しい Claim の候補が増えるため、1 つの調査元の候補が 10 件を超えることがあります。組は書いた後に計算し直さず、Vector を消しても残ります。新しい組を作るには Claim の Vector が要ります。作った組は接続先によらず残り、一覧に渡した接続先で Scope の Vector が揃っていれば調査できます。接続先の Vector を消すと、その接続先で揃い直すまで Scope は待ちになります。別の接続先に切り替えたときは、新しい接続先で揃った後に、前の接続先で作った組も調査します。新しい接続先の Vector の保存で、前からある記録にも新しい組が足されることがあり、その調査元はもう一度一覧に出ます。3 の同一性判断は待ちません（[候補の組と固定する理由](memory-and-knowledge-graph.md#候補の組と固定する理由)）。
-- **一覧と準備（[claim.rs](../../crates/memnive-core/src/llm/claim.rs) の `list`）**: 作業の単位は調査元の Claim です。候補の組は判断を保存したときの印を持ち、`fail_llm_request` で諦めた組は印の代わりに失敗の値（32 バイトがすべて `0xFF`）を持ちます。失敗の値は判断の回によらず、回を進めてもプロンプトが変わっても `clear_llm_failures` まで残ります（`clear_llm_failures` は印を空に戻すため前の回の判断を持つ組でも印が空になりますが、その判断は比べ直して保存するまで有効です）。
-  - 一覧は、印がないか、印が今の印とも失敗の値とも違う組を持つ調査元を返します。
-  - 準備は一覧と同じ条件でその調査元の候補を選び、公開時刻、元の抽出チャンク番号、Claim 行番号の昇順に、入力の上限に収まるだけ入れます（失敗の値の組は鍵を指定しても入れません）。収まらなかった候補は、入れた候補の応答を保存するか入れた組に失敗の印を付けた後の次の準備に回ります。
-  - 先頭の候補だけで上限を超えるときは、後ろの候補が収まっても要求のない札を返します。その札で失敗の印を付けると先頭の組にだけ印が付き、次の準備は次の候補から始まります。
-- **入力の項目（[claim/input.rs](../../crates/memnive-core/src/llm/claim/input.rs)）**: 調査元と各候補には `position`・`validFrom`・`validTo` と Claim の全文を渡します。適用期間は [2. Topic・Entity作成](#2-topicentity作成contents) と同じ形です。簡易 ID が付くのは比較する組だけで、候補の見出しの `pN` を応答で使います。
-
-### 入力例（`claim`）
-
-1・2 の会話の後に、別の会話で「検証環境で資産番号 MON-042 の監視ツール B を使う計画は取りやめます。」と保存し、1・2 を通して公開した Claim を調査元にした入力です。3 件の Claim の本文の Vector を保存したので、古い 2 件が候補になりました。
-
-<!-- prettier-ignore -->
-````markdown
-# Input data
-
-## source
-
-- position: `withdrawn`
-- validFrom: null
-- validTo: null
-
-```text
-検証環境で資産番号MON-042の監視ツールBを使う計画は取りやめになった。
-```
-
-## candidates
-
-### p1
-
-- position: `planned`
-- validFrom: null
-- validTo: null
-
-```text
-資産番号MON-042の監視ツールBの導入は計画中で、田中さんの承認後に実施する。
-```
-
-### p2
-
-- position: `planned`
-- validFrom: `2026-11-07`
-- validTo: null
-
-```text
-検証環境では、明日から資産番号MON-042の監視ツールBを使う。
-```
-````
-
-`p2` の `validFrom` は、2026-11-06 の発言の翌日を基準の Memory の `saved_time_zone`（`Asia/Tokyo`）で解決した日付です。
-
-### 出力例（`claim`）
-
-```json
-{
-  "judgments": [
-    {
-      "pair": "p1",
-      "decision": "outside"
-    },
-    {
-      "pair": "p2",
-      "decision": "withdraws"
-    }
-  ]
-}
-```
-
-各判断は `pair` と `decision` の 2 項目です。この例では調査元は検証環境で使う計画を取りやめているので `p2` が `withdraws`、導入計画そのものを扱う `p1` は `outside` です。
-
-### 検証と保存（`claim`）
-
-1. **応答を検証します（[claim.rs](../../crates/memnive-core/src/llm/claim.rs) の `decisions`）。** 判断の数が入れた候補の数と違う応答、入力にない `pN` や重なる `pN`、列挙にない `decision`、Schema にない項目を含む応答は `Invalid` です。判断の並び順は問いません。
-2. **判断を保存します。** 入れた候補ごとに、同じ組の今の判断を閉じ、新しい判断を保存し、組に今の印を書きます（`claim_judgment`）。`outside` と `indeterminate` も記録します。
-3. **残りの候補を続けます。** 収まらずに残した候補があれば調査元は一覧に残り、次の準備がその候補を入れます。
-
-応答に理由の説明や比べた Claim の簡易 ID を求めないのは、保存しないものを検証して応答を不正にしないためです。元の Claim の本文・位置付け・適用期間は書き換えず、訂正と撤回は元の Claim を指す別の記録（判断）で表します。
-
----
-
-## 5. 作り直し
+## 4. 作り直し
 
 作り直しでは、対象を消してから必要な段階を実行します（[Memoryと知識グラフのアーキテクチャの作り直し](memory-and-knowledge-graph.md#作り直し)）。LLM への入力はどの作り直しでも通常と同じ形で、作り直していることは入力に含めません。
 
@@ -709,7 +615,7 @@ Entity は公開した後に書き換えません。同じ対象であること�
 | 一覧・準備・保存・失敗の印 | [llm.rs](../../crates/memnive-core/src/llm.rs)、[ticket.rs](../../crates/memnive-core/src/llm/ticket.rs)、[target.rs](../../crates/memnive-core/src/llm/target.rs) |
 | プロンプト・応答 Schema・入力の整形 | [prompt.rs](../../crates/memnive-core/src/llm/prompt.rs)、[prompts/](../../crates/memnive-core/src/llm/prompts)、[markdown.rs](../../crates/memnive-core/src/llm/markdown.rs) |
 | 1・2: 抽出・途中の状態・公開 | [extraction.rs](../../crates/memnive-core/src/llm/extraction.rs)、[plan.rs](../../crates/memnive-core/src/llm/plan.rs)、[contents.rs](../../crates/memnive-core/src/llm/contents.rs)、[text/split.rs](../../crates/memnive-core/src/text/split.rs)、[time/bounds.rs](../../crates/memnive-core/src/time/bounds.rs) |
-| 3・4: 同一性判断と訂正・撤回の調査 | [entity.rs](../../crates/memnive-core/src/llm/entity.rs)、[entity/input.rs](../../crates/memnive-core/src/llm/entity/input.rs)、[candidates.rs](../../crates/memnive-core/src/llm/entity/candidates.rs)、[entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs)、[claim.rs](../../crates/memnive-core/src/llm/claim.rs)、[claim/input.rs](../../crates/memnive-core/src/llm/claim/input.rs)、[validity.rs](../../crates/memnive-core/src/llm/validity.rs) |
+| 3: 同一性判断 | [entity.rs](../../crates/memnive-core/src/llm/entity.rs)、[entity/input.rs](../../crates/memnive-core/src/llm/entity/input.rs)、[candidates.rs](../../crates/memnive-core/src/llm/entity/candidates.rs)、[entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs) |
 | Vector の候補の組 | [vector.rs](../../crates/memnive-core/src/vector.rs)、[vector/storage.rs](../../crates/memnive-core/src/vector/storage.rs) |
 | 生成の部品・使用量 | [api.rs](../../crates/memnive-core/src/api.rs)、[api/generation.rs](../../crates/memnive-core/src/api/generation.rs)、[usage.rs](../../crates/memnive-core/src/usage.rs) |
 | 会話の一覧（`list_conversations`） | [conversations.rs](../../crates/memnive-core/src/llm/conversations.rs)、[outdated.rs](../../crates/memnive-core/src/llm/outdated.rs) |

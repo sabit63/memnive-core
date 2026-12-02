@@ -11,7 +11,6 @@ use crate::{LlmRequest, Stage};
 
 use super::super::{
     Object,
-    claim::input::{ClaimCandidate, ClaimInput, ComparedClaim},
     contents::{ContentsClaim, ContentsInput},
     entity::input::EntityInput,
     nullable,
@@ -20,7 +19,7 @@ use super::super::{
     validity::ClaimValidity,
 };
 
-const FILES: [(Option<Stage>, &str); 5] = [
+const FILES: [(Option<Stage>, &str); 4] = [
     (
         Some(Stage::Plan),
         include_str!(concat!(
@@ -40,13 +39,6 @@ const FILES: [(Option<Stage>, &str); 5] = [
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/prompt-cases/entity.json"
-        )),
-    ),
-    (
-        Some(Stage::Claim),
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/prompt-cases/claim.json"
         )),
     ),
     (
@@ -282,45 +274,6 @@ struct EntityExpect {
     profile_id: Option<String>,
     #[serde(default, deserialize_with = "present")]
     name: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimCaseInput {
-    source: Object<ComparisonClaim>,
-    candidates: Vec<Object<ComparisonPair>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ComparisonPair {
-    pair: String,
-    claim: Object<ComparisonClaim>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ComparisonClaim {
-    text: String,
-    position: Option<CasePosition>,
-    valid_from: Option<String>,
-    valid_to: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimExpect {
-    #[serde(default, deserialize_with = "present")]
-    decisions: Option<BTreeMap<String, StringEnum<ComparisonDecision>>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ComparisonDecision {
-    Corrects,
-    Withdraws,
-    Outside,
-    Indeterminate,
 }
 
 fn require(condition: bool, message: impl FnOnce() -> String) -> Check<()> {
@@ -581,55 +534,10 @@ fn entity_input(input: EntityInput, expect: EntityExpect) -> Check<EntityInput> 
     Ok(input)
 }
 
-fn claim_input(input: ClaimCaseInput, expect: ClaimExpect) -> Check<ClaimInput> {
-    fn compared(claim: ComparisonClaim, field: &str) -> Check<ComparedClaim> {
-        check_validity(
-            field,
-            claim.valid_from.as_deref(),
-            claim.valid_to.as_deref(),
-        )?;
-        Ok(ComparedClaim {
-            text: claim.text,
-            position: claim.position.map(|position| position.0),
-            validity: ClaimValidity {
-                valid_from: claim.valid_from,
-                valid_to: claim.valid_to,
-            },
-        })
-    }
-
-    let source = compared(input.source.0, "source")?;
-    require(!input.candidates.is_empty(), || {
-        "candidates must contain at least one pair".into()
-    })?;
-    let mut candidates = Vec::with_capacity(input.candidates.len());
-    for (index, Object(candidate)) in input.candidates.into_iter().enumerate() {
-        require_id(
-            "candidates[].pair",
-            &candidate.pair,
-            &format!("p{}", index + 1),
-        )?;
-        let claim = compared(candidate.claim.0, &candidate.pair)?;
-        candidates.push(ClaimCandidate {
-            pair: candidate.pair,
-            claim,
-        });
-    }
-    if let Some(decisions) = expect.decisions {
-        let pairs = candidates
-            .iter()
-            .map(|candidate| candidate.pair.as_str())
-            .collect();
-        check_references("expect.decisions", decisions.keys(), &pairs)?;
-    }
-    Ok(ClaimInput { source, candidates })
-}
-
 pub(super) enum CaseInput {
     Plan(PlanInput),
     Contents(ContentsInput),
     Entity(EntityInput),
-    Claim(ClaimInput),
 }
 
 impl CaseInput {
@@ -638,7 +546,6 @@ impl CaseInput {
             Self::Plan(input) => serde_json::to_value(input),
             Self::Contents(input) => serde_json::to_value(input),
             Self::Entity(input) => serde_json::to_value(input),
-            Self::Claim(input) => serde_json::to_value(input),
         }
     }
     fn markdown(&self) -> String {
@@ -646,7 +553,6 @@ impl CaseInput {
             Self::Plan(input) => input.markdown(),
             Self::Contents(input) => input.markdown(),
             Self::Entity(input) => input.markdown(),
-            Self::Claim(input) => input.markdown(),
         }
     }
 }
@@ -713,7 +619,6 @@ impl Case {
             Stage::Plan => CaseInput::Plan(self.convert(plan_input)?),
             Stage::Contents => CaseInput::Contents(self.convert(contents_input)?),
             Stage::Entity => CaseInput::Entity(self.convert(entity_input)?),
-            Stage::Claim => CaseInput::Claim(self.convert(claim_input)?),
         };
         let value = input.value().map_err(|error| error.to_string())?;
         if self.input != value {
@@ -935,22 +840,6 @@ const ENTITY_CASE: &str = r#"{
         "candidates": [{"id":"p1","name":"北星","members":[{"id":"e2","name":"北星","description":"装置","contextTexts":["導入予定。"]}]}]
     },
     "expect": {"profileId":null,"name":["北星"]}
-}"#;
-
-const CLAIM_CASE: &str = r#"{
-    "id": "claim-01", "variant": null, "stage": "claim",
-    "description": "撤回と訂正を区別する。",
-    "review": {"critical": ["撤回先を特定する"], "tolerated": []},
-    "input": {
-        "source": {"text":"計画を撤回する。","position":null,"validFrom":null,"validTo":null},
-        "candidates": [
-            {"pair":"p1","claim":{"text":"計画する。","position":"planned",
-             "validFrom":"2032-06-01","validTo":"unbounded"}},
-            {"pair":"p2","claim":{"text":"計画を提案する。","position":"proposed",
-             "validFrom":"2032-06-01T09:00:00","validTo":null}}
-        ]
-    },
-    "expect": {"decisions":{"p1":"withdraws","p2":"outside"}}
 }"#;
 
 fn fixture_file(cases: &str) -> String {
@@ -1217,63 +1106,6 @@ fn entity_case_shape_and_references() {
                 r#""name":["北星"]"#,
                 r#""name":["導入予定"]"#,
                 "expect.name is absent",
-            ),
-        ],
-    );
-}
-
-#[test]
-fn claim_case_shape_and_references() {
-    check_fixture(
-        Stage::Claim,
-        CLAIM_CASE,
-        "計画を撤回する。",
-        &[
-            (
-                r#""validFrom":null,"#,
-                "",
-                "input.source.validFrom (missing)",
-            ),
-            (
-                r#""source": {"text""#,
-                r#""source": {"id":"c1","text""#,
-                "unknown field",
-            ),
-            (
-                r#""pair":"p1""#,
-                r#""pair":"p2""#,
-                "candidates[].pair: expected p1",
-            ),
-            (
-                "2032-06-01T09:00:00",
-                "2032-06-01T09:00:00+09:00",
-                "expected a local date or date-time",
-            ),
-            (
-                "2032-06-01T09:00:00",
-                "2032-06-01T00:00:00Z",
-                "expected a local date or date-time",
-            ),
-            (
-                "2032-06-01T09:00:00",
-                "2032-06-01 (Asia/Tokyo)",
-                "expected a local date or date-time",
-            ),
-            ("unbounded", "unknown", "expected a local date or date-time"),
-            (
-                r#""p1":"withdraws""#,
-                r#""p3":"withdraws""#,
-                "expect.decisions refers",
-            ),
-            (
-                r#""p1":"withdraws""#,
-                r#""p1":"unknown""#,
-                "unknown variant",
-            ),
-            (
-                r#""decisions":{"p1":"withdraws","p2":"outside"}"#,
-                r#""decisions":{"p1":"withdraws"},"extra":true"#,
-                "unknown field",
             ),
         ],
     );

@@ -35,11 +35,8 @@ use self::storage::{
 pub(crate) const MAX_TEXTS_PER_CALL: u32 = 64;
 
 /// The subjects that must be ready before judgment work is listed.
-pub(crate) const JUDGMENT_VECTOR_SUBJECTS: [VectorSubject; 3] = [
-    VectorSubject::Claim,
-    VectorSubject::EntityName,
-    VectorSubject::EntityDescription,
-];
+pub(crate) const JUDGMENT_VECTOR_SUBJECTS: [VectorSubject; 2] =
+    [VectorSubject::EntityName, VectorSubject::EntityDescription];
 
 /// The record a Vector is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

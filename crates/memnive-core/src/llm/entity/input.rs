@@ -5,7 +5,6 @@ use super::ProfileMatch;
 use crate::db::Writer;
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
-use crate::model::ClaimDecision;
 use rusqlite::{CachedStatement, OptionalExtension, params};
 use std::fmt::Write;
 
@@ -16,11 +15,6 @@ const CLAIMS: &str = "
     SELECT c.row_id, c.text FROM entity_claim AS ec
     CROSS JOIN claim AS c ON c.row_id = ec.claim_row_id
     WHERE ec.entity_row_id = ?1 AND c.scope_id = ?2 AND c.known_from IS NOT NULL
-      AND NOT EXISTS (
-          SELECT 1 FROM claim_judgment AS j
-          WHERE j.candidate_claim_row_id = c.row_id AND j.known_to IS NULL
-            AND j.decision IN (?3, ?4)
-      )
     ORDER BY ec.is_target DESC, c.chunk_index, c.row_id";
 
 #[cfg(test)]
@@ -154,15 +148,9 @@ impl Context<'_> {
         let scope = self.scope;
         Ok(self
             .claims
-            .query_row(
-                params![
-                    entity,
-                    scope,
-                    ClaimDecision::Corrects.as_str(),
-                    ClaimDecision::Withdraws.as_str()
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row(params![entity, scope,], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?)
     }
 
@@ -178,12 +166,7 @@ impl Context<'_> {
             ClaimSide::Member => (true, None),
         };
         let mut first = skipped.is_none();
-        let mut rows = self.claims.query(params![
-            entity,
-            self.scope,
-            ClaimDecision::Corrects.as_str(),
-            ClaimDecision::Withdraws.as_str()
-        ])?;
+        let mut rows = self.claims.query(params![entity, self.scope,])?;
         while budget.total.min(budget.side) > 0 {
             let Some(row) = rows.next()? else {
                 return Ok(true);

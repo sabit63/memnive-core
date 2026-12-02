@@ -48,9 +48,7 @@ pub use ids::{
 // Used by the fixture builders in `testing`.
 #[cfg(any(test, feature = "testing"))]
 pub use model::TimeAxis;
-pub use model::{
-    ClaimDecision, EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory,
-};
+pub use model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
 pub use text::Excerpt;
 pub use types::{
     DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, Stage, VectorSubject, VectorTarget,

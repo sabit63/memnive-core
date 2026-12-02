@@ -88,7 +88,7 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split
             plan::split_round(w, t, group, end)?;
         }
         Stage::Contents => contents::split_round(w, t, group)?,
-        _ => return Err(crate::Error::Corrupt("extraction stage")),
+        Stage::Entity => return Err(crate::Error::Corrupt("extraction stage")),
     }
     Ok(Split::Ready)
 }

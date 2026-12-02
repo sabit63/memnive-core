@@ -966,7 +966,7 @@ fn a_restore_refuses_a_copy_with_another_schema_and_keeps_the_old_one() {
 
     Connection::open(&copy)
         .unwrap()
-        .execute_batch("DROP INDEX claim_candidate_by_mark")
+        .execute_batch("DROP INDEX claim_vector_by_claim")
         .unwrap();
     let result = Core::restore(db.db_path(), &copy);
     assert!(

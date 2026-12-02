@@ -115,7 +115,7 @@ SQLite と PostgreSQL（および将来の別バックエンド）のどれで�
 - **アップロード対象**:
   - `memory_input`（確定済み原文）
   - 公開済みの `section` / `claim` / `claim_evidence` / `claim_time` / `topic` / `topic_member` / `entity` / `entity_claim`（`known_from IS NOT NULL`）
-  - `claim_judgment` / `entity_profile` / `entity_profile_member` / `entity_profile_name`（`known_from`・`known_to` を含む履歴。※検討当時は `entity_judgment` も含んでいたが現行では廃止）
+  - `claim_judgment` / `entity_profile` / `entity_profile_member` / `entity_profile_name`（`known_from`・`known_to` を含む履歴。※検討当時は `entity_judgment` も含んでいたが現行では廃止。※検討当時の `claim` の段階と `claim_judgment`・`claim_candidate` も現行では廃止）
   - 共通 `vector_target` の `memory_vector` / `claim_vector` / `entity_vector`（5 節の採用方式による）
 - **アップロード対象外**:
   - `extraction_draft`・未公開の Claim / Topic / Entity（`known_from IS NULL`）

@@ -143,7 +143,6 @@ impl Snapshot<'_> {
             claim,
             topics,
             entities,
-            changes: self.changes(row_id)?,
         })
     }
 

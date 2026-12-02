@@ -2,10 +2,7 @@ use super::{Invalid, Published, Saved, claim, list, model_value, prepare, save, 
 use crate::llm::entity::judge::fixtures::target;
 use crate::llm::prompt;
 use crate::testing::TestDb;
-use crate::{
-    Cancel, ClaimDecision, ClaimId, LlmInputRequest, Position, SaveLlmOutcome, ScopeId, Stage,
-    TopicCategory, VectorSubjectId,
-};
+use crate::{Cancel, LlmInputRequest, Position, SaveLlmOutcome, ScopeId, Stage, TopicCategory};
 use serde_json::{Value, json};
 
 fn assert_schema_objects(schema: &Value, instructions: &str) {
@@ -64,9 +61,6 @@ fn bundled_schema_enum_values_are_accepted_by_rust() {
                 }
                 (Stage::Contents, "/properties/topics/items/properties/category") => {
                     |value| TopicCategory::from_stored(value).is_some()
-                }
-                (Stage::Claim, "/properties/judgments/items/properties/decision") => {
-                    |value| ClaimDecision::from_stored(value).is_some()
                 }
                 _ => panic!("{stage:?} enum at {path} has no Rust parser check"),
             };
@@ -270,30 +264,6 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
             ("p1", "### p1"),
         ],
         &json!({"profileId":"p1","name":null}),
-        Published,
-    );
-    let claims = db
-        .read(&Cancel::new(), |reader| {
-            let mut query = reader.prepare("SELECT claim_id FROM claim ORDER BY row_id")?;
-            let rows = query.query_map([], |row| row.get::<_, ClaimId>(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .unwrap();
-    for claim in claims {
-        db.vector(&target(1), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
-    }
-    assert_stage_contract(
-        &db,
-        scope,
-        Stage::Claim,
-        &[
-            ("`source`", "## source"),
-            ("`candidates`", "## candidates"),
-            ("p1", "### p1"),
-            ("`validFrom`", "- validFrom:"),
-            ("`validTo`", "- validTo:"),
-        ],
-        &json!({"judgments":[{"pair":"p1","decision":"outside"}]}),
         Published,
     );
 }

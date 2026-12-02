@@ -244,10 +244,6 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
             ..record(scope, 10)
         },
         LlmUsageRecord {
-            stage: Stage::Claim,
-            ..record(scope, 10)
-        },
-        LlmUsageRecord {
             duration_ms: 20,
             ..record(scope, 9)
         },
@@ -310,14 +306,10 @@ fn usage_summarizes_only_calls_in_scope_and_period_by_stage_model_and_result() {
                 stage: Stage::Entity,
                 ..single.clone()
             },
-            LlmUsageSummary {
-                stage: Stage::Claim,
-                ..single
-            },
         ]
     );
     for (period, calls) in [
-        (Period::default(), 9),
+        (Period::default(), 8),
         (
             Period {
                 from: None,
@@ -509,7 +501,7 @@ fn single_interval_matches_all_period_summaries_in_order() {
             ..record(scope, 5)
         },
         LlmUsageRecord {
-            stage: Stage::Claim,
+            stage: Stage::Entity,
             ..record(scope, 5)
         },
         LlmUsageRecord {

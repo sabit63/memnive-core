@@ -1,18 +1,12 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, named_params};
 
+use super::SearchRef;
 use super::candidates::{Candidate, Key, Snapshot, readable, table, visible};
-use super::{ClaimChange, SearchRef, SearchValidity};
 use crate::error::{Error, Result};
 use crate::knowledge::visibility::{open_at, published_at};
-use crate::model::ClaimDecision;
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
-
-pub(super) struct CorrectionEntry {
-    pub(super) rank: usize,
-    pub(super) full_match: bool,
-}
 
 impl Snapshot<'_> {
     pub(super) fn resolve(&self, record: SearchRef) -> Result<Option<Key>> {
@@ -91,69 +85,6 @@ impl Snapshot<'_> {
         Ok(ranks)
     }
 
-    pub(super) fn corrected_claim_entry_ranks(
-        &self,
-        entries: &[Candidate],
-    ) -> Result<HashMap<Key, CorrectionEntry>> {
-        let current_at = !self.input.scope.include_changed_claims
-            && matches!(self.input.conditions.validity, Some(SearchValidity::At(_)));
-        let mut ranks = HashMap::new();
-        let mut ordinary_expansions = HashMap::<i64, u8>::new();
-        let mut full_match_expansions = HashMap::<i64, u8>::new();
-        for (index, entry) in entries.iter().enumerate() {
-            self.reader.check()?;
-            let rank = index + 1;
-            let full_match = current_at && entry.matches_all_terms();
-            let expanded_by = if full_match {
-                &mut full_match_expansions
-            } else {
-                &mut ordinary_expansions
-            };
-            let mut queue = VecDeque::from([entry.key.row]);
-            let mut visited = HashSet::from([entry.key.row]);
-            while let Some(current) = queue.pop_front() {
-                self.reader.check()?;
-                // Each target can exclude only its own entry. Two earlier roots of
-                // this class suffice, even in cycles. A later full match must still
-                // propagate through rows already reached by partial matches.
-                let count = expanded_by.entry(current).or_default();
-                if *count == 2 {
-                    continue;
-                }
-                *count += 1;
-                for target in self.correction_targets(current)? {
-                    self.reader.check()?;
-                    if visited.insert(target) {
-                        let source =
-                            ranks
-                                .entry(Key::new(Claim, target))
-                                .or_insert(CorrectionEntry {
-                                    rank,
-                                    full_match: false,
-                                });
-                        source.full_match |= full_match;
-                        queue.push_back(target);
-                    }
-                }
-            }
-        }
-        Ok(ranks)
-    }
-
-    pub(super) fn correction_targets(&self, candidate_row: i64) -> Result<Vec<i64>> {
-        let sql = correction_targets_sql();
-        self.collect(
-            &sql,
-            named_params! {
-                ":row": candidate_row,
-                ":known_at": self.known_at,
-                ":corrects": ClaimDecision::Corrects.as_str(),
-                ":withdraws": ClaimDecision::Withdraws.as_str(),
-            },
-            |row| row.get(0),
-        )
-    }
-
     pub(super) fn profile_members(&self, root: i64) -> Result<Vec<i64>> {
         let sql = format!(
             "SELECT peer.entity_row_id FROM entity_profile_member AS root
@@ -174,32 +105,6 @@ impl Snapshot<'_> {
         Ok(members)
     }
 
-    pub(super) fn changes(&self, candidate: i64) -> Result<Vec<ClaimChange>> {
-        let sql = format!(
-            "SELECT p.claim_id, j.decision = :corrects FROM claim_judgment AS j
-             JOIN claim AS r ON r.row_id = j.candidate_claim_row_id
-             JOIN claim AS p ON p.row_id = j.source_claim_row_id AND p.scope_id = r.scope_id
-             WHERE j.candidate_claim_row_id = :row AND j.decision IN (:corrects, :withdraws)
-               AND {} AND {} ORDER BY j.known_from DESC, j.row_id DESC",
-            open_at("j"),
-            published_at("p")
-        );
-        self.collect(&sql, named_params! {
-            ":row": candidate, ":known_at": self.known_at,
-            ":corrects": ClaimDecision::Corrects.as_str(), ":withdraws": ClaimDecision::Withdraws.as_str(),
-        }, |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)))?
-            .into_iter()
-            .map(|(id, corrects)| {
-                self.reader.check()?;
-                Ok(if corrects {
-                    ClaimChange::CorrectedBy(id)
-                } else {
-                    ClaimChange::WithdrawnBy(id)
-                })
-            })
-            .collect()
-    }
-
     pub(super) fn claim_targets(&self, claim: i64) -> Result<Vec<i64>> {
         let sql = format!(
             "SELECT p.row_id FROM entity_claim AS l
@@ -217,8 +122,7 @@ impl Snapshot<'_> {
 }
 
 /// Selects the rows of `peer` one step from the `root` row `:row`: rows in
-/// the Scope of the root and visible at `:known_at`, through judgments and
-/// profile memberships open at `:known_at`. `None` when no step leads from
+/// the Scope of the root and visible at `:known_at`, through profile memberships open at `:known_at`. `None` when no step leads from
 /// `root` to `peer`. The statement binds only `:row` and `:known_at`, and
 /// may return a row more than once.
 ///
@@ -229,7 +133,7 @@ pub(crate) fn neighbors_sql(root: RecordKind, peer: RecordKind) -> Result<Option
         | (Claim, Memory | Topic | Entity)
         | (Topic, Claim | Entity)
         | (Entity, Claim | Topic) => Some(links_sql(root, peer)?),
-        (Claim, Claim) => Some(claim_peers_sql()),
+        (Claim, Claim) => None,
         (Entity, Entity) => Some(profile_peers_sql()),
         (Memory, Memory | Topic | Entity) | (Topic, Memory | Topic) | (Entity, Memory) => None,
     })
@@ -251,39 +155,6 @@ pub(crate) fn require_membership(db: &Connection, entity_row: i64, known_at: i64
     } else {
         Err(Error::Corrupt("published Entity membership"))
     }
-}
-
-/// Selects published Claims in the same Scope that correct or withdraw the
-/// candidate Claim `:row` via an open judgment at `:known_at`.
-pub(super) fn correction_targets_sql() -> String {
-    format!(
-        "SELECT p.row_id FROM claim_judgment AS j
-         CROSS JOIN claim AS r ON r.row_id = j.candidate_claim_row_id
-         CROSS JOIN claim AS p ON p.row_id = j.source_claim_row_id AND p.scope_id = r.scope_id
-         WHERE j.candidate_claim_row_id = :row
-           AND j.decision IN (:corrects, :withdraws)
-           AND {} AND {}
-         ORDER BY p.row_id",
-        open_at("j"),
-        published_at("p")
-    )
-}
-
-/// Claims joined to the root Claim by an open correction or withdrawal, in
-/// either direction.
-fn claim_peers_sql() -> String {
-    format!(
-        "SELECT p.row_id FROM claim_judgment AS j
-         JOIN claim AS r ON r.row_id = :row
-         JOIN claim AS p ON p.scope_id = r.scope_id AND p.row_id =
-            CASE j.source_claim_row_id WHEN :row THEN j.candidate_claim_row_id ELSE j.source_claim_row_id END
-         WHERE (j.source_claim_row_id = :row OR j.candidate_claim_row_id = :row)
-           AND j.decision IN ('{}', '{}') AND {} AND {}",
-        ClaimDecision::Corrects.as_str(),
-        ClaimDecision::Withdraws.as_str(),
-        open_at("j"),
-        published_at("p")
-    )
 }
 
 /// The other members of the profile the root Entity belongs to.

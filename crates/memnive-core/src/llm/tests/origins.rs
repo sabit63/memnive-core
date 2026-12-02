@@ -5,7 +5,7 @@ use super::{
 use crate::llm::{origin_row, outdated, prompt};
 use crate::testing::TestDb;
 use crate::{
-    AcceptedGenerators, Cancel, ClaimDecision, ConversationId, Error, GeneratorId, GroupId,
+    AcceptedGenerators, Cancel, ConversationId, Error, GeneratorId, GroupId,
     Invalid as InvalidInput, InvalidReason, ScopeId, Stage, TargetKey,
 };
 use rusqlite::params;
@@ -317,25 +317,9 @@ fn outdated_rebuild_preserves_knowledge_after_a_stale_selection() {
         Some(1)
     );
     publish_group(&db, scope, group, GENERATOR, GENERATOR);
-    let claims = db
-        .read(&cancel, |reader| {
-            let mut stmt = reader.prepare("SELECT claim_id FROM claim ORDER BY row_id")?;
-            Ok(stmt
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .unwrap();
-    assert_eq!(claims.len(), 2);
-    db.claim_judgment(claims[0], claims[1], ClaimDecision::Corrects);
-    let tables = [
-        "claim",
-        "topic",
-        "entity",
-        "extraction_origin",
-        "claim_judgment",
-    ];
+    let tables = ["claim", "topic", "entity", "extraction_origin"];
     let before = tables.map(|table| db.count(table));
-    assert_eq!(before, [2, 1, 1, 2, 1]);
+    assert_eq!(before, [2, 1, 1, 2]);
     assert_eq!(
         db.rebuild_outdated_conversation(scope, selected, &accepted, &cancel)
             .unwrap(),

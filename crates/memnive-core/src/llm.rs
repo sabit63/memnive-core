@@ -16,7 +16,6 @@ pub use request_types::{
     LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmBatchItemView, LlmBatchState,
     LlmBatchView, LlmRequestStatus, LlmWorkStatus,
 };
-mod claim;
 mod contents;
 mod conversations;
 mod entity;
@@ -84,8 +83,6 @@ pub enum LlmWorkQuery {
     Contents,
     /// Entity identity judgment, only in Scopes ready for the target.
     Entity(VectorTarget),
-    /// Correction and withdrawal review, only in Scopes ready for the target.
-    Claim(VectorTarget),
 }
 
 impl LlmWorkQuery {
@@ -96,7 +93,6 @@ impl LlmWorkQuery {
             Self::Plan => Stage::Plan,
             Self::Contents => Stage::Contents,
             Self::Entity(_) => Stage::Entity,
-            Self::Claim(_) => Stage::Claim,
         }
     }
 }
@@ -220,8 +216,7 @@ pub(crate) enum SaveLlmOutcome {
 
 impl Core {
     /// Removes every failure mark of a stage in a Scope. Returns how many it
-    /// removed. For Claim work, the count includes restored pairs and deleted
-    /// legacy source marks.
+    /// removed.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
@@ -237,13 +232,10 @@ impl Core {
                 "DELETE FROM llm_retry_count WHERE scope_id=? AND stage=?",
                 params![scope_id, stage.as_str()],
             )?;
-            let mut count = writer.execute(
+            let count = writer.execute(
                 "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ?",
                 params![stage.as_str(), scope_id],
             )?;
-            if stage == Stage::Claim {
-                count += claim::clear_failures(writer, scope_id)?;
-            }
             Ok(count as u64)
         })
     }
@@ -304,16 +296,11 @@ fn list_work(
         LlmWorkQuery::Plan | LlmWorkQuery::Contents => {
             listed.work = extraction::list(reader, query.stage(), scopes, limit, contents_kind)?;
         }
-        LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) => {
+        LlmWorkQuery::Entity(target) => {
             vector::target_registered(reader, &target)?;
-            let list = if matches!(query, LlmWorkQuery::Entity(_)) {
-                entity::list
-            } else {
-                claim::list
-            };
             for &scope in scopes {
                 let remaining = limit - listed.work.len() as u32;
-                let probe = list(reader, &[scope], 1)?;
+                let probe = entity::list(reader, &[scope], 1)?;
                 if probe.is_empty() {
                     continue;
                 }
@@ -327,7 +314,7 @@ fn list_work(
                 let work = if remaining == 1 {
                     probe
                 } else {
-                    list(reader, &[scope], remaining)?
+                    entity::list(reader, &[scope], remaining)?
                 };
                 listed.work.extend(work);
             }
@@ -341,7 +328,7 @@ enum CheckedWork {
     Stale,
     Entity,
     Ready(Built),
-    Oversized(Option<Built>),
+    Oversized,
 }
 
 impl CheckedWork {
@@ -361,7 +348,7 @@ impl CheckedWork {
         };
         Ok(match rebuilt.input {
             Some(rendered) => Self::Ready(rendered.input),
-            None => Self::Oversized(rebuilt.oversized_input),
+            None => Self::Oversized,
         })
     }
 
@@ -381,8 +368,7 @@ impl CheckedWork {
             Self::Ready(Built::Contents(input)) => {
                 contents::save(writer, ticket, input, response, generator)?
             }
-            Self::Ready(Built::Claim(input)) => claim::save(writer, input, response)?,
-            Self::Oversized(_) => SaveLlmOutcome::Invalid,
+            Self::Oversized => SaveLlmOutcome::Invalid,
         };
         if ticket.chunk.is_none()
             && matches!(outcome, SaveLlmOutcome::Saved | SaveLlmOutcome::Published)
@@ -398,12 +384,6 @@ impl CheckedWork {
     fn failure_target(self, writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<FailureTarget>> {
         match self {
             Self::Stale => return Ok(None),
-            Self::Ready(Built::Claim(input)) | Self::Oversized(Some(Built::Claim(input))) => {
-                return Ok(Some(FailureTarget::ClaimPairs {
-                    source: input.source,
-                    candidates: input.candidate_rows,
-                }));
-            }
             Self::Entity => {
                 // New pairs allow saving the original comparison, but prevent marking it failed.
                 let (Some(comparison), Some(source)) =
@@ -417,12 +397,9 @@ impl CheckedWork {
                     return Ok(None);
                 }
             }
-            _ if ticket.stage == Stage::Claim => {
-                return Err(crate::Error::Corrupt("Claim ticket input"));
-            }
             _ => {}
         }
-        Ok(Some(FailureTarget::Work(
+        Ok(Some(FailureTarget(
             ticket.stage,
             ticket.scope_id,
             ticket.target_key,
@@ -430,33 +407,22 @@ impl CheckedWork {
     }
 }
 
-enum FailureTarget {
-    Work(Stage, ScopeId, TargetKey),
-    ClaimPairs { source: i64, candidates: Vec<i64> },
-}
+struct FailureTarget(Stage, ScopeId, TargetKey);
 
 impl FailureTarget {
     fn mark(&self, writer: &Writer<'_>) -> Result<()> {
-        match self {
-            Self::Work(stage, scope, key) => {
-                writer.execute(
-                    "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
-                     ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
-                    params![stage.as_str(), scope, key],
-                )?;
-                Ok(())
-            }
-            Self::ClaimPairs { source, candidates } => {
-                claim::mark_failed(writer, *source, candidates)
-            }
-        }
+        writer.execute(
+            "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
+             ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
+            params![self.0.as_str(), self.1, self.2],
+        )?;
+        Ok(())
     }
 }
 
 enum Built {
     Plan(plan::Prepared),
     Contents(contents::Prepared),
-    Claim(claim::Prepared),
 }
 
 /// The same preparation code runs for a read and for revalidation inside a write.
@@ -488,8 +454,6 @@ impl ReadView<'_> {
 struct Rebuilt<T> {
     /// Absent if the work exists but an input will not fit.
     input: Option<Rendered<T>>,
-    /// Retains the first Claim pair for failure marking when no request fits.
-    oversized_input: Option<T>,
     fingerprint: [u8; 32],
 }
 
@@ -505,7 +469,6 @@ impl<T> Rebuilt<T> {
                 input: wrap(rendered.input),
                 markdown: rendered.markdown,
             }),
-            oversized_input: self.oversized_input.map(wrap),
             fingerprint: self.fingerprint,
         }
     }
@@ -516,7 +479,6 @@ fn rebuild(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebuilt<Built>>>
         Stage::Plan => plan::prepare(db, ticket)?.map(|p| p.map(Built::Plan)),
         Stage::Contents => contents::prepare(db, ticket)?.map(|p| p.map(Built::Contents)),
         Stage::Entity => return Err(crate::Error::Corrupt("LLM ticket stage")),
-        Stage::Claim => claim::prepare(db, ticket)?.map(|p| p.map(Built::Claim)),
     })
 }
 

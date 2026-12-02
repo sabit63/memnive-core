@@ -71,7 +71,6 @@ impl Core {
                 "UPDATE topic SET scope_id = ? WHERE scope_id = ?",
                 "UPDATE entity SET scope_id = ? WHERE scope_id = ?",
                 "UPDATE entity_candidate SET scope_id = ? WHERE scope_id = ?",
-                "UPDATE claim_candidate SET scope_id = ? WHERE scope_id = ?",
                 "UPDATE entity_profile SET scope_id = ? WHERE scope_id = ?",
             ] {
                 w.check()?;

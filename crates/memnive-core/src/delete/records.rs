@@ -34,8 +34,6 @@ pub(super) fn delete_claim(w: &Writer<'_>, claim: i64) -> Result<()> {
             "DELETE FROM claim_vector_failure WHERE claim_row_id = ?",
             "DELETE FROM topic_member WHERE claim_row_id = ?",
             "DELETE FROM entity_claim WHERE claim_row_id = ?",
-            "DELETE FROM claim_candidate WHERE source_claim_row_id = ?1 OR candidate_claim_row_id = ?1",
-            "DELETE FROM claim_judgment WHERE source_claim_row_id = ?1 OR candidate_claim_row_id = ?1",
             "DELETE FROM claim WHERE row_id = ?",
         ],
     )

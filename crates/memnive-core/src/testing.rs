@@ -10,7 +10,7 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
 use crate::ids::{ClaimId, ConversationId, EntityId, GroupId, InputId, ScopeId, TopicId};
 use crate::llm::write_name_candidates;
-use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
+use crate::model::{Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
 use crate::text::scalar_len;
 use crate::time::system_now_ms;
@@ -664,45 +664,6 @@ impl TestDb {
         .expect("write the Entity profile fixture");
     }
 
-    /// Records the current judgment of a source Claim about a candidate.
-    pub fn claim_judgment(&self, source: ClaimId, candidate: ClaimId, decision: ClaimDecision) {
-        self.write(&Cancel::new(), |w| {
-            let source = row_id(w, "claim", "claim_id", source.as_bytes());
-            let candidate = row_id(w, "claim", "claim_id", candidate.as_bytes());
-            w.execute(
-                "INSERT INTO claim_judgment(source_claim_row_id, candidate_claim_row_id, \
-                 decision, known_from) VALUES (?, ?, ?, ?)",
-                params![source, candidate, decision.as_str(), w.now()],
-            )?;
-            w.execute(
-                "UPDATE claim_candidate SET judged_mark = zeroblob(32)
-                 WHERE source_claim_row_id = ? AND candidate_claim_row_id = ?",
-                params![source, candidate],
-            )?;
-            Ok(())
-        })
-        .expect("write the Claim judgment fixture");
-    }
-
-    /// Closes the currently open judgment of a source Claim about a candidate.
-    ///
-    /// # Panics
-    /// Panics if no open judgment matches the pair.
-    pub fn close_claim_judgment(&self, source: ClaimId, candidate: ClaimId) {
-        self.write(&Cancel::new(), |w| {
-            let source = row_id(w, "claim", "claim_id", source.as_bytes());
-            let candidate = row_id(w, "claim", "claim_id", candidate.as_bytes());
-            let updated = w.execute(
-                "UPDATE claim_judgment SET known_to = ?
-                 WHERE source_claim_row_id = ? AND candidate_claim_row_id = ? AND known_to IS NULL",
-                params![w.now(), source, candidate],
-            )?;
-            assert_eq!(updated, 1, "expected one open Claim judgment to close");
-            Ok(())
-        })
-        .expect("close the Claim judgment fixture");
-    }
-
     /// Gives the profile of a singleton creator a new name.
     pub fn rename_profile(&self, entity: EntityId, name: &str) {
         self.write(&Cancel::new(), |w| {
@@ -865,7 +826,6 @@ mod tests {
         let other = db.entity(scope, "The light", None, &[(approved, false)]);
         db.rename_profile(lighthouse, "Harbor lighthouse");
         db.join_profile(other, lighthouse);
-        db.claim_judgment(approved, moved, ClaimDecision::Outside);
         db.mark_extracted(&[first, second]);
         let target = VectorTarget {
             id: TargetId::from_bytes([7; 32]),
@@ -894,7 +854,6 @@ mod tests {
             ("claim_time", 6),
             ("topic_member", 2),
             ("entity_claim", 2),
-            ("claim_judgment", 1),
             ("entity_profile_member", 3),
             ("entity_profile_name", 3),
             ("extraction_done", 2),

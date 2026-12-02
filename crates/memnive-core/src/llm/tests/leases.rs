@@ -1,5 +1,3 @@
-mod claim_input;
-mod claim_vectors;
 mod entity_evidence;
 mod extraction;
 
@@ -39,81 +37,6 @@ fn attach(db: &TestDb, ids: &[RequestId]) -> SubmissionId {
         .unwrap();
     assert_eq!(attached, ids);
     id
-}
-
-#[test]
-fn reversed_batch_replies_keep_the_later_equal_time_memory_as_claim_source() {
-    let original = "Friday launch is planned.";
-    let withdrawal = "Friday launch is cancelled.";
-    assert_reversed_claim_direction(
-        &[original.repeat(7), withdrawal.repeat(7)],
-        original,
-        withdrawal,
-    );
-}
-
-#[test]
-fn reversed_batch_replies_keep_the_later_memory_fragment_as_claim_source() {
-    let original = "Friday launch is planned.";
-    let withdrawal = "Friday launch is cancelled.";
-    let body = format!("{}\n\n{}", original.repeat(7), withdrawal.repeat(7));
-    assert_reversed_claim_direction(&[body], original, withdrawal);
-}
-
-fn assert_reversed_claim_direction(bodies: &[String], original: &str, withdrawal: &str) {
-    let db = TestDb::new();
-    let scopes = [db.scope("scope")];
-    let group = ConversationId::random();
-    let cancel = Cancel::new();
-    for body in bodies {
-        memory(&db, scopes[0], group, body, Some(1_000));
-    }
-    let plan = spec(&scopes, LlmWorkQuery::Plan, 400);
-    let requests = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
-    let [first, second] = requests.as_slice() else {
-        panic!("expected two plan chunks, got {}", requests.len());
-    };
-    attach(&db, &[first.request_id, second.request_id]);
-    for (request, text) in [(second, withdrawal), (first, original)] {
-        assert!(request.request.as_ref().unwrap().input.contains(text));
-        assert_eq!(
-            db.complete_llm_request(
-                request.request_id,
-                &extracted(&[claim("c1", text, &["m1"])]),
-                None,
-                &cancel
-            )
-            .unwrap(),
-            CompleteLlmOutcome::Saved
-        );
-    }
-    let contents = spec(&scopes, LlmWorkQuery::Contents, 1000);
-    let requests = db.lease_llm_requests(&contents, &cancel).unwrap().requests;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        db.complete_llm_request(requests[0].request_id, super::EMPTY_CONTENTS, None, &cancel)
-            .unwrap(),
-        CompleteLlmOutcome::Published
-    );
-    let target = super::target(1);
-    for item in db
-        .missing_vector_chunks(&target, VectorSubject::Claim, &scopes, 2, &cancel)
-        .unwrap()
-    {
-        db.vector(&target, item.subject, &[1.0, 0.0]);
-    }
-    let judgments = LeaseLlmRequests {
-        batch: false,
-        ..spec(&scopes, LlmWorkQuery::Claim(target), 1000)
-    };
-    let requests = db.lease_llm_requests(&judgments, &cancel).unwrap().requests;
-    assert_eq!(requests.len(), 1);
-    let input = &requests[0].request.as_ref().unwrap().input;
-    let (source, candidates) = input.split_once("## candidates").unwrap();
-    assert!(
-        source.contains(withdrawal) && candidates.contains(original),
-        "{input}"
-    );
 }
 
 #[test]
@@ -659,12 +582,11 @@ fn reopen_and_forget_invalidate_only_leases_referencing_the_changed_judgments() 
         .requests
     };
     let entity = lease(LlmWorkQuery::Entity(target)).pop().unwrap();
-    let claim = lease(LlmWorkQuery::Claim(target)).pop().unwrap();
     let active = || db.list_active_llm_requests(&scopes, &cancel).unwrap();
-    assert_eq!(active().len(), 2);
+    assert_eq!(active().len(), 1);
     db.reopen_llm_judgments(Stage::Entity, scopes[0], &cancel)
         .unwrap();
-    assert_eq!(active()[0].request_id, claim.request_id);
+    assert!(active().is_empty());
     assert_eq!(
         db.fail_llm_request(entity.request_id, Some(1), &cancel)
             .unwrap(),
@@ -681,12 +603,11 @@ fn reopen_and_forget_invalidate_only_leases_referencing_the_changed_judgments() 
         })
         .unwrap();
     db.forget(scopes[0], &[input], &cancel).unwrap();
-    for id in [claim.request_id, replacement.request_id] {
-        assert_eq!(
-            db.fail_llm_request(id, Some(1), &cancel).unwrap(),
-            FailLlmOutcome::Stale
-        );
-    }
+    assert_eq!(
+        db.fail_llm_request(replacement.request_id, Some(1), &cancel)
+            .unwrap(),
+        FailLlmOutcome::Stale
+    );
     assert!(active().is_empty());
     assert_eq!(db.count("llm_request_reference"), 0);
 }

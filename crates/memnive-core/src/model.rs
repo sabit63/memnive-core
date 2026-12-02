@@ -80,20 +80,6 @@ stored_enum!(
     }
 );
 
-stored_enum!(
-    /// What a source Claim does to a candidate Claim.
-    ClaimDecision {
-        /// Corrects it.
-        Corrects => "corrects",
-        /// Withdraws it.
-        Withdraws => "withdraws",
-        /// Neither.
-        Outside => "outside",
-        /// Could not be decided.
-        Indeterminate => "indeterminate",
-    }
-);
-
 /// One boundary of a period.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimeBound {
@@ -182,6 +168,5 @@ mod tests {
         }
         assert_eq!(Position::from_stored("unknown"), None);
         assert_eq!(TimeAxis::ALL.len(), 4);
-        assert_eq!(ClaimDecision::Outside.as_str(), "outside");
     }
 }

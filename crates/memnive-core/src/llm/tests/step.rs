@@ -950,39 +950,6 @@ fn a_refused_generator_does_not_mark_its_last_invalid_reply() {
     assert_eq!(db.count("llm_request"), 0);
 }
 
-#[test]
-fn a_claim_retry_compares_tickets_not_rendered_text() {
-    let db = TestDb::new();
-    let scope = db.scope("scope");
-    let target = target(1);
-    judgment_subjects(&db, scope, &target);
-    db.mark_judgment_vectors_failed(&target, scope);
-    let query = LlmWorkQuery::Claim(target);
-    let cancel = Cancel::new();
-    let key = db.list_llm_work(query, &[scope], 1, &cancel).unwrap().work[0].target_key;
-    // Reopening keeps the rendered pairs but changes the Claim ticket, so the
-    // retry is other work and the invalid count starts over.
-    let generator = BeforePreparing {
-        preparations: AtomicU32::new(0),
-        hook: |preparation| {
-            if preparation == 1 {
-                db.reopen_llm_judgments(Stage::Claim, scope, &Cancel::new())
-                    .unwrap();
-            }
-        },
-    };
-    let policy = LlmPolicy {
-        max_invalid: 2,
-        ..LlmPolicy::default()
-    };
-
-    assert_eq!(
-        db.run_llm_step(query, &[scope], &generator, &admit_all, &policy, &cancel)
-            .unwrap(),
-        ran(scope, key, 1, LlmStepOutcome::Stale)
-    );
-}
-
 /// Fits the first preparation only, and always replies invalid.
 struct ShrinkingLimit {
     preparations: AtomicU32,

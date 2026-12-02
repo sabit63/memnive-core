@@ -58,13 +58,11 @@ pub enum Stage {
     Contents,
     /// Entity identity judgment.
     Entity,
-    /// Correction and withdrawal review.
-    Claim,
 }
 
 impl Stage {
     /// Every stage, in pipeline order.
-    pub const ALL: [Self; 4] = [Self::Plan, Self::Contents, Self::Entity, Self::Claim];
+    pub const ALL: [Self; 3] = [Self::Plan, Self::Contents, Self::Entity];
 
     /// The name of this stage.
     #[must_use]
@@ -73,7 +71,6 @@ impl Stage {
             Self::Plan => "plan",
             Self::Contents => "contents",
             Self::Entity => "entity",
-            Self::Claim => "claim",
         }
     }
 

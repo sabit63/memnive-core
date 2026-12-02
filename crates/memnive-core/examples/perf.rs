@@ -224,7 +224,7 @@ fn measure_concurrent_saves(
     let input = SaveInput {
         scope_id: scope,
         speaker: None,
-        body: "Memory saved during Claim Vector comparison".into(),
+        body: "Memory saved during Claim Vector storage".into(),
         occurred_at: None,
         source_tag: None,
         conversation_id: None,
@@ -654,32 +654,6 @@ fn llm(db: &TestDb, data: &Data) {
             println!("    outcome: {outcome:?}");
         }
     }
-    let bytes = 65_536
-        + include_str!("../src/llm/prompts/claim.txt").len()
-        + include_str!("../src/llm/prompts/claim.schema.json").len();
-    let (leased, time) =
-        timed(|| lease(db, LlmWorkQuery::Claim(data.target), scope, 1, bytes as u32));
-    report("lease_llm_requests: Claim", time);
-    if let Some(prepared) = leased.into_iter().next() {
-        let request = prepared.request.expect("the Claim comparisons fit");
-        // The synthetic benchmark text contains no Markdown headings.
-        let judgments: Vec<_> = request
-            .input
-            .lines()
-            .filter_map(|line| line.strip_prefix("### "))
-            .filter(|id| id.starts_with('p'))
-            .map(|pair| serde_json::json!({"pair": pair, "decision": "outside"}))
-            .collect();
-        println!("    pairs: {}", judgments.len());
-        let response = serde_json::json!({"judgments": judgments}).to_string();
-        let (outcome, time) = timed(|| {
-            db.complete_llm_request(prepared.request_id, &response, Some(1), &cancel)
-                .expect("save the Claim judgments")
-        });
-        report("complete_llm_request: Claim", time);
-        println!("    outcome: {outcome:?}");
-        assert_eq!(outcome, memnive_core::CompleteLlmOutcome::Published);
-    }
 }
 
 /// One Entity whose profile holds `members` Entities, the way a subject
@@ -763,91 +737,16 @@ fn empty_judgment_queue() {
     db.mark_judgment_vectors_failed(&target, scope);
 
     let cancel = Cancel::new();
-    for query in [LlmWorkQuery::Entity(target), LlmWorkQuery::Claim(target)] {
-        let label = format!(
-            "llm_work_status: {:?}, empty ({CLAIMS} Claims, {ENTITIES} Entities)",
-            query.stage()
-        );
-        let listed = measure(&label, 5, || {
-            db.llm_work_status(query, &[scope], &cancel)
-                .expect("list the judgment queue")
-        });
-        assert!(listed.pending_unleased == 0 && listed.waiting_for_vectors.is_empty());
-    }
-}
-
-fn claim_failure_with_many_pairs() {
-    const PAIRS: usize = 2_000;
-    // About 20 candidates of the fixture's size fit in this Markdown budget.
-    const MARKDOWN_BYTES: usize = 1_870;
-    let mut db = TestDb::new();
-    let scope = db.scope("Claim failure benchmark");
-    let evidence = db.memory(scope, "Evidence for the benchmark Claims.");
-    for index in 0..PAIRS {
-        let _ = db.claim(scope, &format!("Candidate {index:04}"), &[evidence]);
-    }
-    let source = db.claim(scope, "Source Claim", &[evidence]);
-    // Seed the accumulated pairs directly, outside the timings and with the core closed.
-    db.close();
-    let connection = rusqlite::Connection::open(db.db_path()).expect("open the benchmark fixture");
-    let inserted = connection
-        .execute(
-            "INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id)
-             SELECT s.scope_id, s.row_id, c.row_id
-             FROM claim AS s
-             CROSS JOIN claim AS c ON c.scope_id = s.scope_id AND c.row_id <> s.row_id
-             WHERE s.claim_id = ?",
-            [source],
-        )
-        .expect("seed Claim candidate pairs");
-    assert_eq!(inserted, PAIRS);
-    drop(connection);
-    db.reopen();
-
-    let cancel = Cancel::new();
-    let target = VectorTarget {
-        id: TargetId::from_bytes([7; 32]),
-        dimensions: 2,
-        max_chars: 2_000,
-    };
-    db.mark_judgment_vectors_failed(&target, scope);
-    let query = LlmWorkQuery::Claim(target);
-    let total_bytes = MARKDOWN_BYTES
-        + include_str!("../src/llm/prompts/claim.txt").len()
-        + include_str!("../src/llm/prompts/claim.schema.json").len();
-    let (mut requests, time) = timed(|| lease(&db, query, scope, 2, total_bytes as u32));
-    report("lease_llm_requests: Claim, 2,000 pending pairs", time);
-    assert_eq!(requests.len(), 1);
-    let prepared = requests.pop().unwrap();
-    let packed = prepared
-        .request
-        .expect("the Claim prefix fits")
-        .input
-        .lines()
-        .filter(|line| line.starts_with("### p"))
-        .count();
-    println!("    pairs in request: {packed}");
-    assert!((18..=22).contains(&packed), "expected about 20 pairs");
-
-    let (marked, time) = timed(|| {
-        db.fail_llm_request(prepared.request_id, Some(1), &cancel)
-            .expect("mark the packed Claim pairs failed")
-    });
-    assert_eq!(marked, memnive_core::FailLlmOutcome::MarkedFailed);
-    report("fail_llm_request: Claim, 2,000 pending pairs", time);
-
-    let mut requests = lease(&db, query, scope, 2, total_bytes as u32);
-    assert_eq!(requests.len(), 1);
-    let next = requests.pop().unwrap();
-    assert_eq!(next.target_key, prepared.target_key);
-    let next = next.request.expect("next Claim prefix fits");
-    let first_pending = format!("Candidate {packed:04}");
-    assert_eq!(
-        next.input
-            .lines()
-            .find(|line| line.starts_with("Candidate ")),
-        Some(first_pending.as_str()),
+    let query = LlmWorkQuery::Entity(target);
+    let label = format!(
+        "llm_work_status: {:?}, empty ({CLAIMS} Claims, {ENTITIES} Entities)",
+        query.stage()
     );
+    let listed = measure(&label, 5, || {
+        db.llm_work_status(query, &[scope], &cancel)
+            .expect("list the judgment queue")
+    });
+    assert!(listed.pending_unleased == 0 && listed.waiting_for_vectors.is_empty());
 }
 
 fn outdated_conversations(db: &TestDb) {
@@ -1157,7 +1056,6 @@ fn main() {
     related_in_a_large_profile(count / 2);
     llm(&db, &data);
     empty_judgment_queue();
-    claim_failure_with_many_pairs();
     writes(&db, &mut random, &data);
     outdated_conversations(&db);
 }

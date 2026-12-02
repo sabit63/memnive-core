@@ -171,13 +171,6 @@ fn main() {
         scope,
         &cancel,
     );
-    run_stage(
-        &core,
-        &generator,
-        LlmWorkQuery::Claim(target),
-        scope,
-        &cancel,
-    );
 
     let query = "打ち合わせはいつ、どこで？";
     let output = core
@@ -210,8 +203,8 @@ fn main() {
             .map_or_else(|| "-".to_owned(), |s| format!("{s:.3}"));
         let text = match &hit.record {
             SearchRecord::Memory { excerpt, .. } => format!("Memory: {}", excerpt.text),
-            SearchRecord::Claim { claim, changes, .. } => {
-                format!("Claim: {} (changes {})", claim.text, changes.len())
+            SearchRecord::Claim { claim, .. } => {
+                format!("Claim: {}", claim.text)
             }
             SearchRecord::Topic(topic) => format!("Topic: {}", topic.title),
             SearchRecord::Entity {

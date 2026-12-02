@@ -8,8 +8,8 @@ use crate::hash::FieldHasher;
 use crate::knowledge::{collect, profile_row, visibility::published_at};
 use crate::profiles::cursor::{self, Key, Page};
 use crate::{
-    Cancel, ClaimDecision, ClaimId, ClaimView, Core, EntityClaim, EntityId, Error, Result, ScopeId,
-    TopicCategory, TopicId,
+    Cancel, ClaimId, ClaimView, Core, EntityClaim, EntityId, Error, Result, ScopeId, TopicCategory,
+    TopicId,
 };
 use rusqlite::{OptionalExtension, named_params};
 use std::collections::BTreeMap;
@@ -67,8 +67,6 @@ pub struct ProfileHistory {
     pub claims: Vec<ClaimHistory>,
     /// The Topics that hold those Claims.
     pub topics: Vec<TopicHistory>,
-    /// The corrections and withdrawals that touch those Claims.
-    pub judgments: Vec<JudgmentHistory>,
     /// The cursor of the page of Entities that joined earlier, if any.
     pub next_cursor: Option<String>,
 }
@@ -135,19 +133,6 @@ pub struct TopicHistory {
     pub known_from: i64,
     /// The member Claims that the page returns.
     pub claims: Vec<ClaimId>,
-    /// When this record was in the graph reached through this page.
-    pub present: Vec<RecordPeriod>,
-}
-
-/// A correction or withdrawal touching at least one Claim on this page.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JudgmentHistory {
-    /// The Claim that corrects or withdraws.
-    pub source: ClaimId,
-    /// The Claim that is corrected or withdrawn.
-    pub candidate: ClaimId,
-    /// `Corrects` or `Withdraws`.
-    pub decision: ClaimDecision,
     /// When this record was in the graph reached through this page.
     pub present: Vec<RecordPeriod>,
 }
@@ -296,7 +281,7 @@ impl HistoryRead<'_, '_> {
             self.reader.check()?;
             period::merge(&mut claim.present);
         }
-        let (topics, judgments) = self.relations(&claims)?;
+        let topics = self.topics(&claims)?;
         let mut views = Vec::with_capacity(claims.len());
         for (row, claim) in claims {
             self.reader.check()?;
@@ -314,7 +299,6 @@ impl HistoryRead<'_, '_> {
             entities,
             claims: views,
             topics,
-            judgments,
             next_cursor,
         })
     }

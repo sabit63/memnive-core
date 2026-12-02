@@ -1,9 +1,8 @@
-use rusqlite::{named_params, params};
+use rusqlite::named_params;
 
-use super::visibility::open_at;
 use super::*;
 use crate::error::Error;
-use crate::model::{ClaimDecision, TimeAxis};
+use crate::model::TimeAxis;
 use crate::testing::{TestClaim, TestDb};
 
 #[test]
@@ -300,43 +299,4 @@ fn entity_reads_the_profile_open_at_the_requested_time() {
         }
     );
     assert_eq!(read(i64::MAX), read(joined));
-}
-
-#[test]
-fn judgment_visibility_includes_opening_but_excludes_closing() {
-    let db = TestDb::new();
-    let scope = db.scope("judgment");
-    let memory = db.memory(scope, "evidence");
-    let first = db.claim(scope, "first", &[memory]);
-    let second = db.claim(scope, "second", &[memory]);
-    db.claim_judgment(second, first, ClaimDecision::Corrects);
-    let cancel = Cancel::new();
-    let table = "claim_judgment";
-    {
-        let opened = db.query_i64(&format!("SELECT known_from FROM {table}"));
-        let present = |at| {
-            db.read(&cancel, |r| {
-                let at = db::known_at(r, Some(at))?;
-                let query = format!(
-                    "SELECT EXISTS (SELECT 1 FROM {table} AS j WHERE {})",
-                    open_at("j")
-                );
-                Ok(r.query_row(&query, params![at], |row| row.get::<_, bool>(0))?)
-            })
-            .unwrap()
-        };
-        assert!(!present(opened - 1));
-        assert!(present(opened));
-        assert!(present(i64::MAX));
-        let closed = db
-            .write(&cancel, |w| {
-                let now = w.now();
-                w.execute(&format!("UPDATE {table} SET known_to = ?"), [now])?;
-                Ok(now)
-            })
-            .unwrap();
-        assert!(present(closed - 1));
-        assert!(!present(closed));
-        assert!(!present(i64::MAX));
-    }
 }

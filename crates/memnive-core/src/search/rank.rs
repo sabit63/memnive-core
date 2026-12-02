@@ -10,36 +10,23 @@ use crate::types::RecordKind;
 // The smoothing constant used by search's reciprocal rank fusion.
 pub(super) const RRF_K: f64 = 60.0;
 
-/// Lexical precedence in a verified group containing a full-match correction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CorrectionPriority {
-    /// Ordinary RRF ordering.
-    Ordinary,
-    /// A predecessor in the open correction chain matched every query term.
-    Predecessor,
-    /// The returned record directly matched every query term.
-    Direct,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(usize)]
 pub(super) enum Channel {
     Lexical = 0,
     Semantic = 1,
     Relation = 2,
-    Correction = 3,
-    Overlap = 4,
-    Recency = 5,
-    Proximity = 6,
+    Overlap = 3,
+    Recency = 4,
+    Proximity = 5,
 }
 
 impl Channel {
-    pub(super) const COUNT: usize = 7;
+    pub(super) const COUNT: usize = 6;
     pub(super) const ALL: [Self; Self::COUNT] = [
         Self::Lexical,
         Self::Semantic,
         Self::Relation,
-        Self::Correction,
         Self::Overlap,
         Self::Recency,
         Self::Proximity,
@@ -51,9 +38,7 @@ impl Channel {
 
     pub(super) const fn weight(self) -> f64 {
         match self {
-            Self::Lexical | Self::Semantic | Self::Relation | Self::Correction | Self::Overlap => {
-                1.0
-            }
+            Self::Lexical | Self::Semantic | Self::Relation | Self::Overlap => 1.0,
             Self::Recency | Self::Proximity => 0.5,
         }
     }
@@ -64,7 +49,6 @@ impl Channel {
             Self::Lexical => super::ExplainChannel::Lexical,
             Self::Semantic => super::ExplainChannel::Semantic,
             Self::Relation => super::ExplainChannel::Relation,
-            Self::Correction => super::ExplainChannel::Correction,
             Self::Overlap => super::ExplainChannel::Overlap,
             Self::Recency => super::ExplainChannel::Recency,
             Self::Proximity => super::ExplainChannel::Proximity,
@@ -291,11 +275,7 @@ pub(super) fn direct_ranks(
                 .semantic
                 .filter(|hit| hit.score >= minimum)
                 .map(|hit| hit.score),
-            Channel::Relation
-            | Channel::Correction
-            | Channel::Overlap
-            | Channel::Recency
-            | Channel::Proximity => None,
+            Channel::Relation | Channel::Overlap | Channel::Recency | Channel::Proximity => None,
         };
         candidates.sort_unstable_by(|a, b| {
             compare_score(score(b), score(a)).then_with(|| a.tie_key().cmp(&b.tie_key()))
@@ -367,16 +347,6 @@ pub(super) fn relation_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) 
     )
 }
 
-pub(super) fn correction_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
-    assign_dense_ranks(
-        reader,
-        candidates,
-        Channel::Correction,
-        |candidate| candidate.ranks[Channel::Correction.index()],
-        Ord::cmp,
-    )
-}
-
 pub(super) fn overlap_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
     assign_dense_ranks(
         reader,
@@ -413,19 +383,14 @@ pub(super) fn fuse_and_sort(reader: &Reader<'_>, candidates: &mut [Candidate]) -
         candidate.fuse();
     }
     candidates.sort_unstable_by(|a, b| {
-        b.correction_priority
-            .cmp(&a.correction_priority)
-            .then_with(|| b.fused.total_cmp(&a.fused))
+        b.fused
+            .total_cmp(&a.fused)
             .then_with(|| a.tie_key().cmp(&b.tie_key()))
     });
     Ok(())
 }
 
 impl Candidate {
-    pub(super) fn matches_all_terms(&self) -> bool {
-        self.lexical.as_ref().is_some_and(|hit| hit.score == 1.0)
-    }
-
     pub(super) fn fuse(&mut self) {
         self.fuse_with(Channel::ALL.map(Channel::weight));
     }

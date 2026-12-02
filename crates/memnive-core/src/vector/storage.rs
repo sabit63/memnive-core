@@ -91,10 +91,6 @@ impl SubjectStorage {
         }
     }
 
-    fn peer_order_columns(&self) -> &'static str {
-        self.claim_order.unwrap_or("0, NULL, s.row_id")
-    }
-
     // These fragments interpolate only schema identifiers and fixed field values.
     fn exists_sql(&self, table: &str, row_id: &str) -> String {
         let field_filter = self.field.map_or_else(String::new, |field| {
@@ -320,28 +316,11 @@ fn delete_rows(
 }
 
 struct Peer {
-    profile: Option<i64>,
+    profile: i64,
     chunks: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PeerOrder {
-    published_at: i64,
-    chunk_index: Option<i64>,
-    row_id: i64,
-}
-
-impl PeerOrder {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            published_at: row.get(0)?,
-            chunk_index: row.get(1)?,
-            row_id: row.get(2)?,
-        })
-    }
-}
-
-type PeerVectors = BTreeMap<PeerOrder, Peer>;
+type PeerVectors = BTreeMap<i64, Peer>;
 
 /// Caches the published peer embeddings read by one save call.
 pub(super) struct VectorCandidates {
@@ -367,39 +346,30 @@ impl VectorCandidates {
         query: &[&ChunkVector],
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<i64>> {
-        let limit = match subject {
-            VectorSubject::Memory => return Ok(Vec::new()),
-            VectorSubject::Claim => 10,
-            VectorSubject::EntityName | VectorSubject::EntityDescription => 5,
-        };
         let storage = SubjectStorage::for_subject(subject);
-        let (profile_column, membership) = profile_join(&storage);
-        let order = storage.peer_order_columns();
-        let source: Option<(PeerOrder, ScopeId, Option<i64>)> = db
-            .prepare_cached(&format!(
-                "SELECT {order}, s.scope_id, {profile_column} FROM {} AS s {membership}
-                 WHERE s.row_id = ? AND s.known_from IS NOT NULL",
-                storage.table
-            ))?
-            .query_row([row_id], |row| {
-                Ok((PeerOrder::read(row)?, row.get(3)?, row.get(4)?))
-            })
-            .optional()?;
-        let Some((source_order, scope, profile)) = source else {
+        let Some(field) = storage.field else {
+            return Ok(Vec::new());
+        };
+        let source: Option<(ScopeId, i64)> = db.prepare_cached(
+            "SELECT s.scope_id, m.profile_row_id FROM entity AS s
+             CROSS JOIN entity_profile_member AS m ON m.entity_row_id = s.row_id AND m.known_to IS NULL
+             WHERE s.row_id = ? AND s.known_from IS NOT NULL",
+        )?.query_row([row_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        let Some((scope, profile)) = source else {
             return Ok(Vec::new());
         };
 
         let peers = match self.peers.entry((scope, target, subject)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                entry.insert(load_peers(db, &storage, scope, target, row_id, &check)?)
+                entry.insert(load_peers(db, field, scope, target, row_id, &check)?)
             }
         };
-        let mut nearest: Vec<(f64, i64, Option<i64>)> = Vec::with_capacity(limit);
-        for (order, info) in peers.iter() {
-            let peer = order.row_id;
+        let limit = 5;
+        let mut nearest: Vec<(f64, i64, i64)> = Vec::with_capacity(limit);
+        for (&peer, info) in peers.iter() {
             check()?;
-            if peer == row_id || (profile.is_some() && info.profile == profile) {
+            if peer == row_id || info.profile == profile {
                 continue;
             }
             let mut best = None;
@@ -414,20 +384,18 @@ impl VectorCandidates {
             let Some(score) = best else {
                 continue;
             };
-            if info.profile.is_some() {
-                if score < self.entity_min_similarity {
+            if score < self.entity_min_similarity {
+                continue;
+            }
+            if let Some(index) = nearest
+                .iter()
+                .position(|&(_, _, group)| group == info.profile)
+            {
+                let (prior, _, _) = nearest[index];
+                if prior >= score {
                     continue;
                 }
-                if let Some(index) = nearest
-                    .iter()
-                    .position(|&(_, _, group)| group == info.profile)
-                {
-                    let (prior, _, _) = nearest[index];
-                    if prior >= score {
-                        continue;
-                    }
-                    nearest.remove(index);
-                }
+                nearest.remove(index);
             }
             // Peers are visited in tie-break order; earlier equal scores stay ahead.
             let index = nearest.partition_point(|&(prior, _, _)| prior.total_cmp(&score).is_ge());
@@ -444,7 +412,7 @@ impl VectorCandidates {
             check()?;
             chunks.push(math::encode(&chunk.vector));
         }
-        peers.insert(source_order, Peer { profile, chunks });
+        peers.insert(row_id, Peer { profile, chunks });
         Ok(nearest.into_iter().map(|(_, peer, _)| peer).collect())
     }
 }
@@ -463,92 +431,43 @@ pub(super) fn write_candidate_pairs(
     // The subject's Scope was rechecked before the insert. A peer in the
     // same Scope is still eligible if its Vector row still exists.
     let has_vector = storage.exists_sql(storage.vectors, "?2");
-    let sql = match subject {
-        VectorSubject::Memory => return Ok(()),
-        VectorSubject::Claim => format!(
-            "WITH pair AS (
-                 SELECT c.scope_id, c.row_id AS source_id,
-                        CASE c.row_id WHEN ?2 THEN ?3 ELSE ?2 END AS candidate_id
-                 FROM claim AS c
-                 LEFT JOIN claim_evidence AS e ON e.claim_row_id = c.row_id
-                 LEFT JOIN memory_input AS m ON m.row_id = e.input_row_id
-                 WHERE c.row_id IN (?2, ?3) AND {has_vector}
-                 ORDER BY coalesce(m.occurred_at, m.saved_at, 0) DESC,
-                          m.row_id DESC, e.start_char DESC, c.row_id DESC
-                 LIMIT 1
-             )
-             INSERT INTO claim_candidate(scope_id, source_claim_row_id, candidate_claim_row_id,
-                 judged_mark)
-             SELECT scope_id, source_id, candidate_id, NULL FROM pair
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM claim_candidate
-                 WHERE source_claim_row_id = pair.candidate_id
-                   AND candidate_claim_row_id = pair.source_id
-             )
-             ON CONFLICT(source_claim_row_id, candidate_claim_row_id) DO NOTHING"
-        ),
-        VectorSubject::EntityName | VectorSubject::EntityDescription => {
-            let scope = writer
-                .prepare_cached("SELECT scope_id FROM entity WHERE row_id = ?")?
-                .query_row([row_id], |row| row.get(0))?;
-            let mut eligible = writer.prepare_cached(&format!("SELECT {has_vector}"))?;
-            for &peer in peers {
-                writer.check()?;
-                if eligible.query_row(params![target, peer], |row| row.get::<_, bool>(0))? {
-                    crate::llm::insert_entity_candidate(writer, scope, row_id, peer)?;
-                }
-            }
-            return Ok(());
-        }
-    };
-    let mut insert = writer.prepare_cached(&sql)?;
+    let scope = writer
+        .prepare_cached("SELECT scope_id FROM entity WHERE row_id = ?")?
+        .query_row([row_id], |row| row.get(0))?;
+    let mut eligible = writer.prepare_cached(&format!("SELECT {has_vector}"))?;
     for &peer in peers {
         writer.check()?;
-        insert.execute(params![target, peer, row_id])?;
+        if eligible.query_row(params![target, peer], |row| row.get::<_, bool>(0))? {
+            crate::llm::insert_entity_candidate(writer, scope, row_id, peer)?;
+        }
     }
     Ok(())
 }
 
-fn profile_join(storage: &SubjectStorage) -> (&'static str, &'static str) {
-    if storage.field.is_some() {
-        (
-            "m.profile_row_id",
-            "CROSS JOIN entity_profile_member AS m ON m.entity_row_id = s.row_id AND m.known_to IS NULL",
-        )
-    } else {
-        ("NULL", "")
-    }
-}
-
 fn load_peers(
     db: &Connection,
-    storage: &SubjectStorage,
+    field: EntityField,
     scope: ScopeId,
     target: TargetId,
     saved_row: i64,
     check: impl Fn() -> Result<()>,
 ) -> Result<PeerVectors> {
-    let field_filter = storage.field.map_or_else(String::new, |field| {
-        format!(" AND v.field = '{}'", field.as_str())
-    });
-    let (profile_column, membership) = profile_join(storage);
-    let order = storage.peer_order_columns();
-    let mut select = db.prepare_cached(&format!(
-        "SELECT {order}, {profile_column}, v.embedding FROM {} AS v
-         JOIN {} AS s ON s.row_id = v.{} {membership}
+    let mut select = db.prepare_cached(
+        "SELECT s.row_id, m.profile_row_id, v.embedding FROM entity_vector AS v
+         JOIN entity AS s ON s.row_id = v.entity_row_id
+         CROSS JOIN entity_profile_member AS m ON m.entity_row_id = s.row_id AND m.known_to IS NULL
          WHERE v.target_id = ? AND s.scope_id = ? AND s.known_from IS NOT NULL
-           AND s.row_id <> ?{field_filter}",
-        storage.vectors, storage.table, storage.foreign_key
-    ))?;
-    let mut rows = select.query(params![target, scope, saved_row])?;
+           AND s.row_id <> ? AND v.field = ?",
+    )?;
+    let mut rows = select.query(params![target, scope, saved_row, field.as_str()])?;
     let mut peers = PeerVectors::new();
     while let Some(row) = rows.next()? {
         check()?;
-        let peer = peers.entry(PeerOrder::read(row)?).or_insert(Peer {
-            profile: row.get(3)?,
+        let peer = peers.entry(row.get(0)?).or_insert(Peer {
+            profile: row.get(1)?,
             chunks: Vec::new(),
         });
-        peer.chunks.push(row.get(4)?);
+        peer.chunks.push(row.get(2)?);
     }
     Ok(peers)
 }

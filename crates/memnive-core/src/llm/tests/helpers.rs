@@ -58,7 +58,7 @@ pub(super) fn prepare_work(
 ) -> Result<Option<PreparedLlmInput>> {
     let reader = &w.reader();
     require_scope(reader, request.scope_id)?;
-    if let LlmWorkQuery::Entity(target) | LlmWorkQuery::Claim(target) = request.query {
+    if let LlmWorkQuery::Entity(target) = request.query {
         vector::target_registered(reader, &target)?;
         if !vector::judgment_vectors_ready(reader, target.id, request.scope_id)? {
             return Ok(None);
@@ -86,7 +86,7 @@ pub(super) fn prepare_work(
             Stage::Contents => w.prepare_cached(
                 "SELECT 1 FROM extraction_draft WHERE scope_id=? AND group_id=? AND phase='contents'",
             )?.exists(params![ticket.scope_id,group])?,
-            _ => false,
+            Stage::Entity => false,
         };
         if !exists || chunks::ensure(w, &ticket, group)? != chunks::Split::Ready {
             return Ok(None);

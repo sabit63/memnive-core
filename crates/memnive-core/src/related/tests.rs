@@ -5,7 +5,7 @@ use rusqlite::named_params;
 use super::*;
 use crate::find::FindRecord;
 use crate::ids::{ClaimId, EntityId, InputId};
-use crate::model::{ClaimDecision, TopicCategory};
+use crate::model::TopicCategory;
 use crate::search::{SearchConditions, SearchInput, SearchScope};
 use crate::testing::{TestClaim, TestDb, TestMemory};
 
@@ -75,7 +75,6 @@ fn related_to(db: &TestDb, scope: ScopeId, record: SearchRef) -> HashSet<SearchR
                 scope: SearchScope {
                     kinds: KINDS.to_vec(),
                     include_represented: true,
-                    include_changed_claims: true,
                 },
                 conditions: SearchConditions {
                     related_to: Some(record),
@@ -134,10 +133,6 @@ fn graph(db: &TestDb) -> Graph {
     let e2 = db.entity(scope, "needle e2", None, &[(c, true)]);
     let e3 = db.entity(scope, "needle e3", None, &[(d, true)]);
     db.join_profile(e3, e);
-    db.claim_judgment(a, c, ClaimDecision::Corrects);
-    db.claim_judgment(d, a, ClaimDecision::Withdraws);
-    db.claim_judgment(outside, a, ClaimDecision::Outside);
-    db.claim_judgment(b, a, ClaimDecision::Indeterminate);
     Graph {
         scope,
         m,
@@ -220,10 +215,6 @@ fn each_kind_of_record_takes_the_steps_of_related_to() {
                 SearchRef::Memory(g.m),
                 SearchRef::Topic(g.t),
                 SearchRef::Entity(g.e),
-                // Corrects and withdraws in either direction; not Outside or
-                // Indeterminate.
-                SearchRef::Claim(g.c),
-                SearchRef::Claim(g.d),
             ],
         ),
         (
@@ -345,8 +336,6 @@ fn hits_are_newest_first_then_by_kind_and_row_with_find_summaries() {
     assert_eq!(output.hits[1].excerpt.text, "late");
     assert_eq!(output.known_at, published);
 
-    // A Memory comes before a Claim of the same time.
-    db.claim_judgment(second_tie, first_tie, ClaimDecision::Corrects);
     let output = related(&db, &RelatedInput::new(scope, SearchRef::Claim(first_tie)));
     assert_eq!(
         references(&output),
@@ -354,7 +343,6 @@ fn hits_are_newest_first_then_by_kind_and_row_with_find_summaries() {
             SearchRef::Entity(entity),
             SearchRef::Topic(topic),
             SearchRef::Memory(old),
-            SearchRef::Claim(second_tie),
         ]
     );
     assert_eq!(
@@ -841,7 +829,7 @@ fn steps_read_each_neighbor_by_its_row_id() {
             Ok(plans)
         })
         .unwrap();
-    assert_eq!(plans.len(), 10, "every step of the related_to table");
+    assert_eq!(plans.len(), 9, "every step of the related_to table");
     let forbidden = [
         "topic_by_scope",
         "entity_by_scope",

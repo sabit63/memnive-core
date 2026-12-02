@@ -59,7 +59,6 @@ impl GenerationModel {
             Stage::Plan => efforts.plan,
             Stage::Contents => efforts.contents,
             Stage::Entity => efforts.entity,
-            Stage::Claim => efforts.claim,
         }
     }
 
@@ -121,7 +120,6 @@ struct StageEfforts {
     plan: Option<&'static str>,
     contents: Option<&'static str>,
     entity: Option<&'static str>,
-    claim: Option<&'static str>,
 }
 
 struct ModelSpec {
@@ -167,7 +165,6 @@ const GPT_6_LUNA: ModelSpec = ModelSpec {
         plan: Some("medium"),
         contents: Some("medium"),
         entity: Some("medium"),
-        claim: Some("medium"),
     },
     input_limit_bytes: 256 * 1024,
     plan_input_limit_bytes: Some(128 * 1024),
@@ -185,7 +182,6 @@ const CLAUDE_HAIKU_55: ModelSpec = ModelSpec {
         plan: Some("xhigh"),
         contents: Some("medium"),
         entity: Some("medium"),
-        claim: Some("medium"),
     },
     input_limit_bytes: 48 * 1024,
     plan_input_limit_bytes: None,
@@ -725,7 +721,7 @@ mod tests {
                 "OPENAI_API_KEY",
                 128 * 1024,
                 256 * 1024,
-                ["medium", "medium", "medium", "medium"],
+                ["medium", "medium", "medium"],
             ),
             (
                 GenerationModel::ClaudeHaiku55,
@@ -735,7 +731,7 @@ mod tests {
                 "ANTHROPIC_API_KEY",
                 48 * 1024,
                 48 * 1024,
-                ["xhigh", "medium", "medium", "medium"],
+                ["xhigh", "medium", "medium"],
             ),
         ] {
             let generator = HttpGenerator::new(model, ApiKey::new(TEST_API_KEY).unwrap());
@@ -748,7 +744,6 @@ mod tests {
                 (Stage::Plan, plan_limit),
                 (Stage::Contents, other_limit),
                 (Stage::Entity, other_limit),
-                (Stage::Claim, other_limit),
             ]
             .into_iter()
             .zip(efforts)
@@ -811,7 +806,6 @@ mod tests {
             (Stage::Plan, "xhigh"),
             (Stage::Contents, "medium"),
             (Stage::Entity, "medium"),
-            (Stage::Claim, "medium"),
         ] {
             assert_eq!(
                 body(&openai, stage)["reasoning_effort"],

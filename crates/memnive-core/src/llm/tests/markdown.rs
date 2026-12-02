@@ -1,5 +1,4 @@
 use crate::llm::{
-    claim::input::{ClaimCandidate, ClaimInput, ComparedClaim},
     contents::{ContentsClaim, ContentsInput},
     entity::input::{EntityComparison, EntityInput, ProfileComparison},
     plan::{PlanFragment, PlanInput, PlanMemory},
@@ -174,65 +173,6 @@ fn entity_example() {
 Bは社内向けの監視ツールで、インフラチームが運用している。
 ```
 "
-    );
-}
-
-#[test]
-fn claim_example() {
-    let mut input = ClaimInput {
-        source: ComparedClaim {
-            text: "検証環境でBを使う計画を取りやめる。".into(),
-            position: Some(Position::Withdrawn),
-            validity: ClaimValidity::default(),
-        },
-        candidates: vec![ClaimCandidate {
-            pair: "p1".into(),
-            claim: ComparedClaim {
-                text: "検証環境では、明日から監視ツールBを使う。".into(),
-                position: Some(Position::Planned),
-                validity: ClaimValidity {
-                    valid_from: Some("2026-11-07".into()),
-                    valid_to: None,
-                },
-            },
-        }],
-    };
-    assert_eq!(
-        input.markdown(),
-        "# Input data
-
-## source
-
-- position: `withdrawn`
-- validFrom: null
-- validTo: null
-
-```text
-検証環境でBを使う計画を取りやめる。
-```
-
-## candidates
-
-### p1
-
-- position: `planned`
-- validFrom: `2026-11-07`
-- validTo: null
-
-```text
-検証環境では、明日から監視ツールBを使う。
-```
-"
-    );
-    input.candidates.push(ClaimCandidate {
-        pair: "p10".into(),
-        claim: input.source.clone(),
-    });
-    assert_contributions(
-        &input.markdown_prefix(),
-        &input.candidates,
-        ClaimCandidate::write_markdown,
-        &input.markdown(),
     );
 }
 

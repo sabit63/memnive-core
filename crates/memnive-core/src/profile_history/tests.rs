@@ -37,8 +37,6 @@ fn graph_at_each_record_time_follows_the_anchor_and_hides_future_closures() {
     db.join_profile(e2, e1);
     let join2 = db.last_write_at();
     let early = history(&db, s, e1, Some(join2));
-    db.claim_judgment(c2, c1, ClaimDecision::Corrects);
-    let judged = db.last_write_at();
     let c3 = db.claim(s, "third", &[mem]);
     let e3 = db.entity(s, "third", None, &[(c3, true)]);
     db.join_profile(e3, e1);
@@ -118,21 +116,11 @@ fn graph_at_each_record_time_follows_the_anchor_and_hides_future_closures() {
             (t2, vec![c2], vec![span(join2, Some(left))])
         ]
     );
-    assert_eq!(
-        now.judgments,
-        [JudgmentHistory {
-            source: c2,
-            candidate: c1,
-            decision: ClaimDecision::Corrects,
-            present: vec![span(judged, None)]
-        }]
-    );
     assert_eq!(early, history(&db, s, e1, Some(join2)));
     assert_eq!(
         early.entities.iter().map(|e| e.id).collect::<Vec<_>>(),
         [e2, e1]
     );
-    assert!(early.judgments.is_empty());
     assert_eq!(early.claims[1].present, [span(join2, None)]);
     assert_eq!(early.topics[1].present, [span(join2, None)]);
     let moved = history(&db, s, e2, None);
@@ -145,8 +133,6 @@ fn graph_at_each_record_time_follows_the_anchor_and_hides_future_closures() {
         [c2, c4]
     );
     assert_eq!(moved.topics[0].present, [span(left, None)]);
-    assert_eq!(moved.judgments[0].present, [span(left, None)]);
-    db.close_claim_judgment(c2, c1);
     assert_eq!(history(&db, s, e1, Some(left)), now);
     db.join_profile(e2, e1);
     let back = db.last_write_at();
@@ -157,7 +143,7 @@ fn graph_at_each_record_time_follows_the_anchor_and_hides_future_closures() {
 }
 
 #[test]
-fn merging_pages_recovers_shared_claims_topics_and_both_sides_of_judgments() {
+fn merging_pages_recovers_shared_claims_and_topics() {
     let db = TestDb::new();
     let s = db.scope("pages");
     let m = db.memory(s, "evidence");
@@ -166,30 +152,10 @@ fn merging_pages_recovers_shared_claims_topics_and_both_sides_of_judgments() {
     let b = db.claim(s, "b", &[m]);
     let e1 = db.entity(s, "first", None, &[(shared, true), (a, false)]);
     let e2 = db.entity(s, "second", None, &[(shared, false), (b, true)]);
-    db.claim_judgment(a, b, ClaimDecision::Corrects);
-    let first = db.last_write_at();
     db.join_profile(e2, e1);
-    let joined = db.last_write_at();
-    db.close_claim_judgment(a, b);
-    let end = db.last_write_at();
-    db.claim_judgment(a, b, ClaimDecision::Corrects);
-    let again = db.last_write_at();
-    db.close_claim_judgment(a, b);
-    let closed = db.last_write_at();
-    db.claim_judgment(a, b, ClaimDecision::Withdraws);
-    let withdraw = db.last_write_at();
-    db.claim_judgment(shared, a, ClaimDecision::Outside);
-    db.claim_judgment(shared, b, ClaimDecision::Indeterminate);
     let topic = db.topic(s, "shared topic", &[shared, a, b]);
     let published = db.last_write_at();
     let all = history(&db, s, e1, None);
-    assert_eq!(all.judgments.len(), 2);
-    assert_eq!(
-        all.judgments[0].present,
-        [span(first, Some(end)), span(again, Some(closed))]
-    );
-    assert_eq!(all.judgments[1].decision, ClaimDecision::Withdraws);
-    assert_eq!(all.judgments[1].present, [span(withdraw, None)]);
     assert_eq!(all.topics[0].id, topic);
     assert_eq!(all.topics[0].present, [span(published, None)]);
     let mut input = ProfileHistoryInput {
@@ -218,7 +184,6 @@ fn merging_pages_recovers_shared_claims_topics_and_both_sides_of_judgments() {
     assert_eq!(page.topics[0].present, all.topics[0].present);
     assert_eq!(last.topics[0].present, all.topics[0].present);
     assert!(page.claims[0].others.is_empty());
-    assert_eq!(page.judgments[0].present[0], span(joined, Some(end)));
     for full in &all.claims {
         let mut combined = Vec::new();
         for c in page
@@ -228,18 +193,6 @@ fn merging_pages_recovers_shared_claims_topics_and_both_sides_of_judgments() {
             .filter(|c| c.claim.id == full.claim.id)
         {
             combined.extend(&c.present);
-        }
-        period::merge(&mut combined);
-        assert_eq!(combined, full.present);
-    }
-    for (i, full) in all.judgments.iter().enumerate() {
-        let mut combined = Vec::new();
-        for j in [&page.judgments[i], &last.judgments[i]] {
-            assert_eq!(
-                (j.source, j.candidate, j.decision),
-                (full.source, full.candidate, full.decision)
-            );
-            combined.extend(&j.present);
         }
         period::merge(&mut combined);
         assert_eq!(combined, full.present);
@@ -291,7 +244,6 @@ fn forgetting_anchor_erases_its_names_and_only_surviving_edges_contribute_period
     db.rename_profile(root, "lost");
     let surviving = db.entity(s, "survivor", None, &[(c2, true)]);
     db.join_profile(surviving, root);
-    db.claim_judgment(c2, c3, ClaimDecision::Corrects);
     let at = db.last_write_at();
     let mut input = ProfileHistoryInput {
         limit: Some(1),
@@ -318,7 +270,6 @@ fn forgetting_anchor_erases_its_names_and_only_surviving_edges_contribute_period
             .unwrap()
             .is_some()
     );
-    assert_eq!(after.judgments[0].candidate, c3);
 }
 
 #[test]
@@ -405,7 +356,7 @@ fn missing_anchor_validation_and_corrupt_membership() {
 }
 
 #[test]
-fn late_topics_and_judgments_require_overlap_with_a_returned_claim() {
+fn late_topics_require_overlap_with_a_returned_claim() {
     let db = TestDb::new();
     let scope = db.scope("overlap");
     let evidence = db.memory(scope, "evidence");
@@ -420,18 +371,9 @@ fn late_topics_and_judgments_require_overlap_with_a_returned_claim() {
     let _empty = db.topic(scope, "after exit", &[old_claim]);
     let mixed = db.topic(scope, "mixed", &[old_claim, root_claim]);
     let published = db.last_write_at();
-    db.claim_judgment(old_claim, outside_claim, ClaimDecision::Corrects);
-    let another_scope = db.scope("foreign");
-    let foreign = db.claim(
-        another_scope,
-        "foreign",
-        &[db.memory(another_scope, "other evidence")],
-    );
-    db.claim_judgment(root_claim, foreign, ClaimDecision::Corrects);
     let result = history(&db, scope, root, None);
     assert_eq!(result.topics.len(), 1);
     assert_eq!(result.topics[0].id, mixed);
     assert_eq!(result.topics[0].claims, [root_claim]);
     assert_eq!(result.topics[0].present, [span(published, None)]);
-    assert!(result.judgments.is_empty());
 }

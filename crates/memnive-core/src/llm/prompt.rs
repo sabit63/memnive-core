@@ -22,10 +22,6 @@ pub(super) fn for_stage(stage: Stage) -> Prompt {
             include_str!("prompts/entity.txt"),
             include_str!("prompts/entity.schema.json"),
         ),
-        Stage::Claim => (
-            include_str!("prompts/claim.txt"),
-            include_str!("prompts/claim.schema.json"),
-        ),
     };
     Prompt {
         instructions,

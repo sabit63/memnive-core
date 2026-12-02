@@ -765,7 +765,6 @@ fn prepare_stored(
     });
     Ok(Some(Rebuilt {
         input,
-        oversized_input: None,
         fingerprint: hash.finish(),
     }))
 }

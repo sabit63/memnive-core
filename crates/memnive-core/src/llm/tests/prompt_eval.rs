@@ -21,7 +21,7 @@ use crate::hash::sha256;
 use crate::testing::TestDb;
 use crate::{Cancel, LlmRequest, Stage};
 
-use super::super::{claim, contents, entity, offset_days, plan, prompt};
+use super::super::{contents, entity, offset_days, plan, prompt};
 use super::prompt_cases::{Case, CaseInput, MODELS, all_cases, request_size_bytes};
 
 type EvalResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -314,28 +314,6 @@ fn check_expectations(
                 checks.push(ExpectCheck::new("name", names, reason));
             }
         }
-        Stage::Claim => {
-            let id_field = "pair";
-            if let Some(decisions) = expected["decisions"].as_object() {
-                let judgments: BTreeMap<_, _> = array(&response["judgments"])
-                    .iter()
-                    .map(|judgment| {
-                        (
-                            judgment[id_field].as_str().expect("validated judgment ID"),
-                            &judgment["decision"],
-                        )
-                    })
-                    .collect();
-                for (id, decision) in decisions {
-                    let field = format!("decisions.{id}");
-                    let reason = judgments.get(id.as_str()).map_or_else(
-                        || Some(format!("no judgment for {id_field} {id}")),
-                        |actual| mismatch(&field, decision, actual),
-                    );
-                    checks.push(ExpectCheck::new(field, decision, reason));
-                }
-            }
-        }
     }
     checks
 }
@@ -345,7 +323,6 @@ fn accepts_response(writer: &Writer<'_>, input: &CaseInput, response: &str) -> c
         CaseInput::Plan(input) => plan::accepts_response(writer, input, response),
         CaseInput::Contents(input) => contents::accepts_response(writer, input, response),
         CaseInput::Entity(input) => Ok(entity::accepts_response(input, response)),
-        CaseInput::Claim(input) => claim::accepts_response(writer, input, response),
     }
 }
 
@@ -1314,7 +1291,7 @@ mod tests {
     use crate::llm::entity::judge::fixtures::{built, target};
     use crate::testing::TestMemory;
     use crate::time::bounds::timestamp;
-    use crate::{ClaimId, SaveLlmOutcome, ScopeId, VectorSubjectId};
+    use crate::{SaveLlmOutcome, ScopeId};
 
     use super::super::{Invalid, Published, Saved, claim as plan_claim, list, prepare, save};
 
@@ -1333,7 +1310,6 @@ mod tests {
         let input = (stage != Stage::Entity).then(|| match built(db, &prepared) {
             Built::Plan(prepared) => CaseInput::Plan(prepared.input),
             Built::Contents(prepared) => CaseInput::Contents(prepared.input),
-            Built::Claim(prepared) => CaseInput::Claim(prepared.input),
         });
         for (response, wanted) in invalid
             .iter()
@@ -1423,27 +1399,6 @@ mod tests {
             &[
                 json!({"profileId":"p2","name":null}),
                 json!({"profileId":null,"name":null}),
-            ],
-            Published,
-        );
-        let claims = db
-            .read(&Cancel::new(), |reader| {
-                let mut statement = reader.prepare("SELECT claim_id FROM claim ORDER BY row_id")?;
-                let claims = statement.query_map([], |row| row.get::<_, ClaimId>(0))?;
-                Ok(claims.collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .unwrap();
-        for claim_id in claims {
-            db.vector(&target(1), VectorSubjectId::Claim(claim_id), &[1.0, 0.0]);
-        }
-        compare_with_save(
-            &db,
-            scope,
-            Stage::Claim,
-            &json!({"judgments":[{"pair":"p1","decision":"outside"}]}),
-            &[
-                json!({"judgments":[]}),
-                json!({"judgments":[{"pair":"p2","decision":"outside"}]}),
             ],
             Published,
         );
@@ -1694,23 +1649,6 @@ mod tests {
                 ("profileId", "expected null, got \"p1\""),
                 ("name", "null is not among"),
             ],
-        );
-    }
-
-    #[test]
-    fn claim_expectations_match_only_the_specified_pairs() {
-        let expected = json!({"decisions":{"p1":"withdraws","p2":"outside"}});
-        let mut response = json!({"judgments":[
-            {"pair":"p3","decision":"corrects"},{"pair":"p2","decision":"outside"},{"pair":"p1","decision":"withdraws"}
-        ]});
-        assert_reasons(
-            &check_expectations(Stage::Claim, &expected, &response, &Value::Null),
-            &[],
-        );
-        response["judgments"][2]["decision"] = json!("corrects");
-        assert_reasons(
-            &check_expectations(Stage::Claim, &expected, &response, &Value::Null),
-            &[("decisions.p1", "expected \"withdraws\", got \"corrects\"")],
         );
     }
 
@@ -1992,7 +1930,7 @@ mod tests {
             let fake = Fake::new(|_, request| match request.stage {
                 Stage::Plan => Ok(reply(r#"{"claims":[]}"#)),
                 Stage::Contents => Ok(reply(r#"{"topics":[],"entities":[]}"#)),
-                stage => panic!("unexpected request stage {stage:?}"),
+                Stage::Entity => panic!("unexpected Entity request"),
             });
             let generators = [(model, &fake as &dyn Generator)];
             for _ in 0..2 {
@@ -2328,13 +2266,10 @@ mod tests {
         let defaults = settings(&output, &[]).unwrap();
         assert!(defaults.mode == Mode::List);
         for (model, efforts) in [
-            (
-                GenerationModel::Gpt6Luna,
-                ["medium", "medium", "medium", "medium"],
-            ),
+            (GenerationModel::Gpt6Luna, ["medium", "medium", "medium"]),
             (
                 GenerationModel::ClaudeHaiku55,
-                ["xhigh", "medium", "medium", "medium"],
+                ["xhigh", "medium", "medium"],
             ),
         ] {
             for (stage, expected) in Stage::ALL.into_iter().zip(efforts) {
@@ -2342,13 +2277,12 @@ mod tests {
             }
         }
         assert_eq!(defaults.max_calls, 200);
-        let everything = settings(&output, &[(MAX_CALLS, "205")]).unwrap();
-        let evaluation = Evaluation::prepare(&everything, &cases).unwrap();
-        assert_eq!(evaluation.selected.len(), 107);
+        let evaluation = Evaluation::prepare(&defaults, &cases).unwrap();
+        assert_eq!(evaluation.selected.len(), cases.len());
         let pending = evaluation
             .pending(|model, stage| Some(model.input_limit_bytes(stage)))
             .unwrap();
-        assert_eq!(pending.jobs.len(), 205);
+        assert_eq!(pending.jobs.len(), cases.len() * 2 - 9);
 
         let settings = settings(
             &output,

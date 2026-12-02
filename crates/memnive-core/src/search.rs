@@ -22,8 +22,6 @@ mod relations;
 
 pub(crate) use candidates::{table as record_table, visible as visible_at};
 pub(crate) use query_cache::QueryVectorCache;
-#[cfg(any(test, feature = "testing"))]
-pub use rank::CorrectionPriority;
 pub(crate) use relations::{neighbors_sql, require_membership};
 
 #[cfg(test)]
@@ -50,8 +48,6 @@ pub struct SearchScope {
     pub kinds: Vec<RecordKind>,
     /// Include Memories that are evidence of a visible Claim.
     pub include_represented: bool,
-    /// Include Claims with a currently visible correction or withdrawal.
-    pub include_changed_claims: bool,
 }
 
 impl Default for SearchScope {
@@ -59,7 +55,6 @@ impl Default for SearchScope {
         Self {
             kinds: vec![RecordKind::Memory, RecordKind::Claim],
             include_represented: false,
-            include_changed_claims: true,
         }
     }
 }
@@ -192,7 +187,7 @@ pub enum RecencyAxis {
 }
 
 /// Optional temporal ranking preferences beyond the default lexical, semantic,
-/// relation, correction and period-overlap ranks.
+/// relation and period-overlap ranks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRanking {
     /// Prefer more recent records on this axis, relative to the record time,
@@ -262,16 +257,6 @@ pub struct SearchEntity {
     pub name: String,
 }
 
-/// An open change directed at a Claim, with the source Claim in the same Scope.
-/// Use the search output's record time to read that Claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClaimChange {
-    /// The source Claim corrects this Claim.
-    CorrectedBy(ClaimId),
-    /// The source Claim withdraws this Claim.
-    WithdrawnBy(ClaimId),
-}
-
 /// A Memory excerpt or a published knowledge record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchRecord {
@@ -290,8 +275,6 @@ pub enum SearchRecord {
         topics: Vec<SearchTopic>,
         /// The Entities related to the Claim.
         entities: Vec<SearchEntity>,
-        /// The current corrections and withdrawals at the result's record time.
-        changes: Vec<ClaimChange>,
     },
     /// A Topic heading and its visible membership.
     Topic(SearchTopic),
@@ -367,7 +350,6 @@ pub struct SearchOutput {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RankOptions {
     pub(super) idf: bool,
-    pub(super) correction_propagation: bool,
     pub(super) period_overlap: bool,
     pub(super) tied_direct_ranks: bool,
     pub(super) temporal_ranking: bool,
@@ -377,7 +359,6 @@ impl Default for RankOptions {
     fn default() -> Self {
         Self {
             idf: true,
-            correction_propagation: true,
             period_overlap: true,
             tied_direct_ranks: true,
             temporal_ranking: true,
@@ -391,8 +372,6 @@ impl Default for RankOptions {
 pub struct SearchEvalOptions {
     /// Use IDF-weighted lexical coverage instead of unweighted term coverage.
     pub idf: bool,
-    /// Follow open correction and withdrawal judgments forward from matched Claims.
-    pub correction_propagation: bool,
     /// Rank `validity: Period` candidates by `(coverage, tightness)`.
     pub period_overlap: bool,
     /// Assign competition ranks to tied lexical or semantic scores.
@@ -406,7 +385,6 @@ impl Default for SearchEvalOptions {
     fn default() -> Self {
         Self {
             idf: true,
-            correction_propagation: true,
             period_overlap: true,
             tied_direct_ranks: true,
             temporal_ranking: true,
@@ -421,7 +399,6 @@ impl SearchEvalOptions {
     pub const fn baseline() -> Self {
         Self {
             idf: false,
-            correction_propagation: false,
             period_overlap: false,
             tied_direct_ranks: false,
             temporal_ranking: false,
@@ -434,7 +411,6 @@ impl From<SearchEvalOptions> for RankOptions {
     fn from(options: SearchEvalOptions) -> Self {
         Self {
             idf: options.idf,
-            correction_propagation: options.correction_propagation,
             period_overlap: options.period_overlap,
             tied_direct_ranks: options.tied_direct_ranks,
             temporal_ranking: options.temporal_ranking,
@@ -452,8 +428,6 @@ pub enum ExplainChannel {
     Semantic,
     /// One-hop relation from a matching Topic or Entity.
     Relation,
-    /// Forward multi-hop correction or withdrawal from a matching Claim.
-    Correction,
     /// Validity period overlap or coverage quality.
     Overlap,
     /// Opt-in recency on the requested time axis.
@@ -488,8 +462,6 @@ pub struct SearchExplainHit {
     pub hit: SearchHit,
     /// The fused weighted RRF score.
     pub fused: f64,
-    /// Lexical precedence applied before comparing fused scores.
-    pub correction_priority: CorrectionPriority,
     /// Active channels that contributed to `fused`.
     pub channels: Vec<ChannelContribution>,
 }
@@ -546,7 +518,7 @@ fn search_known_at(reader: &db::Reader<'_>, input: &SearchInput) -> Result<i64> 
 
 impl Core {
     /// Returns the closest records by combining lexical, semantic, relation,
-    /// correction, period-overlap and optional temporal ranking preferences.
+    /// period-overlap and optional temporal ranking preferences.
     /// When called, the embedder receives the whole query once, outside the search transaction.
     /// Embedding failures other than cancellation are reported in [`SearchOutput::semantic`].
     ///

@@ -17,11 +17,11 @@ use crate::api::{ApiError, ApiErrorKind, Embedder};
 use crate::cancel::Cancel;
 use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId, TopicId};
-use crate::model::{ClaimDecision, Position, TimeAxis, TimeBound, TopicCategory};
+use crate::model::{Position, TimeAxis, TimeBound, TopicCategory};
 use crate::search::{
-    ChannelContribution, CorrectionPriority, RecencyAxis, SearchConditions, SearchEvalOptions,
-    SearchHit, SearchInput, SearchRanking, SearchRecord, SearchRef, SearchScope, SearchTimeRange,
-    SearchValidity, SemanticSearch, ValidPeriodMode,
+    ChannelContribution, RecencyAxis, SearchConditions, SearchEvalOptions, SearchHit, SearchInput,
+    SearchRanking, SearchRecord, SearchRef, SearchScope, SearchTimeRange, SearchValidity,
+    SemanticSearch, ValidPeriodMode,
 };
 use crate::testing::{TestClaim, TestDb, TestMemory};
 use crate::types::{Period, RecordKind, VectorTarget};
@@ -148,22 +148,6 @@ pub enum CorpusEvent {
         /// Symbolic Entity ID whose profile is joined.
         existing: String,
     },
-    /// Records an open Claim judgment.
-    Judgment {
-        /// Source Claim symbolic ID (the correcting/withdrawing Claim).
-        source: String,
-        /// Candidate Claim symbolic ID (the corrected/withdrawn Claim).
-        candidate: String,
-        /// `"corrects"`, `"withdraws"`, `"outside"`, or `"indeterminate"`.
-        decision: String,
-    },
-    /// Closes the currently open Claim judgment between `source` and `candidate`.
-    CloseJudgment {
-        /// Source Claim symbolic ID.
-        source: String,
-        /// Candidate Claim symbolic ID.
-        candidate: String,
-    },
     /// Captures the current `last_write_at` under a symbolic checkpoint name.
     Checkpoint {
         /// Symbolic checkpoint name referenced by `knownAt` / `knownSince`.
@@ -212,7 +196,7 @@ pub struct QueriesFile {
 pub struct EvalQuery {
     /// Unique query ID.
     pub id: String,
-    /// Category label (`idf`, `correction`, `overlap`, `bitemporal`, `known_since`, etc.).
+    /// Category label (`idf`, `overlap`, `bitemporal`, `known_since`, etc.).
     pub category: String,
     /// Which roadmap phase is expected to satisfy this query.
     pub target_phase: String,
@@ -246,9 +230,6 @@ pub struct QueryInputSpec {
     /// Include Memories represented by a visible Claim.
     #[serde(default)]
     pub include_represented: bool,
-    /// Include Claims with an open correction or withdrawal.
-    #[serde(default = "default_true")]
-    pub include_changed_claims: bool,
     /// Optional utterance/publication period filter.
     pub period: Option<OptionalRangeSpec>,
     /// Optional validity condition.
@@ -500,8 +481,6 @@ pub struct HitSummary {
     pub unverified: bool,
     /// Fused weighted RRF score reported by `search_explain`.
     pub fused: f64,
-    /// Lexical precedence applied before comparing fused scores.
-    pub correction_priority: CorrectionPriority,
     /// Active ranking channels contributing to `fused`.
     pub channels: Vec<ChannelContribution>,
 }
@@ -544,14 +523,12 @@ const fn default_true() -> bool {
     true
 }
 
-const TARGET_PHASES: [&str; 7] = [
+const TARGET_PHASES: [&str; 5] = [
     "baseline",
     "phase0",
-    "phase3_correction",
     "phase3_overlap",
     "phase3_idf",
     "phase4",
-    "correction_ranking",
 ];
 
 /// Loads `corpus.json` and `queries.json` from `dir` and validates all cross-references.
@@ -626,7 +603,6 @@ pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), 
     let mut memories = BTreeSet::new();
     let mut entities = BTreeSet::new();
     let mut checkpoints = BTreeSet::new();
-    let mut open_judgments = BTreeSet::<(String, String)>::new();
 
     for event in &corpus.events {
         match event {
@@ -714,30 +690,6 @@ pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), 
             CorpusEvent::JoinProfile { entity, existing } => {
                 require_contains(&entities, entity, "joinProfile entity")?;
                 require_contains(&entities, existing, "joinProfile existing")?;
-            }
-            CorpusEvent::Judgment {
-                source,
-                candidate,
-                decision,
-            } => {
-                require_contains(&published_claims, source, "judgment source")?;
-                require_contains(&published_claims, candidate, "judgment candidate")?;
-                parse_decision(decision)?;
-                if source == candidate {
-                    return Err(format!("self-judgment on {source:?}"));
-                }
-                if !open_judgments.insert((source.clone(), candidate.clone())) {
-                    return Err(format!(
-                        "duplicate open judgment ({source:?}, {candidate:?})"
-                    ));
-                }
-            }
-            CorpusEvent::CloseJudgment { source, candidate } => {
-                if !open_judgments.remove(&(source.clone(), candidate.clone())) {
-                    return Err(format!(
-                        "closeJudgment has no matching open judgment ({source:?}, {candidate:?})"
-                    ));
-                }
             }
             CorpusEvent::Checkpoint { name } => {
                 if !checkpoints.insert(name.clone()) {
@@ -1239,17 +1191,6 @@ impl EvalWorkspace {
                 CorpusEvent::JoinProfile { entity, existing } => {
                     db.join_profile(entity_ids[entity], entity_ids[existing]);
                 }
-                CorpusEvent::Judgment {
-                    source,
-                    candidate,
-                    decision,
-                } => {
-                    let decision = parse_decision(decision)?;
-                    db.claim_judgment(claim_ids[source], claim_ids[candidate], decision);
-                }
-                CorpusEvent::CloseJudgment { source, candidate } => {
-                    db.close_claim_judgment(claim_ids[source], claim_ids[candidate]);
-                }
                 CorpusEvent::Checkpoint { name } => {
                     checkpoints.insert(name.clone(), db.last_write_at());
                 }
@@ -1467,7 +1408,6 @@ impl EvalWorkspace {
                 similarity: explain_hit.hit.similarity,
                 unverified: explain_hit.hit.unverified,
                 fused: explain_hit.fused,
-                correction_priority: explain_hit.correction_priority,
                 channels: explain_hit.channels,
             });
             hit_by_id.insert(sym, explain_hit.hit);
@@ -1637,7 +1577,6 @@ impl EvalWorkspace {
             scope: SearchScope {
                 kinds,
                 include_represented: spec.include_represented,
-                include_changed_claims: spec.include_changed_claims,
             },
             conditions: SearchConditions {
                 validity,
@@ -1939,10 +1878,6 @@ fn parse_topic_category(text: &str) -> Result<TopicCategory, String> {
     TopicCategory::from_stored(text).ok_or_else(|| format!("unknown topic category {text:?}"))
 }
 
-fn parse_decision(text: &str) -> Result<ClaimDecision, String> {
-    ClaimDecision::from_stored(text).ok_or_else(|| format!("unknown decision {text:?}"))
-}
-
 fn parse_recency_axis(text: &str) -> Result<RecencyAxis, String> {
     match text {
         "at" => Ok(RecencyAxis::At),
@@ -2131,29 +2066,6 @@ mod tests {
             result.id,
             result.failures
         );
-    }
-
-    #[test]
-    fn current_retention_search_without_vectors_follows_the_record_time() {
-        let (corpus, queries) = load_specs(&cases_dir()).unwrap();
-        let workspace = EvalWorkspace::build(corpus, queries, None).unwrap();
-        let query = workspace
-            .queries
-            .queries
-            .iter()
-            .find(|q| q.id == "corr-07-hybrid-now")
-            .unwrap();
-        let mut input = workspace.build_search_input(query).unwrap();
-        input.limit = Some(1);
-        for (checkpoint, expected) in [("t1_initial", "c_ret_v1"), ("t3_closed", "c_ret_v2")] {
-            input.known_at = Some(workspace.checkpoints[checkpoint]);
-            let result = workspace.db.search(&input, None, &Cancel::new()).unwrap();
-            assert_eq!(
-                search_ref_of(&result.hits[0].record),
-                workspace.refs[expected],
-                "{checkpoint}"
-            );
-        }
     }
 
     #[test]
