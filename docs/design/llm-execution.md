@@ -102,9 +102,9 @@ Worker は複数のスレッドから同時に `run_llm_step` を呼べます。
 | `ChoiceInvalid`（`CHOICE_INVALID`） | なし | なし | `profileId` と `name` の両方がある、またはどちらも `null` |
 | `EmptyReferences`（`EMPTY_REFERENCES`） | 空の `memoryIds` | 空の `claimIds` | なし |
 | `UnknownReference`（`UNKNOWN_REFERENCE`） | `memoryIds` や `basisMemoryId` の、入力にない `mN` | 入力にない `cN` | 入力にない `profileId` |
-| `DuplicateReference`（`DUPLICATE_REFERENCE`） | 1 つの Claim の中で重なる `mN` | 1 つの参照配列の中で重なる `cN` | なし |
-| `UnrelatedReference`（`UNRELATED_REFERENCE`） | 入力にはあるが、その Claim の `memoryIds` にない `basisMemoryId` | `claimIds` の部分集合でない `targetClaimIds` | なし |
-| `NameNotGrounded`（`NAME_NOT_GROUNDED`） | なし | 文字や数字を含むのに、`claimIds` の Claim の本文とそれを 1 字も共有しない呼称 | 比較元の名前・説明・Claim の本文のどれにも現れない新しい名前 |
+| `DuplicateReference`（`DUPLICATE_REFERENCE`） | 1 つの Claim の中で重なる `mN` | Topic と Entity の `claimIds` の中で重なる `cN`（`targetClaimIds` の重複はまとめる） | なし |
+| `UnrelatedReference`（`UNRELATED_REFERENCE`） | 入力にはあるが、その Claim の `memoryIds` にない `basisMemoryId` | なし | なし |
+| `NameNotGrounded`（`NAME_NOT_GROUNDED`） | なし | 文字や数字を含むのに、`targetClaimIds` を足した後の `claimIds` の Claim の本文とそれを 1 字も共有しない呼称 | 比較元の名前・説明・Claim の本文のどれにも現れない新しい名前 |
 
 ### 準備の札と指紋
 
@@ -423,8 +423,9 @@ LLM には永続 ID を見せず、呼出しごとに付けた簡易 ID を使�
 ### 検証と保存（`contents`）
 
 1. **所属と参照を検証します（[contents.rs](../../crates/memnive-core/src/llm/contents.rs) の `Accepted::validate`）。** 返す理由は [断った理由](#断った理由) の表のとおりです。
-   - `dN`・`eN` の形でないか重なる ID、512 字を超えるか空か NUL を含む見出しと呼称、`null` でも空でなく NUL を含まない 16KiB 以内の文字列でもない説明、列挙にない `category`、空の `claimIds`、参照配列内の未知または重複した `cN`、`claimIds` の部分集合でない `targetClaimIds` は `Invalid` です。
-   - 空白だけの Entity の呼称と、文字や数字（Rust の `char::is_alphanumeric`）を含むのにその `claimIds` の Claim の本文とそれを 1 文字も共有しない呼称も `Invalid` です（大文字と小文字は区別せず、全角の英数字は半角とみなし、ほかの正規化はしません。文字や数字を含まない記号だけの呼称は本文と照らさずに受け付けます。`claude-haiku-5-5` がまれに返す呼称「x」の Entity 1 行だけの応答を止めるためです）。
+   - `dN`・`eN` の形でないか重なる ID、512 字を超えるか空か NUL を含む見出しと呼称、`null` でも空でなく NUL を含まない 16KiB 以内の文字列でもない説明、列挙にない `category`、空の `claimIds`、参照配列内の未知の `cN`、`claimIds` の中で重なる `cN` は `Invalid` です。
+   - `targetClaimIds` にあって同じ Entity の `claimIds` にない Claim は、断らずに `claimIds` の後ろに足します。`targetClaimIds` の中で重なる `cN` は 1 つにまとめます。対象の Claim はその Entity に関係する Claim でもあるので、足しても意味は変わりません。指示文は部分集合を求めますが、スキーマでは表せず、Claim の多い入力ほどモデルが外します。
+   - 空白だけの Entity の呼称と、文字や数字（Rust の `char::is_alphanumeric`）を含むのに `targetClaimIds` を足した後の `claimIds` の Claim の本文とそれを 1 文字も共有しない呼称も `Invalid` です（大文字と小文字は区別せず、全角の英数字は半角とみなし、ほかの正規化はしません。文字や数字を含まない記号だけの呼称は本文と照らさずに受け付けます。`claude-haiku-5-5` がまれに返す呼称「x」の Entity 1 行だけの応答を止めるためです）。
    - どの Topic にも属さない Claim、複数の Topic に属する Claim、どの Entity にも参照されない Claim、Topic が 0 件・Entity が 0 件の応答は受け付けます。
 2. **組と Topic・Entity を保存します。** 送った Claim を新しい組に入れ、Topic（見出し・分類・所属 Claim）と Entity（呼称・説明・関連と適用対象の印）を新しい永続 ID で非公開のまま保存します。同じ応答の同じ `eN` は 1 つの Entity です。`topic_member` は Topic と Claim の組だけを持ち、Topic の本文・根拠・関わる Entity は所属 Claim から導きます。Claim の本文・位置付け・期間・根拠はそのままです。
 3. **全チャンクの後に公開します。** 途中の応答は `Saved`、最後の応答は `Published` です。最後の保存で会話の Claim・Topic・Entity をまとめて公開し、字句索引と `extraction_done` を更新して途中状態を消します。 公開時の Entity の行番号は、`contents` のチャンク番号順、同じチャンクでは応答の `entities` 配列順に並びます。この順序で同名候補を選ぶので、チャンクの応答順を入れ替えても比較元と候補の組は同じです。

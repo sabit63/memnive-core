@@ -85,9 +85,10 @@ pub enum LlmRejection {
     EmptyReferences,
     /// A reference identifies no item in the input.
     UnknownReference,
-    /// An ID occurs more than once in a single reference list.
+    /// An ID occurs more than once in a single reference list. Repeated target
+    /// Claims of an Entity are merged instead.
     DuplicateReference,
-    /// A time basis or target Claim is absent from the item's own references.
+    /// A time basis is absent from its Claim's own Memory references.
     UnrelatedReference,
     /// The referenced input text does not support the proposed name.
     NameNotGrounded,

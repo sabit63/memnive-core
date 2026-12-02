@@ -427,10 +427,10 @@ impl Accepted {
         }
 
         seen.clear();
-        let claim_texts: HashMap<_, _> = input
-            .claims
+        let claim_texts: HashMap<_, _> = rows
             .iter()
-            .map(|claim| (claim.id.as_str(), claim.text.as_str()))
+            .copied()
+            .zip(input.claims.iter().map(|claim| claim.text.as_str()))
             .collect();
         let mut entities = Vec::new();
         for Object(entity) in response.entities {
@@ -449,18 +449,23 @@ impl Accepted {
             if entity.claim_ids.is_empty() {
                 return Ok(Err(LlmRejection::EmptyReferences));
             }
-            let claims = match references(&entity.claim_ids)? {
+            let mut claims = match references(&entity.claim_ids)? {
                 Ok(claims) => claims,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let targets = match references(&entity.target_claim_ids)? {
-                Ok(targets) => targets,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            let claims_set: HashSet<_> = claims.iter().copied().collect();
-            let targets: HashSet<_> = targets.into_iter().collect();
-            if !targets.is_subset(&claims_set) {
-                return Ok(Err(LlmRejection::UnrelatedReference));
+            // A target is also related to the Entity, so a target missing from
+            // claimIds is added to them, and a repeated target counts once. The
+            // prompt asks for a subset, but the schema cannot express one.
+            let mut claims_set: HashSet<_> = claims.iter().copied().collect();
+            let mut targets = HashSet::new();
+            for id in &entity.target_claim_ids {
+                writer.check()?;
+                let Some(&row) = claim_ids.get(id.as_str()) else {
+                    return Ok(Err(LlmRejection::UnknownReference));
+                };
+                if targets.insert(row) && claims_set.insert(row) {
+                    claims.push(row);
+                }
             }
             // A name must be grounded in its Claims: a blank name, or a name with
             // letters or digits that share none with the Claims' text, rejects the
@@ -470,9 +475,8 @@ impl Accepted {
             }
             let name_chars = grounding_chars([entity.name.as_str()]);
             if !name_chars.is_empty()
-                && name_chars.is_disjoint(&grounding_chars(
-                    entity.claim_ids.iter().map(|id| claim_texts[id.as_str()]),
-                ))
+                && name_chars
+                    .is_disjoint(&grounding_chars(claims.iter().map(|row| claim_texts[row])))
             {
                 return Ok(Err(LlmRejection::NameNotGrounded));
             }

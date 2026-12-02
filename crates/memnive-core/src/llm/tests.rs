@@ -1952,13 +1952,8 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         ("/entities/0/description", json!("one\0two"), TextInvalid),
         (
             "/entities/0/targetClaimIds",
-            json!(["c2"]),
-            UnrelatedReference,
-        ),
-        (
-            "/entities/0/targetClaimIds",
-            json!(["c1", "c1"]),
-            DuplicateReference,
+            json!(["c9"]),
+            UnknownReference,
         ),
         ("/entities/0/claimIds", json!(["c9"]), UnknownReference),
         ("/entities/0/id", json!("e00"), IdInvalid),
@@ -2081,6 +2076,73 @@ fn contents_entity_names_must_share_alphanumeric_characters_with_referenced_clai
     assert!(accepted(&response), "{response}");
     assert_eq!(save(&db, &prepared.ticket, &response), Published);
     assert_eq!(db.count("entity"), 5);
+}
+
+#[test]
+fn contents_adds_targets_missing_from_claim_ids_and_merges_repeated_targets() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let id = db.memory(scope, "source");
+    let key = TargetKey::of_group(id.into());
+    let plan = prepare(&db, Stage::Plan, scope, key, LIMIT);
+    assert_eq!(
+        save(
+            &db,
+            &plan.ticket,
+            extracted(&[
+                claim("c1", "「汐針」は流量センサーです。", &["m1"]),
+                claim("c2", "vault-p is next to the entrance.", &["m1"]),
+            ])
+        ),
+        Saved
+    );
+    let prepared = prepare(&db, Stage::Contents, scope, key, LIMIT);
+    let Built::Contents(contents) = built(&db, &prepared) else {
+        panic!("expected Contents input");
+    };
+    let accepts = |response: &str| {
+        db.write(&Cancel::new(), |writer| {
+            super::contents::accepts_response(writer, &contents.input, response)
+        })
+        .unwrap()
+    };
+    let response = |targets: Value| {
+        json!({
+            "topics": [],
+            "entities": [{"id":"e1", "name":"VAULT-P", "description":null,
+                          "claimIds":["c1"], "targetClaimIds":targets}],
+        })
+        .to_string()
+    };
+
+    let without_target = response(json!([]));
+    assert!(!accepts(&without_target));
+    assert_eq!(
+        save(&db, &prepared.ticket, &without_target),
+        Invalid(NameNotGrounded)
+    );
+    assert_eq!(db.count("section"), 0);
+    assert_eq!(db.count("entity"), 0);
+
+    let with_repeated_target = response(json!(["c2", "c2"]));
+    assert!(accepts(&with_repeated_target));
+    assert_eq!(
+        save(&db, &prepared.ticket, &with_repeated_target),
+        Published
+    );
+    assert_eq!(db.count("entity_claim"), 2);
+    for (text, is_target) in [
+        ("「汐針」は流量センサーです。", 0),
+        ("vault-p is next to the entrance.", 1),
+    ] {
+        assert_eq!(
+            db.query_i64(&format!(
+                "SELECT ec.is_target FROM entity_claim ec
+                 JOIN claim c ON c.row_id = ec.claim_row_id WHERE c.text = '{text}'"
+            )),
+            is_target
+        );
+    }
 }
 
 #[test]

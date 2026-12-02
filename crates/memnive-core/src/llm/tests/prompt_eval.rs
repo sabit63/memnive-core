@@ -1337,7 +1337,7 @@ mod tests {
 
     #[test]
     fn saveability_matches_save_llm_response_for_all_stages() {
-        use LlmRejection::{ChoiceInvalid, TimeInvalid, UnknownReference, UnrelatedReference};
+        use LlmRejection::{ChoiceInvalid, DuplicateReference, TimeInvalid, UnknownReference};
 
         let db = TestDb::new();
         let scope = db.scope("prompt-eval-contract");
@@ -1385,8 +1385,8 @@ mod tests {
         });
         let mut unknown_claim = contents.clone();
         unknown_claim["topics"][0]["claimIds"] = json!(["c99"]);
-        let mut wrong_target = contents.clone();
-        wrong_target["entities"][0]["targetClaimIds"] = json!(["c2"]);
+        let mut duplicate_claim = contents.clone();
+        duplicate_claim["entities"][0]["claimIds"] = json!(["c1", "c1"]);
         compare_with_save(
             &db,
             scope,
@@ -1394,7 +1394,7 @@ mod tests {
             &contents,
             &[
                 (unknown_claim, UnknownReference),
-                (wrong_target, UnrelatedReference),
+                (duplicate_claim, DuplicateReference),
             ],
             Published,
         );
