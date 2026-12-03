@@ -1,7 +1,7 @@
 //! Saving, reading and exporting Memories.
 
 use crate::cancel::Cancel;
-use crate::db::{Core, Writer, require_scope, scope_exists};
+use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::{FieldHasher, sha256};
 use crate::ids::{ConversationId, InputId, ScopeId};
@@ -17,7 +17,7 @@ use rusqlite::{OptionalExtension, Row, params};
 /// alone would serve this order, but other reads of `memory_input` would
 /// then pick it over the time-ordered indexes.
 const EXPORT_MEMORIES_SQL: &str = "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, \
-     source_tag, body, conversation_id, row_id FROM memory_input NOT INDEXED \
+     source_tag, conversation_id, body, row_id FROM memory_input NOT INDEXED \
      WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?";
 
 /// Maximum number of raw keys accepted by [`Core::dedupe_scopes`] per call.
@@ -69,12 +69,10 @@ pub struct Memory {
 /// A Memory as it is exported, with every attribute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportedMemory {
-    /// Everything but the body and the conversation.
+    /// Everything but the body.
     pub attributes: MemoryAttributes,
     /// The body exactly as saved.
     pub body: String,
-    /// The conversation it belongs to, if any.
-    pub conversation_id: Option<ConversationId>,
 }
 
 /// The exclusive row position after which an export continues.
@@ -192,16 +190,11 @@ impl Core {
         self.read(cancel, |reader| {
             require_scope(reader, scope_id)?;
             Ok(reader
-                .prepare_cached(
-                    "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, \
-                     source_tag, body FROM memory_input WHERE scope_id = ? AND input_id = ?",
-                )?
+                .prepare_cached(&format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memory_input WHERE scope_id = ? AND input_id = ?"
+                ))?
                 .query_row(params![scope_id, input_id], |row| {
-                    Ok(Memory {
-                        scope_id,
-                        attributes: read_attributes(row)?,
-                        body: row.get(6)?,
-                    })
+                    read_memory(row, scope_id)
                 })
                 .optional()?)
         })
@@ -237,10 +230,10 @@ impl Core {
                         next: Some(ExportPosition(last)),
                     });
                 }
+                let memory = read_memory(row, scope_id)?;
                 memories.push(ExportedMemory {
-                    attributes: read_attributes(row)?,
-                    body: row.get(6)?,
-                    conversation_id: row.get(7)?,
+                    attributes: memory.attributes,
+                    body: memory.body,
                 });
                 last = row.get(8)?;
             }
@@ -255,14 +248,31 @@ impl Core {
 /// How `save_many` reports an input whose Scope the database does not know.
 const UNKNOWN_SCOPE: Invalid = Invalid::new("scope_id", InvalidReason::Unknown);
 
-fn read_attributes(row: &Row<'_>) -> rusqlite::Result<MemoryAttributes> {
-    Ok(MemoryAttributes {
+pub(crate) const MEMORY_COLUMNS: &str =
+    "input_id, owner, occurred_at, saved_at, saved_time_zone, source_tag, conversation_id, body";
+
+pub(crate) fn memory_by_row(reader: &Reader<'_>, row_id: i64) -> Result<Memory> {
+    Ok(reader
+        .prepare_cached(&format!(
+            "SELECT {MEMORY_COLUMNS}, scope_id FROM memory_input WHERE row_id = ?"
+        ))?
+        .query_row([row_id], |row| read_memory(row, row.get(8)?))?)
+}
+
+pub(crate) fn read_memory(row: &Row<'_>, scope_id: ScopeId) -> rusqlite::Result<Memory> {
+    let attributes = MemoryAttributes {
         input_id: row.get(0)?,
         speaker: row.get(1)?,
         occurred_at: row.get(2)?,
         saved_at: row.get(3)?,
         saved_time_zone: row.get(4)?,
         source_tag: row.get(5)?,
+        conversation_id: row.get(6)?,
+    };
+    Ok(Memory {
+        scope_id,
+        attributes,
+        body: row.get(7)?,
     })
 }
 

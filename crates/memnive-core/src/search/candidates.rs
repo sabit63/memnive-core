@@ -66,6 +66,7 @@ pub(super) struct Candidate {
 pub(super) struct Snapshot<'a> {
     pub(super) reader: &'a Reader<'a>,
     pub(super) scopes: &'a str,
+    pub(super) conversation_ids: Option<&'a str>,
     pub(super) known_at: i64,
     pub(super) input: &'a SearchInput,
     pub(super) query_vector: Option<&'a QueryVector>,
@@ -183,6 +184,9 @@ impl Snapshot<'_> {
 
         for kind in [Memory, Claim, Topic, Entity] {
             self.reader.check()?;
+            if self.conversation_ids.is_some() && kind != Memory {
+                continue;
+            }
             let is_entry = matches!(kind, Topic | Entity) && kinds.contains(&Claim);
             if !kinds.contains(&kind) && !is_entry {
                 continue;
@@ -544,6 +548,11 @@ impl Snapshot<'_> {
                 " AND (:from IS NULL OR coalesce(r.occurred_at, r.saved_at) >= :from)
                   AND (:to IS NULL OR coalesce(r.occurred_at, r.saved_at) < :to)",
             );
+            if self.conversation_ids.is_some() {
+                conditions.push_str(
+                    " AND r.conversation_id IN (SELECT unhex(value, '-') FROM json_each(:conversation_ids))",
+                );
+            }
             if !self.input.scope.include_represented {
                 use std::fmt::Write;
                 write!(conditions,
@@ -665,6 +674,9 @@ impl Snapshot<'_> {
         let mut params: Vec<(&str, &dyn ToSql)> =
             vec![(":known_at", &self.known_at), (":scopes", &self.scopes)];
         if kind == Memory {
+            if let Some(ids) = &self.conversation_ids {
+                params.push((":conversation_ids", ids));
+            }
             params.extend([(":from", &period.from as &dyn ToSql), (":to", &period.to)]);
         }
         params

@@ -20,6 +20,7 @@ mod types;
 
 // One module per group of operations. Each owns its input and output types.
 mod api;
+mod conversations;
 mod delete;
 mod entity_profiles;
 mod find;
@@ -38,6 +39,7 @@ mod vector;
 pub mod testing;
 
 pub use cancel::Cancel;
+pub use conversations::*;
 pub use db::Core;
 pub use delete::RebuiltConversations;
 pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};

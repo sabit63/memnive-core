@@ -44,7 +44,7 @@ impl Default for FindTargets {
     }
 }
 
-/// The input of `find`. At least one of words, period or source tag is required.
+/// The input of `find`. Omit the filters to list records of the chosen kinds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FindInput {
     /// The Scopes to read.
@@ -163,9 +163,6 @@ impl Core {
             if cursor.fingerprint != fingerprint {
                 return Err(Error::InvalidCursor);
             }
-        }
-        if input.words.is_none() && input.period.is_none() && input.source_tag.is_none() {
-            return Err(Invalid::new("words", InvalidReason::Empty).into());
         }
 
         let terms = if let Some(text) = &input.words {
