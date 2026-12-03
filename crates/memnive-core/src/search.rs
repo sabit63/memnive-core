@@ -4,7 +4,7 @@ use crate::api::{ApiError, ApiErrorKind, Embedder};
 use crate::cancel::Cancel;
 use crate::db::{self, Core};
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TopicId};
+use crate::ids::{ClaimId, ConversationId, EntityId, InputId, ScopeId, TopicId};
 use crate::knowledge::{ClaimView, ProfileView};
 use crate::model::{MemoryAttributes, Position, TopicCategory};
 use crate::text::index::{Combine, match_expression};
@@ -224,6 +224,8 @@ pub struct SearchInput {
     pub period: Option<Period>,
     /// The exact source tag of a Memory or of evidence for a knowledge record.
     pub source_tag: Option<String>,
+    /// Only return Memories in these conversations (1 to 100 IDs), when supplied.
+    pub conversation_ids: Option<Vec<ConversationId>>,
     /// The kinds and states eligible for results.
     pub scope: SearchScope,
     /// The knowledge conditions.
@@ -503,6 +505,7 @@ struct PreparedSearch {
     terms: Vec<String>,
     expression: Option<String>,
     scopes: String,
+    conversation_ids: Option<String>,
     limit: usize,
 }
 
@@ -517,6 +520,7 @@ impl PreparedSearch {
         Ok(candidates::Snapshot {
             reader,
             scopes: &self.scopes,
+            conversation_ids: self.conversation_ids.as_deref(),
             query_vector: self.query_vector.as_ref(),
             known_at,
             input,
@@ -613,6 +617,9 @@ impl Core {
         }
         let scopes = serde_json::to_string(&scope_ids)
             .map_err(|_| Error::Corrupt("failed to encode search Scopes"))?;
+        let conversation_ids = input.conversation_ids.as_ref().map(|ids| {
+            serde_json::json!(ids.iter().map(ToString::to_string).collect::<Vec<_>>()).to_string()
+        });
         let (query_vector, semantic) = match embedder {
             Some(embedder) if !input.query.trim().is_empty() => {
                 self.embed_query(input, embedder, cancel)?
@@ -625,6 +632,7 @@ impl Core {
             terms,
             expression,
             scopes,
+            conversation_ids,
             limit: limit as usize,
         })
     }

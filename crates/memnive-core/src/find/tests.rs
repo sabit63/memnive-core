@@ -32,7 +32,7 @@ fn memory_ids(page: &FindOutput) -> Vec<InputId> {
 }
 
 #[test]
-fn input_requires_a_filter_and_limit_is_one_through_one_hundred() {
+fn find_validates_source_tag_words_scope_and_limit() {
     let db = TestDb::new();
     let scope = db.scope("validation");
     let cancel = Cancel::new();
@@ -40,9 +40,6 @@ fn input_requires_a_filter_and_limit_is_one_through_one_hundred() {
         scope_ids: vec![scope],
         ..FindInput::default()
     };
-    assert!(
-        matches!(db.find(&input, &cancel), Err(Error::Invalid(invalid)) if invalid.field == "words")
-    );
     for (tag, reason) in [
         (String::new(), InvalidReason::Empty),
         ("記".repeat(501), InvalidReason::TooLong),
@@ -52,7 +49,6 @@ fn input_requires_a_filter_and_limit_is_one_through_one_hundred() {
             Err(Error::Invalid(error)) if error.field == "source_tag" && error.reason == reason));
     }
     input.source_tag = None;
-    input.period = Some(Period::default());
     for limit in [0, 101] {
         input.limit = Some(limit);
         assert!(
@@ -255,7 +251,9 @@ fn all_words_and_whole_tokens_are_required_and_represented_memories_are_kept() {
     let db = TestDb::new();
     let scope = db.scope("lexical");
     let other = db.scope("other");
+    let conversation_id = Some(crate::ConversationId::random());
     let id = db.memory_with(&TestMemory {
+        conversation_id,
         speaker: Some("speaker"),
         occurred_at: Some(10),
         source_tag: Some("source"),
@@ -286,6 +284,7 @@ fn all_words_and_whole_tokens_are_required_and_represented_memories_are_kept() {
     assert_eq!(
         hit.record,
         FindRecord::Memory(MemoryAttributes {
+            conversation_id,
             input_id: id,
             speaker: Some("speaker".into()),
             occurred_at: Some(10),
@@ -812,4 +811,41 @@ fn cursor_expires_when_an_earlier_backup_is_restored_after_removing_the_database
         matches!(result, Err(Error::CursorExpired)),
         "got {result:?}"
     );
+}
+
+#[test]
+fn filterless_find_pages_chosen_targets_at_the_first_page_snapshot() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let other = db.scope("other");
+    let first = memory_at(&db, scope, "old", 1);
+    let claim = db.claim(scope, "visible", &[first]);
+    let _ = db.topic(scope, "unchecked target", &[claim]);
+    let known_at = last_write(&db);
+    let second = memory_at(&db, scope, "new", 2);
+    let _ = db.claim(scope, "published later", &[second]);
+    let _ = memory_at(&db, other, "other Scope", 3);
+    let cancel = Cancel::new();
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        targets: FindTargets {
+            claim: true,
+            ..Default::default()
+        },
+        known_at: Some(known_at),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let page = db.find(&input, &cancel).unwrap();
+    assert_eq!(memory_ids(&page), [second]);
+    input.cursor = Some(page.next_cursor.unwrap());
+    let _ = memory_at(&db, scope, "saved between pages", 0);
+    input.limit = Some(10);
+    let page = db.find(&input, &cancel).unwrap();
+    assert!(page.next_cursor.is_none());
+    let [older, knowledge] = page.hits.as_slice() else {
+        panic!("expected remaining Memory and Claim")
+    };
+    assert!(matches!(&older.record, FindRecord::Memory(attrs) if attrs.input_id == first));
+    assert!(matches!(knowledge.record, FindRecord::Claim { id, .. } if id == claim));
 }

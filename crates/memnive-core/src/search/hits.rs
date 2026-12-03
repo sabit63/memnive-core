@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::ids::ScopeId;
 use crate::knowledge::visibility::published_at;
 use crate::knowledge::{ClaimView, ProfileView};
-use crate::model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
+use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
 use crate::text::lexical::excerpt;
 use crate::types::RecordKind::{Claim, Entity, Memory, Topic};
 
@@ -27,19 +27,7 @@ impl Snapshot<'_> {
         let row_id = candidate.key.row;
         let record = match candidate.key.kind {
             Memory => {
-                let (attributes, body): (_, String) = self.reader.prepare_cached(
-                    "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, source_tag, body
-                     FROM memory_input WHERE row_id = ?",
-                )?.query_row([row_id], |row| {
-                    Ok((MemoryAttributes {
-                        input_id: row.get(0)?,
-                        speaker: row.get(1)?,
-                        occurred_at: row.get(2)?,
-                        saved_at: row.get(3)?,
-                        saved_time_zone: row.get(4)?,
-                        source_tag: row.get(5)?,
-                    }, row.get(6)?))
-                })?;
+                let memory = crate::memory::memory_by_row(self.reader, row_id)?;
                 let anchor = candidate
                     .rerank
                     .map(|best| best.anchor)
@@ -50,8 +38,8 @@ impl Snapshot<'_> {
                             .map(|hit| (hit.start, hit.start.saturating_add(1)))
                     });
                 SearchRecord::Memory {
-                    attributes,
-                    excerpt: excerpt(&body, anchor),
+                    attributes: memory.attributes,
+                    excerpt: excerpt(&memory.body, anchor),
                 }
             }
             Claim => self.claim_hit(&mut candidate)?,

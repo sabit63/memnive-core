@@ -7,7 +7,7 @@ use super::{FindHit, FindRecord, FindTargets};
 use crate::db::Reader;
 use crate::error::{Error, Result};
 use crate::knowledge::visibility::published_at;
-use crate::model::{MemoryAttributes, Position, TopicCategory};
+use crate::model::{Position, TopicCategory};
 use crate::text::index::{Combine, KnowledgeText, match_expression};
 use crate::text::lexical::{self, best_lexical_match, excerpt};
 use crate::types::{Period, RecordKind};
@@ -234,25 +234,14 @@ impl PageKey {
         let id = [self.row_id];
         let kind = self.kind()?;
         let (scope_id, record, text): (_, _, String) = match kind {
-            RecordKind::Memory => reader
-                .prepare_cached(
-                    "SELECT scope_id, input_id, owner, occurred_at, saved_at, saved_time_zone,
-                        source_tag, body FROM memory_input WHERE row_id = ?",
-                )?
-                .query_row(id, |row| {
-                    Ok((
-                        row.get(0)?,
-                        FindRecord::Memory(MemoryAttributes {
-                            input_id: row.get(1)?,
-                            speaker: row.get(2)?,
-                            occurred_at: row.get(3)?,
-                            saved_at: row.get(4)?,
-                            saved_time_zone: row.get(5)?,
-                            source_tag: row.get(6)?,
-                        }),
-                        row.get(7)?,
-                    ))
-                })?,
+            RecordKind::Memory => {
+                let memory = crate::memory::memory_by_row(reader, self.row_id)?;
+                (
+                    memory.scope_id,
+                    FindRecord::Memory(memory.attributes),
+                    memory.body,
+                )
+            }
             RecordKind::Claim => {
                 let (scope, claim_id, position, text): (_, _, Option<String>, _) = reader
                     .prepare_cached(

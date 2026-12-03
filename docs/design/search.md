@@ -30,22 +30,24 @@
 
 ## 読取りの操作
 
-`core` の読取りの操作は次の 9 つです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。続きの要求では、消された Scope を `find`・`related`・`profiles` は空として扱い、`profile_history` は `None` を返します。
+`core` の読取りの操作は次のとおりです。どれも呼び出し側が読取り Scope ID を渡し、`core` は渡された Scope だけを読みます。知らない Scope ID（消している途中の Scope を含みます）は `UnknownScope` で拒みます。続きの要求では、消された Scope を `find`・`related`・`profiles` は空として扱い、`profile_history` は `None` を返します。
 
 | 操作 | 答える問い | 返すもの |
 | --- | --- | --- |
-| `find` | この語は、どこに出てくるか | 渡した語をすべて含む記録を、新しい順に、漏れなく。抜粋付き。cursor で続きを辿れます |
-| `search` | この話題について何が分かっているか | 字句・意味・関係の近さを合わせた近い順の上位。続きのページはなく、候補の数を返します |
+| `find` | どんな記録があり、この語はどこに出てくるか | 選んだ種類の記録を、新しい順に、抜粋付きで返します。語・期間・Source タグで絞れます。cursor で続きを辿れます |
+| `search` | この話題について何が分かっているか | 字句・意味・関係の近さを合わせた近い順の上位。会話 ID を渡すと、その会話の原文だけを候補にします。続きのページはなく、候補の数を返します |
 | `related` | この記録から関係を 1 歩たどると何があるか | 起点の記録から関係を 1 歩たどった記録を、新しい順に、漏れなく。検索語は使いません。cursor で続きを辿れます |
 | `profiles` | どんな共通プロフィールがあるか | 所属している Entity の数、名前、履歴を開くための Entity。語で絞り、最後に Entity が加わった順にページで読みます |
 | `profile_history` | このプロフィールのグラフはどう変わったか | 名前の版、所属した Entity、その Claim・Topic を、グラフに現れる期間付きで返します |
+| `recent_conversations` | 最近どんな会話があったか | 最後の発言が新しい順に、Scope ID・会話 ID・見える原文の件数と、最初と最後の発言の属性・抜粋を返します |
+| `conversation_context` | この原文の前後で何を話したか | 起点と同じ Scope・会話の前後の原文を、発言順に全文で返します |
 | `get` | この原文の全文は | 1 件の Memory の全文と属性 |
 | `get_knowledge` | この Claim・Topic・Entity の中身は | 指定した記録時点で見える 1 件の知識 |
 | `export_memories` | Scope の原文をすべて | Memory を `row_id` の順に、すべての属性と全文で。ページごと |
 | `list_conversations` | Scope にどの会話があり、抽出はどこまで済んだか | 最初の Memory の時刻順に、会話の ID・最初の入力 ID・最初と最後の時刻・件数・抽出の状態・古いかどうかをページで返します。選んだ会話は `rebuild_conversations` でまとめて作り直せます（[会話セッションの一覧](llm-execution.md#会話セッションの一覧)） |
 
 - `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さを調べるときは、呼び出し側が `search` に `Embedder` を渡します。`core` は入力と接続先を確かめ、検索語を区切らずにそのまま 1 回送ります。通信中は読取り接続を占めず、応答の後に検索の読取りを始めます。
-- `core` は読取りの結果を保存しません。続きの位置は呼び出し側が持ち回ります。`find`・`related`・`profiles`・`profile_history` の cursor は文字列、`export_memories` と `list_conversations` は位置を表す値です。同じ会話の前後の発言を読む操作は最初の版には入れていません。
+- `core` は読取りの結果を保存しません。続きの位置は呼び出し側が持ち回ります。`find`・`related`・`profiles`・`profile_history` の cursor は文字列、`export_memories` と `list_conversations` は位置を表す値です。`recent_conversations` と `conversation_context` は cursor を返しません。
 
 ## 構成と検索対象
 
@@ -97,7 +99,7 @@ Vector の近さは検索の候補を増やすだけで、Entity の同一性や
 
 ## 探す（`find`）
 
-`find` は、語・期間・Source タグのどれか 1 つがあれば使えます。複数指定すると、すべての条件に合う記録を返します（[find.rs](../../crates/memnive-core/src/find.rs)）。
+`find` は、語・期間・Source タグをすべて省くと、選んだ種類の見える記録を新しい順にページで返します。条件を指定すると、そのすべてに合う記録に絞ります（[find.rs](../../crates/memnive-core/src/find.rs)）。
 
 - **語**: 語の抽出を通した語をすべて含む記録を集めます（AND）。抽出すると語が 1 つも残らないとき（ストップワードだけのときなど）は一致なしを返します。空の文字列と NUL を含む文字列は拒みます。
 - **期間**: 並べる順に使う時刻（下の表）で判定します。開始を含み、終わりを含みません。開始が終わり以降の期間は拒みます。
@@ -141,6 +143,8 @@ cursor は DB に保存せず、文字列にして返します（[find/cursor.rs
 ## 思い出す（`search`）
 
 `search` は検索語が必須です（[search.rs](../../crates/memnive-core/src/search.rs)）。空の文字列と NUL を含む文字列は拒みます。件数は 1〜100 で、既定は 20 です。
+
+`conversation_ids` に会話 ID を 1〜100 件渡すと、指定した Scope にある、その会話 ID の原文だけを候補にします。直後の発言を候補に加えるときも同じ条件を使います。会話 ID のない原文と Claim・Topic・Entity は結果に含めません。省略すると会話を問いません。
 
 `source_tag` を指定すると、関係をたどって候補を集めた後で、Source タグが一致する記録だけを返します。種類ごとの条件は [`find` の表](#探すfind) と同じです。
 
@@ -275,7 +279,7 @@ Entity の保存時に候補の組を作る下限も同じ尺度を使います�
 
 | 種類 | 記録の中身 |
 | --- | --- |
-| 原文 | 属性（入力 ID・話者・発言日時・保存時刻とタイムゾーン・Source タグ）と抜粋。抜粋は最大 1,000 字です。基準は、[原文の並べ替え](#原文の並べ替え)で値の一番高い片の窓（検索語がなければ片の先頭）です。並べ替えで採点しなかった原文は、字句の一致箇所、なければ一番似ている片の先頭を基準にします |
+| 原文 | 属性（入力 ID・会話 ID・話者・発言日時・保存時刻とタイムゾーン・Source タグ）と抜粋。抜粋は最大 1,000 字です。基準は、[原文の並べ替え](#原文の並べ替え)で値の一番高い片の窓（検索語がなければ片の先頭）です。並べ替えで採点しなかった原文は、字句の一致箇所、なければ一番似ている片の先頭を基準にします |
 | Claim | 本文・位置付け・適用期間・発生時刻・根拠の区間（記録時点で見える原文だけ）・公開した時刻と、所属する Topic、関係する Entity の呼称 |
 | Topic | 見出し・分類・記録時点で見える所属 Claim の ID（Claim の行番号順）・公開した時刻。本文は `get_knowledge` で読みます |
 | Entity | 呼称・説明・公開した時刻と、記録時点の共通プロフィール（名前・作った Entity の説明・メンバー） |
@@ -421,20 +425,25 @@ if let Some(hit) = page.hits.first() {
 
 記録時点（`known_at`）は、どの記録が見えるかを決める軸です。原文の発言日時、記録時点、内容の適用期間は別の軸です。
 
-- **既定と切り詰め**: 省略すると、DB に持つ最後の記録の時刻（`core_state` の `last_write_at`）にします。それより後の時刻を渡しても最後の記録の時刻に切り詰めます。負の値は拒みます。`find`・`search`・`related`・`profiles`・`profile_history` は切り詰めた後の値を結果に付けて返します。
+- **既定と切り詰め**: 省略すると、DB に持つ最後の記録の時刻（`core_state` の `last_write_at`）にします。それより後の時刻を渡しても最後の記録の時刻に切り詰めます。負の値は拒みます。`find`・`search`・`related`・`profiles`・`profile_history`・`recent_conversations`・`conversation_context` は切り詰めた後の値を結果に付けて返します。
 - **知識の可視性**: 記録時点までに公開された Claim・Topic・Entity と、記録時点で開いている共通プロフィールの所属・名前（`known_from` が記録時点以前で、`known_to` がないか記録時点より後のもの）が見えます（[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs)）。
-- **原文の可視性**: `search` と `related` は原文も保存時刻が記録時点以前のものだけを見ます。`find` は原文を最初のページの時点の最大の `row_id` で決めます。
+- **原文の可視性**: `search`・`related`・`recent_conversations`・`conversation_context` は原文も保存時刻が記録時点以前のものだけを見ます。`find` は原文を最初のページの時点の最大の `row_id` で決めます。
 - **記録時間の開始（`known_since`）**: `search` は `known_since` を渡すと `(known_since, 切り詰めた後の known_at]` に新たに可視になった記録だけに結果を絞ります。負の値と明示指定された `known_at` より大きい値は拒み、切り詰め後の `known_at` 以上のときは空結果を返します。
 - **単調性**: 記録の時刻を付ける書込み（保存・公開・判断・失効など）は、最後の記録の時刻を同じトランザクションで進め、システムの時計が戻ってもその 1 ミリ秒後以降の時刻で書きます。Scope の名前や別名の更新のように時刻を付けない書込みは進めません。そのため、固定した記録時点以下の時刻で後から公開や失効が記録されることはありません。
 - **削除と Vector**: 忘却と作り直しで消した記録は、過去の記録時点でも戻りません。Vector は記録時点の対象にしないため、後から Vector が届くと同じ記録時点でも意味の順位は変わります。
 
 ## 取得と書き出し
 
+`recent_conversations` と `conversation_context` は、記録時点までに保存した原文を使います。会話は Scope ID と会話 ID の組で区別します。会話内では発言日時（なければ保存時刻）の古い順、同じ時刻では `row_id` の小さい順に並べます。
+
+- `recent_conversations` は会話 ID のある原文を数えます。最後の発言の時刻が同じ会話は、その発言の `row_id` の大きい順です。件数は 1〜100 で、既定は 10 です。両端の抜粋は語を省いた `find` と同じく先頭から取ります。
+- `conversation_context` は Scope ID と入力 ID で起点を選び、前後をそれぞれ 0〜50 件返します。`anchor` は結果の中の起点の位置（0 始まり）です。`more_before` と `more_after` は、その側にまだ見える発言があるかを表します。会話 ID がない原文は起点だけを返し、起点が指定した Scope・記録時点で見えなければ `None` を返します。
+
 | 操作 | 動き |
 | --- | --- |
 | `get` | Scope ID と入力 ID の両方が一致する行の全文と属性を返します。別の Scope の行と存在しない行は同じ `None` です。本文が大きくても全文を返します |
 | `get_knowledge` | Scope ID・種類・ID・記録時点を渡し、その時点で見える 1 件を返します。別の Scope の記録・存在しない記録・その時点で見えない記録は同じ `None` です（[knowledge.rs](../../crates/memnive-core/src/knowledge.rs)） |
-| `export_memories` | Scope の Memory を `row_id` の順に、すべての属性・全文・会話 ID で返します。件数は 1〜100 で続きの位置を返します。続きの位置は前のページの最後の `row_id` だけなので、`find` の cursor と違って範囲を固定せず、後から保存された Memory も続きのページに入ります。Claim・Topic・Entity・Vector は返しません |
+| `export_memories` | Scope の Memory を `row_id` の順に、すべての属性（会話 ID を含みます）と全文で返します。件数は 1〜100 で続きの位置を返します。続きの位置は前のページの最後の `row_id` だけなので、`find` の cursor と違って範囲を固定せず、後から保存された Memory も続きのページに入ります。Claim・Topic・Entity・Vector は返しません |
 
 `get_knowledge` が返す中身は次のとおりです。
 
@@ -452,7 +461,7 @@ if let Some(hit) = page.hits.first() {
 - **削除の後の読み直し**: 記録を消す書込みは、`COMMIT` の前と後で削除の回数を進めます。
   - 読取りは、試行が成功した後に回数が試行の前と違えば、削除の後の状態で読み直します（確認のときに削除の `COMMIT` が進行中でも読み直します）。読取り自体のエラーは読み直さずにそのまま返します。
   - 専用のスレッドが名前のない Scope の中身を消す書込みは、どの操作からも読めない記録なので読み直しを起こしません。
-  - 対象は `find`・`search`・`related`・`profiles`・`profile_history`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
+  - 対象は `find`・`search`・`related`・`profiles`・`profile_history`・`recent_conversations`・`conversation_context`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
   - 確認より前に確定した削除は必ず反映され、確認の直後に確定した削除はその読取りには反映されません。返し終えた結果を持ち越さないのは呼び出し側の役目です。
 - **消している途中の Scope**: `delete_scope` と `clear_scope` の中身は専用のスレッドが後から消しますが、名前のない Scope の記録はどの操作からも読めません。
 
@@ -489,6 +498,7 @@ LLM の段階を Vector なしで進める構成は想定しません。LLM の�
 | `search` の条件と結果 | [search/conditions.rs](../../crates/memnive-core/src/search/conditions.rs)、[search/hits.rs](../../crates/memnive-core/src/search/hits.rs) |
 | `related` | [related.rs](../../crates/memnive-core/src/related.rs)、[related/cursor.rs](../../crates/memnive-core/src/related/cursor.rs)。1 歩先の SQL は `related_to` と共通の [search/relations.rs](../../crates/memnive-core/src/search/relations.rs) |
 | 語の抽出・索引・照合・抜粋 | [text/words.rs](../../crates/memnive-core/src/text/words.rs)、[text/index.rs](../../crates/memnive-core/src/text/index.rs)、[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs) |
+| 会話の一覧と前後の発言 | [conversations.rs](../../crates/memnive-core/src/conversations.rs) |
 | 取得と書き出し | [memory.rs](../../crates/memnive-core/src/memory.rs)、[knowledge.rs](../../crates/memnive-core/src/knowledge.rs)、[knowledge/read.rs](../../crates/memnive-core/src/knowledge/read.rs)、[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs) |
 | `profiles` | [profiles.rs](../../crates/memnive-core/src/profiles.rs)。一覧と履歴の cursor は [profiles/cursor.rs](../../crates/memnive-core/src/profiles/cursor.rs) |
 | `profile_history` | [profile_history.rs](../../crates/memnive-core/src/profile_history.rs)、[期間の計算](../../crates/memnive-core/src/profile_history/period.rs)、[関連する記録](../../crates/memnive-core/src/profile_history/graph.rs) |

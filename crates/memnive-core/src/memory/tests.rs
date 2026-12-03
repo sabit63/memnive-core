@@ -212,7 +212,10 @@ fn save_accepts_a_conversation_id_used_as_an_input_id_in_another_scope() {
     let id = db.save(&new, &cancel).unwrap();
     let page = db.export_memories(other, 1, None, &cancel).unwrap();
     assert_eq!(page.memories[0].attributes.input_id, id);
-    assert_eq!(page.memories[0].conversation_id, Some(conversation));
+    assert_eq!(
+        page.memories[0].attributes.conversation_id,
+        Some(conversation)
+    );
 }
 
 #[test]
@@ -496,7 +499,6 @@ fn export_pages_in_row_order_with_full_attributes() {
         [ExportedMemory {
             attributes: db.get(scope, first, &cancel).unwrap().unwrap().attributes,
             body: saved.body.into(),
-            conversation_id: saved.conversation_id,
         }]
     );
     let next = page.next.unwrap();

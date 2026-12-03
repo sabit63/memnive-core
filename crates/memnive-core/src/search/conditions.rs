@@ -10,6 +10,14 @@ use crate::text::validate_text;
 use crate::types::RecordKind;
 
 pub(super) fn validate(input: &SearchInput) -> Result<()> {
+    if let Some(ids) = &input.conversation_ids {
+        if ids.is_empty() {
+            return Err(Invalid::new("conversation_ids", InvalidReason::Empty).into());
+        }
+        if ids.len() > 100 {
+            return Err(Invalid::new("conversation_ids", InvalidReason::TooLong).into());
+        }
+    }
     if let Some(tag) = &input.source_tag {
         validate_text("source_tag", tag, 500)?;
     }

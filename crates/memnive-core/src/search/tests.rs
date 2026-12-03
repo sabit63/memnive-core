@@ -3551,3 +3551,77 @@ fn rerank_bm25_normalization_includes_chunks_without_lexical_matches() {
         assert!((hit.channels[0].raw_score.unwrap() - score).abs() < 1e-12);
     }
 }
+
+#[test]
+fn conversation_ids_filter_direct_semantic_and_propagated_memory_hits() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let other = db.scope("other");
+    let first = ConversationId::random();
+    let second = ConversationId::random();
+    let save = |scope_id, conversation_id, body| {
+        db.memory_with(&TestMemory {
+            conversation_id,
+            ..TestMemory::new(scope_id, body)
+        })
+    };
+    let question = save(scope, Some(first), "beacon");
+    let reply = save(scope, Some(first), "reply");
+    let semantic = save(scope, Some(second), "different words");
+    let outside = save(scope, Some(ConversationId::random()), "beacon");
+    let _ = save(scope, None, "beacon");
+    let _ = save(other, Some(first), "beacon");
+    let claim = db.claim(scope, "beacon", &[question]);
+    let _ = db.topic(scope, "beacon", &[claim]);
+    let _ = db.entity(scope, "beacon", None, &[(claim, true)]);
+    let target = target();
+    for id in [semantic, outside] {
+        db.vector(&target, VectorSubjectId::Memory(id), &[1.0, 0.0]);
+    }
+    let mut req = input(scope, "beacon");
+    req.scope = SearchScope {
+        kinds: vec![
+            RecordKind::Memory,
+            RecordKind::Claim,
+            RecordKind::Entity,
+            RecordKind::Topic,
+        ],
+        include_represented: true,
+    };
+    req.conversation_ids = Some(vec![first, second]);
+    req.known_at = Some(last_write(&db));
+    let _ = save(scope, Some(first), "later beacon");
+    let out = run_with(&db, &req, &fixed(target));
+    assert_eq!(out.candidates, 3);
+    let hits: Vec<_> = out
+        .hits
+        .iter()
+        .map(|hit| {
+            let SearchRecord::Memory { attributes, .. } = &hit.record else {
+                panic!("expected only Memories")
+            };
+            (attributes.input_id, attributes.conversation_id)
+        })
+        .collect();
+    for expected in [
+        (question, Some(first)),
+        (reply, Some(first)),
+        (semantic, Some(second)),
+    ] {
+        assert!(hits.contains(&expected), "{hits:?}");
+    }
+    req.conversation_ids = Some(vec![first; 100]);
+    assert_eq!(run(&db, &req).candidates, 2);
+    req.scope.kinds = vec![RecordKind::Claim, RecordKind::Entity, RecordKind::Topic];
+    assert!(run(&db, &req).hits.is_empty());
+    for (ids, reason) in [
+        (vec![], InvalidReason::Empty),
+        (vec![first; 101], InvalidReason::TooLong),
+    ] {
+        req.conversation_ids = Some(ids);
+        assert!(
+            matches!(db.search(&req, None, &Cancel::new()), Err(Error::Invalid(value))
+            if value == Invalid::new("conversation_ids", reason))
+        );
+    }
+}
