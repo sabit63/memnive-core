@@ -321,7 +321,8 @@ pub struct SearchHit {
     pub record: SearchRecord,
     /// The IDF-weighted share of query terms in the best matching passage, or zero.
     pub lexical: f64,
-    /// The measured Vector similarity for a direct match, if available.
+    /// The measured Vector similarity for a direct match, if available. A Memory
+    /// that reranking added only through conversation propagation has none.
     pub similarity: Option<f64>,
     /// One or more requested conditions could not be established.
     pub unverified: bool,
