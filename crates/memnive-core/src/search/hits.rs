@@ -41,9 +41,9 @@ impl Snapshot<'_> {
                     }, row.get(6)?))
                 })?;
                 let anchor = candidate
-                    .lexical
-                    .as_ref()
-                    .map(|hit| (hit.start, hit.end))
+                    .rerank
+                    .map(|best| best.anchor)
+                    .or_else(|| candidate.lexical.as_ref().map(|hit| (hit.start, hit.end)))
                     .or_else(|| {
                         candidate
                             .semantic

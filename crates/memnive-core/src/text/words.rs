@@ -13,7 +13,7 @@
 //! For indexed text, a segment outside a Japanese run also gives its parts
 //! at runs of `.`, `_` and `:`, including characters normalized to those
 //! forms. A run between two decimal digits stays within its part. Each part
-//! is analyzed on its own. Queries keep their words whole, so `words` finds
+//! is analyzed on its own. First-stage lexical queries keep their words whole, so `words` finds
 //! `words.rs` and `words.rs` finds only `words.rs`.
 //!
 //! Spaces and punctuation end a run, so a run never crosses the end of a
@@ -53,6 +53,14 @@ pub(crate) struct Token<'a> {
 /// Returns [`Error::Analysis`] if the morphological analysis fails.
 pub(crate) fn words(text: &str) -> Result<Vec<String>> {
     Ok(distinct_terms(tokens(text)?))
+}
+
+/// Indexed terms for reranking, plus the unfiltered token count used for BM25 length.
+pub(crate) fn rerank_tokens(text: &str) -> Result<(Vec<Token<'_>>, usize)> {
+    let mut tokens = index_tokens(text)?;
+    let dl = tokens.len();
+    tokens.retain(|token| is_term(&token.key));
+    Ok((tokens, dl))
 }
 
 /// Extracts distinct index terms, including parts, in encounter order.

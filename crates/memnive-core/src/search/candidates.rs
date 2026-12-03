@@ -53,6 +53,7 @@ pub(super) struct Candidate {
     pub(super) known_from: i64,
     pub(super) lexical: Option<LexicalMatch>,
     pub(super) semantic: Option<SemanticMatch>,
+    pub(super) rerank: Option<super::rerank::BestChunk>,
     pub(super) claim_times: Option<ClaimTimes>,
     pub(super) overlap: Option<OverlapScore>,
     pub(super) recency: Option<u128>,
@@ -99,7 +100,8 @@ impl Snapshot<'_> {
         limit: usize,
         semantic: SemanticSearch,
     ) -> Result<super::SearchExplainOutput> {
-        let weights = Channel::ALL.map(Channel::weight);
+        let weights =
+            Channel::ALL.map(|ch| ch.weight(self.options.rerank.map_or(0.0, |p| p.channel_weight)));
         let (hits, candidates) =
             self.search_hits(terms, expression, limit, |candidate, profiles| {
                 let fused = candidate.fused;
@@ -160,7 +162,7 @@ impl Snapshot<'_> {
         }
         let matches = self.collect_matches(terms, expression, query, minimum)?;
         let entry_ranks = self.claim_entry_ranks(&matches, minimum)?;
-        self.rank_candidates(matches, &entry_ranks, minimum)
+        self.rank_candidates(matches, &entry_ranks, minimum, query)
     }
 
     fn collect_matches(
@@ -302,7 +304,7 @@ impl Snapshot<'_> {
             minimum,
             self.options.tied_direct_ranks,
         )?;
-        rank::fuse_and_sort(self.reader, &mut topic_entity_entries)?;
+        rank::fuse_and_sort(self.reader, &mut topic_entity_entries, Candidate::fuse)?;
         self.related_claim_entry_ranks(&topic_entity_entries)
     }
 
@@ -311,6 +313,7 @@ impl Snapshot<'_> {
         mut matches: HashMap<Key, Matches>,
         related: &HashMap<Key, usize>,
         minimum: f64,
+        query: Option<&QueryVector>,
     ) -> Result<Vec<Candidate>> {
         for &key in related.keys() {
             self.reader.check()?;
@@ -352,17 +355,6 @@ impl Snapshot<'_> {
                 candidate.overlap =
                     rank::compute_overlap(range, mode, &times.valid_from, &times.valid_to);
             }
-            if let Some(axis) = recency_axis {
-                candidate.recency = rank::compute_recency(
-                    axis,
-                    self.known_at,
-                    self.input.conditions.validity,
-                    &candidate,
-                );
-            }
-            if let Some(target) = near_time {
-                candidate.proximity = rank::compute_proximity(target, &candidate);
-            }
             if candidate.unverified {
                 unverified.push(candidate);
             } else {
@@ -377,16 +369,78 @@ impl Snapshot<'_> {
             if overlap_spec.is_some() {
                 rank::overlap_ranks(self.reader, group)?;
             }
-            if recency_axis.is_some() {
-                rank::recency_ranks(self.reader, group)?;
+            self.temporal_ranks(group)?;
+            rank::fuse_and_sort(self.reader, group, Candidate::fuse)?;
+            if let Some(params) = self.options.rerank {
+                self.rerank_memory_slots(group, query, &filters, params)?;
             }
-            if near_time.is_some() {
-                rank::proximity_ranks(self.reader, group)?;
-            }
-            rank::fuse_and_sort(self.reader, group)?;
         }
         verified.append(&mut unverified);
         Ok(verified)
+    }
+
+    /// Rank time preferences within the supplied group, including any newly added successors.
+    pub(super) fn temporal_ranks(&self, group: &mut [Candidate]) -> Result<()> {
+        if !self.options.temporal_ranking {
+            return Ok(());
+        }
+        if let Some(axis) = self.input.ranking.recency {
+            for candidate in &mut *group {
+                candidate.recency = rank::compute_recency(
+                    axis,
+                    self.known_at,
+                    self.input.conditions.validity,
+                    candidate,
+                );
+            }
+            rank::recency_ranks(self.reader, group)?;
+        }
+        if let Some(target) = self.input.ranking.near_time {
+            for candidate in &mut *group {
+                candidate.proximity = rank::compute_proximity(target, candidate);
+            }
+            rank::proximity_ranks(self.reader, group)?;
+        }
+        Ok(())
+    }
+
+    /// Select the immediate visible successor before applying eligibility filters.
+    pub(super) fn successor(
+        &self,
+        source: &Candidate,
+        filters: &Filters<'_>,
+    ) -> Result<Option<Candidate>> {
+        use rusqlite::OptionalExtension;
+        let sql = format!(
+            "SELECT r.row_id FROM memory_input AS r WHERE r.row_id = (
+                SELECT n.row_id FROM memory_input AS n
+                WHERE n.scope_id = :scope AND n.conversation_id =
+                    (SELECT conversation_id FROM memory_input WHERE row_id = :row)
+                  AND n.saved_at <= :known_at
+                  AND coalesce(n.occurred_at, n.saved_at) >= :at
+                  AND (coalesce(n.occurred_at, n.saved_at), n.row_id) > (:at, :row)
+                ORDER BY coalesce(n.occurred_at, n.saved_at), n.row_id LIMIT 1
+            ) AND {}",
+            self.conditions_sql(Memory)
+        );
+        let period = self.input.period.unwrap_or_default();
+        let mut bindings = self.candidate_params(Memory, &period);
+        bindings.extend([
+            (":scope", &source.scope as &dyn ToSql),
+            (":row", &source.key.row),
+            (":at", &source.at),
+        ]);
+        let row = self
+            .reader
+            .prepare_cached(&sql)?
+            .query_row(bindings.as_slice(), |row| row.get(0))
+            .optional()?;
+        match row {
+            Some(row) => {
+                self.filtered_candidate(Key::new(Memory, row), Matches::default(), filters, &period)
+            }
+            None => Ok(None),
+        }
     }
 
     fn filtered_candidate(
@@ -471,6 +525,7 @@ impl Snapshot<'_> {
             known_from,
             lexical,
             semantic,
+            rerank: None,
             claim_times: None,
             overlap: None,
             recency: None,
@@ -656,6 +711,7 @@ fn explain_channels(
             Channel::Lexical => (candidate.lexical.as_ref().map(|hit| hit.score), None),
             Channel::Semantic => (candidate.semantic.map(|hit| hit.score), None),
             Channel::Relation => (None, None),
+            Channel::Rerank => (candidate.rerank.map(|best| best.score), None),
             Channel::Overlap => match candidate.overlap {
                 Some(overlap) => match overlap.mode {
                     super::ValidPeriodMode::Overlap => {

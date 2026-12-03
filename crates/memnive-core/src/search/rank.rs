@@ -19,10 +19,11 @@ pub(super) enum Channel {
     Overlap = 3,
     Recency = 4,
     Proximity = 5,
+    Rerank = 6,
 }
 
 impl Channel {
-    pub(super) const COUNT: usize = 6;
+    pub(super) const COUNT: usize = 7;
     pub(super) const ALL: [Self; Self::COUNT] = [
         Self::Lexical,
         Self::Semantic,
@@ -30,22 +31,25 @@ impl Channel {
         Self::Overlap,
         Self::Recency,
         Self::Proximity,
+        Self::Rerank,
     ];
 
     pub(super) const fn index(self) -> usize {
         self as usize
     }
 
-    pub(super) const fn weight(self) -> f64 {
+    pub(super) const fn weight(self, rerank_weight: f64) -> f64 {
         match self {
             Self::Lexical | Self::Semantic | Self::Relation | Self::Overlap => 1.0,
             Self::Recency | Self::Proximity => 0.5,
+            Self::Rerank => rerank_weight,
         }
     }
 
     #[cfg(any(test, feature = "testing"))]
     pub(super) const fn to_explain(self) -> super::ExplainChannel {
         match self {
+            Self::Rerank => super::ExplainChannel::Rerank,
             Self::Lexical => super::ExplainChannel::Lexical,
             Self::Semantic => super::ExplainChannel::Semantic,
             Self::Relation => super::ExplainChannel::Relation,
@@ -275,7 +279,11 @@ pub(super) fn direct_ranks(
                 .semantic
                 .filter(|hit| hit.score >= minimum)
                 .map(|hit| hit.score),
-            Channel::Relation | Channel::Overlap | Channel::Recency | Channel::Proximity => None,
+            Channel::Relation
+            | Channel::Overlap
+            | Channel::Recency
+            | Channel::Proximity
+            | Channel::Rerank => None,
         };
         candidates.sort_unstable_by(|a, b| {
             compare_score(score(b), score(a)).then_with(|| a.tie_key().cmp(&b.tie_key()))
@@ -377,10 +385,14 @@ pub(super) fn proximity_ranks(reader: &Reader<'_>, candidates: &mut [Candidate])
     )
 }
 
-pub(super) fn fuse_and_sort(reader: &Reader<'_>, candidates: &mut [Candidate]) -> Result<()> {
+pub(super) fn fuse_and_sort(
+    reader: &Reader<'_>,
+    candidates: &mut [Candidate],
+    fuse: impl Fn(&mut Candidate),
+) -> Result<()> {
     for candidate in &mut *candidates {
         reader.check()?;
-        candidate.fuse();
+        fuse(candidate);
     }
     candidates.sort_unstable_by(|a, b| {
         b.fused
@@ -392,7 +404,9 @@ pub(super) fn fuse_and_sort(reader: &Reader<'_>, candidates: &mut [Candidate]) -
 
 impl Candidate {
     pub(super) fn fuse(&mut self) {
-        self.fuse_with(Channel::ALL.map(Channel::weight));
+        self.fuse_with(
+            Channel::ALL.map(|channel| channel.weight(super::RerankParams::DEFAULT.channel_weight)),
+        );
     }
 
     pub(super) fn fuse_with(&mut self, weights: [f64; Channel::COUNT]) {
