@@ -241,3 +241,26 @@ cargo run --locked --offline -p memnive-core --example search_eval --features te
 1. [`corpus.json`](../../crates/memnive-core/search-cases/corpus.json) または [`queries.json`](../../crates/memnive-core/search-cases/queries.json) を編集します。新しい `targetPhase` を使うときは、[search_eval.rs](../../crates/memnive-core/src/testing/search_eval.rs) の `TARGET_PHASES` にも足します。
 2. テキストを追加・修正した場合は、ローカル Embedding サーバーを起動して `--embed` で [`vectors.json`](../../crates/memnive-core/search-cases/vectors.json) を再生成します（テキストを変えたのに再生成しないと、単体テストが SHA-256 不一致で失敗します）。
 3. `cargo test --offline -p memnive-core --lib testing::search_eval` と `cargo run --offline -p memnive-core --example search_eval --features testing -- --verbose` で整合と指標変化を確認します。
+
+## 手元の DB で Memory の順位を測る
+
+`search_db` にはバックアップなどで作った、一貫した **DB の写し**を渡してください。`Core::open` は書き込み接続も開きます。実データ、問い、出力はリポジトリの外に置きます。
+
+`--cases` は JSON ファイルです。`relevant` に正解の Memory の `input_id` を列挙します。`kinds` の既定は `["memory"]` です。
+
+```json
+[{"id":"q1","query":"障害時の連絡先","relevant":["12345678-1234-4234-8234-123456789abc"],"kinds":["memory"]}]
+```
+
+```sh
+CARGO_BUILD_JOBS=4 cargo run --locked -p memnive-core --example search_db --features testing -- \
+  --db /tmp/evaluation/core.db --cases /tmp/evaluation/cases.json --compare --verbose
+```
+
+`--scope` は複数指定でき、省略すると全 Scope を検索します。通常の検索と同じく、公開済みの Claim が代表する原文は対象外です。DB の Vector を作ったモデルを `--embedding-model`、その接続先を `--embedding-url` で指定します。登録済み接続先が複数あれば、表示された16進の ID から `--target` を選びます。
+
+各問の先頭正解順位（未取得は `-`）、Hit@1、Hit@5、上位 `--limit` 件の MRR、二値関連度の NDCG@5 と、それぞれの平均を表示します。`--compare` の差分は Rerank ありから、ほかの設定をそろえた Rerank なしを引いた値です。片の重み、プール件数、伝播係数などの指定は `--help` で確認できます。
+
+`--ignore <path>` に Memory の `input_id` の JSON 配列（ハイフンあり・なし可）を渡すと、`--db` を読み取り専用で開き、`VACUUM INTO` で一時ディレクトリにコピーします。そのコピーで該当する Memory を Scope ごとに `Core::forget` してから検索し、正解集合からも指定 ID を除きます。一時コピーは終了時に削除します。
+`--limit` は 5〜100 件（既定 10）です。`--verbose` では評価前に削除件数 `ignored` と削除できなかった ID 数 `missing` を一度表示します。`missing` が 1 以上なら通常出力にも表示します。
+正解集合が空の問いは「採点なし」と表示し、平均は採点できた問いだけで計算します。すべての問いが採点なしなら、平均も表示しません。

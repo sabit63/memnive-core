@@ -19,6 +19,12 @@ mod hits;
 mod query_cache;
 mod rank;
 mod relations;
+mod rerank;
+
+#[cfg(any(test, feature = "testing"))]
+pub use rerank::RerankParams;
+#[cfg(not(any(test, feature = "testing")))]
+use rerank::RerankParams;
 
 pub(crate) use candidates::{table as record_table, visible as visible_at};
 pub(crate) use query_cache::QueryVectorCache;
@@ -264,7 +270,7 @@ pub enum SearchRecord {
     Memory {
         /// The attributes of the original input.
         attributes: MemoryAttributes,
-        /// A window around the best lexical hit or the best Vector chunk.
+        /// A window around the best matching passage.
         excerpt: Excerpt,
     },
     /// A Claim with its related knowledge.
@@ -349,6 +355,7 @@ pub struct SearchOutput {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RankOptions {
+    pub(super) rerank: Option<RerankParams>,
     pub(super) idf: bool,
     pub(super) period_overlap: bool,
     pub(super) tied_direct_ranks: bool,
@@ -358,6 +365,7 @@ pub(super) struct RankOptions {
 impl Default for RankOptions {
     fn default() -> Self {
         Self {
+            rerank: Some(RerankParams::DEFAULT),
             idf: true,
             period_overlap: true,
             tied_direct_ranks: true,
@@ -368,8 +376,10 @@ impl Default for RankOptions {
 
 /// Internal ranking feature switches for baseline comparisons in evaluation and tests.
 #[cfg(any(test, feature = "testing"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchEvalOptions {
+    /// Memory reranking parameters, or None to retain direct channel ranks.
+    pub rerank: Option<RerankParams>,
     /// Use IDF-weighted lexical coverage instead of unweighted term coverage.
     pub idf: bool,
     /// Rank `validity: Period` candidates by `(coverage, tightness)`.
@@ -384,6 +394,7 @@ pub struct SearchEvalOptions {
 impl Default for SearchEvalOptions {
     fn default() -> Self {
         Self {
+            rerank: Some(RerankParams::DEFAULT),
             idf: true,
             period_overlap: true,
             tied_direct_ranks: true,
@@ -398,6 +409,7 @@ impl SearchEvalOptions {
     #[must_use]
     pub const fn baseline() -> Self {
         Self {
+            rerank: None,
             idf: false,
             period_overlap: false,
             tied_direct_ranks: false,
@@ -410,6 +422,7 @@ impl SearchEvalOptions {
 impl From<SearchEvalOptions> for RankOptions {
     fn from(options: SearchEvalOptions) -> Self {
         Self {
+            rerank: options.rerank,
             idf: options.idf,
             period_overlap: options.period_overlap,
             tied_direct_ranks: options.tied_direct_ranks,
@@ -422,6 +435,8 @@ impl From<SearchEvalOptions> for RankOptions {
 #[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExplainChannel {
+    /// Chunk scoring and one-step conversation propagation for Memories.
+    Rerank,
     /// Direct IDF-weighted lexical match.
     Lexical,
     /// Direct Vector similarity match.
@@ -442,7 +457,7 @@ pub enum ExplainChannel {
 pub struct ChannelContribution {
     /// The ranking channel.
     pub channel: ExplainChannel,
-    /// The 1-based rank within the hit's verification group.
+    /// The 1-based rank within the verification group (Memory-only for reranked hits).
     pub rank: usize,
     /// The channel weight in weighted RRF.
     pub weight: f64,
@@ -460,7 +475,8 @@ pub struct ChannelContribution {
 pub struct SearchExplainHit {
     /// The regular search hit.
     pub hit: SearchHit,
-    /// The fused weighted RRF score.
+    /// The weighted RRF score used for this hit. Reranked Memories use Memory-only
+    /// scores to fill the original Memory positions within their verification group.
     pub fused: f64,
     /// Active channels that contributed to `fused`.
     pub channels: Vec<ChannelContribution>,
@@ -556,6 +572,9 @@ impl Core {
         options: SearchEvalOptions,
         cancel: &Cancel,
     ) -> Result<SearchExplainOutput> {
+        if let Some(params) = options.rerank {
+            params.validate()?;
+        }
         let prepared = self.prepare_search(input, embedder, cancel)?;
         self.read(cancel, |reader| {
             let snapshot = prepared.snapshot(reader, input, options.into())?;

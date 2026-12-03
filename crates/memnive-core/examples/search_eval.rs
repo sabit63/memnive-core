@@ -199,6 +199,7 @@ fn run() -> Result<(), String> {
 
 fn channel_tag(channel: ExplainChannel) -> &'static str {
     match channel {
+        ExplainChannel::Rerank => "Rerank",
         ExplainChannel::Lexical => "Lex",
         ExplainChannel::Semantic => "Sem",
         ExplainChannel::Relation => "Rel",

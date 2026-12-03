@@ -489,19 +489,58 @@ fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
     let embedder = fixed(target);
     let output = run_with(&db, &request, &embedder);
     assert_eq!(output.semantic, SemanticSearch::Used);
-    // RRF: both gets rank 2 twice; the other two have one rank 1 each.
+    assert_eq!(output.candidates, 3);
     assert_eq!(
         records(&output),
+        [
+            SearchRef::Memory(lexical),
+            SearchRef::Memory(both),
+            SearchRef::Memory(semantic),
+        ]
+    );
+
+    let direct = db
+        .search_explain(
+            &request,
+            Some(&embedder),
+            SearchEvalOptions {
+                rerank: None,
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        direct
+            .hits
+            .iter()
+            .map(|entry| record(&entry.hit))
+            .collect::<Vec<_>>(),
         [
             SearchRef::Memory(both),
             SearchRef::Memory(semantic),
             SearchRef::Memory(lexical),
         ]
     );
-    assert_eq!(output.candidates, 3);
+    assert_eq!(
+        direct.hits[0]
+            .channels
+            .iter()
+            .map(|c| (c.channel, c.rank))
+            .collect::<Vec<_>>(),
+        [(ExplainChannel::Lexical, 2), (ExplainChannel::Semantic, 2)]
+    );
     let expected_both_lexical = 1.0 / (1.0 + (3.0_f64 / 2.0).ln() + 1.0);
-    assert!((output.hits[0].lexical - expected_both_lexical).abs() < 1e-12);
-    assert_eq!(output.hits[0].similarity, Some(0.8));
+    assert!((direct.hits[0].hit.lexical - expected_both_lexical).abs() < 1e-12);
+    assert_eq!(direct.hits[0].hit.similarity, Some(0.8));
+    assert_eq!(
+        (direct.hits[1].hit.lexical, direct.hits[1].hit.similarity),
+        (0.0, Some(1.0))
+    );
+    assert_eq!(
+        (direct.hits[2].hit.lexical, direct.hits[2].hit.similarity),
+        (1.0, Some(0.5))
+    );
     let baseline = db
         .search_explain(
             &request,
@@ -518,12 +557,7 @@ fn combines_lexical_and_semantic_ranks_across_memories_and_reports_scores() {
         ),
         (0.5, Some(0.8))
     );
-    assert_eq!(
-        (output.hits[1].lexical, output.hits[1].similarity),
-        (0.0, Some(1.0))
-    );
-    let hit = &output.hits[2];
-    assert_eq!((hit.lexical, hit.similarity), (1.0, Some(0.5)));
+    let hit = &output.hits[0];
     assert_eq!(hit.scope_id, scope);
     let SearchRecord::Memory {
         attributes,
@@ -1338,19 +1372,20 @@ fn weighted_rrf_sums_largest_contributions_first_and_skips_zero_weights() {
         recency: None,
         proximity: None,
         ranks,
+        rerank: None,
         fused: 0.0,
         unverified: false,
     };
 
-    let mut a = make([Some(3), Some(30), Some(30), None, None, None]);
-    let mut b = make([Some(10), Some(18), Some(31), None, None, None]);
+    let mut a = make([Some(3), Some(30), Some(30), None, None, None, None]);
+    let mut b = make([Some(10), Some(18), Some(31), None, None, None, None]);
     a.fuse();
     b.fuse();
     assert_eq!(a.fused.to_bits(), 0.038_095_238_095_238_1_f64.to_bits());
     assert_eq!(a.fused.to_bits(), b.fused.to_bits());
 
-    let mut c = make([Some(5), Some(1), Some(10), Some(1), None, None]);
-    c.fuse_with([1.0, 0.0, 2.0, 0.5, 0.0, 0.0]);
+    let mut c = make([Some(5), Some(1), Some(10), Some(1), None, None, None]);
+    c.fuse_with([1.0, 0.0, 2.0, 0.5, 0.0, 0.0, 0.0]);
     // Active contributions sorted descending: 2.0/70, 1.0/65, 0.5/61.
     let expected: f64 = (2.0 / 70.0) + (1.0 / 65.0) + (0.5 / 61.0);
     assert_eq!(c.fused.to_bits(), expected.to_bits());
@@ -1379,13 +1414,11 @@ fn idf_is_stable_at_clamped_known_at_and_late_vectors_or_forget_still_affect_res
         let _ = db.memory(other, &format!("commonterm rareterm external {i}"));
         let _ = db.memory(scope, &format!("commonterm rareterm future {i}"));
     }
-    let pinned = run(
-        &db,
-        &SearchInput {
-            known_at: Some(clamped),
-            ..request_base.clone()
-        },
-    );
+    let request = SearchInput {
+        known_at: Some(clamped),
+        ..request_base
+    };
+    let pinned = run(&db, &request);
     assert_eq!(records(&pinned), initial_order);
     let pinned_scores: Vec<u64> = pinned.hits.iter().map(|h| h.lexical.to_bits()).collect();
     assert_eq!(pinned_scores, initial_scores);
@@ -1394,28 +1427,34 @@ fn idf_is_stable_at_clamped_known_at_and_late_vectors_or_forget_still_affect_res
     let target = target();
     db.vector(&target, VectorSubjectId::Memory(common_a), &[1.0, 0.0]);
     db.vector(&target, VectorSubjectId::Memory(common_b), &[0.0, 1.0]);
-    let with_vec = run_with(
-        &db,
-        &SearchInput {
-            known_at: Some(clamped),
-            ..request_base.clone()
-        },
-        &fixed(target),
-    );
-    assert_eq!(records(&with_vec)[0], SearchRef::Memory(common_a));
+    let embedder = fixed(target);
+    let with_vec = records(&run_with(&db, &request, &embedder));
+    let position = |id| {
+        with_vec
+            .iter()
+            .position(|r| *r == SearchRef::Memory(id))
+            .expect("Memory is present")
+    };
+    assert!(position(common_a) < position(common_b));
+    let direct = db
+        .search_explain(
+            &request,
+            Some(&embedder),
+            SearchEvalOptions {
+                rerank: None,
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    assert_eq!(record(&direct.hits[0].hit), SearchRef::Memory(common_a));
 
     // Forgetting permanently removes the record even at the historical `clamped`.
     assert_eq!(
         db.forget(scope, &[rare_m], &Cancel::new()).unwrap(),
         [rare_m]
     );
-    let after_forget = run(
-        &db,
-        &SearchInput {
-            known_at: Some(clamped),
-            ..request_base
-        },
-    );
+    let after_forget = run(&db, &request);
     assert!(!records(&after_forget).contains(&SearchRef::Memory(rare_m)));
     assert_eq!(after_forget.candidates, 2);
 }
@@ -2228,7 +2267,7 @@ fn near_time_ranks_validity_occurred_memories_one_sided_bounds_and_extremes() {
         let m_at_199 = db.memory_with(&TestMemory {
             occurred_at: Some(199),
             ..TestMemory::new(scope, "nearquery")
-        }); // |199 - 200| = 1 -> ties c_at_end_200 at rank 2
+        }); // Same distance as c_at_end_200 in the first stage.
         let c_one_sided_right = make_claim(resolved(300), TimeBound::Unknown, None); // dist = 100
         let c_one_sided_left_after = make_claim(TimeBound::Unknown, resolved(100), None); // dist = 101
         let c_one_sided_unknown_1 = make_claim(resolved(100), TimeBound::Unknown, None); // None
@@ -2265,9 +2304,10 @@ fn near_time_ranks_validity_occurred_memories_one_sided_bounds_and_extremes() {
             proximity(by_id[&SearchRef::Claim(c_at_end_200)]),
             Some((2, Some(1.0), None))
         );
+        // Explain reports Proximity within the reranked Memories.
         assert_eq!(
             proximity(by_id[&SearchRef::Memory(m_at_199)]),
-            Some((2, Some(1.0), None))
+            Some((1, Some(1.0), None))
         );
         assert_eq!(
             proximity(by_id[&SearchRef::Claim(c_occurred_fallback)]),
@@ -2430,7 +2470,7 @@ fn near_time_ranks_validity_occurred_memories_one_sided_bounds_and_extremes() {
             .expect("m_unrep returned");
         assert_eq!(
             proximity(m_unrep_hit),
-            Some((2, Some(u128::from(i64::MIN.abs_diff(50)) as f64), None))
+            Some((1, Some(u128::from(i64::MIN.abs_diff(50)) as f64), None))
         );
 
         let mut req = input(scope, "extperiod");
@@ -2866,5 +2906,648 @@ mod query_cache {
             check_search(&db, &request, target(), SemanticSearch::Cached).candidates,
             1
         );
+    }
+}
+
+#[test]
+fn rerank_uses_the_best_chunk_and_anchors_the_excerpt_at_its_shortest_window() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let prefix = "😀 ".repeat(700);
+    let aligned = db.memory(
+        scope,
+        &format!("alpha\n\n{prefix}\n\nalpha filler beta. answer alpha beta"),
+    );
+    let misaligned = db.memory(scope, "alpha filler beta. answer alpha beta\n\nbackground material covering other unrelated details");
+    let distant = db.memory(
+        scope,
+        "alpha one two three four five six seven eight nine ten beta",
+    );
+    let apart = db.memory(scope, &format!("alpha\n\n{prefix}\n\nbeta"));
+    let target = VectorTarget {
+        max_chars: 64,
+        ..target()
+    };
+    let cancel = Cancel::new();
+    let vectors = db
+        .missing_vector_chunks(&target, VectorSubject::Memory, &[scope], 10, &cancel)
+        .unwrap();
+    for memory in vectors {
+        let stored = SubjectVectors {
+            subject: memory.subject,
+            vectors: memory
+                .chunks
+                .iter()
+                .map(|chunk| {
+                    let strong = match memory.subject {
+                        VectorSubjectId::Memory(id) if id == misaligned => {
+                            chunk.text.contains("background")
+                        }
+                        _ => chunk.text.contains("beta"),
+                    };
+                    ChunkVector {
+                        index: chunk.index,
+                        vector: if strong {
+                            vec![1.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0]
+                        },
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(
+            db.save_vectors(&target, &[stored], &cancel).unwrap(),
+            [SaveVectorsOutcome::Saved]
+        );
+    }
+    let request = input(scope, "alpha beta");
+    let embedder = fixed(target);
+    let output = run_with(&db, &request, &embedder);
+    assert_eq!(output.candidates, 4);
+    assert_eq!(record(&output.hits[0]), SearchRef::Memory(aligned));
+    let SearchRecord::Memory { excerpt, .. } = &output.hits[0].record else {
+        panic!("expected Memory")
+    };
+    assert!(excerpt.omitted_before && excerpt.text.contains("answer alpha beta"));
+    let explained = db
+        .search_explain(
+            &request,
+            Some(&embedder),
+            SearchEvalOptions::default(),
+            &cancel,
+        )
+        .unwrap();
+    let scores: Vec<_> = explained
+        .hits
+        .iter()
+        .map(|h| {
+            let [c] = h.channels.as_slice() else {
+                panic!("expected one Memory channel")
+            };
+            assert_eq!(c.channel, ExplainChannel::Rerank);
+            assert_eq!(h.fused, 2.0 / (60.0 + c.rank as f64));
+            c.raw_score.unwrap()
+        })
+        .collect();
+    assert!(scores.windows(2).all(|pair| pair[0] >= pair[1]));
+    for id in [misaligned, distant, apart] {
+        let idx = records(&output)
+            .iter()
+            .position(|&r| r == SearchRef::Memory(id))
+            .unwrap();
+        assert!(scores[0] > scores[idx], "{id}");
+    }
+}
+
+#[test]
+fn rerank_propagates_one_step_with_scalar_length_and_temporal_channels() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let save = |group, body: &str, speaker| {
+        db.memory_with(&TestMemory {
+            conversation_id: Some(ConversationId::from_bytes([group; 16])),
+            speaker: Some(speaker),
+            // At equal timestamps the next row decides.
+            occurred_at: Some(10),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let mut sources = Vec::new();
+    let mut answers = Vec::new();
+    for (group, length) in [(1, 80), (2, 20)] {
+        sources.push(save(group, "beacon", "user"));
+        answers.push(save(group, &"界".repeat(length), "assistant"));
+        save(group, "further reply", "assistant");
+    }
+    let mut req = input(scope, "beacon");
+    req.ranking.recency = Some(RecencyAxis::Recorded);
+    req.ranking.near_time = Some(10);
+    let out = explain(&db, &req);
+    assert_eq!(out.candidates, 4);
+    let channel = |id| {
+        let h = out
+            .hits
+            .iter()
+            .find(|h| record(&h.hit) == SearchRef::Memory(id))
+            .unwrap();
+        for c in [ExplainChannel::Recency, ExplainChannel::Proximity] {
+            assert!(h.channels.iter().any(|v| v.channel == c));
+        }
+        assert_eq!(h.channels.len(), 3);
+        assert_eq!(h.hit.similarity, None);
+        if answers.contains(&id) {
+            assert_eq!(h.hit.lexical, 0.0);
+        }
+        let c = h
+            .channels
+            .iter()
+            .find(|v| v.channel == ExplainChannel::Rerank)
+            .unwrap();
+        assert_eq!(c.weight, 2.0);
+        (c.rank, c.raw_score.unwrap())
+    };
+    assert_eq!(channel(sources[0]), (1, 1.0));
+    assert_eq!(channel(sources[1]), (1, 1.0));
+    assert_eq!(channel(answers[0]), (3, 0.5));
+    assert_eq!(channel(answers[1]), (4, 0.125));
+    let hits = records(&run(&db, &req));
+    assert_eq!(
+        &hits[2..],
+        &[SearchRef::Memory(answers[0]), SearchRef::Memory(answers[1])]
+    );
+}
+
+#[test]
+fn rerank_successor_is_visible_in_the_same_conversation_and_passes_all_filters() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let other = db.scope("other");
+    let group = Some(ConversationId::from_bytes([1; 16]));
+    let save = |scope, conversation_id, at, body: &str, tag| {
+        db.memory_with(&TestMemory {
+            conversation_id,
+            occurred_at: Some(at),
+            source_tag: Some(tag),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    // Save the answer first so known_since can reject it while retaining the question.
+    let answer = save(scope, group, 20, "explanation", "reply");
+    let since = last_write(&db);
+    let question = save(scope, group, 10, "beacon", "question");
+    let null = save(scope, None, 10, "beacon", "question");
+    save(scope, None, 11, "null successor", "question");
+    save(
+        scope,
+        Some(ConversationId::from_bytes([2; 16])),
+        11,
+        "another conversation",
+        "question",
+    );
+    save(other, group, 11, "another scope", "question");
+    let snapshot = last_write(&db);
+    let future = save(scope, group, 15, "future answer", "question");
+    save(scope, group, 30, "eligible later answer", "question");
+    let mut req = input(scope, "beacon");
+    req.scope_ids.push(other);
+    req.scope.kinds = vec![RecordKind::Memory];
+    req.known_at = Some(snapshot);
+    let output = run(&db, &req);
+    assert_eq!(output.candidates, 3);
+    assert!(records(&output).contains(&SearchRef::Memory(answer)));
+    let only_sources = |req: &SearchInput| {
+        let out = run(&db, req);
+        assert_eq!(out.candidates, 2);
+        for id in [question, null] {
+            assert!(records(&out).contains(&SearchRef::Memory(id)));
+        }
+    };
+    req.known_since = Some(since);
+    only_sources(&req);
+    req.known_since = None;
+    req.period = Some(Period {
+        from: None,
+        to: Some(20),
+    });
+    only_sources(&req);
+    req.period = None;
+    req.source_tag = Some("question".into());
+    only_sources(&req);
+    req.source_tag = None;
+    req.known_at = None;
+    assert!(records(&run(&db, &req)).contains(&SearchRef::Memory(future)));
+    let claim = db.claim(scope, "claim evidence", &[future, question]);
+    req.conditions.related_to = Some(SearchRef::Claim(claim));
+    req.scope.include_represented = true;
+    assert_eq!(run(&db, &req).candidates, 2);
+    req.conditions.related_to = None;
+    // A represented immediate successor blocks the later eligible answer.
+    let another = save(scope, group, 12, "beacon", "question");
+    req.scope.include_represented = false;
+    let out = run(&db, &req);
+    assert_eq!(out.candidates, 2);
+    assert!(records(&out).contains(&SearchRef::Memory(another)));
+    req.scope.include_represented = true;
+    assert!(records(&run(&db, &req)).contains(&SearchRef::Memory(future)));
+    req.conditions.position = Some(Position::Approved);
+    req.conditions.include_unknown = false;
+    assert_eq!(run(&db, &req).candidates, 0);
+    req.conditions.include_unknown = true;
+    let unknown = run(&db, &req);
+    assert!(unknown.hits.iter().all(|h| h.unverified));
+    assert!(records(&unknown).contains(&SearchRef::Memory(future)));
+}
+
+#[test]
+fn rerank_promotes_an_existing_tail_candidate_once_and_preserves_tail_ties() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let group = Some(ConversationId::from_bytes([2; 16]));
+    let tail = [db.memory(scope, "alpha"), db.memory(scope, "alpha")];
+    let source = db.memory_with(&TestMemory {
+        conversation_id: group,
+        occurred_at: Some(10),
+        ..TestMemory::new(scope, "alpha beta")
+    });
+    let successor = db.memory_with(&TestMemory {
+        conversation_id: group,
+        occurred_at: Some(20),
+        ..TestMemory::new(scope, "alpha partial")
+    });
+    let req = input(scope, "alpha beta");
+    let mut p = RerankParams {
+        pool: 1,
+        ..RerankParams::DEFAULT
+    };
+    let search = |params| {
+        db.search_explain(
+            &req,
+            None,
+            SearchEvalOptions {
+                rerank: Some(params),
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap()
+    };
+    let out = search(p);
+    assert_eq!(out.candidates, 4);
+    assert_eq!(record(&out.hits[0].hit), SearchRef::Memory(source));
+    assert_eq!(record(&out.hits[1].hit), SearchRef::Memory(successor));
+    assert_eq!(out.hits[0].channels[0].raw_score, Some(1.0));
+    assert_eq!(
+        out.hits[1].channels[0].raw_score,
+        Some(0.5 + 0.125 + 0.5 * "alpha partial".len() as f64 / 80.0)
+    );
+    for (entry, id) in out.hits[2..].iter().zip(tail.iter().rev()) {
+        assert_eq!(record(&entry.hit), SearchRef::Memory(*id));
+        assert_eq!(
+            (entry.channels[0].rank, entry.channels[0].raw_score),
+            (3, None)
+        );
+    }
+    p.channel_weight = 1.25;
+    assert_eq!(search(p).hits[0].fused, 1.25 / 61.0);
+}
+
+#[test]
+fn mixed_rerank_fuses_claim_relation_and_direct_channels_with_memory_rank() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let memory = db.memory(scope, "beacon");
+    let claim = db.claim(scope, "beacon", &[db.memory(scope, "evidence")]);
+    let _topic = db.topic(scope, "beacon", &[claim]);
+    let target = target();
+    db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    let embedder = fixed(target);
+    let req = input(scope, "beacon");
+    let run = |req, options| {
+        db.search_explain(req, Some(&embedder), options, &Cancel::new())
+            .unwrap()
+    };
+    let mixed = run(&req, SearchEvalOptions::default());
+    assert_eq!(record(&mixed.hits[0].hit), SearchRef::Claim(claim));
+    assert_eq!(record(&mixed.hits[1].hit), SearchRef::Memory(memory));
+    let channels = &mixed.hits[0].channels;
+    assert_eq!(
+        channels.iter().map(|c| c.channel).collect::<Vec<_>>(),
+        [
+            ExplainChannel::Lexical,
+            ExplainChannel::Semantic,
+            ExplainChannel::Relation
+        ]
+    );
+    let legacy = run(
+        &req,
+        SearchEvalOptions {
+            rerank: None,
+            ..SearchEvalOptions::default()
+        },
+    );
+    assert_eq!(*channels, legacy.hits[0].channels);
+    assert_eq!(mixed.hits[1].channels.len(), 1);
+    assert_eq!(mixed.hits[1].channels[0].channel, ExplainChannel::Rerank);
+}
+
+#[test]
+fn rerank_replaces_only_memory_positions_and_appends_overflow_after_knowledge() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let at = |time, body, group| {
+        db.memory_with(&TestMemory {
+            occurred_at: Some(time),
+            conversation_id: group,
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let group = Some(ConversationId::from_bytes([8; 16]));
+    let close = at(10, "alpha beta", group);
+    let answer = at(11, "explanation", group);
+    let far = at(30, "alpha one two three four five beta", None);
+    let middle = db.claim(scope, "alpha beta", &[at(20, "middle evidence", None)]);
+    let last = db.claim(scope, "alpha beta", &[at(5, "last evidence", None)]);
+    let linked = db.claim(scope, "alpha beta", &[at(1, "linked evidence", None)]);
+    let _topic = db.topic(scope, "alpha", &[linked]);
+
+    let req = input(scope, "alpha beta");
+    let before = db
+        .search_explain(
+            &req,
+            None,
+            SearchEvalOptions {
+                rerank: None,
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    let after = explain(&db, &req);
+    let ids = |out: &SearchExplainOutput| {
+        out.hits
+            .iter()
+            .map(|entry| record(&entry.hit))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&before),
+        [
+            SearchRef::Claim(linked),
+            SearchRef::Memory(far),
+            SearchRef::Claim(middle),
+            SearchRef::Memory(close),
+            SearchRef::Claim(last)
+        ]
+    );
+    assert_eq!(
+        ids(&after),
+        [
+            SearchRef::Claim(linked),
+            SearchRef::Memory(close),
+            SearchRef::Claim(middle),
+            SearchRef::Memory(far),
+            SearchRef::Claim(last),
+            SearchRef::Memory(answer)
+        ]
+    );
+    assert_eq!(after.candidates, before.candidates + 1);
+    assert!(
+        before.hits[0]
+            .channels
+            .iter()
+            .any(|c| c.channel == ExplainChannel::Relation)
+    );
+    for (old, new) in before.hits.iter().zip(&after.hits) {
+        if matches!(old.hit.record, SearchRecord::Claim { .. }) {
+            assert_eq!(new, old);
+        }
+    }
+}
+
+#[test]
+fn rerank_span_uses_pool_idf_for_covered_and_missing_query_terms() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let rare = db.memory(scope, "wal");
+    let common = db.memory(scope, "deploy");
+    let _another = db.memory(scope, "deploy");
+    let mut req = input(scope, "deploy wal unseen");
+    req.scope.kinds = vec![RecordKind::Memory];
+    let out = db
+        .search_explain(
+            &req,
+            None,
+            SearchEvalOptions {
+                rerank: Some(RerankParams {
+                    w_sem: 0.0,
+                    w_bm25: 0.0,
+                    w_syn: 0.0,
+                    w_prox: 1.0,
+                    ..RerankParams::DEFAULT
+                }),
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    let idf = |df: f64| ((3.0 - df + 0.5) / (df + 0.5)).ln_1p();
+    let total = idf(1.0) + idf(2.0) + idf(0.0);
+    assert_eq!(record(&out.hits[0].hit), SearchRef::Memory(rare));
+    for (id, df) in [(rare, 1.0), (common, 2.0)] {
+        let hit = out
+            .hits
+            .iter()
+            .find(|h| record(&h.hit) == SearchRef::Memory(id))
+            .unwrap();
+        assert!((hit.channels[0].raw_score.unwrap() - 0.5 * idf(df) / total).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn rerank_pool_uses_first_stage_time_and_recency_competes_with_rerank_inside_memory_slots() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    // The recent save has an older utterance time, so the first stage's tie key
+    // alone would choose the other Memory for a one-record pool.
+    let save = |at, body| {
+        db.memory_with(&TestMemory {
+            occurred_at: Some(at),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let close = save(30, "alpha beta");
+    let recent = save(10, "alpha one two three beta");
+    let _claim = db.claim(scope, "alpha beta", &[save(20, "evidence")]);
+    let mut req = input(scope, "alpha beta");
+    req.ranking.recency = Some(RecencyAxis::Recorded);
+    let ranked = |params| {
+        db.search_explain(
+            &req,
+            None,
+            SearchEvalOptions {
+                rerank: Some(params),
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap()
+        .hits
+        .into_iter()
+        .filter(|h| matches!(h.hit.record, SearchRecord::Memory { .. }))
+        .collect::<Vec<_>>()
+    };
+    let pool_one = ranked(RerankParams {
+        pool: 1,
+        ..RerankParams::DEFAULT
+    });
+    assert_eq!(record(&pool_one[0].hit), SearchRef::Memory(recent));
+    let score = |h: &SearchExplainHit| {
+        h.channels
+            .iter()
+            .find(|c| c.channel == ExplainChannel::Rerank)
+            .unwrap()
+            .raw_score
+    };
+    assert!(score(&pool_one[0]).is_some() && score(&pool_one[1]).is_none());
+    let normal = ranked(RerankParams::DEFAULT);
+    assert_eq!(record(&normal[0].hit), SearchRef::Memory(close));
+    assert_eq!(normal[0].fused, 2.0 / 61.0 + 0.5 / 62.0);
+    let time_first = ranked(RerankParams {
+        channel_weight: 0.1,
+        ..RerankParams::DEFAULT
+    });
+    assert_eq!(record(&time_first[0].hit), SearchRef::Memory(recent));
+    assert_eq!(time_first[0].fused, 0.5 / 61.0 + 0.1 / 62.0);
+}
+
+#[test]
+fn rerank_measures_query_and_chunk_proximity_in_searchable_terms() {
+    let db = TestDb::new();
+    // Stop words occupy source characters, including before the excerpt, but no term positions.
+    let prefix = "猫 the ".repeat(300);
+    for (name, first) in [("plain", "alpha"), ("identifier", "wal_file")] {
+        let scope = db.scope(name);
+        let query = format!("{first} and beta");
+        let adjacent = db.memory(scope, &format!("{prefix}{query}"));
+        let distant = db.memory(scope, &format!("{prefix}{first} bridge beta"));
+        let out = db
+            .search_explain(
+                &input(scope, &query),
+                None,
+                SearchEvalOptions {
+                    rerank: Some(RerankParams {
+                        w_sem: 0.0,
+                        w_bm25: 0.0,
+                        w_prox: 1.0,
+                        w_syn: 0.0,
+                        ..RerankParams::DEFAULT
+                    }),
+                    ..SearchEvalOptions::default()
+                },
+                &Cancel::new(),
+            )
+            .unwrap();
+        assert_eq!(out.hits.len(), 2);
+        let best = &out.hits[0];
+        assert_eq!(record(&best.hit), SearchRef::Memory(adjacent));
+        assert_eq!(record(&out.hits[1].hit), SearchRef::Memory(distant));
+        assert_eq!(best.channels[0].raw_score, Some(1.0));
+        assert!(out.hits[1].channels[0].raw_score.unwrap() < 1.0);
+        let SearchRecord::Memory { excerpt, .. } = &best.hit.record else {
+            panic!("expected Memory");
+        };
+        assert!(excerpt.omitted_before && excerpt.text.ends_with(&query));
+        assert_eq!(excerpt.end, prefix.chars().count() + query.chars().count());
+    }
+}
+
+#[test]
+fn rerank_counts_only_distinct_ordered_pairs_from_the_original_query() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let actual_pair = db.memory(scope, "blue red marker green");
+    let absent_pair = db.memory(scope, "blue green marker red");
+    let options = SearchEvalOptions {
+        rerank: Some(RerankParams {
+            w_sem: 0.0,
+            w_bm25: 0.0,
+            w_prox: 1.0,
+            w_syn: 0.0,
+            ..RerankParams::DEFAULT
+        }),
+        ..SearchEvalOptions::default()
+    };
+    let out = db
+        .search_explain(
+            &input(scope, "red red blue red blue red green"),
+            None,
+            options,
+            &Cancel::new(),
+        )
+        .unwrap();
+    // Both windows cover all three terms in four tokens. The three query pairs
+    // are red-blue, blue-red and red-green, regardless of their frequencies.
+    assert_eq!(out.hits.len(), 2);
+    for (hit, (id, bigram)) in out
+        .hits
+        .iter()
+        .zip([(actual_pair, 1.0 / 3.0), (absent_pair, 0.0)])
+    {
+        assert_eq!(record(&hit.hit), SearchRef::Memory(id));
+        assert_eq!(hit.channels[0].channel, ExplainChannel::Rerank);
+        assert!((hit.channels[0].raw_score.unwrap() - (0.75 + bigram) * 0.5).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn rerank_zero_propagation_does_not_add_the_successor_to_candidates() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let save = |at, text| {
+        db.memory_with(&TestMemory {
+            conversation_id: Some(ConversationId::from_bytes([1; 16])),
+            occurred_at: Some(at),
+            ..TestMemory::new(scope, text)
+        })
+    };
+    let source = save(1, "beacon");
+    save(2, "reply");
+    let req = input(scope, "beacon");
+    assert_eq!(run(&db, &req).candidates, 2);
+    let out = db
+        .search_explain(
+            &req,
+            None,
+            SearchEvalOptions {
+                rerank: Some(RerankParams {
+                    propagation: 0.0,
+                    ..RerankParams::DEFAULT
+                }),
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    assert_eq!(out.candidates, 1);
+    assert_eq!(out.hits.len(), 1);
+    assert_eq!(record(&out.hits[0].hit), SearchRef::Memory(source));
+}
+
+#[test]
+fn rerank_bm25_normalization_includes_chunks_without_lexical_matches() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let matched = db.memory(scope, "beacon");
+    let unmatched = db.memory(scope, "reply");
+    db.vector(&target(), VectorSubjectId::Memory(unmatched), &[1.0, 0.0]);
+    let out = db
+        .search_explain(
+            &input(scope, "beacon"),
+            Some(&fixed(target())),
+            SearchEvalOptions {
+                rerank: Some(RerankParams {
+                    w_sem: 0.0,
+                    w_bm25: 1.0,
+                    w_syn: 0.0,
+                    w_prox: 0.0,
+                    ..RerankParams::DEFAULT
+                }),
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    assert_eq!(out.hits.len(), 2);
+    // With two observations (one positive, one zero), the match is one
+    // population standard deviation above the mean on the six-sigma scale.
+    for (hit, (id, score)) in out
+        .hits
+        .iter()
+        .zip([(matched, 0.5 + 1.0 / 6.0), (unmatched, 0.0)])
+    {
+        assert_eq!(record(&hit.hit), SearchRef::Memory(id));
+        assert_eq!(hit.channels[0].channel, ExplainChannel::Rerank);
+        assert!((hit.channels[0].raw_score.unwrap() - score).abs() < 1e-12);
     }
 }
