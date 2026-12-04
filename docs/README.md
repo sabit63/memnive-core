@@ -68,7 +68,7 @@ flowchart LR
 
 | ドキュメント | ステータス | 扱う内容 |
 | --- | --- | --- |
-| [サーバークライアント型時系列知識グラフへの拡張設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | 複数環境の記憶をサーバー経由で横断参照するアーキテクチャ、同期契約、SQLite / PostgreSQL バックエンド方針 |
+| [PostgreSQL 直接接続と Environment 分離による複数環境横断参照の設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | SQLite / PostgreSQL 統一スキーマでの `Scope × Environment` 分離、横断参照、`pgvector` 任意構成、複数端末同時接続の設計 |
 
 ## 判断記録
 
