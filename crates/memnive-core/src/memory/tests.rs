@@ -311,6 +311,11 @@ fn dedupe_scopes_returns_live_scopes_in_order_for_each_input_key() {
         db.dedupe_scopes(&keys, &cancel).unwrap(),
         [vec![second], scopes.to_vec(), vec![], scopes.to_vec()]
     );
+    let borrowed_keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    assert_eq!(
+        db.dedupe_scopes(&borrowed_keys, &cancel).unwrap(),
+        db.dedupe_scopes(&keys, &cancel).unwrap()
+    );
     db.delete_scope(second, &cancel).unwrap();
     assert_eq!(db.count("memory_input"), 3);
     assert_eq!(
@@ -324,7 +329,11 @@ fn dedupe_scopes_checks_the_batch_limit_and_cancellation() {
     let db = TestDb::new();
     let cancel = Cancel::new();
     let keys = vec![vec![42]; MAX_DEDUPE_KEYS + 1];
-    assert!(db.dedupe_scopes(&[], &cancel).unwrap().is_empty());
+    assert!(
+        db.dedupe_scopes::<Vec<u8>>(&[], &cancel)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         db.dedupe_scopes(&keys[..MAX_DEDUPE_KEYS], &cancel).unwrap(),
         vec![Vec::<ScopeId>::new(); MAX_DEDUPE_KEYS]

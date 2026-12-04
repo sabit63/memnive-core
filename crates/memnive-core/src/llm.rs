@@ -103,7 +103,7 @@ pub(crate) struct LlmWorkList {
     /// The work, at most `limit` units.
     pub work: Vec<LlmWork>,
     /// Given Scopes whose judgment work was held back because a published
-    /// Claim, Entity name or Entity description has neither a Vector nor a
+    /// Entity name or Entity description has neither a Vector nor a
     /// failure mark for the target. Sorted and without duplicates. Always
     /// empty for `Plan` and `Contents`.
     pub waiting_for_vectors: Vec<ScopeId>,

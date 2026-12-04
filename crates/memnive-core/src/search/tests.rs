@@ -368,6 +368,29 @@ fn validates_min_similarity_before_embedding_even_without_an_embedder() {
 }
 
 #[test]
+fn search_explain_rejects_zero_rerank_pool() {
+    let db = TestDb::new();
+    let request = input(db.global_scope(), "needle");
+    let result = db.search_explain(
+        &request,
+        None,
+        SearchEvalOptions {
+            rerank: Some(RerankParams {
+                pool: 0,
+                ..RerankParams::DEFAULT
+            }),
+            ..SearchEvalOptions::default()
+        },
+        &Cancel::new(),
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Invalid(error))
+            if error.field == "pool" && error.reason == InvalidReason::OutOfRange
+    ));
+}
+
+#[test]
 fn embeds_the_whole_query_once_without_registering_its_target() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let db = TestDb::new();

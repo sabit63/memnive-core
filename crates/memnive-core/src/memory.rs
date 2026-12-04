@@ -149,9 +149,14 @@ impl Core {
     /// Results follow the input order, with matching Scope IDs in ascending order.
     ///
     /// # Errors
-    /// Returns [`Error::Invalid`] for more than [`MAX_DEDUPE_KEYS`] keys or
-    /// [`Error::Cancelled`] if the read is cancelled.
-    pub fn dedupe_scopes(&self, keys: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Vec<ScopeId>>> {
+    /// Returns [`Error::Invalid`] for more than [`MAX_DEDUPE_KEYS`] keys,
+    /// [`Error::Cancelled`] if the read is cancelled, or an error for a database
+    /// failure.
+    pub fn dedupe_scopes<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        cancel: &Cancel,
+    ) -> Result<Vec<Vec<ScopeId>>> {
         if keys.len() > MAX_DEDUPE_KEYS {
             return Err(Invalid::new("keys", InvalidReason::TooLong).into());
         }
@@ -164,7 +169,7 @@ impl Core {
             let mut matches = Vec::with_capacity(keys.len());
             for key in keys {
                 reader.check()?;
-                let mut rows = statement.query([sha256(key)])?;
+                let mut rows = statement.query([sha256(key.as_ref())])?;
                 let mut scopes = Vec::new();
                 while let Some(row) = rows.next()? {
                     reader.check()?;

@@ -43,6 +43,7 @@ impl RerankParams {
     pub(super) fn validate(self) -> Result<()> {
         use crate::error::{Invalid, InvalidReason};
         for (field, valid) in [
+            ("pool", self.pool > 0),
             ("k1", self.k1.is_finite() && self.k1 >= 0.0),
             ("b", (0.0..=1.0).contains(&self.b)),
             ("sigma", self.sigma.is_finite() && self.sigma > 0.0),
@@ -471,7 +472,9 @@ impl Scorer {
         // The shortest window covers every distinct matched term in tf.
         let matched_idf: f64 = chunk.tf.keys().map(|&term| self.idf[term]).sum();
         let span = matched_idf / self.total_idf * (chunk.tf.len() as f64 / chunk.window_len as f64);
-        chunk.bigram.map_or(span, |bigram| (span + bigram) * 0.5)
+        chunk
+            .bigram
+            .map_or(span, |bigram| f64::midpoint(span, bigram))
     }
 
     fn best(&self, doc: &Document) -> BestChunk {

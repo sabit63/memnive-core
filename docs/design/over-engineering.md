@@ -91,7 +91,6 @@ Core は DB の所有者として `llm_request`、`llm_batch`、`llm_retry_count
 
 | 項目 | 箇所 | 過剰／対応不要と判断した理由 |
 | --- | --- | --- |
-| `Stage::Claim` の先頭候補超過時スキップ対応 | [llm/claim.rs:136-149](../../crates/memnive-core/src/llm/claim.rs#L136-L149), [DBの設計](../design/database.md#claimの本文の上限) | Claim 本文上限が 16 KiB に対し実運用の入力上限は 256 KiB のため、`source + 1 候補` が溢れることがない。極小上限のカスタム `Generator` だけの理論エッジケース。 |
 | `NAME_MATCHES` 右枝の `CROSS JOIN` 順変更（`entity` を `entity_profile` より前へ） | [llm/entity/candidates.rs:21-35](../../crates/memnive-core/src/llm/entity/candidates.rs#L21-L35) | バイトコード上は `NOT EXISTS` が `e.name_key <> ?2` より先に走るが、通常プロフィールでは先頭メンバー 1 行目で即終了するため実測影響が微小。 |
 | プロンプト変更で既存プロフィールから離脱した直後の `write_renamed_candidates` で、離脱元プロフィールを除外する処理 | [llm/entity.rs:375-386](../../crates/memnive-core/src/llm/entity.rs#L375-L386) | 離脱元の別メンバーと組が 1 回作られ得るが、次回判定で `rename_singleton` が変化なしとなり必ず停止する。プロンプト変更時の稀な条件のためだけに `NAME_MATCHES` へ除外条件を増やすのは過剰。 |
 | 要求なし `Entity` 札（`source_claims: None`）の `matches_ticket` で新規候補組の到着を `Stale` にする拡張 | [llm/entity.rs:224-264](../../crates/memnive-core/src/llm/entity.rs#L224-L264), [知識グラフ構築時のLLM呼出し](../design/llm-execution.md#検証と保存entity) | 準備と `fail_llm_request` の間の極小の競合窓でしか起きず、「準備の後に届いた組では `Stale` にしない」仕様とも一致しているため、分岐追加は過剰。 |
@@ -113,3 +112,4 @@ Core は DB の所有者として `llm_request`、`llm_batch`、`llm_retry_count
 | `Stage::Claim` の `claim_candidate` 全走査および `SELECT DISTINCT` → `GROUP BY` 変更 | 2026-11-23 の再検討（2 万 Claim・20 万組で空一覧約 160 ms）を受け、`92a4b2e` で `claim_candidate(scope_id, judged_fingerprint, source_claim_row_id)` 索引を導入し解消済み。（※検討当時は `claim` の段階があったが現行では廃止） |
 | `profile::list` 向けの状態表・状態列追加、`entity_peers` の `UNION ALL` 分割 | `2f06248` の共通プロフィール導入により `profile` 段階は廃止、`entity_peers` は `profile_members` に置換済み。 |
 | `LlmTimeBoundary::Absolute` の内部 doc コメント修正 | 軽微な 1 行修正として `841c5b4` で対応済み。 |
+| `Stage::Claim` の先頭候補超過時スキップ対応 | `d2481d3` で `claim` の段階を廃止し、対象のコードがなくなった。 |

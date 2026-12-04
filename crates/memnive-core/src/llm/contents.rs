@@ -439,6 +439,7 @@ impl Accepted {
                 return Ok(Err(LlmRejection::IdInvalid));
             }
             if validate_text("name", &entity.name, NAME_CHARS).is_err()
+                || entity.name.trim().is_empty()
                 || entity.description.as_ref().is_some_and(|description| {
                     description.len() > DESCRIPTION_BYTES
                         || validate_text("description", description, DESCRIPTION_BYTES).is_err()
@@ -467,12 +468,9 @@ impl Accepted {
                     claims.push(row);
                 }
             }
-            // A name must be grounded in its Claims: a blank name, or a name with
-            // letters or digits that share none with the Claims' text, rejects the
-            // response. Names of symbols alone are kept as written.
-            if entity.name.trim().is_empty() {
-                return Ok(Err(LlmRejection::TextInvalid));
-            }
+            // A name must be grounded in its Claims: a name with letters or digits
+            // that share none with the Claims' text rejects the response. Names of
+            // symbols alone are kept as written.
             let name_chars = grounding_chars([entity.name.as_str()]);
             if !name_chars.is_empty()
                 && name_chars

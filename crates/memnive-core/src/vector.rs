@@ -265,8 +265,7 @@ impl Core {
     /// Stores whole subjects with a caller-selected floor for Entity candidate pairs.
     ///
     /// The floor applies to newly saved Entity names and descriptions. Existing
-    /// pairs and already saved Vectors are retained. Claim selection uses its
-    /// usual nearest neighbors regardless of the Entity floor.
+    /// pairs and already saved Vectors are retained.
     /// Records the same failure marks as [`Self::save_vectors`].
     ///
     /// # Errors

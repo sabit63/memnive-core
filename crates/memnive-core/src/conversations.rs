@@ -6,8 +6,8 @@ use crate::db::{known_at, require_scope};
 use crate::memory::{MEMORY_COLUMNS, memory_by_row, read_memory};
 use crate::text::lexical::excerpt;
 use crate::{
-    Cancel, ConversationId, Core, Excerpt, InputId, Invalid, InvalidReason, LIMIT_RANGE, Memory,
-    MemoryAttributes, Result, ScopeId,
+    Cancel, ConversationId, Core, Error, Excerpt, InputId, Invalid, InvalidReason, LIMIT_RANGE,
+    Memory, MemoryAttributes, Result, ScopeId,
 };
 
 /// The Scopes and record time for the most recent conversations.
@@ -61,6 +61,17 @@ pub struct RecentConversation {
     pub first: ConversationMemory,
     /// The latest visible utterance.
     pub last: ConversationMemory,
+}
+
+impl RecentConversation {
+    /// The Scope and conversation ID pair, as used by [`crate::SearchInput::conversations`].
+    #[must_use]
+    pub const fn conversation(&self) -> ScopedConversation {
+        ScopedConversation {
+            scope_id: self.scope_id,
+            conversation_id: self.conversation_id,
+        }
+    }
 }
 
 /// Conversations ordered by their last visible utterance, newest first.
@@ -168,12 +179,10 @@ impl Core {
                 scopes.push(scope.to_string());
             }
             let known_at = known_at(reader, input.known_at)?;
+            let scopes = serde_json::to_string(&scopes)
+                .map_err(|_| Error::Corrupt("failed to encode conversation Scopes"))?;
             let mut statement = reader.prepare_cached(RECENT_SQL)?;
-            let mut rows = statement.query(params![
-                serde_json::json!(scopes).to_string(),
-                known_at,
-                limit
-            ])?;
+            let mut rows = statement.query(params![scopes, known_at, limit])?;
             let mut conversations = Vec::new();
             while let Some(row) = rows.next()? {
                 reader.check()?;

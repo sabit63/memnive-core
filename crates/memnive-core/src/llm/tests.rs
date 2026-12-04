@@ -1957,6 +1957,7 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         ("/topics/0/id", json!("x1"), IdInvalid),
         ("/entities/0/name", json!("😀".repeat(513)), TextInvalid),
         ("/entities/0/name", json!(""), TextInvalid),
+        ("/entities/0/name", json!("   "), TextInvalid),
         ("/entities/0/name", json!("one\0two"), TextInvalid),
         (
             "/entities/0/description",
@@ -1996,6 +1997,11 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
     empty_claims["entities"][0]["claimIds"] = json!([]);
     empty_claims["entities"][0]["targetClaimIds"] = json!([]);
     bad.push((empty_claims, EmptyReferences));
+    let mut blank_name_without_claims = good.clone();
+    blank_name_without_claims["entities"][0]["name"] = json!("   ");
+    blank_name_without_claims["entities"][0]["claimIds"] = json!([]);
+    blank_name_without_claims["entities"][0]["targetClaimIds"] = json!([]);
+    bad.push((blank_name_without_claims, TextInvalid));
     for (response, reason) in bad {
         assert_eq!(
             save(&db, &prepared.ticket, response.to_string()),
