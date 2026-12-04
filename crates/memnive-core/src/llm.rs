@@ -49,7 +49,7 @@ pub(crate) use origin::origin_row;
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
-use crate::error::{Invalid, InvalidReason, Result};
+use crate::error::Result;
 use crate::hash::FieldHasher;
 use crate::ids::{GeneratorId, ScopeId, TargetKey};
 use crate::types::{Stage, VectorTarget};
@@ -239,37 +239,28 @@ impl Core {
         })
     }
 
-    /// Makes the judgments of a stage in a Scope pending again.
+    /// Makes the Entity identity judgments in a Scope pending again.
     /// Current judgments stay in effect until the pairs are judged again.
     /// Failure marks stay in effect until cleared.
     ///
     /// # Errors
-    /// Returns [`crate::Error::Invalid`] for [`Stage::Plan`] or [`Stage::Contents`].
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
-    pub fn reopen_llm_judgments(
-        &self,
-        stage: Stage,
-        scope_id: ScopeId,
-        cancel: &Cancel,
-    ) -> Result<()> {
-        if matches!(stage, Stage::Plan | Stage::Contents) {
-            return Err(Invalid::new("stage", InvalidReason::Reserved).into());
-        }
+    pub fn reopen_entity_judgments(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<()> {
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
             request::invalidate(
                 writer,
                 "scope_id=? AND stage=?",
-                params![scope_id, stage.as_str()],
+                params![scope_id, Stage::Entity.as_str()],
             )?;
             writer.execute(
                 "DELETE FROM llm_retry_count WHERE scope_id=? AND stage=?",
-                params![scope_id, stage.as_str()],
+                params![scope_id, Stage::Entity.as_str()],
             )?;
             writer.execute(
                 "INSERT INTO llm_judgment_round(scope_id, stage, round) VALUES (?, ?, 1)
                  ON CONFLICT(scope_id, stage) DO UPDATE SET round = round + 1",
-                params![scope_id, stage.as_str()],
+                params![scope_id, Stage::Entity.as_str()],
             )?;
             Ok(())
         })

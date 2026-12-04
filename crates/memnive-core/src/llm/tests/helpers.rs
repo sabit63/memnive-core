@@ -1,5 +1,6 @@
 //! Low-level prompt and validation fixtures. Public request lifecycle tests use leases.
 use super::super::*;
+use crate::error::{Invalid, InvalidReason};
 use crate::types::LIMIT_RANGE;
 use rusqlite::OptionalExtension;
 impl crate::testing::TestDb {

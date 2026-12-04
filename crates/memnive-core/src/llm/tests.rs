@@ -77,29 +77,18 @@ fn reopening_judgments_is_local_to_the_scope() {
         0
     );
 
-    db.reopen_llm_judgments(Stage::Entity, local, &cancel)
-        .unwrap();
+    db.reopen_entity_judgments(local, &cancel).unwrap();
     let entity_work = list(&db, Stage::Entity, &scopes, 100);
     assert_eq!(entity_work.len(), 1);
     assert_eq!(entity_work[0].scope_id, local);
 }
 
 #[test]
-fn reopening_judgments_rejects_extraction_stages_and_unknown_scopes() {
+fn reopening_judgments_rejects_unknown_scopes() {
     let db = TestDb::new();
     let cancel = Cancel::new();
-    let scope = db.scope("project");
-    for stage in [Stage::Plan, Stage::Contents] {
-        assert!(matches!(
-            db.reopen_llm_judgments(stage, scope, &cancel),
-            Err(Error::Invalid(InvalidInput {
-                field: "stage",
-                reason: InvalidReason::Reserved,
-            }))
-        ));
-    }
     assert!(matches!(
-        db.reopen_llm_judgments(Stage::Entity, ScopeId::random(), &cancel),
+        db.reopen_entity_judgments(ScopeId::random(), &cancel),
         Err(Error::UnknownScope)
     ));
     assert_eq!(db.count("llm_judgment_round"), 0);

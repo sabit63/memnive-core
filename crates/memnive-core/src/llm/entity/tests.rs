@@ -109,8 +109,7 @@ fn reopening_prioritizes_uncompared_entities_and_stales_even_unchanged_inputs() 
         key(&db, uncompared)
     );
 
-    db.reopen_llm_judgments(Stage::Entity, scope, &cancel)
-        .unwrap();
+    db.reopen_entity_judgments(scope, &cancel).unwrap();
     let keys = list(&db, ENTITY_QUERY, scope)
         .into_iter()
         .map(|work| work.target_key)
