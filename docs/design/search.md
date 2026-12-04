@@ -144,7 +144,7 @@ cursor は DB に保存せず、文字列にして返します（[find/cursor.rs
 
 `search` は検索語が必須です（[search.rs](../../crates/memnive-core/src/search.rs)）。空の文字列と NUL を含む文字列は拒みます。件数は 1〜100 で、既定は 20 です。
 
-`conversation_ids` に会話 ID を 1〜100 件渡すと、指定した Scope にある、その会話 ID の原文だけを候補にします。直後の発言を候補に加えるときも同じ条件を使います。会話 ID のない原文と Claim・Topic・Entity は結果に含めません。省略すると会話を問いません。
+`conversations` に Scope と会話 ID の組を 1〜100 件渡すと、どれかの組に一致する原文だけを候補にします。`scope_ids` に含まれない Scope の組は一致しません。直後の発言を候補に加えるときも同じ条件を使います。会話 ID のない原文と Claim・Topic・Entity は結果に含めません。省略すると会話を問いません。
 
 `source_tag` を指定すると、関係をたどって候補を集めた後で、Source タグが一致する記録だけを返します。種類ごとの条件は [`find` の表](#探すfind) と同じです。
 

@@ -3553,7 +3553,39 @@ fn rerank_bm25_normalization_includes_chunks_without_lexical_matches() {
 }
 
 #[test]
-fn conversation_ids_filter_direct_semantic_and_propagated_memory_hits() {
+fn conversations_filter_shared_ids_before_the_result_limit() {
+    let db = TestDb::new();
+    let work = db.global_scope();
+    let archive = db.scope("archive");
+    let conversation_id = ConversationId::random();
+    for (scope, body) in [(work, "beacon"), (archive, "beacon signal")] {
+        for _ in 0..3 {
+            let _ = db.memory_with(&TestMemory {
+                conversation_id: Some(conversation_id),
+                ..TestMemory::new(scope, body)
+            });
+        }
+    }
+    let mut req = input(work, "beacon signal");
+    req.scope_ids.push(archive);
+    req.limit = Some(2);
+    let assert_full_page_from = |req: &SearchInput, scope| {
+        let hits = run(&db, req).hits;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.scope_id == scope));
+    };
+    assert_full_page_from(&req, archive);
+    req.conversations = Some(vec![ScopedConversation {
+        scope_id: work,
+        conversation_id,
+    }]);
+    assert_full_page_from(&req, work);
+    req.scope_ids = vec![archive];
+    assert!(run(&db, &req).hits.is_empty());
+}
+
+#[test]
+fn conversations_filter_direct_semantic_and_propagated_memory_hits() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let other = db.scope("other");
@@ -3566,11 +3598,11 @@ fn conversation_ids_filter_direct_semantic_and_propagated_memory_hits() {
         })
     };
     let question = save(scope, Some(first), "beacon");
-    let reply = save(scope, Some(first), "reply");
-    let semantic = save(scope, Some(second), "different words");
-    let outside = save(scope, Some(ConversationId::random()), "beacon");
-    let _ = save(scope, None, "beacon");
     let _ = save(other, Some(first), "beacon");
+    let reply = save(scope, Some(first), "reply");
+    let semantic = save(other, Some(second), "different words");
+    let outside = save(scope, Some(second), "different words");
+    let _ = save(scope, None, "beacon");
     let claim = db.claim(scope, "beacon", &[question]);
     let _ = db.topic(scope, "beacon", &[claim]);
     let _ = db.entity(scope, "beacon", None, &[(claim, true)]);
@@ -3579,6 +3611,7 @@ fn conversation_ids_filter_direct_semantic_and_propagated_memory_hits() {
         db.vector(&target, VectorSubjectId::Memory(id), &[1.0, 0.0]);
     }
     let mut req = input(scope, "beacon");
+    req.scope_ids.push(other);
     req.scope = SearchScope {
         kinds: vec![
             RecordKind::Memory,
@@ -3588,7 +3621,17 @@ fn conversation_ids_filter_direct_semantic_and_propagated_memory_hits() {
         ],
         include_represented: true,
     };
-    req.conversation_ids = Some(vec![first, second]);
+    let selected = ScopedConversation {
+        scope_id: scope,
+        conversation_id: first,
+    };
+    req.conversations = Some(vec![
+        selected,
+        ScopedConversation {
+            scope_id: other,
+            conversation_id: second,
+        },
+    ]);
     req.known_at = Some(last_write(&db));
     let _ = save(scope, Some(first), "later beacon");
     let out = run_with(&db, &req, &fixed(target));
@@ -3610,18 +3653,18 @@ fn conversation_ids_filter_direct_semantic_and_propagated_memory_hits() {
     ] {
         assert!(hits.contains(&expected), "{hits:?}");
     }
-    req.conversation_ids = Some(vec![first; 100]);
+    req.conversations = Some(vec![selected; 100]);
     assert_eq!(run(&db, &req).candidates, 2);
     req.scope.kinds = vec![RecordKind::Claim, RecordKind::Entity, RecordKind::Topic];
     assert!(run(&db, &req).hits.is_empty());
-    for (ids, reason) in [
+    for (pairs, reason) in [
         (vec![], InvalidReason::Empty),
-        (vec![first; 101], InvalidReason::TooLong),
+        (vec![selected; 101], InvalidReason::TooLong),
     ] {
-        req.conversation_ids = Some(ids);
+        req.conversations = Some(pairs);
         assert!(
             matches!(db.search(&req, None, &Cancel::new()), Err(Error::Invalid(value))
-            if value == Invalid::new("conversation_ids", reason))
+            if value == Invalid::new("conversations", reason))
         );
     }
 }

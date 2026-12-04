@@ -1574,7 +1574,7 @@ impl EvalWorkspace {
                 .or_else(|| self.vector_cache.as_ref().map(|cache| cache.min_similarity)),
             period,
             source_tag: None,
-            conversation_ids: None,
+            conversations: None,
             scope: SearchScope {
                 kinds,
                 include_represented: spec.include_represented,
