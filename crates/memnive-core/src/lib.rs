@@ -67,10 +67,10 @@ pub use knowledge::*;
 pub use llm::{
     AcceptedGenerators, ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind,
     ConversationExtraction, ConversationPage, ConversationPosition, ConversationSummary,
-    FailLlmOutcome, INPUT_FORMAT_REVISION, LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests,
-    LlmBatchItemView, LlmBatchState, LlmBatchView, LlmMarkReason, LlmPolicy, LlmRejection,
-    LlmRequest, LlmRequestStatus, LlmStep, LlmStepOutcome, LlmStepReport, LlmWorkQuery,
-    LlmWorkStatus,
+    FailLlmOutcome, FailedTargets, INPUT_FORMAT_REVISION, LeaseLlmRequests, LeasedLlmRequest,
+    LeasedLlmRequests, LlmBatchItemView, LlmBatchState, LlmBatchView, LlmMarkReason, LlmPolicy,
+    LlmRejection, LlmRequest, LlmRequestStatus, LlmStep, LlmStepOutcome, LlmStepReport,
+    LlmWorkQuery, LlmWorkStatus,
 };
 #[cfg(test)]
 pub(crate) use llm::{LlmInputRequest, PreparedLlmInput, SaveLlmOutcome};

@@ -74,6 +74,17 @@ pub(crate) struct LlmWork {
     pub last_pending_saved_at: Option<i64>,
 }
 
+/// What reopening Entity judgments does with the Scope's failed Entities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailedTargets {
+    /// They keep their failure marks and stay out of the list until
+    /// [`Core::clear_llm_failures`].
+    Keep,
+    /// Their failure marks are removed in the same write that advances the
+    /// round, so they are judged again in the new round.
+    Retry,
+}
+
 /// Which work to list or prepare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LlmWorkQuery {
@@ -241,11 +252,17 @@ impl Core {
 
     /// Makes the Entity identity judgments in a Scope pending again.
     /// Current judgments stay in effect until the pairs are judged again.
-    /// Failure marks stay in effect until cleared.
+    /// `failed` says whether the Entities whose judgment failed are judged
+    /// again too.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
-    pub fn reopen_entity_judgments(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<()> {
+    pub fn reopen_entity_judgments(
+        &self,
+        scope_id: ScopeId,
+        failed: FailedTargets,
+        cancel: &Cancel,
+    ) -> Result<()> {
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
             request::invalidate(
@@ -257,6 +274,12 @@ impl Core {
                 "DELETE FROM llm_retry_count WHERE scope_id=? AND stage=?",
                 params![scope_id, Stage::Entity.as_str()],
             )?;
+            if failed == FailedTargets::Retry {
+                writer.execute(
+                    "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ?",
+                    params![Stage::Entity.as_str(), scope_id],
+                )?;
+            }
             writer.execute(
                 "INSERT INTO llm_judgment_round(scope_id, stage, round) VALUES (?, ?, 1)
                  ON CONFLICT(scope_id, stage) DO UPDATE SET round = round + 1",

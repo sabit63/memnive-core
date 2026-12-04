@@ -3,8 +3,8 @@ use crate::LlmRejection::*;
 use crate::api::GenerationModel;
 use crate::testing::TestDb;
 use crate::{
-    Cancel, EntityId, Knowledge, KnowledgeRef, LlmInputRequest, LlmWorkQuery, PreparedLlmInput,
-    SaveLlmOutcome::*, ScopeId, Stage, TargetKey, VectorSubjectId, VectorTarget,
+    Cancel, EntityId, FailedTargets, Knowledge, KnowledgeRef, LlmInputRequest, LlmWorkQuery,
+    PreparedLlmInput, SaveLlmOutcome::*, ScopeId, Stage, TargetKey, VectorSubjectId, VectorTarget,
 };
 use rusqlite::named_params;
 use serde_json::json;
@@ -109,7 +109,8 @@ fn reopening_prioritizes_uncompared_entities_and_stales_even_unchanged_inputs() 
         key(&db, uncompared)
     );
 
-    db.reopen_entity_judgments(scope, &cancel).unwrap();
+    db.reopen_entity_judgments(scope, FailedTargets::Keep, &cancel)
+        .unwrap();
     let keys = list(&db, ENTITY_QUERY, scope)
         .into_iter()
         .map(|work| work.target_key)

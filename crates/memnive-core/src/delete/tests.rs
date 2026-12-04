@@ -1,4 +1,5 @@
 use super::*;
+use crate::FailedTargets;
 use crate::error::Error;
 use crate::ids::{CallId, ClaimId, ConversationId, EntityId, GeneratorId, TargetId};
 use crate::testing::{TestClaim, TestDb, TestMemory};
@@ -571,8 +572,10 @@ fn check_scope_erasure(clear: bool) {
     };
     let f = Fixture::new(&db, scope);
     let cancel = Cancel::new();
-    db.reopen_entity_judgments(scope, &cancel).unwrap();
-    db.reopen_entity_judgments(f.foreign, &cancel).unwrap();
+    db.reopen_entity_judgments(scope, FailedTargets::Keep, &cancel)
+        .unwrap();
+    db.reopen_entity_judgments(f.foreign, FailedTargets::Keep, &cancel)
+        .unwrap();
     let foreign_before = snapshot(&db, Some(f.foreign));
     let own_before = snapshot(&db, Some(scope));
     assert_eq!(scope_count(&own_before, "llm_judgment_round"), 1);
@@ -788,7 +791,7 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
     unknown(db.record_llm_usage(&usage, &cancel));
     unknown(db.llm_usage(scope, Period::default(), &cancel));
     unknown(db.clear_llm_failures(Stage::Plan, scope, &cancel));
-    unknown(db.reopen_entity_judgments(scope, &cancel));
+    unknown(db.reopen_entity_judgments(scope, FailedTargets::Keep, &cancel));
 
     assert_eq!(
         db.save_llm_response(&ticket, "{}", GeneratorId::from_bytes([0; 32]), &cancel)

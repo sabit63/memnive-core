@@ -23,8 +23,8 @@ use crate::ids::{ConversationId, GroupId, InputId, ScopeId, TargetKey};
 use crate::testing::{TestDb, TestMemory};
 use crate::time::bounds::timestamp;
 use crate::{
-    Cancel, Error, Invalid as InvalidInput, InvalidReason, Stage, TimeAxis, TimeBound,
-    VectorSubject, VectorSubjectId, VectorTarget,
+    Cancel, Error, FailedTargets, Invalid as InvalidInput, InvalidReason, Stage, TimeAxis,
+    TimeBound, VectorSubject, VectorSubjectId, VectorTarget,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -77,10 +77,41 @@ fn reopening_judgments_is_local_to_the_scope() {
         0
     );
 
-    db.reopen_entity_judgments(local, &cancel).unwrap();
+    db.reopen_entity_judgments(local, FailedTargets::Keep, &cancel)
+        .unwrap();
     let entity_work = list(&db, Stage::Entity, &scopes, 100);
     assert_eq!(entity_work.len(), 1);
     assert_eq!(entity_work[0].scope_id, local);
+}
+
+#[test]
+fn reopening_judgments_retries_failed_targets_only_when_asked() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let local = db.scope("local");
+    let foreign = db.scope("foreign");
+    let stage = Stage::Entity;
+    for scope in [local, foreign] {
+        entity(&db, scope, "Shared", None);
+        entity(&db, scope, "Shared", None);
+        db.mark_judgment_vectors_failed(&target(1), scope);
+        let work = list(&db, stage, &[scope], 100);
+        let ready = prepare(&db, stage, scope, work[0].target_key, LIMIT);
+        assert!(db.mark_llm_failed(&ready.ticket, &cancel).unwrap());
+        assert!(list(&db, stage, &[scope], 100).is_empty());
+    }
+
+    db.reopen_entity_judgments(local, FailedTargets::Keep, &cancel)
+        .unwrap();
+    assert!(list(&db, stage, &[local], 100).is_empty());
+
+    db.reopen_entity_judgments(local, FailedTargets::Retry, &cancel)
+        .unwrap();
+    assert_eq!(list(&db, stage, &[local], 100).len(), 1);
+    assert!(
+        list(&db, stage, &[foreign], 100).is_empty(),
+        "other Scopes keep their marks"
+    );
 }
 
 #[test]
@@ -88,7 +119,7 @@ fn reopening_judgments_rejects_unknown_scopes() {
     let db = TestDb::new();
     let cancel = Cancel::new();
     assert!(matches!(
-        db.reopen_entity_judgments(ScopeId::random(), &cancel),
+        db.reopen_entity_judgments(ScopeId::random(), FailedTargets::Retry, &cancel),
         Err(Error::UnknownScope)
     ));
     assert_eq!(db.count("llm_judgment_round"), 0);

@@ -667,7 +667,8 @@ fn reopen_and_forget_invalidate_only_leases_referencing_the_changed_judgments() 
     let entity = lease(LlmWorkQuery::Entity(target)).pop().unwrap();
     let active = || db.list_active_llm_requests(&scopes, &cancel).unwrap();
     assert_eq!(active().len(), 1);
-    db.reopen_entity_judgments(scopes[0], &cancel).unwrap();
+    db.reopen_entity_judgments(scopes[0], FailedTargets::Keep, &cancel)
+        .unwrap();
     assert!(active().is_empty());
     assert_eq!(
         db.fail_llm_request(entity.request_id, Some(1), &cancel)
