@@ -39,6 +39,15 @@ impl From<Memory> for ConversationMemory {
     }
 }
 
+/// A conversation, identified by its Scope and its conversation ID together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScopedConversation {
+    /// The Scope that holds the conversation.
+    pub scope_id: ScopeId,
+    /// The conversation within the Scope.
+    pub conversation_id: ConversationId,
+}
+
 /// One conversation as visible at the requested record time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentConversation {
