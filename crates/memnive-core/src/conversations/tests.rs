@@ -89,7 +89,14 @@ fn recent_conversations_count_and_order_only_visible_utterances_in_scope() {
         .iter()
         .find(|h| matches!(&h.record, FindRecord::Memory(a) if a.input_id == first))
         .unwrap();
-    assert_eq!(output.conversations[1].first.excerpt, find_hit.excerpt);
+    assert_eq!(
+        output.conversations[1].first.excerpt.text,
+        text.chars().take(150).collect::<String>()
+    );
+    assert_eq!(
+        find_hit.excerpt.text,
+        text.chars().take(1_000).collect::<String>()
+    );
     assert_eq!(
         output.conversations[1].first.attributes.conversation_id,
         Some(group)
@@ -105,6 +112,65 @@ fn recent_conversations_count_and_order_only_visible_utterances_in_scope() {
     assert_eq!(output.conversations.len(), 1);
     assert_eq!(output.conversations[0].last.attributes.input_id, future);
     assert_eq!(output.conversations[0].memories, 3);
+}
+
+#[test]
+fn recent_conversation_excerpts_limit_each_endpoint_to_150_scalars() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let cancel = Cancel::new();
+    let long_conversation = ConversationId::random();
+    let boundary_conversation = ConversationId::random();
+    let first_body = "界".repeat(151);
+    let last_body = "😀".repeat(180);
+    let boundary_body = "界".repeat(150);
+    utterance(&db, scope, Some(long_conversation), Some(1), &first_body);
+    utterance(&db, scope, Some(long_conversation), Some(2), &last_body);
+    utterance(
+        &db,
+        scope,
+        Some(boundary_conversation),
+        Some(3),
+        &boundary_body,
+    );
+
+    let output = db
+        .recent_conversations(
+            &RecentConversationsInput {
+                scope_ids: vec![scope],
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+    let long = output
+        .conversations
+        .iter()
+        .find(|conversation| conversation.conversation_id == long_conversation)
+        .unwrap();
+    for (excerpt, body) in [
+        (&long.first.excerpt, &first_body),
+        (&long.last.excerpt, &last_body),
+    ] {
+        assert_eq!(excerpt.text, body.chars().take(150).collect::<String>());
+        assert_eq!(excerpt.end, 150);
+        assert_eq!(excerpt.total, body.chars().count());
+        assert!(excerpt.omitted_after);
+        assert!(!excerpt.omitted_before);
+    }
+
+    let boundary = output
+        .conversations
+        .iter()
+        .find(|conversation| conversation.conversation_id == boundary_conversation)
+        .unwrap();
+    for excerpt in [&boundary.first.excerpt, &boundary.last.excerpt] {
+        assert_eq!(excerpt.text, boundary_body);
+        assert_eq!(excerpt.end, boundary_body.chars().count());
+        assert_eq!(excerpt.total, boundary_body.chars().count());
+        assert!(!excerpt.omitted_after);
+        assert!(!excerpt.omitted_before);
+    }
 }
 
 #[test]

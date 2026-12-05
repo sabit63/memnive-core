@@ -436,7 +436,7 @@ if let Some(hit) = page.hits.first() {
 
 `recent_conversations` と `conversation_context` は、記録時点までに保存した原文を使います。会話は Scope ID と会話 ID の組で区別します。会話内では発言日時（なければ保存時刻）の古い順、同じ時刻では `row_id` の小さい順に並べます。
 
-- `recent_conversations` は会話 ID のある原文を数えます。最後の発言の時刻が同じ会話は、その発言の `row_id` の大きい順です。件数は 1〜100 で、既定は 10 です。両端の抜粋は語を省いた `find` と同じく先頭から取ります。
+- `recent_conversations` は会話 ID のある原文を数えます。最後の発言の時刻が同じ会話は、その発言の `row_id` の大きい順です。件数は 1〜100 で、既定は 10 です。両端の抜粋は先頭から最大 150 字です（`find`・`search` の抜粋は最大 1,000 字です）。
 - `conversation_context` は Scope ID と入力 ID で起点を選び、前後をそれぞれ 0〜50 件返します。`anchor` は結果の中の起点の位置（0 始まり）です。`more_before` と `more_after` は、その側にまだ見える発言があるかを表します。会話 ID がない原文は起点だけを返し、起点が指定した Scope・記録時点で見えなければ `None` を返します。
 
 | 操作 | 動き |

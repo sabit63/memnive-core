@@ -9,7 +9,7 @@ use crate::ids::ScopeId;
 use crate::knowledge::visibility::published_at;
 use crate::knowledge::{ClaimView, ProfileView};
 use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
-use crate::text::lexical::excerpt;
+use crate::text::lexical::{EXCERPT_LIMIT, excerpt};
 use crate::types::RecordKind::{Claim, Entity, Memory, Topic};
 
 pub(super) struct ClaimTimes {
@@ -39,7 +39,7 @@ impl Snapshot<'_> {
                     });
                 SearchRecord::Memory {
                     attributes: memory.attributes,
-                    excerpt: excerpt(&memory.body, anchor),
+                    excerpt: excerpt(&memory.body, anchor, EXCERPT_LIMIT),
                 }
             }
             Claim => self.claim_hit(&mut candidate)?,

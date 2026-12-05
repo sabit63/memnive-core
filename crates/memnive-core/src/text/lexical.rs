@@ -192,23 +192,26 @@ pub struct Excerpt {
     pub omitted_after: bool,
 }
 
-/// The longest excerpt, in Unicode scalars.
+/// The maximum excerpt length for `search` and `find`, in Unicode scalars.
 pub(crate) const EXCERPT_LIMIT: usize = 1_000;
 
-/// A continuous window of at most 1,000 scalars, centered on a hit.
+/// The maximum excerpt length for both ends of `recent_conversations`, in Unicode scalars.
+pub(crate) const RECENT_EXCERPT_LIMIT: usize = 150;
+
+/// A continuous window of at most `limit` scalars, centered on a hit.
 /// Invalid hit ranges fall back to the beginning; oversized tokens start there.
-pub(crate) fn excerpt(text: &str, hit: Option<(usize, usize)>) -> Excerpt {
+pub(crate) fn excerpt(text: &str, hit: Option<(usize, usize)>, limit: usize) -> Excerpt {
     let chars = text.chars().collect::<Vec<_>>();
     let total = chars.len();
     let start = hit
         .filter(|(start, end)| start < end && *end <= total)
         .map_or(0, |(start, end)| {
-            let context = EXCERPT_LIMIT.saturating_sub(end - start) / 2;
+            let context = limit.saturating_sub(end - start) / 2;
             start
                 .saturating_sub(context)
-                .min(total.saturating_sub(EXCERPT_LIMIT))
+                .min(total.saturating_sub(limit))
         });
-    let end = start.saturating_add(EXCERPT_LIMIT).min(total);
+    let end = start.saturating_add(limit).min(total);
     Excerpt {
         text: chars[start..end].iter().collect(),
         start,
@@ -224,7 +227,7 @@ mod tests {
     use super::*;
 
     fn around(text: &str, hit: Option<&LexicalMatch>) -> Excerpt {
-        excerpt(text, hit.map(|hit| (hit.start, hit.end)))
+        excerpt(text, hit.map(|hit| (hit.start, hit.end)), EXCERPT_LIMIT)
     }
 
     #[test]

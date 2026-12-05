@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::db::{known_at, require_scope};
 use crate::memory::{MEMORY_COLUMNS, memory_by_row, read_memory};
-use crate::text::lexical::excerpt;
+use crate::text::lexical::{RECENT_EXCERPT_LIMIT, excerpt};
 use crate::{
     Cancel, ConversationId, Core, Error, Excerpt, InputId, Invalid, InvalidReason, LIMIT_RANGE,
     Memory, MemoryAttributes, Result, ScopeId,
@@ -34,7 +34,7 @@ impl From<Memory> for ConversationMemory {
     fn from(memory: Memory) -> Self {
         Self {
             attributes: memory.attributes,
-            excerpt: excerpt(&memory.body, None),
+            excerpt: excerpt(&memory.body, None, RECENT_EXCERPT_LIMIT),
         }
     }
 }

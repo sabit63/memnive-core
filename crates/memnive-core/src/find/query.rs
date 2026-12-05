@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::knowledge::visibility::published_at;
 use crate::model::{Position, TopicCategory};
 use crate::text::index::{Combine, KnowledgeText, match_expression};
-use crate::text::lexical::{self, best_lexical_match, excerpt};
+use crate::text::lexical::{self, EXCERPT_LIMIT, best_lexical_match, excerpt};
 use crate::types::{Period, RecordKind};
 
 pub(super) struct Query<'a> {
@@ -305,7 +305,7 @@ impl PageKey {
             scope_id,
             at: self.at,
             record,
-            excerpt: excerpt(&text, hit),
+            excerpt: excerpt(&text, hit, EXCERPT_LIMIT),
         })
     }
 }
