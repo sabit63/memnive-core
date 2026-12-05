@@ -36,6 +36,7 @@
 | --- | --- | --- |
 | `find` | どんな記録があり、この語はどこに出てくるか | 選んだ種類の記録を、新しい順に、抜粋付きで返します。語・期間・Source タグで絞れます。cursor で続きを辿れます |
 | `search` | この話題について何が分かっているか | 字句・意味・関係の近さを合わせた近い順の上位。Scope と会話 ID の組を渡すと、その会話の原文だけを候補にします。続きのページはなく、候補の数を返します |
+| `has_knowledge` | この Scope に検索できる知識があるか | 指定した Scope のどれかに、選んだ種類の知識が記録時点で 1 件でも見えれば `true` |
 | `related` | この記録から関係を 1 歩たどると何があるか | 起点の記録から関係を 1 歩たどった記録を、新しい順に、漏れなく。検索語は使いません。cursor で続きを辿れます |
 | `profiles` | どんな共通プロフィールがあるか | 所属している Entity の数、名前、履歴を開くための Entity。語で絞り、最後に Entity が加わった順にページで読みます |
 | `profile_history` | このプロフィールのグラフはどう変わったか | 名前の版、所属した Entity、その Claim・Topic を、グラフに現れる期間付きで返します |
@@ -45,6 +46,10 @@
 | `get_knowledge` | この Claim・Topic・Entity の中身は | 指定した記録時点で見える 1 件の知識 |
 | `export_memories` | Scope の原文をすべて | Memory を `row_id` の順に、すべての属性と全文で。ページごと |
 | `list_conversations` | Scope にどの会話があり、抽出はどこまで済んだか | 最初の Memory の時刻順に、会話の ID・最初の入力 ID・最初と最後の時刻・件数・抽出の状態・古いかどうかをページで返します。選んだ会話は `rebuild_conversations` でまとめて作り直せます（[会話セッションの一覧](llm-execution.md#会話セッションの一覧)） |
+
+知識だけを対象にした `search`・`find` が 0 件のときは、同じ Scope・種類と結果の `known_at` を `has_knowledge` に渡すと、検索語や絞り込み条件にかかわらず知識があるかを確かめられます。`kinds` に含まれる Memory は読み飛ばし、知識の種類か Scope のどちらかが空なら `false` です。
+
+Topic・Entity はその時点までに公開されたものが対象です。Claim は公開済みで、同じ Scope にその時点までに保存された根拠の Memory が 1 件以上あるものが対象です。この条件を満たす Claim は、`position` が `withdrawn` でも検索できます。選んだ知識の種類ごとに最大 1 回の `EXISTS` で調べ、最初の 1 件で終えます。
 
 - `core` は検索の要求ごとに生成 LLM を呼びません。検索語の解釈・再順位付け・回答の生成の段階はなく、生成 LLM は事前に Claim・Topic・Entity を作って検索の対象を増やすだけです。意味の近さを調べるときは、呼び出し側が `search` に `Embedder` を渡します。`core` は入力と接続先を確かめ、検索語を区切らずにそのまま 1 回送ります。通信中は読取り接続を占めず、応答の後に検索の読取りを始めます。
 - `core` は読取りの結果を保存しません。続きの位置は呼び出し側が持ち回ります。`find`・`related`・`profiles`・`profile_history` の cursor は文字列、`export_memories` と `list_conversations` は位置を表す値です。`recent_conversations` と `conversation_context` は cursor を返しません。
@@ -461,7 +466,7 @@ if let Some(hit) = page.hits.first() {
 - **削除の後の読み直し**: 記録を消す書込みは、`COMMIT` の前と後で削除の回数を進めます。
   - 読取りは、試行が成功した後に回数が試行の前と違えば、削除の後の状態で読み直します（確認のときに削除の `COMMIT` が進行中でも読み直します）。読取り自体のエラーは読み直さずにそのまま返します。
   - 専用のスレッドが名前のない Scope の中身を消す書込みは、どの操作からも読めない記録なので読み直しを起こしません。
-  - 対象は `find`・`search`・`related`・`profiles`・`profile_history`・`recent_conversations`・`conversation_context`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
+  - 対象は `find`・`search`・`has_knowledge`・`related`・`profiles`・`profile_history`・`recent_conversations`・`conversation_context`・`get`・`get_knowledge`・`export_memories` と、Vector の不足の一覧や LLM の入力を返す操作です。
   - 確認より前に確定した削除は必ず反映され、確認の直後に確定した削除はその読取りには反映されません。返し終えた結果を持ち越さないのは呼び出し側の役目です。
 - **消している途中の Scope**: `delete_scope` と `clear_scope` の中身は専用のスレッドが後から消しますが、名前のない Scope の記録はどの操作からも読めません。
 

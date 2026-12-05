@@ -517,7 +517,7 @@ impl PreparedSearch {
         input: &'a SearchInput,
         options: RankOptions,
     ) -> Result<candidates::Snapshot<'a>> {
-        let known_at = search_known_at(reader, input)?;
+        let known_at = search_known_at(reader, &input.scope_ids, input.known_at)?;
         Ok(candidates::Snapshot {
             reader,
             scopes: &self.scopes,
@@ -530,12 +530,25 @@ impl PreparedSearch {
     }
 }
 
-fn search_known_at(reader: &db::Reader<'_>, input: &SearchInput) -> Result<i64> {
-    for &scope in &input.scope_ids {
+fn search_known_at(
+    reader: &db::Reader<'_>,
+    scope_ids: &[ScopeId],
+    known_at: Option<i64>,
+) -> Result<i64> {
+    for &scope in scope_ids {
         reader.check()?;
         db::require_scope(reader, scope)?;
     }
-    db::known_at(reader, input.known_at)
+    db::known_at(reader, known_at)
+}
+
+fn encode_scopes(scope_ids: &[ScopeId], cancel: &Cancel) -> Result<String> {
+    let mut scopes = Vec::with_capacity(scope_ids.len());
+    for scope in scope_ids {
+        cancel.check()?;
+        scopes.push(scope.to_string());
+    }
+    serde_json::to_string(&scopes).map_err(|_| Error::Corrupt("failed to encode search Scopes"))
 }
 
 impl Core {
@@ -562,6 +575,28 @@ impl Core {
                 prepared.limit,
                 prepared.semantic,
             )
+        })
+    }
+
+    /// Returns whether any requested Scope contains searchable knowledge at `known_at`.
+    /// The record must be published by that time. A Claim must also have at least one
+    /// evidence Memory saved by then in the same Scope. As in [`Core::search`],
+    /// the last write caps the record time. Memory is ignored in `kinds`, and an empty
+    /// Scope or kind selection yields `false`.
+    ///
+    /// # Errors
+    /// Returns an error for unknown Scopes, a negative record time, cancellation or a database failure.
+    pub fn has_knowledge(
+        &self,
+        scope_ids: &[ScopeId],
+        kinds: &[RecordKind],
+        known_at: i64,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        self.read(cancel, |reader| {
+            let known_at = search_known_at(reader, scope_ids, Some(known_at))?;
+            let scopes = encode_scopes(scope_ids, cancel)?;
+            candidates::has_knowledge(reader, &scopes, kinds, known_at)
         })
     }
 
@@ -611,13 +646,7 @@ impl Core {
         }
         let terms = words(&input.query)?;
         let expression = match_expression(&terms, Combine::Any);
-        let mut scope_ids = Vec::with_capacity(input.scope_ids.len());
-        for &scope in &input.scope_ids {
-            cancel.check()?;
-            scope_ids.push(scope.to_string());
-        }
-        let scopes = serde_json::to_string(&scope_ids)
-            .map_err(|_| Error::Corrupt("failed to encode search Scopes"))?;
+        let scopes = encode_scopes(&input.scope_ids, cancel)?;
         let conversations = if let Some(conversations) = &input.conversations {
             let mut pairs = Vec::with_capacity(conversations.len());
             for conversation in conversations {
@@ -672,7 +701,7 @@ impl Core {
             .query_vector_cache
             .then(|| self.lock_query_vector_cache().clears());
         let registered = self.read(cancel, |reader| {
-            search_known_at(reader, input)?;
+            search_known_at(reader, &input.scope_ids, input.known_at)?;
             crate::vector::target_registered(reader, &target)
         })?;
         cancel.check()?;

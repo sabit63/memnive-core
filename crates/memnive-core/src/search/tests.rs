@@ -188,6 +188,113 @@ fn validates_query_limit_period_scope_and_cancellation() {
 }
 
 #[test]
+fn has_knowledge_selects_only_requested_scopes_and_knowledge_kinds() {
+    use RecordKind::{Claim, Entity, Memory, Topic};
+
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let empty = db.scope("empty");
+    let evidence = db.memory(scope, "evidence");
+    let kinds = [Claim, Topic, Entity];
+    let has = |scopes: &[ScopeId], kinds: &[RecordKind]| {
+        db.has_knowledge(scopes, kinds, i64::MAX, &Cancel::new())
+            .unwrap()
+    };
+    assert!(!has(&[scope], &kinds));
+    let _ = db.claim_with(&TestClaim {
+        published: false,
+        ..TestClaim::new(scope, "draft", &[evidence])
+    });
+    assert!(!has(&[scope], &[Memory, Claim]));
+
+    let _ = db.claim(scope, "published", &[evidence]);
+    assert!(has(&[scope], &[Claim]));
+    assert!(has(&[empty, scope], &[Memory, Topic, Claim, Claim]));
+    assert!(!has(&[scope], &[Topic]));
+    assert!(!has(&[empty], &kinds));
+    assert!(!has(&[], &kinds));
+    assert!(!has(&[scope], &[]));
+    assert!(!has(&[scope], &[Memory]));
+}
+
+#[test]
+fn has_knowledge_matches_search_at_publication_and_evidence_boundaries() {
+    use RecordKind::{Claim, Entity, Topic};
+
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory(scope, "evidence");
+    let claim = db.claim_with(&TestClaim {
+        position: Some(Position::Withdrawn),
+        ..TestClaim::new(scope, "needle", &[evidence])
+    });
+    let claim_at = last_write(&db);
+    let _ = db.topic(scope, "needle", &[claim]);
+    let topic_at = last_write(&db);
+    let _ = db.entity(scope, "needle", None, &[(claim, true)]);
+    let entity_at = last_write(&db);
+
+    let check = |kind, known_at, expected| {
+        let mut request = input(scope, "needle");
+        request.scope.kinds = vec![kind];
+        request.known_at = Some(known_at);
+        let has_hits = !run(&db, &request).hits.is_empty();
+        assert_eq!(has_hits, expected, "{kind:?} search at {known_at}");
+        assert_eq!(
+            db.has_knowledge(&[scope], &[kind], known_at, &Cancel::new())
+                .unwrap(),
+            has_hits,
+            "{kind:?} existence at {known_at}"
+        );
+    };
+    for (kind, published) in [(Claim, claim_at), (Topic, topic_at), (Entity, entity_at)] {
+        check(kind, published - 1, false);
+        check(kind, published, true);
+    }
+
+    let evidence_at = db
+        .write(&Cancel::new(), |writer| {
+            let saved_at = writer.now();
+            writer.execute(
+                "UPDATE memory_input SET saved_at = ? WHERE input_id = ?",
+                params![saved_at, evidence],
+            )?;
+            Ok(saved_at)
+        })
+        .expect("make the evidence visible after all three publications");
+    check(Claim, evidence_at - 1, false);
+    check(Claim, evidence_at, true);
+    check(Topic, evidence_at - 1, true);
+    check(Entity, evidence_at - 1, true);
+}
+
+#[test]
+fn has_knowledge_validates_scopes_time_and_cancellation() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let unknown = ScopeId::from_bytes([0; 16]);
+    let cancel = Cancel::new();
+    let kinds = [RecordKind::Claim];
+    let _ = db.claim(scope, "published", &[db.memory(scope, "evidence")]);
+    for selection in [kinds.as_slice(), &[]] {
+        assert!(matches!(
+            db.has_knowledge(&[scope, unknown], selection, i64::MAX, &cancel),
+            Err(Error::UnknownScope)
+        ));
+    }
+    assert!(matches!(
+        db.has_knowledge(&[scope], &kinds, -1, &cancel),
+        Err(Error::Invalid(error))
+            if error.field == "known_at" && error.reason == InvalidReason::OutOfRange
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        db.has_knowledge(&[scope], &kinds, i64::MAX, &cancel),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
 fn source_tag_filters_memories_and_knowledge_in_search_and_explain() {
     use std::collections::HashSet;
 
