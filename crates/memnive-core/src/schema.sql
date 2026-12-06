@@ -44,6 +44,7 @@ CREATE TABLE memory_vector (
 CREATE TABLE vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     input_row_id INTEGER NOT NULL REFERENCES memory_input(row_id),
+    reason TEXT NOT NULL CHECK (reason IN ('VECTOR_REJECTED', 'VECTOR_INPUT_REJECTED')),
     PRIMARY KEY (target_id, input_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -407,6 +408,7 @@ CREATE TABLE llm_failure (
     stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity')),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
+    reason TEXT NOT NULL CHECK (reason IN ('INPUT_TOO_LARGE', 'INVALID_RESPONSE', 'INPUT_REJECTED')),
     PRIMARY KEY (stage, scope_id, target_key)
 ) STRICT, WITHOUT ROWID;
 
@@ -441,6 +443,7 @@ CREATE TABLE entity_vector (
 CREATE TABLE claim_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
+    reason TEXT NOT NULL CHECK (reason IN ('VECTOR_REJECTED', 'VECTOR_INPUT_REJECTED')),
     PRIMARY KEY (target_id, claim_row_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -448,6 +451,7 @@ CREATE TABLE entity_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     field TEXT NOT NULL CHECK (field IN ('name', 'description')),
+    reason TEXT NOT NULL CHECK (reason IN ('VECTOR_REJECTED', 'VECTOR_INPUT_REJECTED')),
     PRIMARY KEY (target_id, entity_row_id, field)
 ) STRICT, WITHOUT ROWID;
 

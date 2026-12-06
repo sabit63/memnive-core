@@ -40,6 +40,73 @@ fn attach(db: &TestDb, ids: &[RequestId]) -> SubmissionId {
 }
 
 #[test]
+fn llm_failure_summary_survives_reopen_and_retry_clears_only_its_scope_and_stage() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let lease = |db: &TestDb, scope, markdown| {
+        let _ = db.memory(scope, "Remember this");
+        let scopes = [scope];
+        let plan = spec(&scopes, LlmWorkQuery::Plan, markdown);
+        let mut requests = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
+        assert_eq!(requests.len(), 1);
+        requests.pop().unwrap()
+    };
+    let summary =
+        |db: &TestDb, scope, stage| db.llm_failure_summary(stage, scope, &cancel).unwrap();
+
+    let oversized = lease(&db, scope, 0);
+    assert!(oversized.request.is_none());
+    assert_eq!(
+        db.fail_llm_request(oversized.request_id, Some(1), &cancel)
+            .unwrap(),
+        FailLlmOutcome::MarkedFailed
+    );
+    for s in [scope, other] {
+        let item = lease(&db, s, 1000);
+        assert_eq!(
+            db.complete_llm_request(item.request_id, "invalid", Some(1), &cancel)
+                .unwrap(),
+            CompleteLlmOutcome::MarkedFailed(LlmRejection::JsonInvalid)
+        );
+    }
+    assert_eq!(
+        summary(&db, scope, Stage::Plan),
+        WorkFailureSummary {
+            count: 2,
+            reason: Some("INPUT_TOO_LARGE".into())
+        }
+    );
+    let item = lease(&db, scope, 1000);
+    assert_eq!(
+        db.fail_llm_request(item.request_id, Some(1), &cancel)
+            .unwrap(),
+        FailLlmOutcome::MarkedFailed
+    );
+    db.reopen();
+    let invalid = |count| WorkFailureSummary {
+        count,
+        reason: Some("INVALID_RESPONSE".into()),
+    };
+    assert_eq!(summary(&db, scope, Stage::Plan), invalid(3));
+    assert_eq!(
+        summary(&db, scope, Stage::Contents),
+        WorkFailureSummary::default()
+    );
+    assert_eq!(summary(&db, other, Stage::Plan), invalid(1));
+    assert_eq!(
+        db.clear_llm_failures(Stage::Plan, scope, &cancel).unwrap(),
+        3
+    );
+    assert_eq!(
+        summary(&db, scope, Stage::Plan),
+        WorkFailureSummary::default()
+    );
+    assert_eq!(summary(&db, other, Stage::Plan), invalid(1));
+}
+
+#[test]
 fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of_order() {
     for order in [
         [0, 1, 2, 3, 4, 5, 6],

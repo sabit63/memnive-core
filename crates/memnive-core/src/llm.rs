@@ -47,6 +47,7 @@ pub(crate) use extraction::group_memory_rows;
 #[cfg(test)]
 pub(crate) use origin::origin_row;
 
+use crate::WorkFailureSummary;
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::Result;
@@ -225,6 +226,31 @@ pub(crate) enum SaveLlmOutcome {
 }
 
 impl Core {
+    /// Reads the remaining failure marks for a stage in a Scope.
+    ///
+    /// The reason codes are `INPUT_TOO_LARGE`, `INVALID_RESPONSE` and
+    /// `INPUT_REJECTED`. The count includes each marked target once, even if
+    /// several chunks or attempts failed.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// Cancellation and database errors propagate.
+    pub fn llm_failure_summary(
+        &self,
+        stage: Stage,
+        scope_id: ScopeId,
+        cancel: &Cancel,
+    ) -> Result<WorkFailureSummary> {
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            WorkFailureSummary::read(
+                reader,
+                "llm_failure AS f WHERE f.stage = ? AND f.scope_id = ?",
+                params![stage.as_str(), scope_id],
+            )
+        })
+    }
+
     /// Removes every failure mark of a stage in a Scope. Returns how many it
     /// removed.
     ///
@@ -395,7 +421,7 @@ impl CheckedWork {
     }
 
     fn failure_target(self, writer: &Writer<'_>, ticket: &Ticket) -> Result<Option<FailureTarget>> {
-        match self {
+        let has_input = match self {
             Self::Stale => return Ok(None),
             Self::Entity => {
                 // New pairs allow saving the original comparison, but prevent marking it failed.
@@ -409,25 +435,42 @@ impl CheckedWork {
                 {
                     return Ok(None);
                 }
+                comparison.has_input()
             }
-            _ => {}
-        }
-        Ok(Some(FailureTarget(
-            ticket.stage,
-            ticket.scope_id,
-            ticket.target_key,
-        )))
+            Self::Ready(_) => true,
+            Self::Oversized => false,
+        };
+        Ok(Some(FailureTarget {
+            stage: ticket.stage,
+            scope_id: ticket.scope_id,
+            key: ticket.target_key,
+            reason: if has_input {
+                LlmMarkReason::InvalidResponse
+            } else {
+                LlmMarkReason::InputTooLarge
+            },
+        }))
     }
 }
 
-struct FailureTarget(Stage, ScopeId, TargetKey);
+struct FailureTarget {
+    stage: Stage,
+    scope_id: ScopeId,
+    key: TargetKey,
+    reason: LlmMarkReason,
+}
 
 impl FailureTarget {
     fn mark(&self, writer: &Writer<'_>) -> Result<()> {
         writer.execute(
-            "INSERT INTO llm_failure(stage, scope_id, target_key) VALUES (?, ?, ?)
+            "INSERT INTO llm_failure(stage, scope_id, target_key, reason) VALUES (?, ?, ?, ?)
              ON CONFLICT(stage, scope_id, target_key) DO NOTHING",
-            params![self.0.as_str(), self.1, self.2],
+            params![
+                self.stage.as_str(),
+                self.scope_id,
+                self.key,
+                self.reason.code()
+            ],
         )?;
         Ok(())
     }

@@ -1,9 +1,9 @@
 //! SQLite leases shared by sequential and batch delivery.
 use super::{
     CheckedWork, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome, FailureTarget,
-    LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmRejection, LlmWork, LlmWorkQuery,
-    LlmWorkStatus, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, chunks, entity,
-    input_hasher, list_work, prompt, rebuild,
+    LeaseLlmRequests, LeasedLlmRequest, LeasedLlmRequests, LlmMarkReason, LlmRejection, LlmWork,
+    LlmWorkQuery, LlmWorkStatus, PreparedLlmInput, ReadView, SaveLlmOutcome, Ticket, chunks,
+    entity, input_hasher, list_work, prompt, rebuild,
 };
 use crate::db::{Reader, Writer};
 use crate::time::system_now_ms;
@@ -395,6 +395,8 @@ impl Core {
     }
 
     /// Releases an attempt and optionally counts it toward the consecutive invalid limit.
+    /// A mark at that limit records `INVALID_RESPONSE` if the lease had input,
+    /// or `INPUT_TOO_LARGE` if no input fit.
     ///
     /// # Errors
     /// Returns [`Error::Invalid`] for a zero failure limit. Cancellation and storage errors propagate.
@@ -407,12 +409,41 @@ impl Core {
         if max_invalid == Some(0) {
             return Err(invalid("max_invalid"));
         }
+        self.fail_request(id, max_invalid, None, cancel)
+    }
+
+    pub(super) fn mark_llm_request_failed(
+        &self,
+        id: RequestId,
+        reason: LlmMarkReason,
+        cancel: &Cancel,
+    ) -> Result<FailLlmOutcome> {
+        self.fail_request(id, Some(1), Some(reason), cancel)
+    }
+
+    fn fail_request(
+        &self,
+        id: RequestId,
+        max_invalid: Option<u32>,
+        reason: Option<LlmMarkReason>,
+        cancel: &Cancel,
+    ) -> Result<FailLlmOutcome> {
         self.write(cancel, |w| {
             expire(w)?;
             let outcome = match load(w, id)? {
                 Loaded::Processed => return Ok(FailLlmOutcome::AlreadyProcessed),
                 Loaded::Stale => FailLlmOutcome::Stale,
-                Loaded::Active(t, _) => retry(w, id, &t, max_invalid)?,
+                Loaded::Active(t, _) => {
+                    let work = CheckedWork::load(w, &t)?;
+                    if let Some(mut target) = work.failure_target(w, &t)? {
+                        if let Some(reason) = reason {
+                            target.reason = reason;
+                        }
+                        record_failure(w, id, &target, max_invalid)?
+                    } else {
+                        FailLlmOutcome::Stale
+                    }
+                }
             };
             processed(w, id)?;
             Ok(outcome)
@@ -725,14 +756,6 @@ fn clear_retry(w: &Writer<'_>, id: RequestId) -> Result<()> {
     )?;
     Ok(())
 }
-fn retry(w: &Writer<'_>, id: RequestId, t: &Ticket, max: Option<u32>) -> Result<FailLlmOutcome> {
-    let work = CheckedWork::load(w, t)?;
-    let Some(target) = work.failure_target(w, t)? else {
-        return Ok(FailLlmOutcome::Stale);
-    };
-    record_failure(w, id, &target, max)
-}
-
 fn record_failure(
     w: &Writer<'_>,
     id: RequestId,

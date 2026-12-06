@@ -187,7 +187,7 @@ fn extraction_reflects_drafts_section_rebuilds_and_failure_precedence() {
     let mark = |stage: Stage, key| {
         db.write(&cancel, |w| {
             w.execute(
-                "INSERT INTO llm_failure VALUES (?, ?, ?)",
+                "INSERT INTO llm_failure VALUES (?, ?, ?, 'INVALID_RESPONSE')",
                 params![stage.as_str(), scope, key],
             )?;
             Ok(())

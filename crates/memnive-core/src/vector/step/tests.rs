@@ -54,6 +54,93 @@ fn saved(count: u32) -> VectorStepOutcome {
 }
 
 #[test]
+fn vector_failure_summary_survives_reopen_and_separates_scope_subject_and_target() {
+    use crate::WorkFailureSummary;
+
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let records = subjects(&db, scope, ["bad", "zero", "zero", "bad"]);
+    let _ = db.memory(scope, "zero");
+    let _ = db.memory(scope, "zero");
+    let _ = db.memory(other, "bad");
+    let fake = embedder(|texts, _| {
+        if texts.contains(&"bad") {
+            return Err(ApiErrorKind::HttpStatus(400).into());
+        }
+        Ok(texts
+            .iter()
+            .map(|&text| {
+                if text == "zero" {
+                    vec![0.0; 2]
+                } else {
+                    vec![1.0; 2]
+                }
+            })
+            .collect())
+    });
+    for _ in 0..5 {
+        ran(db
+            .run_vector_step(
+                &[scope, other],
+                &fake,
+                &|_, _| true,
+                &VectorPolicy::default(),
+                &cancel,
+            )
+            .unwrap());
+    }
+    db.mark_vector_failed(&target(2), records[0], &cancel)
+        .unwrap();
+    db.reopen();
+
+    let summary = |scope, subject, id| {
+        db.vector_failure_summary(target(id).id, subject, scope, &cancel)
+            .unwrap()
+    };
+    let expected = |count, reason: &str| WorkFailureSummary {
+        count,
+        reason: Some(reason.into()),
+    };
+    assert_eq!(
+        summary(scope, VectorSubject::Memory, 1),
+        expected(3, "VECTOR_REJECTED")
+    );
+    assert_eq!(
+        summary(other, VectorSubject::Memory, 1),
+        expected(1, "VECTOR_INPUT_REJECTED")
+    );
+    assert_eq!(
+        summary(scope, VectorSubject::Claim, 1),
+        expected(1, "VECTOR_REJECTED")
+    );
+    assert_eq!(
+        summary(scope, VectorSubject::EntityName, 1),
+        expected(1, "VECTOR_REJECTED")
+    );
+    assert_eq!(
+        summary(scope, VectorSubject::EntityDescription, 1),
+        expected(1, "VECTOR_INPUT_REJECTED")
+    );
+    assert_eq!(
+        summary(other, VectorSubject::EntityName, 1),
+        WorkFailureSummary::default()
+    );
+    assert_eq!(db.clear_vector_failures(target(1).id, &cancel).unwrap(), 7);
+    for record in records {
+        assert_eq!(
+            summary(scope, record.subject(), 1),
+            WorkFailureSummary::default()
+        );
+    }
+    assert_eq!(
+        summary(scope, VectorSubject::Memory, 2),
+        expected(1, "VECTOR_REJECTED")
+    );
+}
+
+#[test]
 fn selects_kind_before_scope_and_preserves_the_given_scope_order() {
     let db = TestDb::new();
     let first = db.scope("first");

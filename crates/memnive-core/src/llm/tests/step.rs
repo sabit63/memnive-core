@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use super::{
@@ -25,6 +26,7 @@ const USAGE: TokenUsage = TokenUsage {
 struct Fake<F> {
     calls: AtomicU32,
     preparations: AtomicU32,
+    requests: Mutex<Vec<LlmRequest>>,
     limit: u32,
     reply: F,
 }
@@ -37,6 +39,7 @@ where
         Self {
             calls: AtomicU32::new(0),
             preparations: AtomicU32::new(0),
+            requests: Mutex::new(Vec::new()),
             limit: LIMIT,
             reply,
         }
@@ -66,6 +69,7 @@ where
 
     fn generate(&self, request: &LlmRequest, cancel: &Cancel) -> Result<Reply, ApiError> {
         assert_eq!(request.input_limit_bytes, self.limit);
+        self.requests.lock().unwrap().push(request.clone());
         (self.reply)(self.calls.fetch_add(1, Relaxed), cancel)
     }
 }
@@ -403,6 +407,162 @@ fn api_errors_record_failure_codes_and_leave_work_pending() {
             key
         );
     }
+}
+
+#[test]
+fn short_input_distinguishes_rejected_work_from_provider_failure() {
+    for status in [400, 413, 422] {
+        for accepts_probe in [true, false] {
+            let mut db = TestDb::new();
+            let scope = db.scope("scope");
+            let key = TargetKey::of_group(db.memory(scope, "original source").into());
+            let original = ApiError {
+                kind: ApiErrorKind::HttpStatus(status),
+                usage: USAGE,
+            };
+            let generator = Fake::new(|call, _| match call {
+                0 => Err(original),
+                1 if accepts_probe => Ok(reply(EMPTY_PLAN)),
+                1 => Err(ApiErrorKind::HttpStatus(413).into()),
+                _ => panic!("a rejected input should be checked only once"),
+            });
+            let cancel = Cancel::new();
+            let policy = LlmPolicy::default();
+            let query = LlmWorkQuery::Plan;
+            let step = db
+                .run_llm_step(query, &[scope], &generator, &admit_all, &policy, &cancel)
+                .unwrap();
+            let expected = if accepts_probe {
+                LlmStepOutcome::Marked(LlmMarkReason::InputRejected(status))
+            } else {
+                LlmStepOutcome::ApiFailed(original)
+            };
+            assert_eq!(step, ran(scope, key, 2, &[], expected), "HTTP {status}");
+            let requests = generator.requests.into_inner().unwrap();
+            let [original, probe] = requests.as_slice() else {
+                panic!("expected the original and one short request");
+            };
+            assert!(original.input.contains("original source"));
+            assert_eq!(
+                probe,
+                &LlmRequest {
+                    input: "memnive".into(),
+                    ..*original
+                }
+            );
+            assert_eq!(db.count("llm_request"), 0);
+            assert_eq!(db.count("llm_usage"), 2);
+            assert_usage(&db, Stage::Plan, scope, key, 1, Some("HTTP_ERROR"));
+            assert_extracted(&db, &[]);
+            db.reopen();
+            let summary = db.llm_failure_summary(Stage::Plan, scope, &cancel).unwrap();
+            if accepts_probe {
+                assert_usage(&db, Stage::Plan, scope, key, 1, None);
+                assert_eq!(summary.count, 1);
+                assert_eq!(summary.reason.as_deref(), Some("INPUT_REJECTED"));
+                assert_eq!(
+                    db.run_llm_step(
+                        query,
+                        &[scope],
+                        &Fake::new(unexpected_call),
+                        &admit_all,
+                        &policy,
+                        &cancel
+                    )
+                    .unwrap(),
+                    LlmStep::Idle {
+                        waiting_for_vectors: vec![]
+                    }
+                );
+            } else {
+                assert_eq!(summary.count, 0);
+                assert_eq!(summary.reason, None);
+                assert_eq!(
+                    db.list_llm_work(query, &[scope], 1, &cancel).unwrap().work[0].target_key,
+                    key
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn refused_admission_before_the_probe_or_mark_leaves_the_input_pending() {
+    for permitted_calls in [1, 2] {
+        let db = TestDb::new();
+        let scope = db.scope("scope");
+        let key = TargetKey::of_group(db.memory(scope, "original").into());
+        let cancel = Cancel::new();
+        let generator = Fake::new(|call, _| match call {
+            0 => Err(ApiErrorKind::HttpStatus(422).into()),
+            1 => Ok(reply(EMPTY_PLAN)),
+            _ => panic!("unexpected call after probe"),
+        });
+        let admissions = AtomicU32::new(0);
+        let admit = |_| admissions.fetch_add(1, Relaxed) < permitted_calls;
+        let query = LlmWorkQuery::Plan;
+        let step = db
+            .run_llm_step(
+                query,
+                &[scope],
+                &generator,
+                &admit,
+                &LlmPolicy::default(),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(
+            step,
+            ran_with(
+                scope,
+                key,
+                permitted_calls,
+                permitted_calls == 2,
+                &[],
+                LlmStepOutcome::NotAdmitted
+            )
+        );
+        assert_eq!(db.count("llm_request"), 0);
+        assert_eq!(db.count("llm_failure"), 0);
+        assert_eq!(
+            db.list_llm_work(query, &[scope], 1, &cancel).unwrap().work[0].target_key,
+            key
+        );
+    }
+}
+
+#[test]
+fn rebuilding_during_a_successful_probe_leaves_new_work_pending() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let group = db.memory(scope, "original").into();
+    let key = TargetKey::of_group(group);
+    let cancel = Cancel::new();
+    let generator = Fake::new(|call, cancel| match call {
+        0 => Err(ApiErrorKind::HttpStatus(400).into()),
+        1 => {
+            db.rebuild_conversation(scope, group, cancel).unwrap();
+            Ok(reply(EMPTY_PLAN))
+        }
+        _ => panic!("unexpected call after probe"),
+    });
+    let query = LlmWorkQuery::Plan;
+    let step = db
+        .run_llm_step(
+            query,
+            &[scope],
+            &generator,
+            &admit_all,
+            &LlmPolicy::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(step, ran(scope, key, 2, &[], LlmStepOutcome::Stale));
+    assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(
+        db.list_llm_work(query, &[scope], 1, &cancel).unwrap().work[0].target_key,
+        key
+    );
 }
 
 #[test]

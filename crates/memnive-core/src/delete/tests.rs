@@ -63,16 +63,16 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
             let target_id = TargetId::from_bytes([byte; 32]);
             w.execute("INSERT OR IGNORE INTO vector_target VALUES (?, 2, 64)", [target_id])?;
             w.execute(
-                "INSERT INTO vector_failure SELECT ?1, row_id FROM memory_input WHERE input_id = ?2",
+                "INSERT INTO vector_failure SELECT ?1, row_id, 'VECTOR_REJECTED' FROM memory_input WHERE input_id = ?2",
                 params![target_id, memory],
             )?;
             w.execute(
-                "INSERT INTO claim_vector_failure SELECT ?1, row_id FROM claim WHERE claim_id = ?2",
+                "INSERT INTO claim_vector_failure SELECT ?1, row_id, 'VECTOR_REJECTED' FROM claim WHERE claim_id = ?2",
                 params![target_id, claim],
             )?;
             for field in ["name", "description"] {
                 w.execute(
-                    "INSERT INTO entity_vector_failure SELECT ?1, row_id, ?2 FROM entity WHERE entity_id = ?3",
+                    "INSERT INTO entity_vector_failure SELECT ?1, row_id, ?2, 'VECTOR_REJECTED' FROM entity WHERE entity_id = ?3",
                     params![target_id, field, entity],
                 )?;
             }
@@ -105,7 +105,7 @@ fn conversation_memory(
 fn llm_failure(db: &TestDb, scope: ScopeId, stage: Stage, key: TargetKey) {
     db.write(&Cancel::new(), |w| {
         w.execute(
-            "INSERT INTO llm_failure VALUES (?, ?, ?)",
+            "INSERT INTO llm_failure VALUES (?, ?, ?, 'INVALID_RESPONSE')",
             params![stage.as_str(), scope, key],
         )?;
         Ok(())
@@ -165,7 +165,7 @@ fn draft(db: &TestDb, scope: ScopeId, pending: InputId, read: InputId) {
         )?;
         w.execute("INSERT INTO entity_claim VALUES (?, ?, 1)", params![w.last_insert_rowid(), claim])?;
         w.execute(
-            "INSERT INTO llm_failure VALUES (?, ?, ?)",
+            "INSERT INTO llm_failure VALUES (?, ?, ?, 'INVALID_RESPONSE')",
             params![Stage::Contents.as_str(), scope, TargetKey::of_section(section)],
         )?;
         w.execute(

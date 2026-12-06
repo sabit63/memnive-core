@@ -17,6 +17,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+use crate::WorkFailureSummary;
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope};
 use crate::error::{Error, Invalid, InvalidReason, Result};
@@ -357,7 +358,13 @@ impl Core {
             else {
                 return Ok(());
             };
-            storage.mark_failure(writer, target, row_id, &mut registered)?;
+            storage.mark_failure(
+                writer,
+                target,
+                row_id,
+                VectorMark::NotComparable,
+                &mut registered,
+            )?;
             Ok(())
         })
     }
@@ -369,6 +376,32 @@ impl Core {
     /// Returns an error if the write fails.
     pub fn clear_vector_failures(&self, target_id: TargetId, cancel: &Cancel) -> Result<u64> {
         self.write(cancel, |writer| clear_failures(writer, target_id))
+    }
+
+    /// Reads the remaining failure marks for one embedding target and subject in a Scope.
+    ///
+    /// The reason codes are `VECTOR_INPUT_REJECTED` and `VECTOR_REJECTED`.
+    /// Entity names and descriptions are counted separately. A new target has no marks.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    /// Cancellation and database errors propagate.
+    pub fn vector_failure_summary(
+        &self,
+        target_id: TargetId,
+        subject: VectorSubject,
+        scope_id: ScopeId,
+        cancel: &Cancel,
+    ) -> Result<WorkFailureSummary> {
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            let storage = SubjectStorage::for_subject(subject);
+            WorkFailureSummary::read(
+                reader,
+                &storage.failure_summary_from(),
+                params![target_id, scope_id],
+            )
+        })
     }
 
     /// Deletes every Vector and failure mark of a target, in every Scope,

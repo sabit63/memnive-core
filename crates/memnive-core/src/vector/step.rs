@@ -3,6 +3,7 @@ use super::{
     SubjectVectors, VectorChunk, VectorRejection, VectorSubjectId, entity_similarity, math,
     missing_chunks, target_registered, vector_deletions,
 };
+use crate::api::PROBE_TEXT;
 use crate::db::{Reader, Writer, require_scope};
 use crate::{
     ApiError, ApiErrorKind, Cancel, Core, Embedder, Error, Invalid, InvalidReason, Result, ScopeId,
@@ -78,6 +79,17 @@ pub enum VectorMark {
         /// The HTTP status returned for this record.
         u16,
     ),
+}
+
+impl VectorMark {
+    /// Stable reason code stored in the failure mark and returned by [`Core::vector_failure_summary`].
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NotComparable => "VECTOR_REJECTED",
+            Self::InputRejected(_) => "VECTOR_INPUT_REJECTED",
+        }
+    }
 }
 
 struct Selection {
@@ -203,12 +215,11 @@ enum CallFailure {
 impl CallFailure {
     fn input_rejection(self) -> std::result::Result<(ApiError, u16), Self> {
         match self {
-            Self::Api(
-                error @ ApiError {
-                    kind: ApiErrorKind::HttpStatus(status @ (400 | 413 | 422)),
-                    ..
-                },
-            ) => Ok((error, status)),
+            Self::Api(error) => error
+                .kind
+                .input_rejection_status()
+                .map(|status| (error, status))
+                .ok_or(Self::Api(error)),
             other => Err(other),
         }
     }
@@ -268,7 +279,7 @@ impl EmbeddingCalls<'_> {
             && !replies.saw_comparable
             && let Some(first) = replies.first_rejection
         {
-            match self.call(&["memnive"]) {
+            match self.call(&[PROBE_TEXT]) {
                 Ok(vectors) if math::is_comparable(&vectors[0]) => {}
                 Ok(_) | Err(CallFailure::Api(_)) => return Err(CallFailure::Api(first)),
                 Err(other) => return Err(other),
@@ -360,7 +371,7 @@ fn finish_step(
         let storage = SubjectStorage::for_subject(subject.subject());
         // A forget or another save can commit between embedding and this write.
         if let Some((row, false)) = storage.subject_status(writer, target.id, subject.as_bytes())?
-            && storage.mark_failure(writer, target, row, &mut registered)?
+            && storage.mark_failure(writer, target, row, reason, &mut registered)?
         {
             marked.push((subject, reason));
         }

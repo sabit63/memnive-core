@@ -32,6 +32,9 @@ pub use self::embedding::HttpEmbedder;
 pub use self::endpoint::HttpEndpoint;
 pub use self::generation::{GenerationModel, HttpGenerator};
 
+/// Fixed input for checking whether a provider accepts a small request.
+pub(crate) const PROBE_TEXT: &str = "memnive";
+
 /// Calls a generation LLM with the request `Core::lease_llm_requests` built.
 pub trait Generator: Send + Sync {
     /// The Provider identifier recorded with LLM usage (1 to 256 scalars).
@@ -139,6 +142,15 @@ pub enum ApiErrorKind {
     InputLimitMismatch,
     /// The cancel flag was raised.
     Cancelled,
+}
+
+impl ApiErrorKind {
+    pub(crate) const fn input_rejection_status(self) -> Option<u16> {
+        match self {
+            Self::HttpStatus(status @ (400 | 413 | 422)) => Some(status),
+            _ => None,
+        }
+    }
 }
 
 /// A failed API call, with the tokens the Provider reported, if any.

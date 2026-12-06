@@ -1,12 +1,17 @@
 //! Backup of an open database and restore into a closed one.
 
+#[cfg(windows)]
+mod windows;
+
 use super::open::{
-    LockFile, beside, is_new, private_options, refuse_symbolic_link, require_application_id,
-    require_schema, require_sqlite_features, temporary_beside,
+    LockFile, beside, is_new, refuse_symbolic_link, require_application_id, require_schema,
+    require_sqlite_features, temporary_beside,
 };
 use super::{Core, core_state, truncate_wal};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
+#[cfg(not(windows))]
+use create_temporary as create_private;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
@@ -14,6 +19,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::time::Duration;
+#[cfg(windows)]
+use windows::create_private;
 
 /// Pages copied between two looks at the cancel flag.
 pub(super) const BACKUP_STEP_PAGES: i32 = 256;
@@ -35,9 +42,12 @@ fn discard(temporary: &Path) {
     }
 }
 
-/// Reserves an owner-only temporary file before the caller assumes cleanup responsibility.
-fn create_private(path: &Path) -> io::Result<File> {
-    private_options().write(true).create_new(true).open(path)
+/// Reserves a temporary file before the caller assumes cleanup responsibility.
+fn create_temporary(path: &Path) -> io::Result<File> {
+    super::open::private_options()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// Flushes a directory so a new name inside it survives a crash. The file
@@ -209,7 +219,7 @@ impl Core {
         require_sqlite_features()?;
         let temporary = temporary_beside(path, "restore");
         let source = File::open(backup_path)?;
-        let copy = create_private(&temporary)?;
+        let copy = create_temporary(&temporary)?;
         let restored = restore_through(path, source, &temporary, copy);
         if restored.is_err() {
             discard(&temporary);
@@ -314,6 +324,28 @@ fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: Fi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn temporary_and_published_files_are_owner_only() {
+        #[cfg(unix)]
+        fn assert_owner_only(file: &File) {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        use windows::assert_owner_only;
+
+        let db = crate::testing::TestDb::new();
+        // Include paths beyond the legacy Win32 MAX_PATH limit.
+        let directory = db.directory().join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&directory).unwrap();
+        let temporary = directory.join("temporary.db");
+        assert_owner_only(&create_private(&temporary).unwrap());
+        let destination = db.directory().join("copy.db");
+        db.backup(&destination, &Cancel::new()).unwrap();
+        assert_owner_only(&File::open(destination).unwrap());
+    }
 
     #[test]
     fn an_existing_temporary_file_is_an_io_error_and_keeps_its_contents() {

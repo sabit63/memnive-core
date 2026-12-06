@@ -34,6 +34,7 @@ mod scope;
 mod search;
 mod usage;
 mod vector;
+mod work_failures;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -109,3 +110,4 @@ pub(crate) use vector::{
 pub use vector::{
     VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport, VectorSubjectId,
 };
+pub use work_failures::WorkFailureSummary;

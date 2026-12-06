@@ -187,8 +187,8 @@ flowchart TD
 | `entity_candidate` | 同一性判断の候補の組（Scope を持ちます）と、比べ済みの印（比べたときのプロンプトの指紋と判断の回から作る値） | どちらかの Entity を消すとき |
 | `llm_judgment_round` | `entity` の段階の Scope ごとの判断の回 | Scope を消すとき |
 | `extraction_origin` | 会話ごとの、抽出に使った段階・プロンプトの指紋・生成の識別子の組（`llm_origin` の行） | 入力上限変更でドラフトを破棄するとき（そのドラフトだけの記録）、会話の作り直し、Memory が 1 件も残らない忘却、`clear_scope`、Scope を消すとき |
-| `llm_failure` | 段階・Scope・対象の鍵ごとの失敗の印 | その対象の応答を保存したとき、`entity` の比較元に候補の組を新しく書いたとき、`clear_llm_failures`。忘却ではまとまりの `plan`・`contents` と影響を受けた組の `contents` の印も外れます |
-| `vector_failure` など | 接続先・記録ごとの Vector の失敗の印 | Vector を保存したとき、`clear_vector_failures` |
+| `llm_failure` | 段階・Scope・対象の鍵ごとの失敗の印と理由コード | その対象の応答を保存したとき、`entity` の比較元に候補の組を新しく書いたとき、`clear_llm_failures`。忘却ではまとまりの `plan`・`contents` と影響を受けた組の `contents` の印も外れます |
+| `vector_failure`・`claim_vector_failure`・`entity_vector_failure` | 接続先・記録ごとの Vector の失敗の印と理由コード。Entity は名前と説明を分けます | Vector を保存したとき、`clear_vector_failures`、接続先を削除したとき |
 
 ### 準備の札と指紋
 
@@ -200,7 +200,7 @@ flowchart TD
 
 ### 失敗の印
 
-失敗の印を付けるのは呼び出し側です。`core` は理由を保存せず、何回で印を付けるかも呼び出し側が決めます。通信の失敗や混雑のような一時的な失敗には印を付けず、呼び出し側が時間を置いて試し直します。
+`core` は失敗の印と、仕事を止めた理由のコードを同じ行に保存します。Worker は再起動後も `llm_failure_summary` と `vector_failure_summary` で、残っている印の件数と理由を読めます。理由が複数なら最も件数が多いコードを、同数ならコードの昇順で先頭を返します。通信の失敗や混雑のような一時的な失敗には印を付けず、呼び出し側が時間を置いて試し直します。
 
 | 段階 | 印の置き場・対象 | 解除・挙動 |
 | --- | --- | --- |

@@ -85,7 +85,7 @@ impl HttpEmbedder {
         let vectors = request_embeddings(
             endpoint,
             &url,
-            &["memnive"],
+            &[super::PROBE_TEXT],
             DIMENSIONS,
             Validation::Comparable,
             cancel,

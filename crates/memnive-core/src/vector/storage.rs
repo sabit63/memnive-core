@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
-use super::{ChunkVector, math};
+use super::{ChunkVector, VectorMark, math};
 
 use crate::db::Writer;
 use crate::error::{Error, Invalid, InvalidReason, Result};
@@ -92,14 +92,30 @@ impl SubjectStorage {
     }
 
     // These fragments interpolate only schema identifiers and fixed field values.
-    fn exists_sql(&self, table: &str, row_id: &str) -> String {
-        let field_filter = self.field.map_or_else(String::new, |field| {
+    fn field_filter(&self) -> String {
+        self.field.map_or_else(String::new, |field| {
             format!(" AND field = '{}'", field.as_str())
-        });
+        })
+    }
+
+    pub(super) fn failure_summary_from(&self) -> String {
+        // Start with marks for this target, so a healthy Scope with many records
+        // does not require probing for a mark on every record in the Scope.
+        format!(
+            "{} AS f CROSS JOIN {} AS s ON s.row_id = f.{} WHERE f.target_id = ? AND s.scope_id = ?{}",
+            self.failures,
+            self.table,
+            self.foreign_key,
+            self.field_filter()
+        )
+    }
+
+    fn exists_sql(&self, table: &str, row_id: &str) -> String {
         format!(
             "EXISTS (SELECT 1 FROM {table} WHERE target_id = ?1 \
-             AND {} = {row_id}{field_filter})",
-            self.foreign_key
+             AND {} = {row_id}{})",
+            self.foreign_key,
+            self.field_filter()
         )
     }
 
@@ -215,12 +231,11 @@ impl SubjectStorage {
     }
 
     pub(super) fn clear_failure_sql(&self) -> String {
-        let field_filter = self.field.map_or_else(String::new, |field| {
-            format!(" AND field = '{}'", field.as_str())
-        });
         format!(
-            "DELETE FROM {} WHERE target_id = ? AND {} = ?{field_filter}",
-            self.failures, self.foreign_key
+            "DELETE FROM {} WHERE target_id = ? AND {} = ?{}",
+            self.failures,
+            self.foreign_key,
+            self.field_filter()
         )
     }
 
@@ -229,6 +244,7 @@ impl SubjectStorage {
         writer: &Writer<'_>,
         target: &VectorTarget,
         row_id: i64,
+        reason: VectorMark,
         registered: &mut bool,
     ) -> Result<bool> {
         if !*registered {
@@ -237,15 +253,16 @@ impl SubjectStorage {
         }
         let (field_column, field_value) = self.field_columns();
         let sql = format!(
-            "INSERT INTO {table}(target_id, {foreign_key}{field_column}) \
-             VALUES (?, ?{field_value}) \
+            "INSERT INTO {table}(target_id, {foreign_key}{field_column}, reason) \
+             VALUES (?, ?{field_value}, ?) \
              ON CONFLICT(target_id, {foreign_key}{field_column}) DO NOTHING",
             table = self.failures,
             foreign_key = self.foreign_key,
         );
-        let inserted = writer
-            .prepare_cached(&sql)?
-            .execute(params![target.id, row_id])?;
+        let inserted =
+            writer
+                .prepare_cached(&sql)?
+                .execute(params![target.id, row_id, reason.code()])?;
         Ok(inserted != 0)
     }
 }

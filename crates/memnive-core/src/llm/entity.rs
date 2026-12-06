@@ -86,6 +86,10 @@ pub(super) struct ComparisonTicket {
 }
 
 impl ComparisonTicket {
+    pub(super) fn has_input(&self) -> bool {
+        self.source_claims.is_some()
+    }
+
     pub(super) fn entity_rows(&self, w: &Writer<'_>, source: i64) -> Result<BTreeSet<i64>> {
         let mut entities = BTreeSet::from([source]);
         let mut creator = w.prepare_cached(

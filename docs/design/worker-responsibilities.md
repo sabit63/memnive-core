@@ -72,12 +72,12 @@
 Worker は `run_llm_step` を呼ぶスレッドの数で並列度を決めます。各スレッドが `contents` を先に試し、仕事がないときに `plan` を試すと、`plan` を終えた会話から公開が進みます。バッチの送信・回収にも同じリースを使います。
 
 - **時機**: 段階ごとに、いつ `run_llm_step` を呼ぶかを Worker が決めます。`plan` では、会話の未処理の Memory が最後に保存されてから待つ長さを `LlmPolicy::plan_quiet_ms` で渡します（Worker の既定は 1 時間）。どの会話を貸し出すかは `core` が決めます。`NotYet` が返ったら `ready_at` まで待ちます。
-- **生成を渡す**: 呼ぶたびに `&dyn Generator` を渡します。普段は `core` の検証済みの組（`HttpGenerator::new`）です。Provider が止まっていないか、設定が変わっていないか、その Scope に送ってよいかの確かめは、`admit` の関数で渡します。`core` は選んだ仕事の Scope を渡して、`Invalid` のやり直しも含めて生成を呼ぶたびに直前と、上限に収まらない入力や `Invalid` が続いた応答に印を付ける前にこれを呼び、`false` なら呼ばず印も付けずに `NotAdmitted` を返します。予備の生成に切り替えるときは、渡す生成を替えます。
-- **戻り値の扱い**: `Saved`・`Published` は進んだものとして数えます。`Stale` は次の回で一覧を取り直します。`NotAdmitted` は `admit` が拒んだので、許可や設定が戻るまで待ちます。`Marked` は、なぜ諦めたか（`InputTooLarge`・`InvalidResponse`）を Worker の記録に残して利用者に知らせます。`core` は断った応答の理由を `rejections` で返すだけで、DB には残しません。`InvalidResponse` の理由を後から調べられるようにするには、Worker がその符号（`code()`）を記録に入れます（[断った理由](llm-execution.md#断った理由)）。Provider が応答を返したかは `responded` で見ます（最後の呼出しが応答を返したか）。結果だけでは決めません。たとえば通信の失敗の間に Scope が消えると、結果は `Stale` でも `responded` は `false` です。
+- **生成を渡す**: 呼ぶたびに `&dyn Generator` を渡します。普段は `core` の検証済みの組（`HttpGenerator::new`）です。`admit` は Provider の状態・設定・Scope の許可を確かめます。`core` は再試行や入力拒否の確認を含めて生成を呼ぶ直前と、失敗の印を付ける前にこれを呼びます。`false` なら `NotAdmitted` を返します。予備の生成に切り替えるときは、渡す生成を替えます。
+- **戻り値の扱い**: `Saved`・`Published` は進んだものとして数えます。`Stale` は次の回で一覧を取り直します。`NotAdmitted` は許可や設定が戻るまで待ちます。`Marked` は入力上限超過、連続した不正応答、確認済みの入力拒否のいずれかです。`InputRejected(status)` は元の HTTP 状態コードを持ちます。個々の不正応答の検証理由は `rejections` の `code()` でログに残せます。最後の生成呼出しが応答を返したかは `responded` で見ます。[断った理由](llm-execution.md#断った理由)
 - **試し直し**: HTTP 429 などの一時エラーでは、`core` は失敗の印を付けずに貸出しを解きます。その場では試し直さず、`LlmStepOutcome::ApiFailed` を返します。Worker はその Provider をいつ試し直すかを決め、全スレッドで待ち時間を共有します。認証の失敗なら設定が変わるまで止めます。
 - **方針**: `Invalid` が何回続いたら諦めるかは `LlmPolicy::max_invalid` で渡します（今は 3 回）。
   - **印が付く対象**: 同一性判断（`entity`）では比較元の Entity です。
-  - **失敗の一覧の表示**: `core` が印を付けてから Worker が `Marked` を受け取るまでの間に「再試行」で印を外すと、Worker の失敗の一覧に古い失敗が残ることがあります。表示が古くなるだけで、次の回で解消します。
+  - **失敗の表示**: `llm_failure_summary` に段階と Scope を渡すと、残っている印の総数と代表の理由コードを取得できます。印が 0 件なら理由は `None` です。`clear_llm_failures` で印を解除すると、次の表示に反映できます。
 - **Vector の前提**: LLM の段階を動かすときは、Embedding の接続先を必ず設定します。Vector がないと、同一性判断の候補が名前の一致だけになって表記で結果が振れるためです（[構成と検索対象](search.md#構成と検索対象)）。
   - **接続先の設定がないとき**: `entity` の段階を動かさず、そのことを利用者に知らせます。`core` は Vector を使うかどうかの設定を持たないので、接続先を渡さないと判定の段階は一覧できません。設定を知っているのは Worker です。
   - `LlmWorkQuery::Entity(target)` に Vector の接続先を渡します。未処理の対象があり Vector が揃わない Scope は `waiting_for_vectors` に入ります。
@@ -135,6 +135,7 @@ Worker は接続先と認証情報から `Embedder` を作り、対象の Scope�
 - `Idle` は仕事がないので待ちます。`Ran` には Scope、種類、実際に呼んだ回数、結果が入ります。`NotAdmitted` は次の呼出しの許可が下りず、何も保存せずに終えた結果です。
 - 接続先が複数の片をまとめた要求を拒んだとき（HTTP 400・413・422）は、その要求を二分して送り直します。成功した片の応答は保持し、片を単独で送っても拒まれたときに、その記録を失敗の印の対象にします。同じ記録の残りの片は送りません。印の対象があり、通常の片から比較可能な Vector が 1 本も返っていなければ、短い本文 `memnive` を 1 回送ります。確認でも正しい次元の比較可能な Vector が 1 本返れば印を付けます。確認に失敗したときは最初の拒否を `ApiFailed` で返し、何も保存しません。
 - `Saved` には新しく保存した記録の件数が入り、`marked` には印を付けた記録の ID と理由が入ります。接続先が動いていて個別に拒まれた記録は `InputRejected(状態コード)`、返った Vector に有限でない値があるかノルムが 0 の記録は `NotComparable` です。Worker は ID と理由をログに残せます。
+- 失敗の表示には `vector_failure_summary` に選択中の接続先 ID、対象の種類、Scope を渡します。入力拒否のコードは `VECTOR_INPUT_REJECTED`、比較不能は `VECTOR_REJECTED` です。件数と代表の理由は Worker を再起動した後も取得できます。
 - `ApiFailed` のときは何も保存せず、記録に印を付けません。Worker が理由をログに残し、試し直す間隔を決めます。応答の本数や次元の違いも接続先の失敗です。
 - Entity の候補の下限は接続先ごとに `VectorPolicy::entity_min_similarity` で渡します。検索の `min_similarity` とは別に選びます。[参考値と Core への渡し方](../evaluation/entity-thresholds.md)
 - 前の接続先の Vector をいつ `delete_vectors` で消すかは Worker が決めます。記録を選んでから保存するまでに Vector の削除があれば、Core は何も書かずに `Stale` を返します。Worker は現在の設定で次の仕事を選び直します。
