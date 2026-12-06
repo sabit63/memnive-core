@@ -44,15 +44,19 @@ pub(crate) fn insert_pair(writer: &Writer<'_>, scope: ScopeId, a: i64, b: i64) -
         )?
         .execute(params![scope, a.min(b), source])?;
     if inserted != 0 {
-        writer
+        let key = TargetKey::of_entity_source(source);
+        let cleared = writer
             .prepare_cached(
                 "DELETE FROM llm_failure WHERE stage = ? AND scope_id = ? AND target_key = ?",
             )?
-            .execute(params![
-                Stage::Entity.as_str(),
-                scope,
-                TargetKey::of_entity_source(source)
-            ])?;
+            .execute(params![Stage::Entity.as_str(), scope, key])?;
+        if cleared != 0 {
+            writer
+                .prepare_cached(
+                    "DELETE FROM llm_retry_count WHERE stage = ? AND scope_id = ? AND target_key = ?",
+                )?
+                .execute(params![Stage::Entity.as_str(), scope, key])?;
+        }
     }
     Ok(())
 }

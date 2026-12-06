@@ -896,6 +896,27 @@ fn invalid_entity_similarity_floor_rejects_the_batch_and_valid_floors_save_claim
 }
 
 #[test]
+fn corrupt_peer_embedding_prevents_saving_new_entity_vectors() {
+    let db = TestDb::new();
+    let scope = db.scope("local");
+    let cancel = Cancel::new();
+    let [_, _, peer, _] = subjects(&db, scope, ["p"; 4]);
+    let [_, _, next, _] = subjects(&db, scope, ["n"; 4]);
+    let target = target(1);
+    db.vector(&target, peer, &[1.0, 0.0]);
+    db.write(&cancel, |w| {
+        w.execute("UPDATE entity_vector SET embedding = ?", [encode(&[1.0])])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        db.save_vectors(&target, &[input(next, &[&[1.0, 0.0]])], &cancel),
+        Err(Error::Corrupt("incomparable stored Vector"))
+    ));
+    assert_eq!(db.count("entity_vector"), 1);
+}
+
+#[test]
 fn entity_vectors_store_only_the_new_subjects_five_nearest_eligible_peers() {
     let db = TestDb::new();
     let scope = db.scope("local");
@@ -1014,18 +1035,6 @@ fn entity_vector_batches_use_previous_saves_and_the_best_pair_of_chunks() {
             entity
         })
         .collect::<Vec<_>>();
-    let wrong_length = make_entity("wrong vector length", "one");
-    // Seed a stored peer whose dimensions would be rejected by save_vectors.
-    db.write(&cancel, |writer| {
-        let inserted = writer.execute(
-            "INSERT INTO entity_vector(target_id, entity_row_id, field, chunk_index, start_char, end_char, embedding)
-             SELECT ?1, row_id, 'description', 0, 0, length(description), ?2 FROM entity WHERE entity_id = ?3",
-            params![target.id, encode(&[1.0]), wrong_length],
-        )?;
-        assert_eq!(inserted, 1);
-        Ok(())
-    })
-    .unwrap();
     let query = make_entity("query", "one two");
     let peer = make_entity("peer", "two one");
     let rejected = make_entity("rejected", "one");
@@ -1056,7 +1065,6 @@ fn entity_vector_batches_use_previous_saves_and_the_best_pair_of_chunks() {
             .collect::<Vec<_>>(),
     );
     assert!(entity_peers(&db, rejected).is_empty());
-    assert!(entity_peers(&db, wrong_length).is_empty());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Bounded newest-first scans after ambiguous submission.
-use super::{HEADER_TIMEOUT, HttpGenerator, INVALID, anthropic_results_url, ids};
+use super::{HEADER_TIMEOUT, HttpGenerator, INVALID, anthropic_results_url, ids, optional_file_id};
 use crate::{ApiError, ApiErrorKind, BatchReceipt, BatchState, Cancel, Recovery, RecoveryQuery};
 use chrono::DateTime;
 use reqwest::Method;
@@ -120,7 +120,7 @@ impl HttpGenerator {
                     self.model.model_id(),
                     query.submission,
                     batch,
-                    v["input_file_id"].as_str(),
+                    optional_file_id(v, "input_file_id")?,
                 )?);
             }
             Ok(matched)
@@ -128,13 +128,14 @@ impl HttpGenerator {
         if let Some(receipt) = found {
             return Ok(Recovery::Found(receipt));
         }
-        if self.openai() {
-            // The upload itself can still be invisible during the listing grace period.
-            if chrono::Utc::now().timestamp_millis()
+        // A submitted batch or its input upload can still be absent from the listing.
+        if running
+            || chrono::Utc::now().timestamp_millis()
                 < query.ended_at.saturating_add(LISTING_GRACE_MS)
-            {
-                return Ok(Recovery::NotYetKnown);
-            }
+        {
+            return Ok(Recovery::NotYetKnown);
+        }
+        if self.openai() {
             let filename = format!("{submission}.jsonl");
             let mut files = Vec::new();
             self.scan_window("/v1/files", query, cancel, |v| {
@@ -147,10 +148,6 @@ impl HttpGenerator {
                 self.remove(&url, cancel)?;
             }
         }
-        Ok(if running {
-            Recovery::NotYetKnown
-        } else {
-            Recovery::NotFound
-        })
+        Ok(Recovery::NotFound)
     }
 }

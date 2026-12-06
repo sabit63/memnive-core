@@ -42,6 +42,21 @@ impl Invalid {
     }
 }
 
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self.reason {
+            InvalidReason::Empty => "empty value",
+            InvalidReason::TooLong => "value is too long",
+            InvalidReason::ContainsNul => "contains a NUL character",
+            InvalidReason::OutOfRange => "value is out of range",
+            InvalidReason::Reserved => "reserved value",
+            InvalidReason::Malformed => "malformed value",
+            InvalidReason::Unknown => "unknown value",
+        };
+        write!(f, "invalid {}: {reason}", self.field)
+    }
+}
+
 /// A failure reported by the SQLite database.
 #[derive(Debug)]
 pub struct SqliteError(rusqlite::Error);
@@ -132,9 +147,7 @@ impl fmt::Display for Error {
             Self::UnknownScope => f.write_str("unknown Scope"),
             Self::GlobalScopeUndeletable => f.write_str("the Global Scope cannot be deleted"),
             Self::ScopeConflict => f.write_str("the Scope conflicts with an existing Scope"),
-            Self::Invalid(invalid) => {
-                write!(f, "invalid {}: {:?}", invalid.field, invalid.reason)
-            }
+            Self::Invalid(invalid) => invalid.fmt(f),
             Self::Conflict => f.write_str("the dedupe key was reused with different content"),
             Self::InvalidCursor => f.write_str("invalid cursor"),
             Self::CursorExpired => f.write_str("the cursor expired; start over"),

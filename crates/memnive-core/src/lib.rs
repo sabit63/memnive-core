@@ -39,7 +39,10 @@ mod vector;
 pub mod testing;
 
 pub use cancel::Cancel;
-pub use conversations::*;
+pub use conversations::{
+    ConversationContext, ConversationContextInput, ConversationMemory, RecentConversation,
+    RecentConversationsInput, RecentConversationsOutput, ScopedConversation,
+};
 pub use db::Core;
 pub use delete::RebuiltConversations;
 pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
@@ -62,8 +65,10 @@ pub use api::{
     Embedder, GenerationModel, Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, Recovery,
     RecoveryQuery, Reply, SubmitError, TokenUsage,
 };
-pub use find::*;
-pub use knowledge::*;
+pub use find::{FindHit, FindInput, FindOutput, FindRecord, FindTargets};
+pub use knowledge::{
+    ClaimView, EntityClaim, EntityView, Knowledge, KnowledgeRef, ProfileView, TopicClaim, TopicView,
+};
 pub use llm::{
     AcceptedGenerators, ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind,
     ConversationExtraction, ConversationPage, ConversationPosition, ConversationSummary,
@@ -74,11 +79,33 @@ pub use llm::{
 };
 #[cfg(test)]
 pub(crate) use llm::{LlmInputRequest, PreparedLlmInput, SaveLlmOutcome};
-pub use memory::*;
-pub use profile_history::*;
-pub use profiles::*;
-pub use related::*;
-pub use scope::*;
-pub use search::*;
-pub use usage::*;
-pub use vector::*;
+pub use memory::{
+    ExportPage, ExportPosition, ExportedMemory, MAX_DEDUPE_KEYS, Memory, SaveInput, SaveManyOutcome,
+};
+pub use profile_history::{
+    ClaimHistory, EntityHistory, OtherEntity, ProfileHistory, ProfileHistoryInput,
+    ProfileNameHistory, RecordPeriod, TopicHistory,
+};
+pub use profiles::{ProfileHit, ProfilesInput, ProfilesOutput};
+pub use related::{RelatedInput, RelatedOutput};
+pub use scope::{AliasKind, Scope, ScopeAlias, ScopeKind, ScopeUpdate};
+#[cfg(any(test, feature = "testing"))]
+pub use search::{
+    ChannelContribution, ExplainChannel, RerankParams, SearchEvalOptions, SearchExplainHit,
+    SearchExplainOutput,
+};
+pub use search::{
+    RecencyAxis, SearchConditions, SearchEntity, SearchHit, SearchInput, SearchOutput,
+    SearchRanking, SearchRecord, SearchRef, SearchScope, SearchTimeRange, SearchTopic,
+    SearchValidity, SemanticSearch, ValidPeriodMode,
+};
+pub use usage::{
+    LlmCallResult, LlmUsageInterval, LlmUsageRecord, LlmUsageSummary, MAX_USAGE_INTERVALS,
+};
+#[cfg(test)]
+pub(crate) use vector::{
+    ChunkVector, SaveVectorsOptions, SaveVectorsOutcome, SubjectVectors, VectorRejection,
+};
+pub use vector::{
+    VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport, VectorSubjectId,
+};

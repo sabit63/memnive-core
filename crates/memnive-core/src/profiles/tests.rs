@@ -197,7 +197,7 @@ fn cursor_errors_restore_and_deleted_scopes_for_both_reads() {
             },
             &cancel
         ),
-        Err(Error::InvalidCursor)
+        Err(Error::Invalid(invalid)) if invalid.field == "words"
     ));
     for cursor in [hist.cursor.clone(), Some("bad".into())] {
         assert!(matches!(
@@ -278,6 +278,7 @@ fn validates_arguments_before_returning_empty_results() {
     input.scope_ids = vec![db.scope("empty terms")];
     assert!(db.profiles(&input, &cancel).unwrap().hits.is_empty());
     cancel.cancel();
+    input.limit = Some(0);
     assert!(matches!(
         db.profiles(&input, &cancel),
         Err(Error::Cancelled)

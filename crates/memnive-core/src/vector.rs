@@ -357,7 +357,8 @@ impl Core {
             else {
                 return Ok(());
             };
-            storage.mark_failure(writer, target, row_id, &mut registered)
+            storage.mark_failure(writer, target, row_id, &mut registered)?;
+            Ok(())
         })
     }
 

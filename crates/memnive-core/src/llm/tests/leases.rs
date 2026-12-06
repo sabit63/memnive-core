@@ -550,6 +550,39 @@ fn new_memory_waits_for_the_next_plan_without_delaying_fixed_chunks() {
 }
 
 #[test]
+fn changing_the_plan_limit_keeps_new_memory_for_the_next_quiet_round() {
+    let db = TestDb::new();
+    let scopes = [db.scope("scope")];
+    let group = ConversationId::random();
+    let cancel = Cancel::new();
+    let old = memory(&db, scopes[0], group, "original input", None);
+    set_saved_times(&db, &[(old, 10)]);
+    let mut plan = LeaseLlmRequests {
+        plan_ready_before: Some(20),
+        ..spec(&scopes, LlmWorkQuery::Plan, 400)
+    };
+    let lease = |spec: &LeaseLlmRequests<'_>| db.lease_llm_requests(spec, &cancel).unwrap();
+    let first = lease(&plan).requests.pop().unwrap();
+    assert!(db.cancel_llm_request(first.request_id, &cancel).unwrap());
+    let new = memory(&db, scopes[0], group, "recent input", None);
+    set_saved_times(&db, &[(new, 30)]);
+
+    plan.input_limit_bytes += 100;
+    let next = lease(&plan).requests.pop().unwrap();
+    let markdown = &next.request.as_ref().unwrap().input;
+    assert!(markdown.contains("original input"));
+    assert!(!markdown.contains("recent input"));
+    assert_eq!(
+        db.complete_llm_request(next.request_id, super::EMPTY_PLAN, None, &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Published
+    );
+    let waiting = lease(&plan);
+    assert!(waiting.requests.is_empty());
+    assert_eq!(waiting.next_ready_at, Some(30));
+}
+
+#[test]
 fn lending_passes_one_hundred_active_targets_and_attachment_filters_races() {
     let db = TestDb::new();
     let scopes = [db.scope("queue")];
@@ -643,6 +676,37 @@ fn clear_and_delete_scope_invalidate_and_sweep_submitted_requests() {
         );
         assert!(db.finish_llm_batch(batch, &cancel).unwrap());
     }
+}
+
+#[test]
+fn a_new_pair_reopens_a_failed_entity_with_a_fresh_retry_budget() {
+    let db = TestDb::new();
+    let scopes = [db.scope("judgments")];
+    let scope = scopes[0];
+    let cancel = Cancel::new();
+    let target = super::target(1);
+    let (late_memory, _, late) = super::entity(&db, scope, "Late match", None);
+    let (_, _, prior) = super::entity(&db, scope, "First match", None);
+    let (_, _, source) = super::entity(&db, scope, "Source", None);
+    db.entity_pair(scope, prior, source);
+    db.mark_judgment_vectors_failed(&target, scope);
+    let spec = LeaseLlmRequests {
+        batch: false,
+        ..spec(&scopes, LlmWorkQuery::Entity(target), 64_000)
+    };
+    let lease = || db.lease_llm_requests(&spec, &cancel).unwrap().requests;
+    let fail = |id| db.fail_llm_request(id, Some(2), &cancel).unwrap();
+    let first = lease().pop().unwrap();
+    assert_eq!(fail(first.request_id), FailLlmOutcome::Released);
+    assert_eq!(fail(lease()[0].request_id), FailLlmOutcome::MarkedFailed);
+
+    db.entity_pair(scope, prior, source);
+    assert!(lease().is_empty());
+    db.entity_pair(scope, late, source);
+    db.forget(scope, &[late_memory], &cancel).unwrap();
+    let reopened = lease().pop().unwrap();
+    assert_eq!(reopened.work_hash, first.work_hash);
+    assert_eq!(fail(reopened.request_id), FailLlmOutcome::Released);
 }
 
 #[test]

@@ -247,7 +247,6 @@ impl Entry<'_> {
 struct Chunk {
     input: PlanInput,
     spans: Vec<Span>,
-    markdown_bytes: usize,
 }
 
 impl Chunk {
@@ -257,7 +256,6 @@ impl Chunk {
                 memories: Vec::new(),
             },
             spans: Vec::new(),
-            markdown_bytes: markdown::TITLE.len() + MEMORIES_HEADING.len(),
         }
     }
 
@@ -272,10 +270,9 @@ impl Chunk {
         }
     }
 
-    fn push(&mut self, entry: Entry<'_>, text: &str, bytes: usize) {
+    fn push(&mut self, entry: Entry<'_>, text: &str) {
         let fragment = entry.view(text).fragment;
         let memory = entry.memory;
-        self.markdown_bytes += bytes;
         self.spans.push(Span {
             row: memory.row,
             scope: memory.scope,
@@ -349,6 +346,7 @@ fn read_chunk(
         params![scope, group, max_row, read_row, read_char as i64],
         Memory::read,
     )?;
+    let mut available = limit.saturating_sub(markdown::TITLE.len() + MEMORIES_HEADING.len());
     for memory in rows {
         db.check()?;
         let memory = memory?;
@@ -357,11 +355,11 @@ fn read_chunk(
             .ok_or(Error::Corrupt("extraction read position"))?;
         let entry = chunk.entry(&memory, from, start);
         let remaining = &memory.body[from..];
-        let available = limit.saturating_sub(chunk.markdown_bytes);
         if remaining.len() <= available {
             let bytes = entry.view(remaining).markdown_bytes();
             if bytes <= available {
-                chunk.push(entry, remaining, bytes);
+                available -= bytes;
+                chunk.push(entry, remaining);
                 continue;
             }
         }
@@ -384,8 +382,7 @@ fn read_chunk(
                 .ok_or(Error::Corrupt("empty Memory split"))?,
             Err(SplitError::DoesNotFit) => return Ok(false),
         };
-        let bytes = entry.view(piece).markdown_bytes();
-        chunk.push(entry, piece, bytes);
+        chunk.push(entry, piece);
         return Ok(false);
     }
     Ok(true)
@@ -770,8 +767,7 @@ fn prepare_stored(
             scalar_range(&memory.body, start, end).ok_or(Error::Corrupt("plan Memory range"))?;
         let text = &memory.body[a..b];
         let entry = chunk.entry(&memory, a, start);
-        let bytes = entry.view(text).markdown_bytes();
-        chunk.push(entry, text, bytes);
+        chunk.push(entry, text);
         hash.optional(memory.speaker.as_deref().map(str::as_bytes));
     }
     for span in &chunk.spans {

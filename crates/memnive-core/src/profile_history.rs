@@ -15,7 +15,7 @@ use rusqlite::{OptionalExtension, named_params};
 use std::collections::BTreeMap;
 
 /// The input of `profile_history`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileHistoryInput {
     /// The Scope of the Entity. Its profile and their records are in it too.
     pub scope_id: ScopeId,
@@ -217,11 +217,11 @@ impl HistoryRead<'_, '_> {
     fn page(&self, page: &Page, limit: u32, restore_id: [u8; 16]) -> Result<ProfileHistory> {
         let members = self.members(page.after(), limit + 1)?;
         let mut claims = BTreeMap::<i64, PageClaim>::new();
-        let mut selected = Vec::new();
+        let mut entities = Vec::new();
         let mut last = None;
         let mut more = false;
         for (key, mut entity) in members {
-            if selected.len() == limit as usize {
+            if entities.len() == limit as usize {
                 more = true;
                 break;
             }
@@ -240,12 +240,13 @@ impl HistoryRead<'_, '_> {
                 .clone()
                 .filter(|link| !claims.contains_key(&link.row))
                 .count();
-            if !selected.is_empty() && claims.len() + added > CLAIM_LIMIT {
+            if !entities.is_empty() && claims.len() + added > CLAIM_LIMIT {
                 more = true;
                 break;
             }
             for link in visible {
                 self.reader.check()?;
+                entity.claims.push(link.link);
                 claims
                     .entry(link.row)
                     .or_insert_with(|| PageClaim {
@@ -261,22 +262,12 @@ impl HistoryRead<'_, '_> {
                     );
             }
             last = Some(key);
-            selected.push((entity, links));
+            entities.push(entity);
         }
         let next_cursor = last
             .filter(|_| more)
             .map(|key| page.next(key, self.known_at, restore_id))
             .transpose()?;
-        let mut entities = Vec::with_capacity(selected.len());
-        for (mut entity, links) in selected {
-            self.reader.check()?;
-            entity.claims = links
-                .into_iter()
-                .filter(|link| claims.contains_key(&link.row))
-                .map(|link| link.link)
-                .collect();
-            entities.push(entity);
-        }
         for claim in claims.values_mut() {
             self.reader.check()?;
             period::merge(&mut claim.present);

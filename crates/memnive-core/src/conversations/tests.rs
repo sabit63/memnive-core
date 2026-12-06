@@ -347,6 +347,17 @@ fn conversation_reads_validate_limits_scopes_and_record_time() {
         db.conversation_context(&context, &cancel).unwrap_err(),
         Error::UnknownScope
     ));
+    cancel.cancel();
+    recent.limit = Some(0);
+    context.after = 51;
+    assert!(matches!(
+        db.recent_conversations(&recent, &cancel),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        db.conversation_context(&context, &cancel),
+        Err(Error::Cancelled)
+    ));
 }
 
 #[test]

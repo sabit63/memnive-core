@@ -43,8 +43,8 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)),
         )
         .optional()?;
-    let mut max = None;
-    if let Some((end, limit)) = existing {
+    let mut retained_draft = false;
+    if let Some((_, limit)) = existing {
         let split = w
             .prepare_cached(
                 "SELECT 1 FROM extraction_chunk WHERE scope_id=? AND group_id=? AND stage=?",
@@ -64,7 +64,7 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split
                 return Ok(Split::Discarded);
             }
         } else {
-            max = Some(end);
+            retained_draft = true;
             w.execute(
                 "UPDATE extraction_draft SET input_limit_bytes=? WHERE scope_id=? AND group_id=?",
                 params![t.input_limit_bytes, t.scope_id, group],
@@ -73,18 +73,18 @@ pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split
     }
     match t.stage {
         Stage::Plan => {
-            let end = if let Some(end) = max {
-                end
-            } else {
-                let end: i64 =
-                    w.query_row("SELECT max(row_id) FROM memory_input", [], |r| r.get(0))?;
+            // Re-splitting a round keeps the input cutoff used for its quiet period.
+            let end = match existing {
+                Some((end, _)) => end,
+                None => w.query_row("SELECT max(row_id) FROM memory_input", [], |r| r.get(0))?,
+            };
+            if !retained_draft {
                 w.execute(
                     "INSERT INTO extraction_draft(scope_id, group_id, max_input_row_id, phase, input_limit_bytes)
                      VALUES (?,?,?,'plan',?)",
                     params![t.scope_id, group, end, t.input_limit_bytes],
                 )?;
-                end
-            };
+            }
             plan::split_round(w, t, group, end)?;
         }
         Stage::Contents => contents::split_round(w, t, group)?,

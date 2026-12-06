@@ -230,7 +230,7 @@ impl SubjectStorage {
         target: &VectorTarget,
         row_id: i64,
         registered: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !*registered {
             register_target(writer, target)?;
             *registered = true;
@@ -243,10 +243,10 @@ impl SubjectStorage {
             table = self.failures,
             foreign_key = self.foreign_key,
         );
-        writer
+        let inserted = writer
             .prepare_cached(&sql)?
             .execute(params![target.id, row_id])?;
-        Ok(())
+        Ok(inserted != 0)
     }
 }
 
@@ -376,9 +376,9 @@ impl VectorCandidates {
             for chunk in query {
                 for embedding in &info.chunks {
                     check()?;
-                    if let Some(score) = math::similarity(&chunk.vector, embedding) {
-                        best = Some(best.map_or(score, |current: f64| current.max(score)));
-                    }
+                    let score = math::similarity(&chunk.vector, embedding)
+                        .ok_or(Error::Corrupt("incomparable stored Vector"))?;
+                    best = Some(best.map_or(score, |current: f64| current.max(score)));
                 }
             }
             let Some(score) = best else {

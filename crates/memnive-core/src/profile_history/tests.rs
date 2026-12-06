@@ -200,6 +200,38 @@ fn merging_pages_recovers_shared_claims_and_topics() {
 }
 
 #[test]
+fn former_member_does_not_gain_a_claim_from_another_member_on_the_page() {
+    let db = TestDb::new();
+    let s = db.scope("late publication");
+    let m = db.memory(s, "evidence");
+    let claim = db.claim(s, "shared", &[m]);
+    let anchor = db.entity(s, "anchor", None, &[(claim, true)]);
+    let former = db.entity(s, "former", None, &[(claim, false)]);
+    let destination = db.entity(s, "other profile", None, &[(claim, false)]);
+    db.join_profile(former, anchor);
+    db.join_profile(former, destination);
+    let left = db.last_write_at();
+    let cancel = Cancel::new();
+    // Publication at the exclusive end of this member's final period does not overlap it.
+    db.write(&cancel, |w| {
+        w.execute(
+            "UPDATE claim SET known_from = ? WHERE claim_id = ?",
+            rusqlite::params![left, claim],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let all = history(&db, s, anchor, None);
+    let mut input = ProfileHistoryInput::new(s, anchor);
+    input.limit = Some(1);
+    let first = db.profile_history(&input, &cancel).unwrap().unwrap();
+    assert_eq!(first.entities[0].id, former);
+    assert!(first.entities[0].claims.is_empty());
+    assert_eq!(first.entities[0], all.entities[0]);
+    assert_eq!(all.entities[1].claims[0].claim_id, claim);
+}
+
+#[test]
 fn claim_budget_counts_distinct_claims_and_keeps_an_oversized_first_entity_whole() {
     let db = TestDb::new();
     let s = db.scope("large");

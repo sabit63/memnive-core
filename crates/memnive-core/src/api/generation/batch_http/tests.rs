@@ -216,26 +216,32 @@ fn cancellation_at_the_last_result_prevents_batch_completion() {
     let r = receipt(model);
     let id = RequestId::random();
     let line = json!({"custom_id":custom_id(r.submission,id),"error":{"code":"batch_expired"}});
-    let (_server, http) = server(
-        model,
-        vec![
-            Canned::json(200, r#"{"status":"expired","output_file_id":"out"}"#),
-            Canned::json(200, &line.to_string()),
-        ],
-    );
-    let cancel = Cancel::new();
-    let mut delivered = Vec::new();
-    let result = http.results(
-        &r,
-        &mut |item| {
-            delivered.push(item.request_id);
-            cancel.cancel();
-            ControlFlow::Continue(())
-        },
-        &cancel,
-    );
-    assert_eq!(delivered, [id]);
-    assert_eq!(result, Err(ApiErrorKind::Cancelled.into()));
+    for (ending, flow) in [
+        ("", ControlFlow::Continue(())),
+        ("", ControlFlow::Break(())),
+        ("\n", ControlFlow::Break(())),
+    ] {
+        let (_server, http) = server(
+            model,
+            vec![
+                Canned::json(200, r#"{"status":"expired","output_file_id":"out"}"#),
+                Canned::json(200, &format!("{line}{ending}")),
+            ],
+        );
+        let cancel = Cancel::new();
+        let mut delivered = Vec::new();
+        let result = http.results(
+            &r,
+            &mut |item| {
+                delivered.push(item.request_id);
+                cancel.cancel();
+                flow
+            },
+            &cancel,
+        );
+        assert_eq!(delivered, [id]);
+        assert_eq!(result, Err(ApiErrorKind::Cancelled.into()));
+    }
 }
 
 #[test]
@@ -324,6 +330,19 @@ fn recovery_paginates_and_cleans_only_the_matching_orphan_after_grace() {
 }
 
 #[test]
+fn deleting_a_missing_openai_batch_removes_its_known_input() {
+    let model = GenerationModel::Gpt6Luna;
+    for status in [404, 410] {
+        let (server, http) = server(model, vec![Canned::json(status, ""), Canned::json(410, "")]);
+        http.delete(&receipt(model), &Cancel::new()).unwrap();
+        let calls = server.requests();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].method, "DELETE");
+        assert_eq!(calls[1].path, "/v1/files/input-1");
+    }
+}
+
+#[test]
 fn only_the_receipt_provider_can_collect_and_delete() {
     let model = GenerationModel::Gpt6Luna;
     let r = receipt(model);
@@ -369,6 +388,25 @@ fn only_the_receipt_provider_can_collect_and_delete() {
         .is_err()
     );
     assert_eq!(s.requests().len(), 1);
+}
+
+#[test]
+fn anthropic_recovery_waits_for_an_unlisted_submission() {
+    let (_server, http) = server(
+        GenerationModel::ClaudeHaiku55,
+        vec![Canned::json(200, r#"{"data":[],"has_more":false}"#)],
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    let query = RecoveryQuery {
+        submission: SubmissionId::random(),
+        started_at: now,
+        ended_at: now,
+        exclude: &[],
+    };
+    assert_eq!(
+        http.recover(&query, &Cancel::new()).unwrap(),
+        Recovery::NotYetKnown
+    );
 }
 
 #[test]
@@ -555,14 +593,14 @@ fn batch_item_anthropic_success_uses_its_own_result_fields() {
 #[test]
 fn item_refusals_transient_failures_and_incomplete_replies_remain_distinct() {
     let (s, http) = server(GenerationModel::Gpt6Luna, vec![]);
-    for status in [400, 422, 408, 429, 500, 503] {
+    for status in [400, 413, 422, 408, 429, 500, 503] {
         let row = json!({"response":{"status_code":status,"body":{"usage":{"prompt_tokens":7}}}});
         let error = http.parse_item(&row).unwrap_err();
         let usage = TokenUsage {
             input_tokens: Some(7),
             ..TokenUsage::default()
         };
-        if matches!(status, 400 | 422) {
+        if matches!(status, 400 | 413 | 422) {
             assert_eq!(
                 error,
                 BatchItemError::Refused {
@@ -595,11 +633,12 @@ fn item_refusals_transient_failures_and_incomplete_replies_remain_distinct() {
         "overloaded_error",
         "api_error",
         "invalid_request_error",
+        "request_too_large",
     ] {
         let err = http
             .parse_item(&json!({"result":{"type":"errored","error":{"error":{"type":code}}}}))
             .unwrap_err();
-        if code == "invalid_request_error" {
+        if matches!(code, "invalid_request_error" | "request_too_large") {
             assert!(matches!(err, BatchItemError::Refused { .. }));
         } else {
             assert!(matches!(
@@ -854,4 +893,24 @@ fn recovery_finds_the_batch_when_the_clock_moved_back_during_submission() {
         "{result:?}"
     );
     assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn recovery_rejects_a_malformed_input_file_id() {
+    let submission = SubmissionId::random();
+    let page = json!({"has_more":false, "data":[{
+        "id":"owned", "created_at":0, "input_file_id":42,
+        "metadata":{"submission_id":submission.to_string()}
+    }]});
+    let (_server, http) = server(
+        GenerationModel::Gpt6Luna,
+        vec![Canned::json(200, &page.to_string())],
+    );
+    let query = RecoveryQuery {
+        submission,
+        started_at: 0,
+        ended_at: 0,
+        exclude: &[],
+    };
+    assert_eq!(http.recover(&query, &Cancel::new()), Err(INVALID.into()));
 }

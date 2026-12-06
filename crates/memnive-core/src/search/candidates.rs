@@ -355,7 +355,7 @@ impl Snapshot<'_> {
                 continue;
             };
             if key.kind == Claim && needs_claim_times && candidate.claim_times.is_none() {
-                candidate.claim_times = Some(self.claim_times(key.row)?);
+                candidate.claim_times = Some(self.claim_times(key.row, candidate.scope)?);
             }
             candidate.ranks[Channel::Relation.index()] = related.get(&key).copied();
             if let Some((range, mode)) = overlap_spec

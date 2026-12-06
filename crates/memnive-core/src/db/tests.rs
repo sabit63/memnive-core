@@ -14,7 +14,7 @@ type AfterBackupStep = Box<dyn FnMut(usize, rusqlite::backup::Progress)>;
 const BACKUP_SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 thread_local! {
-    static READER_WAITING: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+    static CONNECTION_WAITING: Cell<Option<Sender<()>>> = const { Cell::new(None) };
     pub(super) static SWEEP_RETRY: Cell<Option<SweepRetryTest>> = const { Cell::new(None) };
     pub(super) static BEFORE_RESTORE_UPDATE: Cell<Option<&'static str>> = const { Cell::new(None) };
     static AFTER_BACKUP_STEP: Cell<Option<AfterBackupStep>> = const { Cell::new(None) };
@@ -53,8 +53,8 @@ impl SweepRetryTest {
     }
 }
 
-pub(super) fn notify_reader_waiting() {
-    if let Some(notify) = READER_WAITING.take() {
+pub(super) fn notify_connection_waiting() {
+    if let Some(notify) = CONNECTION_WAITING.take() {
         notify.send(()).unwrap();
     }
 }
@@ -453,7 +453,7 @@ fn a_full_disk_during_scope_merges_truncates_the_wal_before_the_retry() {
 
     // A page limit at the current size fails the next growth with SQLITE_FULL.
     let limit = |pages: Option<i64>| {
-        let writer = db.db.writer.lock().unwrap();
+        let writer = db.db.writer_for_foreground(None).unwrap();
         let pages = pages.unwrap_or_else(|| {
             writer
                 .db
@@ -501,8 +501,7 @@ fn a_foreground_write_after_a_scope_sweep_commits_with_a_full_sync() {
     // NORMAL is 1 and FULL is 2.
     let after_sweep: i64 = db
         .db
-        .writer
-        .lock()
+        .writer_for_foreground(None)
         .unwrap()
         .db
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
@@ -531,6 +530,17 @@ fn an_empty_file_becomes_a_new_database_but_not_beside_a_stale_wal() {
         assert!(matches!(Core::open(&path), Err(Error::StaleWal)));
         assert!(!path.exists() || fs::metadata(&path).unwrap().len() == 0);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_new_database_propagates_errors_checking_wal_sidecars() {
+    let db = TestDb::new();
+    let path = db.directory().join("other.db");
+    let wal = beside(&path, "-wal");
+    std::os::unix::fs::symlink(&wal, &wal).unwrap();
+    assert!(matches!(Core::open(&path), Err(Error::Io(_))));
+    assert!(!path.exists());
 }
 
 #[test]
@@ -665,6 +675,29 @@ fn a_failed_or_cancelled_write_leaves_nothing() {
 }
 
 #[test]
+fn unwinding_a_write_rolls_back_before_the_next_lease() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("original");
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: Result<()> = db.write(&cancel, |w| {
+            w.execute("UPDATE scope SET name='partial' WHERE scope_id=?", [scope])?;
+            panic!("interrupt the writer before commit");
+        });
+    }));
+    assert!(unwind.is_err());
+    db.write(&cancel, |w| {
+        let name: String =
+            w.query_row("SELECT name FROM scope WHERE scope_id=?", [scope], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(name, "original");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_read_cancelled_while_waiting_for_a_connection_returns_cancelled() {
     let db = &TestDb::new();
     let cancel = &Cancel::new();
@@ -674,7 +707,7 @@ fn a_read_cancelled_while_waiting_for_a_connection_returns_cancelled() {
                 db.read(&Cancel::new(), |_| {
                     let (notify, waiting) = mpsc::channel();
                     let read = threads.spawn(move || {
-                        READER_WAITING.set(Some(notify));
+                        CONNECTION_WAITING.set(Some(notify));
                         db.read(cancel, |reader| {
                             Ok(reader.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?)
                         })
@@ -688,7 +721,7 @@ fn a_read_cancelled_while_waiting_for_a_connection_returns_cancelled() {
         waiting_read.join().unwrap()
     });
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-    assert_eq!(lock(&db.db.readers).len(), READERS);
+    assert_eq!(lock(&db.db.readers.available).len(), READERS);
 }
 
 #[test]
@@ -702,7 +735,7 @@ fn a_waiting_read_returns_cancelled_before_any_connection_is_free() {
                 let (notify, waiting) = mpsc::channel();
                 let (done, result) = mpsc::channel();
                 threads.spawn(move || {
-                    READER_WAITING.set(Some(notify));
+                    CONNECTION_WAITING.set(Some(notify));
                     let outcome = db.read(cancel, |_| Ok(()));
                     let _ = done.send(outcome);
                 });
@@ -715,6 +748,75 @@ fn a_waiting_read_returns_cancelled_before_any_connection_is_free() {
     })
     .expect("cancelled read must return while both connections are in use");
     assert!(matches!(result, Err(Error::Cancelled)), "got {result:?}");
+}
+
+#[test]
+fn a_waiting_write_returns_cancelled_before_the_writer_is_free() {
+    let db = &TestDb::new();
+    let cancel = &Cancel::new();
+    let timeout = Duration::from_secs(2);
+    std::thread::scope(|threads| {
+        db.write(&Cancel::new(), |_| {
+            let (notify, waiting) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            threads.spawn(move || {
+                CONNECTION_WAITING.set(Some(notify));
+                let outcome: Result<()> = db.write(cancel, |_| {
+                    panic!("cancelled write entered its transaction")
+                });
+                let _ = done.send(outcome);
+            });
+            waiting.recv_timeout(timeout).expect("write must wait");
+            cancel.cancel();
+            assert!(matches!(
+                result.recv_timeout(timeout),
+                Ok(Err(Error::Cancelled))
+            ));
+            assert_eq!(db.db.waiting_writers.load(Ordering::SeqCst), 0);
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn a_cancelled_last_reader_retries_wal_truncation_after_the_writer_is_free() {
+    let mut db = TestDb::new();
+    db.stop_scope_sweeper();
+    let scope = db.scope("deleted");
+    let _ = db.memory(scope, "private archived text");
+    let db = &db;
+    let cancel = &Cancel::new();
+    let timeout = Duration::from_secs(2);
+    std::thread::scope(|threads| {
+        let (started, pinned) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (notify, waiting) = mpsc::channel();
+        let read = threads.spawn(move || {
+            db.read(cancel, |r| {
+                let _ = core_state(r)?;
+                started.send(()).unwrap();
+                resume.recv_timeout(timeout).expect("forget must finish");
+                CONNECTION_WAITING.set(Some(notify.clone()));
+                r.check()
+            })
+        });
+        pinned
+            .recv_timeout(timeout)
+            .expect("reader must have a snapshot");
+        forget_all(db);
+        assert!(db.truncate_is_pending());
+        let writer = db.db.writer_for_foreground(None).unwrap();
+        cancel.cancel();
+        release.send(()).unwrap();
+        waiting
+            .recv_timeout(timeout)
+            .expect("cancelled read must wait to truncate");
+        drop(writer);
+        assert!(matches!(read.join().unwrap(), Err(Error::Cancelled)));
+    });
+    assert!(!db.truncate_is_pending());
+    assert!(!contains(&database_bytes(db), b"private archived text"));
 }
 
 #[test]
@@ -1491,7 +1593,9 @@ fn cancelling_during_either_conversation_restores_all_deleted_rows() {
         let signal = cancel.clone();
         let mut deletes = 0;
         // Raise the real cancellation flag after SQLite deletes the chosen group's Topic.
-        lock(&db.db.writer)
+        db.db
+            .writer_for_foreground(None)
+            .unwrap()
             .db
             .update_hook(Some(move |action, _: &str, table: &str, _| {
                 if action == rusqlite::hooks::Action::SQLITE_DELETE && table == "topic" {

@@ -30,8 +30,8 @@ pub struct ConversationMemory {
     pub excerpt: Excerpt,
 }
 
-impl From<Memory> for ConversationMemory {
-    fn from(memory: Memory) -> Self {
+impl ConversationMemory {
+    fn from_memory(memory: Memory) -> Self {
         Self {
             attributes: memory.attributes,
             excerpt: excerpt(&memory.body, None, RECENT_EXCERPT_LIMIT),
@@ -167,6 +167,7 @@ impl Core {
         input: &RecentConversationsInput,
         cancel: &Cancel,
     ) -> Result<RecentConversationsOutput> {
+        cancel.check()?;
         let limit = input.limit.unwrap_or(10);
         if !LIMIT_RANGE.contains(&limit) {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
@@ -188,11 +189,11 @@ impl Core {
                 reader.check()?;
                 let first_row: i64 = row.get(3)?;
                 let last_row: i64 = row.get(4)?;
-                let first = ConversationMemory::from(memory_by_row(reader, first_row)?);
+                let first = ConversationMemory::from_memory(memory_by_row(reader, first_row)?);
                 let last = if last_row == first_row {
                     first.clone()
                 } else {
-                    memory_by_row(reader, last_row)?.into()
+                    ConversationMemory::from_memory(memory_by_row(reader, last_row)?)
                 };
                 conversations.push(RecentConversation {
                     scope_id: row.get(0)?,
@@ -219,6 +220,7 @@ impl Core {
         input: &ConversationContextInput,
         cancel: &Cancel,
     ) -> Result<Option<ConversationContext>> {
+        cancel.check()?;
         for (field, count) in [("before", input.before), ("after", input.after)] {
             if count > 50 {
                 return Err(Invalid::new(field, InvalidReason::OutOfRange).into());

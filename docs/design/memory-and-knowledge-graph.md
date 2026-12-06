@@ -181,7 +181,7 @@ flowchart TD
 | --- | --- | --- |
 | `extraction_done` | Claim 抽出が済んだ Memory | Memory を消すとき、会話の作り直し |
 | `extraction_draft`・`extraction_chunk` | 会話の処理段階・読む範囲・入力上限と、各チャンクの順番・Memory の文字範囲または Claim の並び・処理状態 | 公開・忘却・作り直し・上限変更による切直し |
-| `llm_request`・`llm_batch` | リース、使用量用 ID、送信状態・控え。送信後に失効した項目は使用量を回収できるよう識別情報を保持 | 未送信は解放時、バッチは削除完了時 |
+| `llm_request`・`llm_batch` | リース、使用量用 ID、送信状態・控え。送信後に失効した項目は使用量を回収できるよう識別情報を保持 | 未送信は解放時、バッチは外部削除完了時。`delete_scope` で隠した Scope の項目はスイーパーが先に消し、`LlmBatchView::items` から外れます |
 | `llm_retry_count` | 段階・対象・チャンクごとの入力指紋、生成設定と連続失敗数 | 成功・失敗解除・対象の忘却や作り直し |
 | `section_rebuild` | 忘却の後に、残った Claim で Topic・Entity を作り直す組 | 作り直しを保存したとき、組を消すとき |
 | `entity_candidate` | 同一性判断の候補の組（Scope を持ちます）と、比べ済みの印（比べたときのプロンプトの指紋と判断の回から作る値） | どちらかの Entity を消すとき |

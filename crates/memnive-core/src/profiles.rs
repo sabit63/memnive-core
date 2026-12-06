@@ -18,7 +18,7 @@ use cursor::{Key, Page};
 use rusqlite::named_params;
 
 /// The input of `profiles`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfilesInput {
     /// The Scopes to read.
     pub scope_ids: Vec<ScopeId>,
@@ -68,8 +68,11 @@ impl Core {
     /// # Errors
     /// Returns input, Scope, cancellation and continuation errors as in [`Core::find`].
     pub fn profiles(&self, input: &ProfilesInput, cancel: &Cancel) -> Result<ProfilesOutput> {
-        let limit = cursor::limit(input.limit)?;
         cancel.check()?;
+        let limit = cursor::limit(input.limit)?;
+        if let Some(text) = &input.words {
+            validate_text("words", text, usize::MAX)?;
+        }
         let mut scopes = input.scope_ids.clone();
         scopes.sort_unstable();
         scopes.dedup();
@@ -90,7 +93,6 @@ impl Core {
             input.cursor.as_deref(),
         )?;
         let terms = if let Some(text) = &input.words {
-            validate_text("words", text, usize::MAX)?;
             words(text)?
         } else {
             Vec::new()

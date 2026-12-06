@@ -141,6 +141,7 @@ impl Core {
     /// - [`crate::Error::InvalidCursor`], [`crate::Error::CursorExpired`] or
     ///   [`crate::Error::KnownAtMismatch`] for a cursor that cannot continue.
     pub fn find(&self, input: &FindInput, cancel: &Cancel) -> Result<FindOutput> {
+        cancel.check()?;
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
         if !LIMIT_RANGE.contains(&limit) {
             return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
@@ -149,6 +150,9 @@ impl Core {
         period.require_ordered()?;
         if let Some(tag) = &input.source_tag {
             validate_text("source_tag", tag, 500)?;
+        }
+        if let Some(text) = &input.words {
+            validate_text("words", text, usize::MAX)?;
         }
         let cursor = input
             .cursor
@@ -166,7 +170,6 @@ impl Core {
         }
 
         let terms = if let Some(text) = &input.words {
-            validate_text("words", text, usize::MAX)?;
             words(text)?
         } else {
             Vec::new()

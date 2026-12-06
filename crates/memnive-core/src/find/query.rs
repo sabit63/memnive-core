@@ -139,7 +139,8 @@ pub(crate) const fn ordered_by(kind: RecordKind) -> (&'static str, &'static str)
             "claim",
             "(SELECT max(coalesce(m.occurred_at, m.saved_at))
                 FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
-                WHERE e.claim_row_id = r.row_id AND m.scope_id = r.scope_id)",
+                WHERE e.claim_row_id = r.row_id AND m.scope_id = r.scope_id
+                  AND m.saved_at <= :known_at)",
         ),
         RecordKind::Topic => ("topic", "r.known_from"),
         RecordKind::Entity => ("entity", "r.known_from"),
@@ -155,7 +156,7 @@ pub(crate) fn source_tag_sql(kind: RecordKind, alias: &str) -> String {
                 "EXISTS (SELECT 1 FROM claim_evidence AS e
                     CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
                     WHERE e.claim_row_id = {alias}.row_id AND m.scope_id = {alias}.scope_id
-                      AND m.source_tag = :source_tag)"
+                      AND m.saved_at <= :known_at AND m.source_tag = :source_tag)"
             );
         }
         RecordKind::Topic => ("topic_member", "topic_row_id"),

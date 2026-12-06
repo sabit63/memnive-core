@@ -108,6 +108,7 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
     let db = TestDb::new();
     let cancel = Cancel::new();
     let max_name = "😀".repeat(64);
+    let _ = db.scope("x");
     let max_alias = alias(AliasKind::ProjectPath, "界".repeat(4_096));
     let scope = db
         .create_scope(
@@ -118,8 +119,9 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
         )
         .unwrap();
     let before = db.list_scopes(&cancel).unwrap();
-    assert_eq!(before[0].name, max_name);
-    assert_eq!(before[0].aliases, [max_alias]);
+    let created = before.iter().find(|item| item.id == scope).unwrap();
+    assert_eq!(created.name, max_name);
+    assert_eq!(created.aliases, [max_alias]);
 
     for reason in [
         InvalidReason::Empty,
@@ -159,7 +161,7 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
             (
                 "value",
                 ScopeUpdate {
-                    name: Some("rolled back".into()),
+                    name: Some("x".into()),
                     aliases: Some(aliases.into()),
                 },
             ),

@@ -251,7 +251,7 @@ impl HttpGenerator {
         ) {
             Ok(_)
             | Err(ApiError {
-                kind: ApiErrorKind::HttpStatus(404),
+                kind: ApiErrorKind::HttpStatus(404 | 410),
                 ..
             }) => Ok(()),
             Err(e) => Err(e),
@@ -317,7 +317,9 @@ impl HttpGenerator {
                 | "server_error",
             ) => Some(BatchItemEnd::ProviderError),
             _ if matches!(status, Some(408 | 429 | 500..=599)) => Some(BatchItemEnd::ProviderError),
-            _ if matches!(status, Some(400 | 422)) || code == Some("invalid_request_error") => {
+            _ if matches!(status, Some(400 | 413 | 422))
+                || matches!(code, Some("invalid_request_error" | "request_too_large")) =>
+            {
                 return Err(BatchItemError::Refused {
                     status,
                     usage: usage(),
@@ -554,7 +556,18 @@ impl BatchGenerator for HttpGenerator {
         if !self.openai() {
             return self.remove(&self.batch_url(&path), cancel);
         }
-        let v = self.details(r, cancel)?;
+        let v = match self.details(r, cancel) {
+            Err(ApiError {
+                kind: ApiErrorKind::HttpStatus(404 | 410),
+                ..
+            }) => {
+                if let Some(id) = &r.input_file_id {
+                    self.remove(&self.file_url(id, false)?, cancel)?;
+                }
+                return Ok(());
+            }
+            result => result?,
+        };
         if self.state(&v)? == BatchState::Running {
             return Err(INVALID.into());
         }

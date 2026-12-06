@@ -38,15 +38,16 @@ impl Period {
 
 /// The kinds of records, in the fixed order used to break ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum RecordKind {
     /// A saved input.
-    Memory,
+    Memory = 0,
     /// A Claim.
-    Claim,
+    Claim = 1,
     /// A Topic.
-    Topic,
+    Topic = 2,
     /// An Entity.
-    Entity,
+    Entity = 3,
 }
 
 /// The stages of LLM work.
