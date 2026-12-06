@@ -591,6 +591,33 @@ fn deletion_after_preparation_is_checked_in_the_write_transaction() {
 }
 
 #[test]
+fn overlapping_steps_report_a_failure_mark_once() {
+    let db = TestDb::new();
+    let scope = db.scope("p");
+    let memory = db.memory(scope, "bad");
+    let policy = VectorPolicy::default();
+    let run = |fake: &dyn Embedder, cancel: &Cancel| {
+        ran(db
+            .run_vector_step(&[scope], fake, &|_, _| true, &policy, cancel)
+            .unwrap())
+        .outcome
+    };
+    let invalid = embedder(|_, _| Ok(vec![vec![0.0; 2]]));
+    let overlap = embedder(|_, cancel| {
+        assert_eq!(
+            run(&invalid, cancel),
+            VectorStepOutcome::Saved {
+                saved: 0,
+                marked: vec![(VectorSubjectId::Memory(memory), VectorMark::NotComparable)],
+            },
+        );
+        Ok(vec![vec![0.0; 2]])
+    });
+    assert_eq!(run(&overlap, &Cancel::new()), saved(0));
+    assert_eq!(db.count("vector_failure"), 1);
+}
+
+#[test]
 fn forgotten_and_already_saved_records_do_not_count_as_saved_or_marked() {
     let db = TestDb::new();
     let scope = db.scope("p");

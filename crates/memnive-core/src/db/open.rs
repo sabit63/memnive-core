@@ -1,6 +1,6 @@
 //! Opening a database: the lock file, schema creation, and validation.
 
-use super::{Conn, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
+use super::{Conn, Connections, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
 use crate::schema::{APPLICATION_ID, SCHEMA};
 use crate::text::index::RULES_VERSION;
@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// The oldest SQLite with FTS5 `secure-delete` (3.42.0).
 const MIN_SQLITE_VERSION: i32 = 3_042_000;
@@ -213,10 +213,12 @@ impl Core {
         refuse_symbolic_link(path)?;
         let lock = LockFile::acquire(path)?;
         require_sqlite_features()?;
-        let stale_wal = || beside(path, "-wal").exists() || beside(path, "-shm").exists();
+        let stale_wal = || -> io::Result<bool> {
+            Ok(beside(path, "-wal").try_exists()? || beside(path, "-shm").try_exists()?)
+        };
         let mut new = is_new(path)?;
         if new {
-            if stale_wal() {
+            if stale_wal()? {
                 return Err(Error::StaleWal);
             }
             private_options()
@@ -235,7 +237,7 @@ impl Core {
                 .pragma_query_value(None, "page_count", |row| row.get(0))
                 .map_err(|error| not_a_database(error.into()))?;
             if pages == 0 {
-                if stale_wal() {
+                if stale_wal()? {
                     return Err(Error::StaleWal);
                 }
                 new = true;
@@ -265,10 +267,9 @@ impl Core {
             record_clock,
             vector_save: Mutex::new(()),
             query_vector_cache: Mutex::default(),
-            writer: Mutex::new(writer),
+            writer: Connections::new(vec![writer]),
             waiting_writers: AtomicUsize::new(0),
-            readers: Mutex::new(readers),
-            reader_returned: Condvar::new(),
+            readers: Connections::new(readers),
             delete_seq: AtomicU64::new(0),
             truncate_pending: AtomicBool::new(!truncated),
             _lock: lock,

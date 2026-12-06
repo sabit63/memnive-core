@@ -120,7 +120,7 @@ impl<'a> Filters<'a> {
                 }
             }
             if wants_times {
-                let times = snapshot.claim_times(key.row)?;
+                let times = snapshot.claim_times(key.row, candidate.scope)?;
                 if let Some(validity) = conditions.validity {
                     match valid(validity, &times.valid_from, &times.valid_to) {
                         Match::Outside => return Ok(None),
@@ -203,7 +203,9 @@ fn occurred(query: SearchTimeRange, bounds: Option<&(TimeBound, TimeBound)>) -> 
     else {
         return Match::Unknown;
     };
-    if to <= query.from || from >= query.to {
+    if from >= to {
+        Match::Unknown
+    } else if to <= query.from || from >= query.to {
         Match::Outside
     } else if query.from <= from && to <= query.to {
         Match::Matching

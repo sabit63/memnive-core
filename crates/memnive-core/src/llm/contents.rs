@@ -139,7 +139,7 @@ impl Context {
                 )
                 .optional()?);
         }
-        let Some(row) = ticket.target_key.section().filter(|row| *row > 0) else {
+        let Some(row) = ticket.target_key.section() else {
             return Ok(None);
         };
         Ok(db

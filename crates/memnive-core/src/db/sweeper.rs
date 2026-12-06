@@ -1,13 +1,13 @@
 //! Runs bounded Scope deletions on the shared writer.
 
-use super::{Conn, Database, WriteSource};
+use super::{Database, Lease, WriteSource, lock};
 use crate::cancel::Cancel;
 use crate::delete::scopes::{Batch, next_hidden_scope, purge_batch};
 use crate::error::Result;
 use crate::ids::ScopeId;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -134,15 +134,11 @@ fn set_fts_secure_delete(db: &rusqlite::Connection, enabled: i32) -> Result<()> 
     Ok(())
 }
 
-fn writer_for_sweep<'a>(db: &'a Database, cancel: &Cancel) -> Result<MutexGuard<'a, Conn>> {
+fn writer_for_sweep<'a>(db: &'a Database, cancel: &Cancel) -> Result<Lease<'a>> {
     loop {
         cancel.check()?;
         if db.waiting_writers.load(Ordering::SeqCst) == 0 {
-            let writer = match db.writer.try_lock() {
-                Ok(writer) => Some(writer),
-                Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
-                Err(TryLockError::WouldBlock) => None,
-            };
+            let writer = db.writer.take(&mut lock(&db.writer.available));
             if let Some(writer) = writer
                 && db.waiting_writers.load(Ordering::SeqCst) == 0
             {

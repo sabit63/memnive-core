@@ -378,6 +378,29 @@ fn usage_rejects_periods_with_start_at_or_after_end() {
 }
 
 #[test]
+fn invalid_stored_usage_is_reported_as_corrupt() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    db.record_llm_usage(&record(scope, 1), &cancel).unwrap();
+    for assignment in ["stage = 'other'", "stage = 'plan', duration_ms = -1"] {
+        db.write(&cancel, |w| {
+            w.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints=ON;
+                 UPDATE llm_usage SET {assignment};
+                 PRAGMA ignore_check_constraints=OFF;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            db.llm_usage(scope, Period::default(), &cancel),
+            Err(Error::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
 fn usage_totals_preserve_unsigned_precision_and_saturate() {
     let db = TestDb::new();
     let scope = db.scope("project");

@@ -302,6 +302,12 @@ impl Body {
         mut sink: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, ApiErrorKind>,
     ) -> Result<LineEnd, ApiErrorKind> {
         const LINE_LIMIT: usize = 16 * 1024 * 1024;
+        let mut deliver = |line: &[u8]| {
+            check_cancel(cancel)?;
+            let flow = sink(line);
+            check_cancel(cancel)?;
+            flow
+        };
         let mut line = Vec::new();
         while let Some(chunk) = self.chunk(cancel)? {
             for part in chunk.as_ref().split_inclusive(|b| *b == b'\n') {
@@ -314,8 +320,7 @@ impl Body {
                     if payload.len() > LINE_LIMIT {
                         return Ok(LineEnd::TooLong);
                     }
-                    check_cancel(cancel)?;
-                    if sink(payload)?.is_break() {
+                    if deliver(payload)?.is_break() {
                         return Ok(LineEnd::Stopped);
                     }
                     line.clear();
@@ -327,8 +332,7 @@ impl Body {
         }
         if !line.is_empty() {
             // A complete final JSON value may omit the optional trailing newline.
-            check_cancel(cancel)?;
-            if sink(&line)?.is_break() {
+            if deliver(&line)?.is_break() {
                 return Ok(LineEnd::Stopped);
             }
         }

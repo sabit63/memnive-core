@@ -40,21 +40,8 @@ pub(crate) fn claim(
         .as_deref()
         .map(|stored| Position::from_stored(stored).ok_or(Error::Corrupt("unknown Claim position")))
         .transpose()?;
-    let evidence = collect(
-        reader,
-        "SELECT m.input_id, e.start_char, e.end_char FROM claim_evidence AS e
-         CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
-         WHERE e.claim_row_id = :row AND m.scope_id = :scope ORDER BY e.position",
-        named_params! { ":row": row_id, ":scope": scope },
-        |row| {
-            Ok(EvidenceSpan {
-                input_id: row.get(0)?,
-                start_char: row.get(1)?,
-                end_char: row.get(2)?,
-            })
-        },
-    )?;
-    let (valid_from, valid_to, occurred) = reader.claim_times(row_id)?;
+    let evidence = reader.claim_evidence(row_id, scope, known_at)?;
+    let (valid_from, valid_to, occurred) = reader.claim_times(row_id, scope, known_at)?;
     Ok(Some(ClaimView {
         id,
         text,
@@ -70,12 +57,51 @@ pub(crate) fn claim(
 type ClaimTimes = (TimeBound, TimeBound, Option<(TimeBound, TimeBound)>);
 
 impl Reader<'_> {
-    pub(crate) fn claim_times(&self, row_id: i64) -> Result<ClaimTimes> {
+    pub(crate) fn claim_evidence(
+        &self,
+        row_id: i64,
+        scope: ScopeId,
+        known_at: i64,
+    ) -> Result<Vec<EvidenceSpan>> {
+        collect(
+            self,
+            "SELECT m.input_id, e.start_char, e.end_char FROM claim_evidence AS e
+             CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
+             WHERE e.claim_row_id = :row AND m.scope_id = :scope AND m.saved_at <= :known_at
+             ORDER BY e.position",
+            named_params! { ":row": row_id, ":scope": scope, ":known_at": known_at },
+            |row| {
+                Ok(EvidenceSpan {
+                    input_id: row.get(0)?,
+                    start_char: row.get(1)?,
+                    end_char: row.get(2)?,
+                })
+            },
+        )
+    }
+
+    pub(crate) fn claim_times(
+        &self,
+        row_id: i64,
+        scope: ScopeId,
+        known_at: i64,
+    ) -> Result<ClaimTimes> {
+        // A basis indexes the evidence returned at this snapshot. Build the mapping
+        // only when a boundary refers to evidence, and reuse it for the other axes.
         let mut times = self.prepare_cached(
-            "SELECT axis, kind, value, basis_position, offset_days, resolved_at
-             FROM claim_time WHERE claim_row_id = ?",
+            "WITH visible AS MATERIALIZED (
+                 SELECT e.position, row_number() OVER (ORDER BY e.position) - 1 AS basis
+                 FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
+                 WHERE e.claim_row_id = :row AND m.scope_id = :scope AND m.saved_at <= :known_at
+             )
+             SELECT t.axis, t.kind, t.value,
+                    CASE WHEN t.basis_position IS NOT NULL THEN
+                        (SELECT basis FROM visible WHERE position = t.basis_position)
+                    END, t.offset_days, t.resolved_at
+             FROM claim_time AS t WHERE t.claim_row_id = :row",
         )?;
-        let mut rows = times.query([row_id])?;
+        let mut rows = times
+            .query(named_params! { ":row": row_id, ":scope": scope, ":known_at": known_at })?;
         let (mut valid_from, mut valid_to, mut occurred_from, mut occurred_to) =
             (None, None, None, None);
         while let Some(row) = rows.next()? {
@@ -105,16 +131,17 @@ impl Reader<'_> {
 
 fn time_bound(row: &Row<'_>) -> Result<TimeBound> {
     let kind: String = row.get(1)?;
-    Ok(match kind.as_str() {
-        "unknown" => TimeBound::Unknown,
-        "unbounded" => TimeBound::Unbounded,
-        "absolute" => TimeBound::Absolute {
+    let basis: Option<u32> = row.get(3)?;
+    Ok(match (kind.as_str(), basis) {
+        ("unknown", _) | ("absolute" | "relative", None) => TimeBound::Unknown,
+        ("unbounded", _) => TimeBound::Unbounded,
+        ("absolute", Some(basis)) => TimeBound::Absolute {
             value: row.get(2)?,
-            basis: row.get(3)?,
+            basis,
             resolved_at: row.get(5)?,
         },
-        "relative" => TimeBound::Relative {
-            basis: row.get(3)?,
+        ("relative", Some(basis)) => TimeBound::Relative {
+            basis,
             offset_days: row.get(4)?,
             resolved_at: row.get(5)?,
         },

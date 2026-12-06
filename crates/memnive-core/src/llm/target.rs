@@ -31,10 +31,7 @@ impl TargetKey {
     /// The key of the section stored at `section_row_id`.
     #[must_use]
     pub(crate) fn of_section(section_row_id: i64) -> Self {
-        let mut bytes = [0; 32];
-        bytes[0] = SECTION;
-        bytes[1..9].copy_from_slice(&section_row_id.to_le_bytes());
-        Self::from_bytes(bytes)
+        Self::of_source(SECTION, section_row_id)
     }
 
     /// The key of the Entity whose candidates are being judged.
@@ -75,10 +72,7 @@ impl TargetKey {
     /// The `row_id` of the section this key names, if it names one.
     #[must_use]
     pub(crate) fn section(&self) -> Option<i64> {
-        let (tag, rest) = self.as_bytes().split_first()?;
-        let (row_id, padding) = rest.split_first_chunk::<8>()?;
-        (*tag == SECTION && padding.iter().all(|byte| *byte == 0))
-            .then(|| i64::from_le_bytes(*row_id))
+        self.source(SECTION)
     }
 }
 
@@ -96,6 +90,8 @@ mod tests {
         let key = TargetKey::of_section(42);
         assert_eq!(key.section(), Some(42));
         assert_eq!(key.group(), None);
+        assert_eq!(TargetKey::of_section(0).section(), None);
+        assert_eq!(TargetKey::of_section(-1).section(), None);
 
         assert_eq!(
             TargetKey::from_bytes([1; 32]).group(),

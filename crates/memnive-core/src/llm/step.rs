@@ -143,7 +143,6 @@ impl Core {
         let mut calls = 0;
         let mut rejections = Vec::new();
         let mut responded = false;
-        let mut first = None;
         let mut previous = None;
         let (scope_id, target_key, outcome) = loop {
             let spec = super::LeaseLlmRequests {
@@ -157,15 +156,15 @@ impl Core {
                 plan_ready_before: cutoff,
                 contents_kind: super::ContentsWorkKind::All,
             };
-            let leased = match self.lease_llm_requests(&spec, cancel) {
-                Err(Error::UnknownScope) if previous.is_some() => {
-                    break previous.expect("retrying a selected request");
+            let leased = match (self.lease_llm_requests(&spec, cancel), previous) {
+                (Err(Error::UnknownScope), Some((_, scope, key))) => {
+                    break (scope, key, LlmStepOutcome::Stale);
                 }
-                result => result?,
+                (result, _) => result?,
             };
             let Some(work) = leased.requests.into_iter().next() else {
-                if let Some(previous) = previous {
-                    break previous;
+                if let Some((_, scope, key)) = previous {
+                    break (scope, key, LlmStepOutcome::Stale);
                 }
                 if let Some(at) = leased.next_ready_at {
                     return Ok(LlmStep::NotYet {
@@ -178,12 +177,13 @@ impl Core {
             };
             let finish = Cancel::new();
             let id = work.request_id;
-            if first.is_some_and(|hash| hash != work.work_hash) {
+            if let Some((hash, scope, key)) = previous
+                && hash != work.work_hash
+            {
                 self.cancel_llm_request(id, &finish)?;
-                break previous.expect("retrying a selected request");
+                break (scope, key, LlmStepOutcome::Stale);
             }
-            first = Some(work.work_hash);
-            previous = Some((work.scope_id, work.target_key, LlmStepOutcome::Stale));
+            previous = Some((work.work_hash, work.scope_id, work.target_key));
             if !admit(work.scope_id) {
                 self.cancel_llm_request(id, &finish)?;
                 break (work.scope_id, work.target_key, LlmStepOutcome::NotAdmitted);
@@ -287,7 +287,7 @@ impl Core {
                     }
                 }
                 Err(error) => {
-                    self.fail_llm_request(id, None, &finish)?;
+                    self.cancel_llm_request(id, &finish)?;
                     recorded?;
                     if scope_gone {
                         LlmStepOutcome::Stale

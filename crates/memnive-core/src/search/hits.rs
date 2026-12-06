@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::ids::ScopeId;
 use crate::knowledge::visibility::published_at;
 use crate::knowledge::{ClaimView, ProfileView};
-use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
+use crate::model::{Position, TimeBound, TopicCategory};
 use crate::text::lexical::{EXCERPT_LIMIT, excerpt};
 use crate::types::RecordKind::{Claim, Entity, Memory, Topic};
 
@@ -81,22 +81,11 @@ impl Snapshot<'_> {
         let times = if let Some(times) = candidate.claim_times.take() {
             times
         } else {
-            self.claim_times(row_id)?
+            self.claim_times(row_id, candidate.scope)?
         };
-        let evidence = self.collect(
-            "SELECT m.input_id, e.start_char, e.end_char
-             FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
-             WHERE e.claim_row_id = :row AND m.scope_id = :scope AND m.saved_at <= :known_at
-             ORDER BY e.position",
-            named_params! { ":row": row_id, ":scope": candidate.scope, ":known_at": self.known_at },
-            |row| {
-                Ok(EvidenceSpan {
-                    input_id: row.get(0)?,
-                    start_char: row.get(1)?,
-                    end_char: row.get(2)?,
-                })
-            },
-        )?;
+        let evidence = self
+            .reader
+            .claim_evidence(row_id, candidate.scope, self.known_at)?;
         let claim = ClaimView {
             id,
             text,
@@ -142,8 +131,9 @@ impl Snapshot<'_> {
         read_position(position.as_deref())
     }
 
-    pub(super) fn claim_times(&self, row_id: i64) -> Result<ClaimTimes> {
-        let (valid_from, valid_to, occurred) = self.reader.claim_times(row_id)?;
+    pub(super) fn claim_times(&self, row_id: i64, scope: ScopeId) -> Result<ClaimTimes> {
+        let (valid_from, valid_to, occurred) =
+            self.reader.claim_times(row_id, scope, self.known_at)?;
         Ok(ClaimTimes {
             valid_from,
             valid_to,

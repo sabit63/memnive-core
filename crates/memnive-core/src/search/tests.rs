@@ -1226,6 +1226,71 @@ fn resolved(at: i64) -> TimeBound {
 }
 
 #[test]
+fn claim_time_bases_follow_the_visible_evidence_at_the_snapshot() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let hidden = db.memory(scope, "later evidence");
+    let visible = db.memory(scope, "earlier evidence");
+    let id = db.claim(scope, "needle", &[hidden, visible]);
+    let entity = db.entity(scope, "person", None, &[(id, true)]);
+    let absolute = |basis, at| TimeBound::Absolute {
+        value: "1970-01-01".into(),
+        basis,
+        resolved_at: Some(at),
+    };
+    let relative = |basis| TimeBound::Relative {
+        basis,
+        offset_days: 1,
+        resolved_at: Some(10),
+    };
+    db.claim_time(id, TimeAxis::ValidFrom, &relative(1));
+    db.claim_time(id, TimeAxis::ValidTo, &absolute(0, 20));
+    db.claim_time(id, TimeAxis::OccurredFrom, &absolute(1, 10));
+    db.claim_time(id, TimeAxis::OccurredTo, &absolute(0, 20));
+    let at = db.last_write_at();
+    let cancel = Cancel::new();
+    db.write(&cancel, |w| {
+        w.execute(
+            "UPDATE memory_input SET saved_at = ? WHERE input_id = ?",
+            params![at + 1, hidden],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let Some(crate::Knowledge::Claim(view)) = db
+        .get_knowledge(scope, crate::KnowledgeRef::Claim(id), at, &cancel)
+        .unwrap()
+    else {
+        panic!("expected a visible Claim");
+    };
+    assert_eq!(view.evidence.len(), 1);
+    assert_eq!(view.evidence[0].input_id, visible);
+    assert_eq!(view.valid_from, relative(0));
+    assert_eq!(view.valid_to, TimeBound::Unknown);
+    assert_eq!(view.occurred, Some((absolute(0, 10), TimeBound::Unknown)));
+    let history = db
+        .profile_history(&crate::ProfileHistoryInput::new(scope, entity), &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.known_at, at);
+    assert_eq!(history.claims[0].claim, view);
+
+    let mut request = input(scope, "needle");
+    request.scope.kinds = vec![RecordKind::Claim];
+    request.known_at = Some(at);
+    request.conditions.validity = Some(SearchValidity::At(15));
+    let result = run(&db, &request);
+    let [hit] = result.hits.as_slice() else {
+        panic!("expected the Claim with unverified validity");
+    };
+    assert!(hit.unverified);
+    assert!(matches!(&hit.record, SearchRecord::Claim { claim, .. } if *claim == view));
+    request.conditions.include_unknown = false;
+    assert!(run(&db, &request).hits.is_empty());
+}
+
+#[test]
 fn unknown_semantic_matches_do_not_change_verified_rank_or_top_hit() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -1391,6 +1456,8 @@ fn occurrence_requires_full_containment_and_keeps_partial_or_missing_bounds_unve
     let partial = occurrence(15, 25);
     let _before = occurrence(5, 10);
     let _after = occurrence(20, 25);
+    let reversed = occurrence(21, 9);
+    let empty = occurrence(16, 16);
     let unknown = db.claim(scope, "needle", &[db.memory(scope, "evidence")]);
     let mut request = input(scope, "needle");
     request.conditions.occurred_period = Some(SearchTimeRange { from: 10, to: 20 });
@@ -1400,6 +1467,8 @@ fn occurrence_requires_full_containment_and_keeps_partial_or_missing_bounds_unve
         [
             SearchRef::Claim(within),
             SearchRef::Claim(unknown),
+            SearchRef::Claim(empty),
+            SearchRef::Claim(reversed),
             SearchRef::Claim(partial),
         ]
     );

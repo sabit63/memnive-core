@@ -35,19 +35,9 @@ fn discard(temporary: &Path) {
     }
 }
 
-/// Creates a new owner-only file, refusing a path that already exists.
-fn create_private(path: &Path) -> Result<File> {
-    private_options()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                Error::DestinationExists
-            } else {
-                error.into()
-            }
-        })
+/// Reserves an owner-only temporary file before the caller assumes cleanup responsibility.
+fn create_private(path: &Path) -> io::Result<File> {
+    private_options().write(true).create_new(true).open(path)
 }
 
 /// Flushes a directory so a new name inside it survives a crash. The file
@@ -128,22 +118,29 @@ impl Core {
             return Err(Error::StaleWal);
         }
         let temporary = temporary_beside(&destination, "backup");
-        let copied = self
-            .copy_to(&temporary, cancel)
-            .and_then(|()| publish(&temporary, &destination));
+        let copied = {
+            let file = create_private(&temporary)?;
+            self.copy_to(&temporary, &file, cancel)
+        }
+        .and_then(|()| publish(&temporary, &destination));
         if copied.is_err() {
             discard(&temporary);
         }
         copied
     }
 
-    fn copy_to(&self, temporary: &Path, cancel: &Cancel) -> Result<()> {
+    fn copy_to(&self, temporary: &Path, file: &File, cancel: &Cancel) -> Result<()> {
         let mut retrying = false;
         #[cfg(test)]
         let mut attempt = 0usize;
         let copy = self.read(cancel, |reader| {
             if retrying {
-                discard(temporary);
+                // The previous SQLite connection has closed. Keep ownership of
+                // the same file while discarding every page of the old snapshot.
+                for suffix in ["-journal", "-wal", "-shm"] {
+                    remove_if_present(&beside(temporary, suffix))?;
+                }
+                file.set_len(0)?;
             }
             retrying = true;
             #[cfg(test)]
@@ -153,7 +150,6 @@ impl Core {
             // Pin SQLite's WAL read snapshot inside the deferred read transaction
             // before `Backup::new`, so concurrent saves do not restart from page 1.
             let _ = core_state(reader)?;
-            drop(create_private(temporary)?);
             let mut copy = Connection::open_with_flags(
                 temporary,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -212,7 +208,9 @@ impl Core {
         let _lock = LockFile::acquire(path)?;
         require_sqlite_features()?;
         let temporary = temporary_beside(path, "restore");
-        let restored = restore_through(path, backup_path.as_ref(), &temporary);
+        let source = File::open(backup_path)?;
+        let copy = create_private(&temporary)?;
+        let restored = restore_through(path, source, &temporary, copy);
         if restored.is_err() {
             discard(&temporary);
         }
@@ -254,9 +252,7 @@ fn old_database_error(error: Error) -> Error {
     }
 }
 
-fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
-    let mut source = File::open(backup)?;
-    let mut copy = create_private(temporary)?;
+fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: File) -> Result<()> {
     io::copy(&mut source, &mut copy)?;
     copy.sync_all()?;
     drop(copy);
@@ -313,4 +309,20 @@ fn restore_through(path: &Path, backup: &Path, temporary: &Path) -> Result<()> {
     fs::rename(temporary, path)?;
     sync_directory(path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_temporary_file_is_an_io_error_and_keeps_its_contents() {
+        let db = crate::testing::TestDb::new();
+        let path = db.directory().join("temporary.db");
+        fs::write(&path, b"existing").unwrap();
+        assert!(
+            matches!(create_private(&path), Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(path).unwrap(), b"existing");
+    }
 }

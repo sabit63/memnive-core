@@ -24,11 +24,18 @@ fn parse_zone(zone: &str) -> Result<Zone, TimeError> {
     if let Ok(zone) = zone.parse::<chrono_tz::Tz>() {
         return Ok(Zone::Named(zone));
     }
-    if zone == "UTC" || zone == "Z" {
+    if zone.eq_ignore_ascii_case("Z") {
         return Ok(Zone::Fixed(chrono::Utc.fix()));
     }
-    DateTime::parse_from_rfc3339(&format!("2000-01-01T00:00:00{zone}"))
-        .map(|value| Zone::Fixed(*value.offset()))
+    // FixedOffset's parser also accepts compact offsets and trailing text.
+    let clock = zone
+        .strip_prefix(['+', '-', '−'])
+        .ok_or(TimeError::InvalidTimeZone)?;
+    if clock.len() != 5 || clock.as_bytes()[2] != b':' {
+        return Err(TimeError::InvalidTimeZone);
+    }
+    zone.parse::<FixedOffset>()
+        .map(Zone::Fixed)
         .map_err(|_| TimeError::InvalidTimeZone)
 }
 
@@ -234,6 +241,20 @@ mod tests {
             resolve_absolute("2024-05-01T00:00:00", "+09:00"),
             resolve_absolute("2024-05-01", "Asia/Tokyo")
         );
+        for (zone, expected) in [
+            ("Z", "2024-05-01T00:00:00Z"),
+            ("z", "2024-05-01T00:00:00Z"),
+            ("−03:30", "2024-05-01T00:00:00-03:30"),
+        ] {
+            assert_eq!(resolve_absolute("2024-05-01", zone), timestamp(expected));
+        }
+        for invalid in [".123+09:00", "+09:00tail", "+0900", "+24:00", "+09:60"] {
+            assert_eq!(
+                resolve_absolute("2024-05-01", invalid),
+                Err(TimeError::InvalidTimeZone),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

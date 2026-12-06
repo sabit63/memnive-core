@@ -50,10 +50,9 @@ struct Database {
     record_clock: fn() -> i64,
     vector_save: Mutex<()>,
     query_vector_cache: Mutex<QueryVectorCache>,
-    writer: Mutex<Conn>,
+    writer: Connections,
     waiting_writers: AtomicUsize,
-    readers: Mutex<Vec<Conn>>,
-    reader_returned: Condvar,
+    readers: Connections,
     /// Odd while a deleting transaction commits; advanced twice per deletion.
     delete_seq: AtomicU64,
     /// Whether a deletion still waits for `wal_checkpoint(TRUNCATE)`.
@@ -89,12 +88,7 @@ impl Conn {
         let slot = Arc::clone(&cancel);
         db.progress_handler(
             CANCEL_CHECK_STEPS,
-            Some(move || {
-                slot.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .is_some_and(Cancel::is_cancelled)
-            }),
+            Some(move || lock(&slot).as_ref().is_some_and(Cancel::is_cancelled)),
         )?;
         Ok(Self { db, cancel })
     }
@@ -113,12 +107,12 @@ impl Conn {
 
     /// Lets the progress handler stop statements once `cancel` is raised.
     fn arm(&self, cancel: &Cancel) {
-        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = Some(cancel.clone());
+        *lock(&self.cancel) = Some(cancel.clone());
     }
 
     /// Stops the progress handler from interrupting statements.
     fn disarm(&self) {
-        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.cancel) = None;
     }
 
     /// Leaves no transaction behind, whatever the last operation did.
@@ -283,9 +277,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A reader connection on loan from the pool.
+/// Connections are moved out of the pool before use. No transaction or callback
+/// runs under the pool mutex, and each returned connection is settled on drop.
+struct Connections {
+    available: Mutex<Vec<Conn>>,
+    returned: Condvar,
+}
+
+impl Connections {
+    fn new(connections: Vec<Conn>) -> Self {
+        Self {
+            available: Mutex::new(connections),
+            returned: Condvar::new(),
+        }
+    }
+
+    fn take(&self, available: &mut Vec<Conn>) -> Option<Lease<'_>> {
+        Some(Lease {
+            pool: self,
+            conn: Some(available.pop()?),
+        })
+    }
+
+    fn lease(&self, cancel: Option<&Cancel>) -> Result<Lease<'_>> {
+        let mut available = lock(&self.available);
+        loop {
+            if let Some(conn) = self.take(&mut available) {
+                return Ok(conn);
+            }
+            #[cfg(test)]
+            tests::notify_connection_waiting();
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+                (available, _) = self
+                    .returned
+                    .wait_timeout(available, CANCEL_POLL)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                // Deletion cleanup must retry even if the last reader was cancelled.
+                available = self
+                    .returned
+                    .wait(available)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+}
+
 struct Lease<'a> {
-    pool: &'a Database,
+    pool: &'a Connections,
     conn: Option<Conn>,
 }
 
@@ -297,12 +337,19 @@ impl Deref for Lease<'_> {
     }
 }
 
+#[cfg(test)]
+impl std::ops::DerefMut for Lease<'_> {
+    fn deref_mut(&mut self) -> &mut Conn {
+        self.conn.as_mut().expect("the lease holds its connection")
+    }
+}
+
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             conn.settle();
-            lock(&self.pool.readers).push(conn);
-            self.pool.reader_returned.notify_one();
+            lock(&self.pool.available).push(conn);
+            self.pool.returned.notify_one();
         }
     }
 }
@@ -317,11 +364,14 @@ impl Core {
         self.sweeper.stop();
     }
 
+    /// The guard spans one cache operation. Embedder callbacks and database
+    /// access run outside it, so unwinding through either leaves the cache intact.
     pub(crate) fn lock_query_vector_cache(&self) -> MutexGuard<'_, QueryVectorCache> {
         lock(&self.db.query_vector_cache)
     }
 
     /// Serializes Vector saves across their read and write transactions.
+    /// The guard holds no data, and the connection lease rolls back on unwind.
     pub(crate) fn lock_vector_save(&self) -> MutexGuard<'_, ()> {
         lock(&self.db.vector_save)
     }
@@ -353,12 +403,9 @@ impl Core {
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
         cancel.check()?;
-        self.db.write_locked(
-            &self.db.writer_for_foreground(),
-            cancel,
-            WriteSource::Foreground,
-            write,
-        )
+        let conn = self.db.writer_for_foreground(Some(cancel))?;
+        self.db
+            .write_locked(&conn, cancel, WriteSource::Foreground, write)
     }
 
     /// Whether a deletion still waits for its WAL truncation.
@@ -391,25 +438,6 @@ impl WriteSource {
 }
 
 impl Database {
-    fn lease(&self, cancel: &Cancel) -> Result<Lease<'_>> {
-        let mut readers = lock(&self.readers);
-        loop {
-            if let Some(conn) = readers.pop() {
-                return Ok(Lease {
-                    pool: self,
-                    conn: Some(conn),
-                });
-            }
-            cancel.check()?;
-            #[cfg(test)]
-            tests::notify_reader_waiting();
-            (readers, _) = self
-                .reader_returned
-                .wait_timeout(readers, CANCEL_POLL)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
     /// The deletion counter once no deleting commit is in flight.
     fn settled_delete_seq(&self) -> u64 {
         loop {
@@ -438,7 +466,7 @@ impl Database {
     ) -> Result<T> {
         cancel.check()?;
         let result = {
-            let conn = self.lease(cancel)?;
+            let conn = self.readers.lease(Some(cancel))?;
             cancel.check()?;
             conn.arm(cancel);
             loop {
@@ -468,7 +496,7 @@ impl Database {
                 }
             }
         };
-        self.retry_truncate();
+        self.retry_truncate()?;
         result.map_err(|error| cancelled_or(error, cancel))
     }
 
@@ -561,30 +589,34 @@ impl Database {
     /// It waits for a write in flight rather than skipping: the write may
     /// already be past its own attempt, and then nobody would try again
     /// until the next operation.
-    fn retry_truncate(&self) {
+    fn retry_truncate(&self) -> Result<()> {
         if self.truncate_pending.load(Ordering::SeqCst) {
-            let conn = self.writer_for_foreground();
+            let conn = self.writer_for_foreground(None)?;
             if self.truncate_pending.load(Ordering::SeqCst) {
                 conn.settle();
                 self.truncate(&conn);
             }
         }
+        Ok(())
     }
 
-    fn writer_for_foreground(&self) -> MutexGuard<'_, Conn> {
+    fn writer_for_foreground(&self, cancel: Option<&Cancel>) -> Result<Lease<'_>> {
         self.waiting_writers.fetch_add(1, Ordering::SeqCst);
-        let conn = lock(&self.writer);
+        let lease = self.writer.lease(cancel);
         self.waiting_writers.fetch_sub(1, Ordering::SeqCst);
-        conn
+        lease
     }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
         self.sweeper.stop();
-        let conn = lock(&self.db.writer);
-        conn.settle();
-        let _ = truncate_wal(&conn.db);
+        // The sweeper has joined and all foreground borrows have ended.
+        let available = lock(&self.db.writer.available);
+        if let Some(conn) = available.first() {
+            conn.settle();
+            let _ = truncate_wal(&conn.db);
+        }
     }
 }
 

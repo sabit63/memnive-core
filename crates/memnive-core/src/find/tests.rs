@@ -70,6 +70,9 @@ fn find_validates_source_tag_words_scope_and_limit() {
     input.words = None;
     input.scope_ids.push(ScopeId::random());
     assert!(matches!(db.find(&input, &cancel), Err(Error::UnknownScope)));
+    cancel.cancel();
+    input.limit = Some(0);
+    assert!(matches!(db.find(&input, &cancel), Err(Error::Cancelled)));
 }
 
 #[test]
@@ -99,6 +102,12 @@ fn source_tag_alone_pages_matching_memories_and_combines_with_words() {
     let page = db.find(&input, &cancel).unwrap();
     assert_eq!(memory_ids(&page), [second]);
     input.cursor = Some(page.next_cursor.expect("another tagged Memory"));
+    input.words = Some(String::new());
+    assert!(matches!(
+        db.find(&input, &cancel),
+        Err(Error::Invalid(invalid)) if invalid.field == "words"
+    ));
+    input.words = None;
     input.source_tag = Some("Explicit".into());
     assert!(matches!(
         db.find(&input, &cancel),
@@ -160,6 +169,55 @@ fn source_tag_matches_knowledge_through_any_supporting_memory() {
         hits.iter()
             .any(|hit| matches!(hit.record, FindRecord::Entity { id } if id == entity))
     );
+}
+
+#[test]
+fn claim_reads_use_only_evidence_visible_at_the_record_time() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let first = memory_at(&db, scope, "first evidence", 10);
+    let later = db.memory_with(&TestMemory {
+        occurred_at: Some(20),
+        source_tag: Some("later"),
+        ..TestMemory::new(scope, "later evidence")
+    });
+    let claim = db.claim(scope, "claim", &[first, later]);
+    let known_at = db.last_write_at();
+    let cancel = Cancel::new();
+    // Make the evidence time independent of publication to exercise the read boundary.
+    db.write(&cancel, |writer| {
+        writer.execute(
+            "UPDATE memory_input SET saved_at = ? WHERE input_id = ?",
+            rusqlite::params![known_at + 1, later],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mut input = FindInput {
+        scope_ids: vec![scope],
+        known_at: Some(known_at),
+        targets: FindTargets {
+            memory: false,
+            claim: true,
+            topic: false,
+            entity: false,
+        },
+        ..FindInput::default()
+    };
+    let hits = db.find(&input, &cancel).unwrap().hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].at, 10);
+    input.source_tag = Some("later".into());
+    assert!(db.find(&input, &cancel).unwrap().hits.is_empty());
+    let Some(crate::Knowledge::Claim(view)) = db
+        .get_knowledge(scope, crate::KnowledgeRef::Claim(claim), known_at, &cancel)
+        .unwrap()
+    else {
+        panic!("expected the published Claim");
+    };
+    assert_eq!(view.evidence.len(), 1);
+    assert_eq!(view.evidence[0].input_id, first);
 }
 
 #[test]

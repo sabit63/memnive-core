@@ -5,7 +5,7 @@ use crate::db::{Core, Writer, require_scope};
 use crate::error::{Error, Result};
 use crate::ids::ScopeId;
 use crate::text::validate_text;
-use rusqlite::{ffi, params, types::Type};
+use rusqlite::{ffi, params};
 
 /// The kind of a Scope. A database has at most one Global Scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,8 +111,10 @@ impl Core {
         aliases: &[ScopeAlias],
         cancel: &Cancel,
     ) -> Result<ScopeId> {
+        cancel.check()?;
+        validate_text("name", name, 64)?;
+        validate_aliases(aliases, cancel)?;
         self.write(cancel, |writer| {
-            validate_text("name", name, 64)?;
             let id = ScopeId::random();
             writer
                 .prepare_cached(
@@ -137,10 +139,16 @@ impl Core {
         update: &ScopeUpdate,
         cancel: &Cancel,
     ) -> Result<()> {
+        cancel.check()?;
+        if let Some(name) = &update.name {
+            validate_text("name", name, 64)?;
+        }
+        if let Some(aliases) = &update.aliases {
+            validate_aliases(aliases, cancel)?;
+        }
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
             if let Some(name) = &update.name {
-                validate_text("name", name, 64)?;
                 writer
                     .prepare_cached("UPDATE scope SET name = ? WHERE scope_id = ?")?
                     .execute(params![name, scope_id])
@@ -178,7 +186,7 @@ impl Core {
                     scopes.push(Scope {
                         id,
                         kind: ScopeKind::from_stored(&kind)
-                            .ok_or_else(|| unknown_kind(1, &kind))?,
+                            .ok_or(Error::Corrupt("unknown Scope kind"))?,
                         name: row.get(2)?,
                         aliases: Vec::new(),
                     });
@@ -188,7 +196,7 @@ impl Core {
                 {
                     scope.aliases.push(ScopeAlias {
                         kind: AliasKind::from_stored(&kind)
-                            .ok_or_else(|| unknown_kind(3, &kind))?,
+                            .ok_or(Error::Corrupt("unknown Scope alias kind"))?,
                         value: row.get(4)?,
                     });
                 }
@@ -198,6 +206,14 @@ impl Core {
     }
 }
 
+fn validate_aliases(aliases: &[ScopeAlias], cancel: &Cancel) -> Result<()> {
+    for alias in aliases {
+        cancel.check()?;
+        validate_text("value", &alias.value, 4_096)?;
+    }
+    Ok(())
+}
+
 fn insert_aliases(writer: &Writer<'_>, scope_id: ScopeId, aliases: &[ScopeAlias]) -> Result<()> {
     let mut insert = writer.prepare_cached(
         "INSERT INTO scope_alias(scope_id, kind, value) VALUES (?, ?, ?) \
@@ -205,7 +221,6 @@ fn insert_aliases(writer: &Writer<'_>, scope_id: ScopeId, aliases: &[ScopeAlias]
     )?;
     for alias in aliases {
         writer.check()?;
-        validate_text("value", &alias.value, 4_096)?;
         if insert.execute(params![scope_id, alias.kind.as_str(), alias.value])? == 0 {
             return Err(Error::ScopeConflict);
         }
@@ -222,14 +237,6 @@ fn scope_name_or_kind_conflict(error: rusqlite::Error) -> Error {
     } else {
         error.into()
     }
-}
-
-fn unknown_kind(column: usize, kind: &str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        column,
-        Type::Text,
-        format!("unknown Scope or alias kind: {kind}").into(),
-    )
 }
 
 #[cfg(test)]

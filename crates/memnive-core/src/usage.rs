@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, require_scope};
-use crate::error::{Invalid, InvalidReason, Result};
+use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{CallId, ScopeId, TargetKey};
 use crate::text::validate_text;
 use crate::types::{Period, Stage};
-use rusqlite::{params, types::Type};
+use rusqlite::params;
 
 /// How an LLM call ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +219,7 @@ impl Core {
             let mut result = Vec::new();
             let mut seen = HashSet::new();
             for &scope_id in scope_ids {
+                reader.check()?;
                 if seen.insert(scope_id) {
                     let groups = usage_summaries(reader, scope_id, period, &bounds[1..last])?;
                     result.extend(groups.map(|(interval, summary)| LlmUsageInterval {
@@ -260,13 +261,8 @@ fn usage_summaries(
         let started_at: i64 = row.get(9)?;
         let interval = interior_bounds.partition_point(|&bound| bound <= started_at);
         let stored_stage: String = row.get(0)?;
-        let stage = Stage::from_stored(&stored_stage).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                Type::Text,
-                format!("unknown LLM stage: {stored_stage}").into(),
-            )
-        })?;
+        let stage =
+            Stage::from_stored(&stored_stage).ok_or(Error::Corrupt("unknown LLM usage stage"))?;
         let model_id: String = row.get(1)?;
         let completed: bool = row.get(2)?;
         let batch: bool = row.get(8)?;
@@ -298,7 +294,7 @@ fn usage_summaries(
             let column = 3 + offset;
             let value = row.get::<_, Option<i64>>(column)?.unwrap_or(0);
             let value = u64::try_from(value)
-                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))?;
+                .map_err(|_| Error::Corrupt("negative LLM usage count or duration"))?;
             // Saturates, so extreme reported counts never break the report.
             *total = total.saturating_add(value);
         }

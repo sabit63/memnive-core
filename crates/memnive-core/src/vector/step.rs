@@ -359,8 +359,9 @@ fn finish_step(
     let mut mark = |subject: VectorSubjectId, reason| -> Result<()> {
         let storage = SubjectStorage::for_subject(subject.subject());
         // A forget or another save can commit between embedding and this write.
-        if let Some((row, false)) = storage.subject_status(writer, target.id, subject.as_bytes())? {
-            storage.mark_failure(writer, target, row, &mut registered)?;
+        if let Some((row, false)) = storage.subject_status(writer, target.id, subject.as_bytes())?
+            && storage.mark_failure(writer, target, row, &mut registered)?
+        {
             marked.push((subject, reason));
         }
         Ok(())

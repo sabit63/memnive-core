@@ -357,19 +357,18 @@ impl Snapshot<'_> {
                 m.rerank.map_or(m.fused, |best| best.score),
             )
         };
+        let compare = |(ap, av): (bool, f64), (bp, bv): (bool, f64)| {
+            bp.cmp(&ap).then_with(|| bv.total_cmp(&av))
+        };
         memories.sort_unstable_by(|a, b| {
-            let (ap, av) = key(a);
-            let (bp, bv) = key(b);
-            bp.cmp(&ap)
-                .then_with(|| bv.total_cmp(&av))
-                .then_with(|| a.tie_key().cmp(&b.tie_key()))
+            compare(key(a), key(b)).then_with(|| a.tie_key().cmp(&b.tie_key()))
         });
         let mut previous = None;
         let mut rank = 0;
         for (i, memory) in memories.iter_mut().enumerate() {
             self.reader.check()?;
             let current = key(memory);
-            if previous != Some(current) {
+            if previous.is_none_or(|prior| !compare(prior, current).is_eq()) {
                 rank = i + 1;
                 previous = Some(current);
             }
@@ -401,7 +400,15 @@ impl Distribution {
         if self.count < 2 || std_dev <= 1e-12 {
             0.5
         } else {
-            (0.5 + (x - self.mean) / (2.0 * sigma * std_dev)).clamp(0.0, 1.0)
+            let scale = 2.0 * sigma * std_dev;
+            let delta = x - self.mean;
+            let offset = if scale == 0.0 || !scale.is_finite() {
+                // Scale a standardized difference when the product exceeds floating-point range.
+                (delta / std_dev * 0.5) / sigma
+            } else {
+                delta / scale
+            };
+            (0.5 + offset).clamp(0.0, 1.0)
         }
     }
 }
@@ -500,5 +507,22 @@ impl Scorer {
                 }
             })
             .expect("a Memory without vectors has a whole-body chunk")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Distribution;
+
+    #[test]
+    fn normalization_preserves_the_mean_and_order_with_a_subnormal_sigma() {
+        let mut distribution = Distribution::default();
+        for value in [-1e-9, 0.0, 1e-9] {
+            distribution.add(value);
+        }
+        let sigma = f64::from_bits(1);
+        for (value, expected) in [(-1e-9, 0.0), (distribution.mean, 0.5), (1e-9, 1.0)] {
+            assert_eq!(distribution.normalize(Some(value), sigma), expected);
+        }
     }
 }
