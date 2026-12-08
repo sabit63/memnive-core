@@ -413,19 +413,72 @@ impl Core {
                 "UPDATE core_state SET vector_deletions = vector_deletions + 1 WHERE id = 1",
                 [],
             )?;
-            let deleted = delete_embeddings(writer, target_id)?;
-            clear_failures(writer, target_id)?;
-            let removed = writer
-                .prepare_cached("DELETE FROM vector_target WHERE target_id = ?")?
-                .execute([target_id])?;
-            if removed != 0 {
-                writer.mark_deleted();
-            }
-            Ok(deleted)
+            delete_target_vectors(writer, target_id)
         })?;
         self.lock_query_vector_cache().remove_target(target_id);
         Ok(deleted)
     }
+
+    /// Deletes the Vectors, failure marks, registrations and cached query
+    /// Vectors of every registered target other than `keep`. With `None`,
+    /// deletes those of every target. Returns how many Vectors it deleted.
+    /// Does not write when no other target is registered.
+    ///
+    /// # Errors
+    /// Returns an error if the read or the write fails.
+    pub fn delete_vectors_except(&self, keep: Option<TargetId>, cancel: &Cancel) -> Result<u64> {
+        let targets = self.read(cancel, |reader| registered_targets_except(reader, keep))?;
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let (deleted, removed_targets) = self.write(cancel, |writer| {
+            let targets = registered_targets_except(writer, keep)?;
+            let mut deleted = 0;
+            let mut removed_targets = Vec::with_capacity(targets.len());
+            for target_id in targets {
+                deleted += delete_target_vectors(writer, target_id)?;
+                removed_targets.push(target_id);
+            }
+            if !removed_targets.is_empty() {
+                writer.execute(
+                    "UPDATE core_state SET vector_deletions = vector_deletions + 1 WHERE id = 1",
+                    [],
+                )?;
+            }
+            Ok((deleted, removed_targets))
+        })?;
+        let mut cache = self.lock_query_vector_cache();
+        for target_id in removed_targets {
+            cache.remove_target(target_id);
+        }
+        Ok(deleted)
+    }
+}
+
+fn registered_targets_except(
+    db: &rusqlite::Connection,
+    keep: Option<TargetId>,
+) -> Result<Vec<TargetId>> {
+    let mut statement = db.prepare_cached(
+        "SELECT target_id FROM vector_target WHERE (? IS NULL OR target_id != ?)",
+    )?;
+    let targets = statement
+        .query_map(params![keep, keep], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(targets)
+}
+
+fn delete_target_vectors(writer: &Writer<'_>, target_id: TargetId) -> Result<u64> {
+    let deleted = delete_embeddings(writer, target_id)?;
+    clear_failures(writer, target_id)?;
+    let removed = writer
+        .prepare_cached("DELETE FROM vector_target WHERE target_id = ?")?
+        .execute([target_id])?;
+    if removed != 0 {
+        writer.mark_deleted();
+    }
+    Ok(deleted)
 }
 
 fn missing_chunks(

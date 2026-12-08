@@ -2875,6 +2875,36 @@ mod query_cache {
     }
 
     #[test]
+    fn delete_vectors_except_evicts_only_unkept_targets_and_is_idempotent() {
+        let (db, request, subject) = registered();
+        db.vector(&other_target(), subject, &[1.0, 0.0]);
+        for target in [target(), other_target()] {
+            check_search(&db, &request, target, SemanticSearch::Used);
+        }
+
+        assert_eq!(
+            db.delete_vectors_except(Some(target().id), &Cancel::new())
+                .unwrap(),
+            1
+        );
+        check_search(&db, &request, target(), SemanticSearch::Cached);
+        check_search(&db, &request, other_target(), SemanticSearch::Used);
+
+        db.vector(&other_target(), subject, &[1.0, 0.0]);
+        check_search(&db, &request, other_target(), SemanticSearch::Used);
+        assert_eq!(db.delete_vectors_except(None, &Cancel::new()).unwrap(), 2);
+        check_search(&db, &request, target(), SemanticSearch::Used);
+        check_search(&db, &request, other_target(), SemanticSearch::Used);
+
+        let deletions = db.query_i64("SELECT vector_deletions FROM core_state");
+        assert_eq!(db.delete_vectors_except(None, &Cancel::new()).unwrap(), 0);
+        assert_eq!(
+            db.query_i64("SELECT vector_deletions FROM core_state"),
+            deletions
+        );
+    }
+
+    #[test]
     fn delete_vectors_during_embedding_discards_the_reply() {
         let (db, request, subject) = registered();
         let embedder = fake(target(), |texts, cancel| {
