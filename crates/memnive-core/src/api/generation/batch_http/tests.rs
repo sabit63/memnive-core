@@ -211,6 +211,42 @@ fn streaming_filters_ids_reports_partial_errors_and_runs_sink_outside_tokio() {
 }
 
 #[test]
+fn an_expired_output_file_still_delivers_the_available_error_file() {
+    let model = GenerationModel::Gpt6Luna;
+    let receipt = receipt(model);
+    let request = RequestId::random();
+    let id = custom_id(receipt.submission, request);
+    let error = json!({"custom_id": id, "error": {"code": "batch_expired"}});
+    for (status, flow, expected) in [
+        (404, ControlFlow::Continue(()), BatchResults::Expired),
+        (410, ControlFlow::Break(()), BatchResults::Stopped),
+    ] {
+        let (_server, http) = server(
+            model,
+            vec![
+                Canned::json(
+                    200,
+                    r#"{"status":"completed","output_file_id":"out","error_file_id":"err"}"#,
+                ),
+                Canned::json(status, ""),
+                Canned::json(200, &error.to_string()),
+            ],
+        );
+        let mut delivered = Vec::new();
+        let result = http.results(
+            &receipt,
+            &mut |item| {
+                delivered.push(item.request_id);
+                flow
+            },
+            &Cancel::new(),
+        );
+        assert_eq!(delivered, [request]);
+        assert_eq!(result, Ok(expected));
+    }
+}
+
+#[test]
 fn cancellation_at_the_last_result_prevents_batch_completion() {
     let model = GenerationModel::Gpt6Luna;
     let r = receipt(model);

@@ -165,7 +165,7 @@ pub enum BatchResults {
     Complete,
     /// `sink` returned `ControlFlow::Break(())`; do not delete the batch yet.
     Stopped,
-    /// The Provider's result file/endpoint expired (404/410) before collection.
+    /// A result file or endpoint expired (404/410). Items from other available files were delivered.
     Expired,
 }
 

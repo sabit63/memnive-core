@@ -520,6 +520,7 @@ impl BatchGenerator for HttpGenerator {
             return Ok(BatchResults::Expired);
         }
         let mut seen = HashSet::new();
+        let mut collected = BatchResults::Complete;
         for url in urls {
             match self.stream(&url, cancel, |line| {
                 let v: Value = serde_json::from_slice(line).map_err(|_| INVALID)?;
@@ -540,11 +541,11 @@ impl BatchGenerator for HttpGenerator {
                 Err(ApiError {
                     kind: ApiErrorKind::HttpStatus(404 | 410),
                     ..
-                }) => return Ok(BatchResults::Expired),
+                }) => collected = BatchResults::Expired,
                 Err(e) => return Err(e),
             }
         }
-        Ok(BatchResults::Complete)
+        Ok(collected)
     }
     fn cancel_batch(&self, r: &BatchReceipt, cancel: &Cancel) -> Result<(), ApiError> {
         let url = self.batch_url(&format!("{}/cancel", self.receipt_path(r)?));
