@@ -257,7 +257,7 @@ impl NormalizedRun {
         // inside one grapheme.
         let mut text = String::with_capacity(run.len());
         let mut bounds = Vec::new();
-        for grapheme in unicode::grapheme_segments(run) {
+        for grapheme in unicode::graphemes(run) {
             bounds.push((text.len(), offset(run, grapheme)));
             text.push_str(&normalize(grapheme));
         }

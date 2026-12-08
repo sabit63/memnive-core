@@ -9,6 +9,14 @@ pub const LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 /// The number of results when the caller gives no limit.
 pub const DEFAULT_LIMIT: u32 = 20;
 
+pub(crate) fn checked_limit(limit: u32) -> Result<u32, Invalid> {
+    if LIMIT_RANGE.contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(Invalid::new("limit", InvalidReason::OutOfRange))
+    }
+}
+
 /// A time range in UTC Unix milliseconds: the start is included, the end is
 /// not. A missing bound is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::db::{Reader, Writer};
 use crate::time::system_now_ms;
-use crate::types::LIMIT_RANGE;
+use crate::types::checked_limit;
 use crate::{
     CallId, Cancel, Core, Error, GeneratorId, GroupId, Invalid, InvalidReason, RequestId, Result,
     ScopeId, Stage, TargetKey,
@@ -270,9 +270,7 @@ impl Core {
         spec: &LeaseLlmRequests<'_>,
         cancel: &Cancel,
     ) -> Result<LeasedLlmRequests> {
-        if !LIMIT_RANGE.contains(&spec.limit) {
-            return Err(invalid("limit"));
-        }
+        checked_limit(spec.limit)?;
         if spec.ttl_ms <= 0 {
             return Err(invalid("ttl_ms"));
         }
@@ -484,9 +482,7 @@ impl Core {
         limit: u32,
         cancel: &Cancel,
     ) -> Result<LlmWorkStatus> {
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(invalid("limit"));
-        }
+        checked_limit(limit)?;
         let scopes = scopes(scope_ids);
         self.read(cancel, |reader| {
             let now = system_now_ms();

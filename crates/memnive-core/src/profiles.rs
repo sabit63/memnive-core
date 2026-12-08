@@ -13,6 +13,7 @@ use crate::text::{
     validate_text,
     words::words,
 };
+use crate::types::{DEFAULT_LIMIT, checked_limit};
 use crate::{Cancel, Core, EntityId, Error, Result, ScopeId};
 use cursor::{Key, Page};
 use rusqlite::named_params;
@@ -69,7 +70,7 @@ impl Core {
     /// Returns input, Scope, cancellation and continuation errors as in [`Core::find`].
     pub fn profiles(&self, input: &ProfilesInput, cancel: &Cancel) -> Result<ProfilesOutput> {
         cancel.check()?;
-        let limit = cursor::limit(input.limit)?;
+        let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
         if let Some(text) = &input.words {
             validate_text("words", text, usize::MAX)?;
         }

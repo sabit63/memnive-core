@@ -8,7 +8,7 @@ use crate::ids::{ConversationId, InputId, ScopeId};
 use crate::model::MemoryAttributes;
 use crate::text::{index::index_memory, validate_text};
 use crate::time::zone::system_time_zone;
-use crate::types::LIMIT_RANGE;
+use crate::types::checked_limit;
 use rusqlite::{OptionalExtension, Row, params};
 
 /// Walks the row IDs from the position and stops at the page's last row, so
@@ -160,16 +160,22 @@ impl Core {
         if keys.len() > MAX_DEDUPE_KEYS {
             return Err(Invalid::new("keys", InvalidReason::TooLong).into());
         }
+        // A deletion can repeat the read. Resolve caller-provided keys once, before leasing a reader.
+        let mut hashes = Vec::with_capacity(keys.len());
+        for key in keys {
+            cancel.check()?;
+            hashes.push(sha256(key.as_ref()));
+        }
         self.read(cancel, |reader| {
             let mut statement = reader.prepare_cached(
                 "SELECT s.scope_id FROM scope AS s CROSS JOIN memory_input AS m
                  ON m.scope_id = s.scope_id AND m.dedupe_key = ?
                  WHERE s.name IS NOT NULL ORDER BY s.scope_id",
             )?;
-            let mut matches = Vec::with_capacity(keys.len());
-            for key in keys {
+            let mut matches = Vec::with_capacity(hashes.len());
+            for hash in &hashes {
                 reader.check()?;
-                let mut rows = statement.query([sha256(key.as_ref())])?;
+                let mut rows = statement.query([hash])?;
                 let mut scopes = Vec::new();
                 while let Some(row) = rows.next()? {
                     reader.check()?;
@@ -218,9 +224,7 @@ impl Core {
         after: Option<ExportPosition>,
         cancel: &Cancel,
     ) -> Result<ExportPage> {
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        checked_limit(limit)?;
         self.read(cancel, |reader| {
             require_scope(reader, scope_id)?;
             let mut statement = reader.prepare_cached(EXPORT_MEMORIES_SQL)?;

@@ -26,7 +26,7 @@ use crate::text::{
     scalar_len,
     split::{SplitError, split},
 };
-use crate::types::{LIMIT_RANGE, VectorSubject, VectorTarget};
+use crate::types::{VectorSubject, VectorTarget, checked_limit};
 
 use self::storage::{
     SubjectStorage, VectorCandidates, clear_failures, delete_embeddings, register_target,
@@ -187,9 +187,7 @@ impl Core {
                 scopes.push(serde_json::Value::String(scope.to_string()));
             }
             target_registered(reader, target)?;
-            if !LIMIT_RANGE.contains(&limit) {
-                return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-            }
+            checked_limit(limit)?;
             if scopes.is_empty() {
                 return Ok(0);
             }
@@ -226,9 +224,7 @@ impl Core {
                 scopes.push(serde_json::Value::String(scope.to_string()));
             }
             target_registered(reader, target)?;
-            if !LIMIT_RANGE.contains(&limit) {
-                return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-            }
+            checked_limit(limit)?;
             if scopes.is_empty() {
                 return Ok(Vec::new());
             }

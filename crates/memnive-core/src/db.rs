@@ -497,7 +497,9 @@ impl Database {
             }
         };
         self.retry_truncate()?;
-        result.map_err(|error| cancelled_or(error, cancel))
+        let value = result.map_err(|error| cancelled_or(error, cancel))?;
+        cancel.check()?;
+        Ok(value)
     }
 
     /// Runs a write in one `BEGIN IMMEDIATE` transaction on the writer.

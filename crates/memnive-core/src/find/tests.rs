@@ -2,6 +2,7 @@ use super::*;
 use crate::ids::InputId;
 use crate::model::MemoryAttributes;
 use crate::testing::{TestClaim, TestDb, TestMemory};
+use crate::{Invalid, InvalidReason};
 
 const ALL: FindTargets = FindTargets {
     memory: true,

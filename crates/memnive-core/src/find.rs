@@ -2,13 +2,13 @@
 
 use crate::cancel::Cancel;
 use crate::db::{self, Core};
-use crate::error::{Error, Invalid, InvalidReason, Result};
+use crate::error::{Error, Result};
 use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
 use crate::model::{MemoryAttributes, Position, TopicCategory};
 use crate::text::index::{Combine, match_expression};
 use crate::text::words::words;
 use crate::text::{Excerpt, validate_text};
-use crate::types::{DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind};
+use crate::types::{DEFAULT_LIMIT, Period, RecordKind, checked_limit};
 
 mod cursor;
 mod query;
@@ -142,10 +142,7 @@ impl Core {
     ///   [`crate::Error::KnownAtMismatch`] for a cursor that cannot continue.
     pub fn find(&self, input: &FindInput, cancel: &Cancel) -> Result<FindOutput> {
         cancel.check()?;
-        let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
         let period = input.period.unwrap_or_default();
         period.require_ordered()?;
         if let Some(tag) = &input.source_tag {

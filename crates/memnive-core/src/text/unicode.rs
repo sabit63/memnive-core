@@ -117,8 +117,8 @@ pub(crate) fn is_compatibility_cjk(character: char) -> bool {
 }
 
 /// Splits at word boundaries, retaining the entire text.
-pub(crate) fn word_boundaries(text: &str) -> Vec<&str> {
-    text.split_word_bounds().collect()
+pub(crate) fn word_boundaries(text: &str) -> impl Iterator<Item = &str> {
+    text.split_word_bounds()
 }
 
 /// Splits at sentence boundaries, retaining the entire text.
@@ -153,11 +153,6 @@ pub(crate) fn sentence_segments(text: &str) -> Vec<&str> {
     }
     segments.extend(text[start..].split_sentence_bounds());
     segments
-}
-
-/// Splits into extended grapheme clusters, retaining the entire text.
-pub(crate) fn grapheme_segments(text: &str) -> Vec<&str> {
-    graphemes(text).collect()
 }
 
 /// Iterates over the extended grapheme clusters of `text` without collecting

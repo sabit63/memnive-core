@@ -48,7 +48,7 @@ pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>
                 end = last_end(unicode::word_boundaries(window), limit);
             }
             if end.is_none() {
-                end = last_end(unicode::grapheme_segments(window), limit);
+                end = last_end(unicode::graphemes(window), limit);
             }
         }
         // A grapheme longer than the budget is cut at the longest fitting
@@ -82,7 +82,7 @@ fn fitting_prefix(text: &str, fits: impl Fn(&str) -> bool) -> usize {
     text.floor_char_boundary(low)
 }
 
-fn last_end(segments: Vec<&str>, limit: usize) -> Option<usize> {
+fn last_end<'a>(segments: impl IntoIterator<Item = &'a str>, limit: usize) -> Option<usize> {
     let mut end = 0;
     segments
         .into_iter()

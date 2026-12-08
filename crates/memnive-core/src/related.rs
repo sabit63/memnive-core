@@ -10,7 +10,7 @@ use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::find::{FindHit, PageKey, ordered_by};
 use crate::ids::ScopeId;
 use crate::search::{SearchRef, neighbors_sql, record_table, require_membership, visible_at};
-use crate::types::{DEFAULT_LIMIT, LIMIT_RANGE, RecordKind};
+use crate::types::{DEFAULT_LIMIT, RecordKind, checked_limit};
 
 mod cursor;
 
@@ -88,10 +88,7 @@ impl Core {
     ///   profile at the record time.
     pub fn related(&self, input: &RelatedInput, cancel: &Cancel) -> Result<RelatedOutput> {
         cancel.check()?;
-        let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
         let kinds = requested_kinds(input.kinds.as_deref())?;
         let cursor = input
             .cursor

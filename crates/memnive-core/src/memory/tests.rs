@@ -325,6 +325,34 @@ fn dedupe_scopes_returns_live_scopes_in_order_for_each_input_key() {
 }
 
 #[test]
+fn dedupe_scopes_converts_each_key_once_across_a_deletion() {
+    struct Key<F>(F);
+    impl<F: Fn()> AsRef<[u8]> for Key<F> {
+        fn as_ref(&self) -> &[u8] {
+            (self.0)();
+            b"shared"
+        }
+    }
+
+    let db = TestDb::new();
+    let scope = db.scope("deleted");
+    let cancel = Cancel::new();
+    let mut saved = input(scope, "memory");
+    saved.dedupe_key = Some(b"shared".to_vec());
+    db.save(&saved, &cancel).unwrap();
+
+    let calls = std::cell::Cell::new(0);
+    let key = Key(|| {
+        let previous = calls.replace(calls.get() + 1);
+        if previous == 0 {
+            db.delete_scope(scope, &cancel).unwrap();
+        }
+    });
+    assert_eq!(db.dedupe_scopes(&[key], &cancel).unwrap(), [vec![]]);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
 fn dedupe_scopes_checks_the_batch_limit_and_cancellation() {
     let db = TestDb::new();
     let cancel = Cancel::new();

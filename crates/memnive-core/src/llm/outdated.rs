@@ -6,7 +6,7 @@ use crate::db::{Core, Reader, require_scope};
 use crate::delete::rebuild_group;
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::ids::{GeneratorId, GroupId, ScopeId};
-use crate::types::{LIMIT_RANGE, Stage};
+use crate::types::{Stage, checked_limit};
 use rusqlite::{Row, params};
 use std::collections::HashSet;
 
@@ -101,9 +101,7 @@ impl Core {
         limit: u32,
         cancel: &Cancel,
     ) -> Result<Vec<GroupId>> {
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        checked_limit(limit)?;
         let outdated = OutdatedOrigins::new(*accepted)?;
         let limit = limit as usize;
         self.read(cancel, |reader| {

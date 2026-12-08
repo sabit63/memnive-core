@@ -6,7 +6,8 @@ mod period;
 use crate::db::{self, Reader};
 use crate::hash::FieldHasher;
 use crate::knowledge::{collect, profile_row, visibility::published_at};
-use crate::profiles::cursor::{self, Key, Page};
+use crate::profiles::cursor::{Key, Page};
+use crate::types::{DEFAULT_LIMIT, checked_limit};
 use crate::{
     Cancel, ClaimId, ClaimView, Core, EntityClaim, EntityId, Error, Result, ScopeId, TopicCategory,
     TopicId,
@@ -152,7 +153,7 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<Option<ProfileHistory>> {
         cancel.check()?;
-        let limit = cursor::limit(input.limit)?;
+        let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
         let fingerprint = FieldHasher::new("profile-history-v1")
             .bytes(input.scope_id.as_bytes())
             .bytes(input.entity.as_bytes())

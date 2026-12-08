@@ -11,7 +11,7 @@ use crate::model::{MemoryAttributes, Position, TopicCategory};
 use crate::text::index::{Combine, match_expression};
 use crate::text::words::words;
 use crate::text::{Excerpt, validate_text};
-use crate::types::{DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, VectorTarget};
+use crate::types::{DEFAULT_LIMIT, Period, RecordKind, VectorTarget, checked_limit};
 use crate::vector::math;
 
 mod candidates;
@@ -636,10 +636,7 @@ impl Core {
     ) -> Result<PreparedSearch> {
         cancel.check()?;
         validate_text("query", &input.query, usize::MAX)?;
-        let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
         conditions::validate(input)?;
         if !(0.0..=1.0).contains(&input.min_similarity.unwrap_or(DEFAULT_SIMILARITY)) {
             return Err(Invalid::new("min_similarity", InvalidReason::OutOfRange).into());

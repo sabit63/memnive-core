@@ -5,9 +5,10 @@ use rusqlite::{OptionalExtension, params};
 use crate::db::{known_at, require_scope};
 use crate::memory::{MEMORY_COLUMNS, memory_by_row, read_memory};
 use crate::text::lexical::{RECENT_EXCERPT_LIMIT, excerpt};
+use crate::types::checked_limit;
 use crate::{
-    Cancel, ConversationId, Core, Error, Excerpt, InputId, Invalid, InvalidReason, LIMIT_RANGE,
-    Memory, MemoryAttributes, Result, ScopeId,
+    Cancel, ConversationId, Core, Error, Excerpt, InputId, Invalid, InvalidReason, Memory,
+    MemoryAttributes, Result, ScopeId,
 };
 
 /// The Scopes and record time for the most recent conversations.
@@ -168,10 +169,7 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<RecentConversationsOutput> {
         cancel.check()?;
-        let limit = input.limit.unwrap_or(10);
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        let limit = checked_limit(input.limit.unwrap_or(10))?;
         self.read(cancel, |reader| {
             let mut scopes = Vec::with_capacity(input.scope_ids.len());
             for &scope in &input.scope_ids {

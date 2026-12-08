@@ -1,7 +1,6 @@
 //! Low-level prompt and validation fixtures. Public request lifecycle tests use leases.
 use super::super::*;
-use crate::error::{Invalid, InvalidReason};
-use crate::types::LIMIT_RANGE;
+use crate::types::checked_limit;
 use rusqlite::OptionalExtension;
 impl crate::testing::TestDb {
     pub(crate) fn list_llm_work(
@@ -11,9 +10,7 @@ impl crate::testing::TestDb {
         limit: u32,
         cancel: &Cancel,
     ) -> Result<LlmWorkList> {
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        checked_limit(limit)?;
         let mut scopes = scope_ids.to_vec();
         scopes.sort_unstable_by_key(|scope| *scope.as_bytes());
         scopes.dedup();

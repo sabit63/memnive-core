@@ -3,10 +3,8 @@
 use super::AcceptedGenerators;
 use super::outdated::OutdatedOrigins;
 use crate::db::{Core, Reader, require_scope};
-use crate::{
-    Cancel, GroupId, InputId, Invalid, InvalidReason, LIMIT_RANGE, Result, ScopeId, Stage,
-    TargetKey,
-};
+use crate::types::checked_limit;
+use crate::{Cancel, GroupId, InputId, Result, ScopeId, Stage, TargetKey};
 use rusqlite::params;
 
 // A conversation ID can equal the input ID of a standalone Memory.
@@ -131,9 +129,7 @@ impl Core {
         after: Option<ConversationPosition>,
         cancel: &Cancel,
     ) -> Result<ConversationPage> {
-        if !LIMIT_RANGE.contains(&limit) {
-            return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-        }
+        checked_limit(limit)?;
         let outdated = OutdatedOrigins::new(*accepted)?;
         let (at, row_id) = after.map_or((-1, 0), ConversationPosition::to_parts);
         self.read(cancel, |reader| {

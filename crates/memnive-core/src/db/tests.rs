@@ -698,6 +698,18 @@ fn unwinding_a_write_rolls_back_before_the_next_lease() {
 }
 
 #[test]
+fn a_read_cancelled_after_its_last_query_returns_cancelled() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let result = db.read(&cancel, |reader| {
+        let state = core_state(reader)?;
+        cancel.cancel();
+        Ok(state)
+    });
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+}
+
+#[test]
 fn a_read_cancelled_while_waiting_for_a_connection_returns_cancelled() {
     let db = &TestDb::new();
     let cancel = &Cancel::new();

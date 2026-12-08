@@ -2,7 +2,7 @@
 
 use crate::db::{self, Reader};
 use crate::find::{deserialize_restore_id, serialize_restore_id};
-use crate::{DEFAULT_LIMIT, Error, Invalid, InvalidReason, LIMIT_RANGE, Result, ScopeId};
+use crate::{Error, Result, ScopeId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -25,14 +25,6 @@ struct Cursor {
     )]
     restore_id: [u8; 16],
     fingerprint: [u8; 32],
-}
-
-pub(crate) fn limit(value: Option<u32>) -> Result<u32> {
-    let value = value.unwrap_or(DEFAULT_LIMIT);
-    if !LIMIT_RANGE.contains(&value) {
-        return Err(Invalid::new("limit", InvalidReason::OutOfRange).into());
-    }
-    Ok(value)
 }
 
 pub(crate) struct Page {
