@@ -6,61 +6,60 @@
 
 ```mermaid
 flowchart LR
-    MKG["design/memory-and-knowledge-graph.md<br/>データモデル・保存・忘却・再構築"]
-    SEARCH["design/search.md<br/>find・search・related・取得・記録時点"]
-    LLM["design/llm-execution.md<br/>3段階のLLM呼出し・入出力・検証"]
-    DB["design/database.md<br/>SQLiteファイル・接続・索引・削除"]
-    API["design/api-clients.md<br/>Embedding / LLM API部品"]
-    WORKER["design/worker-responsibilities.md<br/>coreの外でWorkerが持つ責務"]
-    SETTINGS["evaluation/llm-model-settings.md<br/>effort・上限の評価と経緯"]
-    TESTS["evaluation/prompt-tests.md<br/>プロンプト評価項目と手順"]
+    ARCH["design/architecture.md<br/>全体構成・データモデル・責務境界・ライフサイクル"]
+    PIPE["design/knowledge-pipeline.md<br/>LLM 3段階・Vector・API部品・バッチ／移行手順"]
+    SEARCH["design/search.md<br/>find・search・related・profiles・会話・記録時点"]
+    DB["design/database.md<br/>SQLiteファイル・接続・実行計画・字句索引・物理削除"]
+    DEC["decisions/over-engineering.md<br/>過剰実装と判断した指摘一覧"]
+    LLMEVAL["evaluation/llm-evaluation.md<br/>LLM評価手順・モデル設定の根拠"]
+    PTESTS["evaluation/prompt-tests.md<br/>プロンプト評価72項目一覧"]
+    SEVAL["evaluation/search-and-embedding.md<br/>検索評価・Embedding閾値選定"]
 
-    MKG --> SEARCH
-    MKG --> LLM
-    MKG --> DB
-    LLM --> API
-    LLM --> TESTS
-    API --> SETTINGS
-    WORKER --> MKG
-    WORKER --> SEARCH
-    WORKER --> LLM
-    WORKER --> API
+    ARCH --> PIPE
+    ARCH --> SEARCH
+    ARCH --> DB
+    PIPE --> DB
+    PIPE --> LLMEVAL
+    LLMEVAL --> PTESTS
+    PIPE --> SEVAL
+    SEARCH --> DB
+    SEARCH --> SEVAL
+    DB -.-> DEC
+    SEARCH -.-> DEC
+    PIPE -.-> DEC
 ```
 
 ## 目的別の読み方
 
-- **初めて全体像を掴む**: [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) → [検索構造](design/search.md) → [Workerの責務](design/worker-responsibilities.md)
-- **検索・取得・記録時点を変更する**: [検索構造](design/search.md) → [DBの設計](design/database.md) → [検索ランキングの評価データと使い方](evaluation/search-tests.md)
-- **知識グラフ構築のLLM呼出し・プロンプトを変更する**: [知識グラフ構築時のLLM呼出し](design/llm-execution.md) → [プロンプトのテスト項目](evaluation/prompt-tests.md) → [生成モデルの設定の決め方](evaluation/llm-model-settings.md)
-- **SQLiteスキーマ・索引・削除・バックアップを変更する**: [DBの設計](design/database.md) → [過剰実装と判断した指摘一覧](design/over-engineering.md)
-- **Workerや組み込みの呼び出し側を実装する**: [Workerの責務](design/worker-responsibilities.md) → [EmbeddingとLLMのAPIの部品](design/api-clients.md)
-- **今後の拡張案・レビュー時の前提を確認する**: [設計案](#設計案proposals) / [判断記録](#判断記録)
+- **初めて全体像を掴む**: [アーキテクチャとデータモデル](design/architecture.md) → [検索・読取り設計](design/search.md)
+- **Worker や組み込みの呼び出し側を実装する**: [アーキテクチャとデータモデル（責務分担）](design/architecture.md#coreと呼び出し側workerの責務分担) → [知識グラフ構築パイプラインとAPI部品](design/knowledge-pipeline.md#apiクライアント部品)
+- **検索・取得・記録時点を変更する**: [検索・読取り設計](design/search.md) → [DBの設計](design/database.md) → [検索・Embedding 評価ガイド](evaluation/search-and-embedding.md)
+- **知識グラフ構築の LLM 呼出し・プロンプト・Vector を変更する**: [知識グラフ構築パイプラインとAPI部品](design/knowledge-pipeline.md) → [LLM 評価とモデル設定](evaluation/llm-evaluation.md) → [プロンプトのテスト項目一覧](evaluation/prompt-tests.md)
+- **SQLite スキーマ・索引・物理削除・バックアップを変更する**: [DBの設計](design/database.md) → [過剰実装と判断した指摘一覧](decisions/over-engineering.md)
+- **今後の拡張案・レビュー時の前提を確認する**: [設計案](#設計案proposals) / [判断記録](#判断記録decisions)
 
 ---
 
 ## 現行設計（`design/`）
 
-現在の `memnive-core` の仕様と設計の正本です。
+現在の `memnive-core` の仕様と設計の正本（4 文書）です。
 
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
-| [Memoryと知識グラフのアーキテクチャ](design/memory-and-knowledge-graph.md) | 知識グラフ・保存処理の開発者 | 全体構成、用語と保存単位、保存から公開・Vector・判断・忘却・再構築・Scope削除までのライフサイクル |
-| [検索構造](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`related`・`profiles`・`profile_history`・`get`・`get_knowledge`・`export_memories`、RRF（IDF・区間重なり・時間順位）と意味の下限、知識の条件、記録時点・記録区間、Vector/LLMなし時の挙動 |
-| [知識グラフ構築時のLLM呼出し](design/llm-execution.md) | プロンプト・LLM連携の開発者 | 3段階（`plan`・`contents`・`entity`）の呼出し手順、準備の札と指紋、入力Markdown・出力Schema・検証・保存・作り直し |
-| [DBの設計](design/database.md) | DB・スキーマ・削除処理の開発者 | SQLiteのファイル・排他ロック・スキーマ検証、接続と耐久性、索引と実行計画の工夫、字句索引、secure-delete、バックアップと復元 |
-| [EmbeddingとLLMのAPIの部品](design/api-clients.md) | APIクライアント利用者・拡張者 | `Generator` / `Embedder` トレイトと `HttpGenerator` / `HttpEmbedder` の設計、対応モデルの考え方、要求・通信・取消しの規則 |
-| [Workerの責務](design/worker-responsibilities.md) | Worker・組み込み側の開発者 | `core` の外で呼び出し側が受け持つ責務（認可・Scope解決・伏字化・読取り入口・LLM/Vector実行・モデル変更時の移行・JSONL入出力） |
+| [アーキテクチャとデータモデル](design/architecture.md) | 全体・保存・呼び出し側（Worker）の開発者 | 全体構成、`core` と呼び出し側の責務分担、用語と保存単位、共通プロフィールモデル、時間軸と記録時点の単調性、保存・忘却・作り直し・Scope 削除・書き出しのライフサイクル |
+| [知識グラフ構築パイプラインとAPI部品](design/knowledge-pipeline.md) | LLM・プロンプト・Vector・API 部品の開発者 | LLM 3 段階（`plan`・`contents`・`entity`）の入出力・検証・保存、リース・バッチ・状態表・失敗印・使用量、Vector と候補組、HTTP API 部品（`Generator`/`BatchGenerator`/`Embedder`）、バッチ再開・モデル変更移行手順 |
+| [検索・読取り設計](design/search.md) | 検索・読取り処理の開発者 | `find`・`search`・`has_knowledge`・`related`・`profiles`・`profile_history`・会話読取り・`get`・`get_knowledge`・`export_memories`、6 チャネル RRF と原文片単位並べ替え、意味の下限・クエリキャッシュ、知識条件、記録時点、Vector／LLM なし時の挙動 |
+| [DBの設計](design/database.md) | DB・スキーマ・削除処理の開発者 | SQLite ファイル・排他ロック・権限・スキーマ検証、接続と耐久性、索引と実行計画の工夫、字句索引（UAX #29・IPADIC・NFKC_Casefold）、Vector 物理格納、`secure_delete`・Sweeper・WAL 切り詰め、バックアップと復元 |
 
 ## 評価・モデル設定（`evaluation/`）
 
-実 LLM を用いたプロンプト評価の基準・手順と、モデル設定値の根拠です。
+実 LLM・検索評価データを用いた評価基準・手順と、モデル設定値・閾値の根拠です（3 文書）。
 
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
-| [生成モデルの設定の決め方](evaluation/llm-model-settings.md) | モデル設定を見直す開発者 | `gpt-6-luna` と `claude-haiku-5-5` の段階ごとの effort・入力上限・出力上限を決めた評価結果と経緯、未決事項 |
-| [プロンプトのテスト項目](evaluation/prompt-tests.md) | プロンプトを修正・評価する開発者 | 3段階・72項目の評価基準、指示文の行との対応、`prompt_eval` の実行手順（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
-| [検索ランキングの評価データと使い方](evaluation/search-tests.md) | 検索順位を変更・評価する開発者 | 32問の検索評価データ（`search-cases/`）・事前計算 Vector キャッシュの仕組み、`search_eval` の実行・再生成・検証手順と Phase 0〜4 の比較結果 |
-| [Entity 候補の類似度下限を決める](evaluation/entity-thresholds.md) | Embedding 接続先の設定を選ぶ開発者 | モデルと次元別の参考値、実際の保存 API を使う検証手順 |
+| [LLM 評価とモデル設定](evaluation/llm-evaluation.md) | プロンプト・モデル設定を見直す開発者 | `gpt-6-luna`・`claude-haiku-5-5` の effort・入出力上限を決めた評価経緯、判定の決まり、`prompt_eval` の実行手順と記録形式、未決事項 |
+| [プロンプトのテスト項目一覧](evaluation/prompt-tests.md) | プロンプトの仕様・ケースを編集する開発者 | 3 段階・72 項目（93 入力）の評価仕様表、指示文の行との対応、入れなかった候補（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
+| [検索・Embedding 評価ガイド](evaluation/search-and-embedding.md) | 検索順位・Embedding 接続先を調整する開発者 | 32 問の検索評価（`search_eval`・`search-cases/`）、手元 DB 評価（`search_db`）、Embedding 3 モデル比較の要点と閾値選定（検索 `min_similarity`・Entity 候補 `entity_min_similarity`） |
 
 ## 設計案（`proposals/`）
 
@@ -70,10 +69,10 @@ flowchart LR
 | --- | --- | --- |
 | [PostgreSQL 直接接続と Environment 分離による複数環境横断参照の設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | SQLite / PostgreSQL 統一スキーマでの `Scope × Environment` 分離、横断参照、`pgvector` 任意構成、複数端末同時接続の設計 |
 
-## 判断記録
+## 判断記録（`decisions/`）
 
 レビューで議論し、現時点では対応不要・先送りと合意した判断の記録です。
 
 | ドキュメント | 位置付け | 扱う内容 |
 | --- | --- | --- |
-| [過剰実装と判断した指摘一覧](design/over-engineering.md) | 判断記録 | 共通の線引きと、DB・削除・SQL実行計画・検索・LLM連携で過剰実装／対応不要とした指摘と理由 |
+| [過剰実装と判断した指摘一覧](decisions/over-engineering.md) | 判断記録 | 共通の線引きと、DB・削除・SQL 実行計画・検索・LLM 連携で過剰実装／対応不要とした指摘と理由 |

@@ -37,18 +37,17 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 | ドキュメント | 概要 |
 | --- | --- |
-| [Memoryと知識グラフのアーキテクチャ](docs/design/memory-and-knowledge-graph.md) | データモデルと、保存から忘却・再構築までの流れ |
-| [検索構造](docs/design/search.md) | `find`・`search`・`related`・取得の仕組みと記録時点の扱い |
-| [知識グラフ構築時のLLM呼出し](docs/design/llm-execution.md) | 知識グラフ構築における LLM 呼出しの入出力と検証 |
-| [DBの設計](docs/design/database.md) | SQLite のファイル・接続・スキーマ・削除・バックアップ設計 |
-| [EmbeddingとLLMのAPIの部品](docs/design/api-clients.md) | API クライアントの設計と対応モデルの考え方 |
-| [Workerの責務](docs/design/worker-responsibilities.md) | `core` の外で Worker が受け持つ責務 |
+| [アーキテクチャとデータモデル](docs/design/architecture.md) | 全体構成、呼び出し側（Worker）との責務境界、データモデル・時間軸、保存から忘却・作り直し・書き出しまでのライフサイクル |
+| [知識グラフ構築パイプラインとAPI部品](docs/design/knowledge-pipeline.md) | LLM 3 段階（`plan`・`contents`・`entity`）の入出力と検証、リース／バッチ、Vector、API クライアント部品、移行手順 |
+| [検索・読取り設計](docs/design/search.md) | `find`・`search`・`related`・`profiles`・`profile_history`・会話・取得の仕組みと記録時点の扱い |
+| [DBの設計](docs/design/database.md) | SQLite のファイル・接続・スキーマ・実行計画・字句索引・物理削除・バックアップ設計 |
 
 ### 評価・設計案・判断記録
 
 | ドキュメント | 概要 |
 | --- | --- |
-| [生成モデルの設定の決め方](docs/evaluation/llm-model-settings.md) | 段階ごとの effort・入力と出力の上限を決めた評価と経緯 |
-| [プロンプトのテスト項目](docs/evaluation/prompt-tests.md) | 実 LLM を用いたプロンプト評価の基準と手順 |
+| [LLM 評価とモデル設定](docs/evaluation/llm-evaluation.md) | `prompt_eval` の判定基準・実行手順、モデル固定設定（effort・上限）の評価根拠と未決事項 |
+| [プロンプトのテスト項目一覧](docs/evaluation/prompt-tests.md) | 3 段階・72 項目（93 入力）のプロンプト評価仕様と指示文対応表 |
+| [検索・Embedding 評価ガイド](docs/evaluation/search-and-embedding.md) | 32 問の検索評価（`search_eval`）、実 DB 評価（`search_db`）、Embedding モデル別閾値選定 |
 | [設計案（`docs/proposals/`）](docs/README.md#設計案proposals) | 未実装設計案 |
-| [判断記録](docs/README.md#判断記録) | 過剰実装と判断したレビュー指摘の一覧 |
+| [判断記録（`docs/decisions/`）](docs/decisions/over-engineering.md) | 過剰実装と判断したレビュー指摘の一覧 |

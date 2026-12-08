@@ -4,12 +4,11 @@
 - **最終更新**: 2026-12-05（専用ハブサーバー＋定期増分アップロード方式から、PostgreSQL 直接接続＋SQLite / PostgreSQL 統一スキーマによる `Scope × Environment` 分離方式へ全面改訂）
 - **ステータス**: 設計検討中（基本方針合意済み・敵対的レビュー反映済み）
 - **関連文書**:
-  - [Memoryと知識グラフのアーキテクチャ](../design/memory-and-knowledge-graph.md)
-  - [検索構造](../design/search.md)
-  - [知識グラフ構築時のLLM呼出し](../design/llm-execution.md)
+  - [アーキテクチャとデータモデル](../design/architecture.md)
+  - [検索・読取り設計](../design/search.md)
+  - [知識グラフ構築パイプラインとAPI部品](../design/knowledge-pipeline.md)
   - [DBの設計](../design/database.md)
-  - [Workerの責務](../design/worker-responsibilities.md)
-  - [過剰実装と判断した指摘一覧](../design/over-engineering.md)
+  - [過剰実装と判断した指摘一覧](../decisions/over-engineering.md)
 
 ## 目次
 
@@ -237,7 +236,7 @@ PostgreSQL 環境で `pgvector` 拡張が未導入でも Memory の保存・字�
   - **WAN 越しの字句検索における本文転送量**: 現行 [search/candidates.rs](../../crates/memnive-core/src/search/candidates.rs#L589-L591) は OR 字句ヒットごとに最大 1MiB の `body` を全候補分読み込んでいる。リモート PostgreSQL で問題化しないよう、DB 側で一致語集合（またはトークン配列）を先に返して 1 次採点し、上位候補のみ本文を取得する 2 段階化を設計視野に入れる。
 - **物理消去の保証差分**:
   - SQLite は従来どおり `PRAGMA secure_delete = ON` + FTS5 `secure-delete` + `wal_checkpoint(TRUNCATE)` によるファイル単位の物理消去を維持する（[DBの設計](../design/database.md#削除とファイル)）。
-  - PostgreSQL は MVCC の仕様上、`DELETE` 直後のディスクバイト上書きを保証できず、`autovacuum` 待ち領域に加えて WAL アーカイブ・PITR ベースバックアップ・レプリカにも削除前のデータが残り得る。PostgreSQL バックエンドでは「削除確定と同時に全クエリから論理的に完全不可視とし、物理消去・保護は PostgreSQL 側の運用（ストレージ暗号化・WAL/バックアップ保持方針・autovacuum）に委ねる」と仕様上明確に区別し、実装時に [DBの設計](../design/database.md)・[Memoryと知識グラフのアーキテクチャ](../design/memory-and-knowledge-graph.md) の忘却保証をバックエンド別に更新する。
+  - PostgreSQL は MVCC の仕様上、`DELETE` 直後のディスクバイト上書きを保証できず、`autovacuum` 待ち領域に加えて WAL アーカイブ・PITR ベースバックアップ・レプリカにも削除前のデータが残り得る。PostgreSQL バックエンドでは「削除確定と同時に全クエリから論理的に完全不可視とし、物理消去・保護は PostgreSQL 側の運用（ストレージ暗号化・WAL/バックアップ保持方針・autovacuum）に委ねる」と仕様上明確に区別し、実装時に [DBの設計](../design/database.md)・[アーキテクチャとデータモデル](../design/architecture.md) の忘却保証をバックエンド別に更新する。
 - **バックアップとバックエンド間移行（双方向切替え）**:
   - `backup` / `Core::restore` は SQLite ファイル専用操作とし、PostgreSQL では非対応エラーを返す（PostgreSQL は `pg_dump` / PITR 等で運用）。
   - ローカル SQLite と PostgreSQL の間で運用を切り替える際、`export_memories` 経由では知識グラフ・`saved_at`・`known_from` 履歴・Vector が失われ LLM 再抽出コストが発生するため、**公開済み知識グラフ・履歴・Vector を保持した双方向の明示的移行操作**を提供する：
@@ -259,10 +258,10 @@ PostgreSQL 環境で `pgvector` 拡張が未導入でも Memory の保存・字�
 
 ## 6. プライバシー・セキュリティと将来拡張
 
-- **クライアント側伏字化（Redaction）の維持**: 現行どおり秘密情報は保存前に呼び出し側（Worker 等）が伏字化する原則（[Memoryと知識グラフのアーキテクチャ](../design/memory-and-knowledge-graph.md#全体構成)）を維持し、平文の秘密がローカル DB・ネットワーク・PostgreSQL のいずれにも出ないようにする。
+- **クライアント側伏字化（Redaction）の維持**: 現行どおり秘密情報は保存前に呼び出し側（Worker 等）が伏字化する原則（[アーキテクチャとデータモデル](../design/architecture.md#全体構成と責務の境界)）を維持し、平文の秘密がローカル DB・ネットワーク・PostgreSQL のいずれにも出ないようにする。
 - **PostgreSQL 接続セキュリティと脅威モデルの明文化**:
   - リモート接続時は証明書検証を行う **`sslmode=verify-full`** を既定・推奨とし（`require` は中間者攻撃を防げないため非推奨）、個人利用でも Tailscale / WireGuard / VPN 等のプライベートネットワーク経由を推奨する。
-  - **脅威モデルの前提変化**: 単一ローカル SQLite（[過剰実装と判断した指摘一覧](../design/over-engineering.md#判断の前提共通の線引き)）と異なり、全端末に同一の PostgreSQL 権限を渡す最小構成では、最も守りが弱い端末（VPS・コンテナ等）が侵害されると他環境の記憶の読取り・削除まで波及し得る。この前提変化を設計文書へ明記し、対策を段階的に選べるようにする：
+  - **脅威モデルの前提変化**: 単一ローカル SQLite（[過剰実装と判断した指摘一覧](../decisions/over-engineering.md#判断の前提共通の線引き)）と異なり、全端末に同一の PostgreSQL 権限を渡す最小構成では、最も守りが弱い端末（VPS・コンテナ等）が侵害されると他環境の記憶の読取り・削除まで波及し得る。この前提変化を設計文書へ明記し、対策を段階的に選べるようにする：
     - **最小構成**: 信頼済み個人端末群＋`verify-full`＋VPN。
     - **運用強化（任意・推奨）**: 環境ごとの PostgreSQL ロール＋`scope_environment.environment_id` を基準に**書込み・削除を自環境のみに強制する RLS（Row-Level Security）**を DB 側で適用可能にする（`Core` は全書込みを自環境の `partition_id` に閉じる設計のため RLS と干渉しない）。
 - **将来拡張への布石**:

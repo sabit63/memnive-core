@@ -1,5 +1,4 @@
 //! Replays the labeled Entity cases through the real Vector save path.
-//! See docs/evaluation/entity-thresholds.md for the model settings and interpretation.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
