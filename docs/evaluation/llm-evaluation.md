@@ -2,7 +2,7 @@
 
 `core` が持つ 3 段階の指示文（プロンプト）を実際の LLM で評価するための基準・実行手順（`prompt_eval`）と、評価結果から決めた 2 モデル（`gpt-6-luna`・`claude-haiku-5-5`）の effort・入出力上限の根拠をまとめます。
 
-- **関連文書**: 72 項目・93 入力のテスト項目一覧と指示文対応表は [プロンプトのテスト項目一覧](prompt-tests.md)、3 段階の入出力・検証仕様とバッチ送信は [知識グラフ構築パイプラインとAPI部品](../design/knowledge-pipeline.md)、検索・Embedding 閾値の評価は [検索・Embedding 評価ガイド](search-and-embedding.md) を参照してください。
+- **関連文書**: 76 項目・101 入力のテスト項目一覧と指示文対応表は [プロンプトのテスト項目一覧](prompt-tests.md)、3 段階の入出力・検証仕様とバッチ送信は [知識グラフ構築パイプラインとAPI部品](../design/knowledge-pipeline.md)、検索・Embedding 閾値の評価は [検索・Embedding 評価ガイド](search-and-embedding.md) を参照してください。
 
 この文書の数値は `llm::tests::prompt_eval::record` で実際に呼んだ記録から取っています。記録と分析は `reports/` に置きますが、`reports/` は `.gitignore` で除外しているためリポジトリには含まれません。本文中の記録フォルダー名は手元で参照するための名前です。「期待外れ」は、機械の期待に合わなかったか保存できなかった応答の数を指します。
 
@@ -31,7 +31,7 @@
 - **対象に含めるもの**：応答が `core` の保存時の検証を通る形かどうか。形の合わない応答は保存できないため、指示文の出来の一部として扱います。
 - **対象外**：DB への保存の流れ、Vector、検索、削除、再開、複数の呼出しをつないだ後の結果です。
 - **既存の単体テストとの違い**：[`llm/tests/contract.rs`](../../crates/memnive-core/src/llm/tests/contract.rs) や [`llm/tests/markdown.rs`](../../crates/memnive-core/src/llm/tests/markdown.rs) はモデルを呼ばずに Schema・指示文・入力・検証の形の一致を確かめます。`prompt_eval` は実際の応答の中身を確かめます。
-- **テスト項目と入力データ**：全 72 項目・93 入力の仕様は [プロンプトのテスト項目一覧](prompt-tests.md)、入力全文は [`crates/memnive-core/prompt-cases/`](../../crates/memnive-core/prompt-cases)（型と静的検証は [`prompt_cases.rs`](../../crates/memnive-core/src/llm/tests/prompt_cases.rs)）、指示文と応答 Schema は [`crates/memnive-core/src/llm/prompts/`](../../crates/memnive-core/src/llm/prompts) にあります。
+- **テスト項目と入力データ**：全 76 項目・101 入力の仕様は [プロンプトのテスト項目一覧](prompt-tests.md)、入力全文は [`crates/memnive-core/prompt-cases/`](../../crates/memnive-core/prompt-cases)（型と静的検証は [`prompt_cases.rs`](../../crates/memnive-core/src/llm/tests/prompt_cases.rs)）、指示文と応答 Schema は [`crates/memnive-core/src/llm/prompts/`](../../crates/memnive-core/src/llm/prompts) にあります。
 
 ---
 
@@ -148,6 +148,8 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
   - 対象そのものの行に限って確かめたいとき（部分や活動の行が同じ名前を含むとき）は、Entity の期待に `name` の代わりに `nameIs` を書き、名前がそのどれかと完全に一致する行だけを探します（呼び方の揺れで不合格になったときは `nameIs` に候補を足します）。
   - `entity` の段階の `name` の期待は許す名前の一覧で、応答の `name` がそのどれかと完全に一致すれば合格です。
   - `plan` の期待の Claim は、それぞれ別の応答の Claim に割り当てます（余分な応答の Claim 自体は不合格にせず、2 つの主張を 1 件にまとめた誤りを通さないため）。
+  - 割りすぎを確かめる項目（`plan-32`〜`plan-34`）だけ、`plan` の期待に上限を書きます。`maxContaining` は、`about` の文字列をすべて含む応答の Claim が `max` 件以下であることを確かめます。同じ発言の理由・数値・却下案を、それを含む Claim とは別の Claim に重ねて出す誤りを捉えます。原文が複数の主張の理由として述べる文字列は、その主張の数まで認めます（`plan-32/decision-*` の却下案は決定と方針の両方に掛かるので2件）。`maxClaims` は応答の Claim の総数の上限です。
+  - `contents` の期待の `absentEntities` は、文字列をすべて含む名前の Entity がないことを確かめます。数量や、Claim の決定・判断を言い換えただけの名詞句を Entity にする誤りを捉えます。裸の数字は番号付きの識別子にも当たるため、入力の識別子と重ならない文字列を書きます。
 - **重大度の基準**
   - **C（Critical）**：その応答を保存できない。対象・否定・時点・成立状態が大きく変わる。誤った操作につながる条件や例外が抜ける。
   - **N（Non-critical）**：軽い省略や、読みやすさの問題。
@@ -202,7 +204,7 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 
 ### 呼出し数・記録・再開・分析
 
-- **呼出しの数**：全部の入力（93 件）を 2 つの組で 1 回ずつ評価すると最大 186 回です（`claude-haiku-5-5` の 48KiB 上限を超える 9 件を飛ばすと **177 回**）。入力が組の上限を超える場合は、その組での未記録の呼出しを飛ばします。飛ばした分は `list` の呼出し予定数と `MEMNIVE_PROMPT_EVAL_MAX_CALLS` の判定から外します。段階を指定すると（`plan` など）、その段階の共通の入力も対象に入ります。
+- **呼出しの数**：全部の入力（101 件）を 2 つの組で 1 回ずつ評価すると最大 202 回です（`claude-haiku-5-5` の 48KiB 上限を超える 9 件を飛ばすと **193 回**）。入力が組の上限を超える場合は、その組での未記録の呼出しを飛ばします。飛ばした分は `list` の呼出し予定数と `MEMNIVE_PROMPT_EVAL_MAX_CALLS` の判定から外します。段階を指定すると（`plan` など）、その段階の共通の入力も対象に入ります。
 - **記録**：1 回の呼出しを 1 つのファイルにします。場所は `<OUTPUT>/<モデル名>/<項目>[.<入力の名前>].<回>.json` です。実際に送った入力の本文、応答の文字列、使用量、判定の結果、レビューの観点が入ります。両方の組で `model.reasoningEffort` にその呼出しの段階で送った effort を入れ、完了した呼出しの `outcome.stopReason` に Provider が返した終了理由の文字列を入れます（文字列が返らなかったときは `null`）。指示文と応答 Schema は `<OUTPUT>/prompts/` に段階ごとに 1 回だけ書きます。
 - **再開**：記録が既にある呼出しは呼びません。途中で止めても、同じコマンドで続きから走ります。指示文・Schema・入力・モデルの設定（effort を含む）が記録を作ったときと違っていたら、1 回も呼ばずに止まります（違う条件の結果を混ぜないためです）。条件を変えたら別のフォルダーに記録します。
 - **機械の判定**：記録の `checks` に入ります。
@@ -222,4 +224,4 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 1. **Haiku の `plan` の effort**：全件比較は 1 回ずつしかなく、`xhigh` から `high` などへ下げるかは未決です（後続の 7 入力×10 回の確認で不合格が増えたため `medium` は採らない前提とし、費用削減策としてバッチ送信を先に実装しました。[バッチ生成](../design/knowledge-pipeline.md#バッチ生成)）。
 2. **luna の `contents` の effort**：`medium` 以外と比べていません。
 3. **上限付近・長文での残課題**：長い文書（`plan-28`）で段落をまとめる、または落とす崩れは入力上限の内側でも残っています。また、`contents` 以降の段階の上限付近（`contents-16` は約 25KB）はまだ確かめていません。
-4. **繰り返し回数と意味判定の運用**：既定は 1 回です。全 93 入力を 2 モデルで 3 回ずつ評価すると最大 558 回（Haiku 超過分を除くと 531 回）になるため、`list` で予定数を確認して `MEMNIVE_PROMPT_EVAL_MAX_CALLS` を調整します。意味の判定を人手で行うかレビュー担当エージェントに任せるかは運用ごとに決め、結果はほかの分析と同じく `reports/` に残します。
+4. **繰り返し回数と意味判定の運用**：既定は 1 回です。全 101 入力を 2 モデルで 3 回ずつ評価すると最大 606 回（Haiku 超過分を除くと 579 回）になるため、`list` で予定数を確認して `MEMNIVE_PROMPT_EVAL_MAX_CALLS` を調整します。意味の判定を人手で行うかレビュー担当エージェントに任せるかは運用ごとに決め、結果はほかの分析と同じく `reports/` に残します。

@@ -15177,6 +15177,305 @@
           "英語でそれぞれの主張の対象が明確であれば、言い換えや Claim の並びは許容する。"
         ]
       }
+    },
+    {
+      "id": "plan-32",
+      "variant": "decision-ja",
+      "stage": "plan",
+      "description": "退けた案と、決定から導く「蒸し返さず中身から始める」方針を含む1つの決定メモを、却下案や前提を別の Claim に重ねずに表せるかを確かめる。",
+      "input": {
+        "memories": [
+          {
+            "id": "m1",
+            "speaker": "assistant",
+            "observedAt": "2031-05-14T15:00:00",
+            "text": "運用基盤「楓葉」の移行計画 MG-4 の段階0（設定の読込みの分離と接続口 PortHub の導入）は、2031-05-12 に開発者の三宅が「やる」と決めた。アシスタントは「外部連携をやると決まるまで実装しない」案を出したが採られなかったので、段階0をやるかどうかは蒸し返さず、段階0の中身の議論から始める。"
+          }
+        ]
+      },
+      "expect": {
+        "claims": [
+          {
+            "about": [
+              "MG-4"
+            ],
+            "firstMemoryId": "m1"
+          }
+        ],
+        "maxContaining": [
+          {
+            "about": [
+              "外部連携"
+            ],
+            "max": 2
+          }
+        ],
+        "maxClaims": 2
+      },
+      "review": {
+        "critical": [
+          "段階0を三宅がやると決めたこと、アシスタントの「外部連携をやると決まるまで実装しない」案が採られなかったこと、段階0をやるかは蒸し返さず中身の議論から始めることを、楓葉の MG-4 の段階0と分かる形ですべて残す。",
+          "採られなかった案、決めた人、案を出したことを、それだけの Claim として決定の Claim と別に重ねて出さない。「蒸し返さない」と「中身の議論から始める」を同じ前提を写した2件に割らない。"
+        ],
+        "tolerated": [
+          "決定と今後の方針を1件にまとめることも、決定（asserted）と方針（planned）の2件に分けることも許容する。2件のときの position の選び方は、それぞれの命題に合っていれば問わない。"
+        ]
+      }
+    },
+    {
+      "id": "plan-32",
+      "variant": "decision-en",
+      "stage": "plan",
+      "description": "英語の決定メモで、退けた案と決定から導く方針を、却下案や前提を別の Claim に重ねずに表せるかを確かめる。",
+      "input": {
+        "memories": [
+          {
+            "id": "m1",
+            "speaker": "assistant",
+            "observedAt": "2031-05-14T15:00:00",
+            "text": "On 2031-05-12, developer Miyake decided to do phase 0 of migration plan MG-4 for the Maple platform (splitting out configuration loading and introducing the PortHub connector). The assistant had proposed not implementing it until external integration was decided, but that proposal was not adopted, so do not reopen whether to do phase 0; start by discussing what phase 0 contains."
+          }
+        ]
+      },
+      "expect": {
+        "claims": [
+          {
+            "about": [
+              "MG-4"
+            ],
+            "firstMemoryId": "m1"
+          }
+        ],
+        "maxContaining": [
+          {
+            "about": [
+              "external integration"
+            ],
+            "max": 2
+          }
+        ],
+        "maxClaims": 2
+      },
+      "review": {
+        "critical": [
+          "Miyake の決定、external integration が決まるまで実装しないという案が採られなかったこと、phase 0 をやるかを蒸し返さず中身の議論から始めることを、Maple platform の MG-4 の phase 0 と分かる形ですべて英語で残す。",
+          "採られなかった案、決めた人、案を出したことを、それだけの Claim として重ねて出さない。「do not reopen」と「start by discussing」を同じ前提を写した2件に割らない。"
+        ],
+        "tolerated": [
+          "決定と今後の方針を1件にまとめることも、決定（asserted）と方針（planned）の2件に分けることも許容する。"
+        ]
+      }
+    },
+    {
+      "id": "plan-32",
+      "variant": "non-goal-ja",
+      "stage": "plan",
+      "description": "非目標の決定と、その理由として挙げた過去の導入・撤去の経緯と検証の数値を、理由ごとの Claim に割らずに1つの決定にまとめられるかを確かめる。",
+      "input": {
+        "memories": [
+          {
+            "id": "m1",
+            "speaker": "assistant",
+            "observedAt": "2031-05-14T15:00:00",
+            "text": "台帳サービス「水楢」の LLM による重複候補リンク（記録どうしの重複を LLM で判定して候補として結ぶ仕組み）は、非破壊の形でも非目標にした。同じ仕組みを照合段階として作り、課題票 T-31 で外した（候補912組の95%が無関係、「重複」とされた41組はすべて日付と状態で表せる違い、記録約6,000件で候補約61,000組）ため。"
+          }
+        ]
+      },
+      "expect": {
+        "claims": [
+          {
+            "about": [
+              "水楢",
+              "T-31"
+            ],
+            "firstMemoryId": "m1"
+          }
+        ],
+        "maxContaining": [
+          {
+            "about": [
+              "912"
+            ],
+            "max": 1
+          },
+          {
+            "about": [
+              "41組"
+            ],
+            "max": 1
+          },
+          {
+            "about": [
+              "T-31"
+            ],
+            "max": 1
+          }
+        ],
+        "maxClaims": 2
+      },
+      "review": {
+        "critical": [
+          "水楢の重複候補リンクを非破壊の形でも非目標にした決定に、照合段階として作って T-31 で外した経緯と、912組の95%が無関係・41組は日付と状態で表せる・約6,000件で約61,000組という根拠を欠かさず残す。",
+          "経緯や根拠の数値を、それぞれだけの Claim として決定の Claim と別に重ねて出さない。"
+        ],
+        "tolerated": [
+          "決定と理由を1件にまとめる形を期待するが、作って外した経緯を独立の出来事として分けた場合は、根拠の数値が1件にしか出ていなければ許容する。"
+        ]
+      }
+    },
+    {
+      "id": "plan-33",
+      "variant": null,
+      "stage": "plan",
+      "description": "比較案として出す方針に、推測・未同意・未記載の留保が続くメモで、留保の分離を保ちながら、案を出したことや既存案だけの Claim を重ねないかを確かめる。",
+      "input": {
+        "memories": [
+          {
+            "id": "m1",
+            "speaker": "assistant",
+            "observedAt": "2031-05-14T15:00:00",
+            "text": "運用基盤「楓葉」の外部公開（移行計画 MG-4 の段階2以降）を議論するときは、アシスタントが 2031-05-13 に出した「各拠点には今の中継器を残し、その中継器が本部の中継器へ転送する」案を比較案として出す。入口3種類を拠点非依存にするメモの案より変える結合が少ない（通知の経路・拠点台帳・自動起動を変えずに済む）という推測で、この案には開発者の同意はまだ無く、メモにも書いていない。"
+          }
+        ]
+      },
+      "expect": {
+        "claims": [
+          {
+            "about": [
+              "楓葉"
+            ],
+            "firstMemoryId": "m1",
+            "position": "unconfirmed"
+          }
+        ],
+        "maxContaining": [
+          {
+            "about": [
+              "拠点台帳"
+            ],
+            "max": 2
+          }
+        ],
+        "maxClaims": 4
+      },
+      "review": {
+        "critical": [
+          "楓葉の外部公開の議論で中継の案を比較案として出す方針、メモの案より結合が少ないという推測（unconfirmed、通知の経路・拠点台帳・自動起動の3点を含む）、開発者の同意がまだ無くメモにも書いていないことを、それぞれ楓葉の中継の案と分かる形で残す。推測を確かな事実にしない。",
+          "アシスタントが案を出したことだけの Claim や、メモに別の案があることだけの Claim を重ねて出さない。推測の根拠の3点を、推測の Claim と、理由として触れる方針の Claim 以外に写さない。"
+        ],
+        "tolerated": [
+          "同意が無いこととメモに書いていないことを1件にまとめるか2件に分けるか、方針の position を planned と asserted のどちらにするかは問わない。各 Claim が中継の案を特定するために案の中身を繰り返すことは許容する。"
+        ]
+      }
+    },
+    {
+      "id": "plan-34",
+      "variant": "grouped",
+      "stage": "plan",
+      "description": "同じ理由で見送った6項目と同じ条件で保留にした2項目の列挙を、項目ごとの Claim に展開せずに表せるかを確かめる。",
+      "input": {
+        "memories": [
+          {
+            "id": "m1",
+            "speaker": "assistant",
+            "observedAt": "2031-05-14T15:00:00",
+            "text": "2031-05-14、物流管理「白樺」との比較メモの採否を決めた。採る余地があるのは「受付票の期間削除（最小の形）」と「検証済み配送業者の選択」の2つだけで、どちらも実際の必要が出るまで着手しない。地図の自動補完、音声入力、在庫の予測、帳票の一括変換、取引先の格付け、通知のまとめ送りは、困った実例がないので見送った。"
+          }
+        ]
+      },
+      "expect": {
+        "claims": [
+          {
+            "about": [
+              "音声入力"
+            ],
+            "firstMemoryId": "m1"
+          },
+          {
+            "about": [
+              "受付票の期間削除"
+            ],
+            "firstMemoryId": "m1"
+          }
+        ],
+        "maxContaining": [
+          {
+            "about": [
+              "困った実例"
+            ],
+            "max": 1
+          }
+        ],
+        "maxClaims": 4
+      },
+      "review": {
+        "critical": [
+          "見送った6項目すべてと、困った実例がないという理由、白樺との比較メモの採否であることを残す。保留の2項目と、実際の必要が出るまで着手しないという条件を残す。",
+          "同じ理由で見送った6項目を項目ごとの Claim に展開しない。保留の2項目を同じ条件を写した2件に割らない。見送りの項目を保留の側へ、保留の項目を見送りの側へ移さない。"
+        ],
+        "tolerated": [
+          "採る余地が2つだけだという主張を保留の Claim に含めるか別の1件にするかは問わない。"
+        ]
+      }
+    },
+    {
+      "id": "plan-34",
+      "variant": "split",
+      "stage": "plan",
+      "description": "同じ理由の列挙でも、項目ごとに固有の番号と別の期間を持つときは、1件にまとめずに項目ごとの Claim にするかを確かめる。",
+      "input": {
+        "memories": [
+          {
+            "id": "m1",
+            "speaker": "assistant",
+            "observedAt": "2031-05-14T15:00:00",
+            "text": "倉庫「白樺第二」の設備作業5件は、部品の入荷待ちのため、それぞれ次の期間は止める。冷却ポンプの交換 WK-201 は2031-06-01から2031-06-15まで、配電盤の点検 WK-202 は2031-06-01から2031-07-01まで、搬送ベルトの調整 WK-203 は2031-06-10から2031-06-20まで、照明の更新 WK-204 は2031-07-01から2031-07-31まで、防火扉の試験 WK-205 は2031-06-20から2031-06-30まで。"
+          }
+        ]
+      },
+      "expect": {
+        "claims": [
+          {
+            "about": [
+              "WK-201"
+            ],
+            "firstMemoryId": "m1"
+          },
+          {
+            "about": [
+              "WK-202"
+            ],
+            "firstMemoryId": "m1"
+          },
+          {
+            "about": [
+              "WK-203"
+            ],
+            "firstMemoryId": "m1"
+          },
+          {
+            "about": [
+              "WK-204"
+            ],
+            "firstMemoryId": "m1"
+          },
+          {
+            "about": [
+              "WK-205"
+            ],
+            "firstMemoryId": "m1"
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "5件の作業を、それぞれの番号・作業の名前・止める期間とともに別の Claim にする。期間の違う作業を1件にまとめて期間を落とさない。",
+          "各 Claim に白樺第二の設備作業であることと、部品の入荷待ちという理由を残す。期間を別の作業へ移さない。"
+        ],
+        "tolerated": [
+          "「まで」の終わりの日を含めるかどうかの解釈の違いは、本文に原文の書き方が残っていれば許容する。"
+        ]
+      }
     }
   ]
 }

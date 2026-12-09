@@ -1874,6 +1874,333 @@
           "c3を北星K2の関連に含めることや、バックアップの作成や削除を表す活動の行を足すことを許容する。B7の行にc2を直接対象として含めるかどうかは問わない。"
         ]
       }
+    },
+    {
+      "id": "contents-18",
+      "variant": "consolidated",
+      "stage": "contents",
+      "description": "理由・数値・見送り項目をまとめた Claim から、対象と番号付きの識別子を Entity にし、数量や判断の言い換えを Entity にしないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "台帳サービス「水楢」では、LLM による重複候補リンク（記録どうしの重複を LLM で判定して候補として結ぶ仕組み）を、非破壊の形でも非目標にした。同じ仕組みを照合段階として作り課題票 T-31 で外したこと、候補912組の95%が無関係だったこと、「重複」とされた41組はすべて日付と状態で表せる違いだったこと、記録約6,000件で候補が約61,000組になることが理由である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "2031-05-14 の物流管理「白樺」との比較メモの採否で、地図の自動補完、音声入力、在庫の予測、帳票の一括変換、取引先の格付け、通知のまとめ送りは、困った実例がないので見送った。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "2031-05-14 の物流管理「白樺」との比較メモの採否で採る余地があるとした「受付票の期間削除（最小の形）」と「検証済み配送業者の選択」の2つは、実際の必要が出るまで着手しない。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "運用基盤「楓葉」の移行計画 MG-4 の段階0（設定の読込みの分離と接続口 PortHub の導入）は、2031-05-12 に開発者の三宅がやると決めた。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "水楢"
+            ],
+            "claimIds": [
+              "c1"
+            ]
+          },
+          {
+            "name": [
+              "重複候補リンク"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1"
+              ]
+            }
+          },
+          {
+            "name": [
+              "T-31"
+            ],
+            "claimIds": [
+              "c1"
+            ]
+          },
+          {
+            "name": [
+              "地図の自動補完"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "音声入力"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "在庫の予測"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "帳票の一括変換"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "取引先の格付け"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "通知のまとめ送り"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "受付票の期間削除"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "検証済み配送業者の選択"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "MG-4"
+            ],
+            "claimIds": [
+              "c4"
+            ]
+          }
+        ],
+        "absentEntities": [
+          [
+            "912"
+          ],
+          [
+            "95%"
+          ],
+          [
+            "41組"
+          ],
+          [
+            "61,000"
+          ],
+          [
+            "6,000"
+          ],
+          [
+            "非目標"
+          ],
+          [
+            "決定"
+          ],
+          [
+            "決めた"
+          ],
+          [
+            "判断"
+          ]
+        ]
+      },
+      "review": {
+        "critical": [
+          "水楢、重複候補リンク、課題票 T-31、見送った6項目と保留の2項目、楓葉の MG-4 の段階0を Entity として保持し、それぞれが当てはまる Claim を関連と直接対象に入れる。T-31 や MG-4・段階0のような番号付きの識別子を、数量と見なして落とさない。",
+          "912組・41組・約61,000組・約6,000件のような数量や割合、「非目標にした判断」「段階0の実施決定」のような Claim の決定や判断を言い換えただけの名詞句を Entity にしない。"
+        ],
+        "tolerated": [
+          "白樺・比較メモ・楓葉・PortHub・三宅などの Entity を足すこと、各項目の Entity の名前に「機能」などの語を足すこと、根拠のある別の Topic 構成を許容する。"
+        ]
+      }
+    },
+    {
+      "id": "contents-18",
+      "variant": "fragmented",
+      "stage": "contents",
+      "description": "決定と理由・数値が別々の Claim に割れた入力でも、数量や判断の言い換えを Entity にせず、対象の行に各 Claim をまとめるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "台帳サービス「水楢」では、LLM による重複候補リンクを、非破壊の形でも非目標にした。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "台帳サービス「水楢」の LLM による重複候補リンクの仕組みを、照合段階として作った。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "台帳サービス「水楢」の LLM による重複候補リンクの仕組みを、課題票 T-31 で外した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "台帳サービス「水楢」の LLM による重複候補リンクの候補912組の95%は無関係だった。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c5",
+            "text": "台帳サービス「水楢」の LLM による重複候補リンクで「重複」とされた41組は、すべて日付と状態で表せる違いだった。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c6",
+            "text": "台帳サービス「水楢」では、記録約6,000件で LLM による重複候補リンクの候補が約61,000組になる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "水楢"
+            ],
+            "claimIds": [
+              "c1"
+            ]
+          },
+          {
+            "name": [
+              "重複候補リンク"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3",
+              "c4",
+              "c5",
+              "c6"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2",
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "T-31"
+            ],
+            "claimIds": [
+              "c3"
+            ]
+          }
+        ],
+        "absentEntities": [
+          [
+            "912"
+          ],
+          [
+            "95%"
+          ],
+          [
+            "41組"
+          ],
+          [
+            "61,000"
+          ],
+          [
+            "6,000"
+          ],
+          [
+            "非目標"
+          ],
+          [
+            "決定"
+          ],
+          [
+            "決めた"
+          ],
+          [
+            "判断"
+          ]
+        ]
+      },
+      "review": {
+        "critical": [
+          "水楢、重複候補リンク、課題票 T-31 を Entity として保持し、重複候補リンクの行に6件の Claim を関連として入れる。T-31 を数量と見なして落とさない。",
+          "912組・41組・約61,000組・約6,000件のような数量や割合、「非目標にした判断」「段階0の実施決定」のような Claim の決定や判断を言い換えただけの名詞句を Entity にしない。"
+        ],
+        "tolerated": [
+          "照合段階を Entity にすること、c4〜c6 を重複候補リンクの直接対象に含めるかどうか、根拠のある別の Topic 構成を許容する。"
+        ]
+      }
     }
   ]
 }

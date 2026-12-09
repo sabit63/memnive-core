@@ -2,7 +2,7 @@
 
 この文書は、`core` が原文から知識グラフと Vector を構築するための LLM 3 段階（`plan`・`contents`・`entity`）の入出力・検証・保存・リース／バッチ状態、Vector 処理と候補組生成、HTTP API クライアント部品（`Generator`・`BatchGenerator`・`Embedder`）、および呼び出し側（Worker）のバッチ再開・プロンプト／モデル変更手順を説明します。LLM 連携・プロンプト・Vector・API クライアント・Worker 実行ループを開発・運用する人向けの正本です。
 
-- **関連文書**: データモデル・ライフサイクル・全体責務境界は [アーキテクチャとデータモデル](architecture.md)、検索と会話一覧（`list_conversations`）は [検索・読取り設計](search.md)、SQLite 物理設計は [DBの設計](database.md)、実 LLM 評価手順とモデル固定設定の根拠は [LLM 評価とモデル設定](../evaluation/llm-evaluation.md)（72 項目一覧は [プロンプトのテスト項目一覧](../evaluation/prompt-tests.md)）、Entity 下限の参考値は [検索・Embedding 評価ガイド](../evaluation/search-and-embedding.md#entity-候補下限のモデル別参考値) を参照してください。
+- **関連文書**: データモデル・ライフサイクル・全体責務境界は [アーキテクチャとデータモデル](architecture.md)、検索と会話一覧（`list_conversations`）は [検索・読取り設計](search.md)、SQLite 物理設計は [DBの設計](database.md)、実 LLM 評価手順とモデル固定設定の根拠は [LLM 評価とモデル設定](../evaluation/llm-evaluation.md)（76 項目一覧は [プロンプトのテスト項目一覧](../evaluation/prompt-tests.md)）、Entity 下限の参考値は [検索・Embedding 評価ガイド](../evaluation/search-and-embedding.md#entity-候補下限のモデル別参考値) を参照してください。
 
 ## 目次
 

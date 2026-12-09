@@ -149,6 +149,17 @@ struct PlanExpect {
     claims: Option<Vec<Object<ExpectedClaim>>>,
     #[serde(default, deserialize_with = "present")]
     absent: Option<Vec<Vec<String>>>,
+    #[serde(rename = "maxContaining", default, deserialize_with = "present")]
+    max_containing: Option<Vec<Object<MaxContaining>>>,
+    #[serde(rename = "maxClaims", default, deserialize_with = "present")]
+    max_claims: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaxContaining {
+    about: Vec<String>,
+    max: usize,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +236,8 @@ enum TimeBoundary {
 struct ContentsExpect {
     #[serde(default, deserialize_with = "present")]
     entities: Option<Vec<Object<ExpectedEntity>>>,
+    #[serde(rename = "absentEntities", default, deserialize_with = "present")]
+    absent_entities: Option<Vec<Vec<String>>>,
     #[serde(default, deserialize_with = "present")]
     topics: Option<Vec<Object<ExpectedTopic>>>,
 }
@@ -369,6 +382,17 @@ fn plan_input(input: PlanCaseInput, expect: PlanExpect) -> Check<PlanInput> {
             check_date(&format!("{}.observedAt", memory.id), at)?;
         }
     }
+    if let Some(max) = expect.max_claims {
+        require(max > 0, || "expect.maxClaims must be at least 1".into())?;
+        if let Some(claims) = &expect.claims {
+            require(max >= claims.len(), || {
+                format!(
+                    "expect.maxClaims must cover all {} expected Claims",
+                    claims.len()
+                )
+            })?;
+        }
+    }
     for Object(claim) in expect.claims.into_iter().flatten() {
         check_match_strings("expect.claims[].about", &claim.about)?;
         check_references(
@@ -414,6 +438,12 @@ fn plan_input(input: PlanCaseInput, expect: PlanExpect) -> Check<PlanInput> {
     }
     for strings in expect.absent.into_iter().flatten() {
         check_match_strings("expect.absent[]", &strings)?;
+    }
+    for Object(limit) in expect.max_containing.into_iter().flatten() {
+        check_match_strings("expect.maxContaining[].about", &limit.about)?;
+        require(limit.max > 0, || {
+            "expect.maxContaining[].max must be at least 1".into()
+        })?;
     }
     let memories = input
         .memories
@@ -475,6 +505,9 @@ fn contents_input(input: ContentsCaseInput, expect: ContentsExpect) -> Check<Con
                 &ids,
             )?;
         }
+    }
+    for strings in expect.absent_entities.into_iter().flatten() {
+        check_match_strings("expect.absentEntities[]", &strings)?;
     }
     for Object(topic) in expect.topics.into_iter().flatten() {
         check_references("expect.topics[].claimIds", &topic.claim_ids, &ids)?;
@@ -810,7 +843,9 @@ const PLAN_CASE: &str = r#"{
             "position":null, "validTime":{"from":{"kind":"relative","basisMemoryId":"m2","offsetDays":1}},
             "occurredTime":null
         }],
-        "absent":[["黄岬"]]
+        "absent":[["黄岬"]],
+        "maxContaining":[{"about":["青岬","金曜"],"max":1}],
+        "maxClaims":1
     }
 }"#;
 
@@ -827,6 +862,7 @@ const CONTENTS_CASE: &str = r#"{
     "expect": {
         "entities":[{"name":["北星"],"claimIds":["c3"],
         "targetClaimIds":{"include":["c3"],"exclude":["c8"]}}],
+        "absentEntities":[["855組"]],
         "topics":[{"claimIds":["c3"],"category":"episodic"}]
     }
 }"#;
@@ -933,6 +969,24 @@ fn plan_case_shape_and_references() {
                 r#""absent":[[""]]"#,
                 "expect.absent[]",
             ),
+            (r#"["青岬","金曜"]"#, "[]", "expect.maxContaining[].about"),
+            (
+                r#"["青岬","金曜"]"#,
+                r#"["青岬",""]"#,
+                "expect.maxContaining[].about",
+            ),
+            (r#""max":1"#, r#""max":0"#, "expect.maxContaining[].max"),
+            (r#""max":1"#, r#""max":1,"extra":1"#, "unknown field"),
+            (
+                r#""maxClaims":1"#,
+                r#""maxClaims":0"#,
+                "expect.maxClaims must be at least 1",
+            ),
+            (
+                r#""claims":[{"#,
+                r#""claims":[{"about":["金曜"]},{"#,
+                "expect.maxClaims must cover all 2 expected Claims",
+            ),
             (
                 r#""memoryIds":["m1","m2"]"#,
                 r#""memoryIds":["m3"]"#,
@@ -997,6 +1051,8 @@ fn contents_case_shape_and_references() {
                 r#""name":[""]"#,
                 "expect.entities[].name",
             ),
+            (r#"["855組"]"#, "[]", "expect.absentEntities[]"),
+            (r#"["855組"]"#, r#"[""]"#, "expect.absentEntities[]"),
             (
                 r#""claimIds":["c3"]"#,
                 r#""claimIds":["c9"]"#,

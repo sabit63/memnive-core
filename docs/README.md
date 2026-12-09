@@ -12,7 +12,7 @@ flowchart LR
     DB["design/database.md<br/>SQLiteファイル・接続・実行計画・字句索引・物理削除"]
     DEC["decisions/over-engineering.md<br/>過剰実装と判断した指摘一覧"]
     LLMEVAL["evaluation/llm-evaluation.md<br/>LLM評価手順・モデル設定の根拠"]
-    PTESTS["evaluation/prompt-tests.md<br/>プロンプト評価72項目一覧"]
+    PTESTS["evaluation/prompt-tests.md<br/>プロンプト評価76項目一覧"]
     SEVAL["evaluation/search-and-embedding.md<br/>検索評価・Embedding閾値選定"]
 
     ARCH --> PIPE
@@ -58,7 +58,7 @@ flowchart LR
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
 | [LLM 評価とモデル設定](evaluation/llm-evaluation.md) | プロンプト・モデル設定を見直す開発者 | `gpt-6-luna`・`claude-haiku-5-5` の effort・入出力上限を決めた評価経緯、判定の決まり、`prompt_eval` の実行手順と記録形式、未決事項 |
-| [プロンプトのテスト項目一覧](evaluation/prompt-tests.md) | プロンプトの仕様・ケースを編集する開発者 | 3 段階・72 項目（93 入力）の評価仕様表、指示文の行との対応、入れなかった候補（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
+| [プロンプトのテスト項目一覧](evaluation/prompt-tests.md) | プロンプトの仕様・ケースを編集する開発者 | 3 段階・76 項目（101 入力）の評価仕様表、指示文の行との対応、入れなかった候補（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
 | [検索・Embedding 評価ガイド](evaluation/search-and-embedding.md) | 検索順位・Embedding 接続先を調整する開発者 | 32 問の検索評価（`search_eval`・`search-cases/`）、手元 DB 評価（`search_db`）、Embedding 3 モデル比較の要点と閾値選定（検索 `min_similarity`・Entity 候補 `entity_min_similarity`） |
 
 ## 設計案（`proposals/`）

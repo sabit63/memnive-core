@@ -213,6 +213,33 @@ fn plan_checks(expected: &Value, response: &Value, checks: &mut Vec<ExpectCheck>
             checks.push(ExpectCheck::new(format!("absent[{index}]"), terms, reason));
         }
     }
+    if let Some(limits) = expected.get("maxContaining") {
+        for (index, limit) in array(limits).iter().enumerate() {
+            let ids: Vec<_> = claims
+                .iter()
+                .filter(|claim| includes_text(&claim["text"], &limit["about"]))
+                .map(|claim| &claim["id"])
+                .collect();
+            let count = ids.len();
+            let max = limit["max"].as_u64().expect("validated Claim limit");
+            let reason = (count as u64 > max)
+                .then(|| format!("{count} matching Claims exceed limit {max}: {}", json!(ids)));
+            checks.push(ExpectCheck::new(
+                format!("maxContaining[{index}]"),
+                limit,
+                reason,
+            ));
+        }
+    }
+    if let Some(limit) = expected.get("maxClaims") {
+        let count = claims.len();
+        let max = limit.as_u64().expect("validated Claim limit");
+        let reason = (count as u64 > max).then(|| {
+            let ids: Vec<_> = claims.iter().map(|claim| &claim["id"]).collect();
+            format!("{count} Claims exceed limit {max}: {}", json!(ids))
+        });
+        checks.push(ExpectCheck::new("maxClaims", limit, reason));
+    }
 }
 
 fn contents_checks(expected: &Value, response: &Value, checks: &mut Vec<ExpectCheck>) {
@@ -262,6 +289,24 @@ fn contents_checks(expected: &Value, response: &Value, checks: &mut Vec<ExpectCh
             checks.push(ExpectCheck::new(
                 format!("entities[{index}]"),
                 requirement,
+                reason,
+            ));
+        }
+    }
+    if let Some(absent) = expected.get("absentEntities") {
+        for (index, terms) in array(absent).iter().enumerate() {
+            let reason = entities
+                .iter()
+                .find(|entity| includes_text(&entity["name"], terms))
+                .map(|entity| {
+                    format!(
+                        "Entity {} name {} contains all the forbidden strings",
+                        entity["id"], entity["name"]
+                    )
+                });
+            checks.push(ExpectCheck::new(
+                format!("absentEntities[{index}]"),
+                terms,
                 reason,
             ));
         }
@@ -1519,6 +1564,30 @@ mod tests {
     }
 
     #[test]
+    fn plan_expectations_limit_matching_and_total_claims() {
+        let expected = json!({"maxContaining":[{"about":["青岬","855組"],"max":1}], "maxClaims":2});
+        let check = |response: &Value| {
+            let checks = check_expectations(Stage::Plan, &expected, response, &Value::Null);
+            assert_eq!(checks.len(), 2);
+            checks
+        };
+        let decision = plan_claim("c1", "青岬では855組を検証して採用を決めた。", &["m1"]);
+        let other = plan_claim("c2", "青岬の次回日程を決めた。", &["m1"]);
+        let duplicate = plan_claim("c3", "855組が青岬での採用の根拠だった。", &["m1"]);
+        assert_reasons(&check(&json!({"claims":[decision, other]})), &[]);
+        assert_reasons(
+            &check(&json!({"claims":[decision, other, duplicate]})),
+            &[
+                (
+                    "maxContaining[0]",
+                    r#"2 matching Claims exceed limit 1: ["c1","c3"]"#,
+                ),
+                ("maxClaims", r#"3 Claims exceed limit 2: ["c1","c2","c3"]"#),
+            ],
+        );
+    }
+
+    #[test]
     fn plan_expectations_compare_integral_relative_offsets_as_integers() {
         let boundary = json!({"kind":"relative","basisMemoryId":"m1","offsetDays":1});
         let expected = json!({
@@ -1595,6 +1664,25 @@ mod tests {
                 ("entities[0]", "claimIds: missing IDs [\"c9\"]"),
                 ("topics[0]", "category: expected"),
             ],
+        );
+    }
+
+    #[test]
+    fn contents_expectations_reject_forbidden_entity_names() {
+        let expected = json!({"absentEntities":[["855組","検証"]]});
+        let check = |response: &Value| {
+            let checks = check_expectations(Stage::Contents, &expected, response, &Value::Null);
+            assert_eq!(checks.len(), 1);
+            checks
+        };
+        let mut response = json!({"entities":[
+            {"id":"e1","name":"855組"},{"id":"e2","name":"検証装置"}
+        ],"topics":[]});
+        assert_reasons(&check(&response), &[]);
+        response["entities"][1]["name"] = json!("検証した855組");
+        assert_reasons(
+            &check(&response),
+            &[("absentEntities[0]", r#"Entity "e2" name "検証した855組""#)],
         );
     }
 
