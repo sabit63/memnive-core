@@ -55,6 +55,8 @@
 
 - **`has_knowledge`**: 知識のみの `search`・`find` が 0 件のとき、同じ Scope・種類と結果の `known_at` を渡して知識自体の有無を確かめます。`kinds` の Memory は読み飛ばし、知識種類または Scope が空なら `false` です。Topic・Entity はその時点までに公開済み、Claim は公開済みかつ同 Scope にその時点までに保存された根拠 Memory が 1 件以上あるものが対象（`position: withdrawn` も含む）で、種類ごとに最大 1 回の `EXISTS` で判定します。
 - **検索時に生成 LLM は呼びません。** 生成 LLM は事前に知識を作って検索対象を増やすだけです。意味検索は `search` へ `Embedder` を渡し、入力・接続先検証後に検索語を分割せず 1 回送ります（通信中は読取り接続を占有しません）。
+- **Environment での絞り込み**: `find`・`search`・`recent_conversations` は任意の `environment_ids` を受け取り、その Environment の記録だけを返します。省くと全 Environment が対象です。空の一覧は `Invalid` で、知らない ID は何にも一致しません。`search` は入口の Topic・Entity には当てず、最終の候補（関係たどりで加える Claim を含む）に当てます。`related_to`・`applies_to` のように ID で指した記録と、`get`・`get_knowledge`・`related`・`profile_history`・`conversation_context` の起点は絞りません。`profiles` も絞りません（共通プロフィールは Environment をまたいでまとまるため）。
+- **Environment の返却**: 返す記録はすべて Environment ID を持ちます（Memory は属性、Claim・Topic・Entity は各記録、`profiles` は代表 Entity のもの）。自分の環境かどうかの印は呼び出し側が付けます。
 - **ステートレスなページング**: `core` は読取り結果を保存しません。続き位置は呼び出し側が持ち回ります（`find`・`related`・`profiles`・`profile_history` は文字列 cursor、`export_memories`・`list_conversations` は位置構造体、`recent_conversations`・`conversation_context` はなし）。
 
 ---
@@ -124,6 +126,7 @@ flowchart TB
 - **期間**: 並べる順に使う時刻（下表）の半開区間 `[from, to)`。`from >= to` は拒否。
 - **Source タグ（`source_tag`）**: 1〜500 字の完全一致（NUL 拒否、省略時は不問）。`search` と共通の判定表を使います。
 - **対象（`FindTargets`）**: 原文・Claim 本文・Topic 見出し・Entity 呼称＋説明から選択（既定は原文のみ、知識代表済みも対象）。Entity は呼称と説明を合わせて全語一致で 1 件。共通プロフィール名・説明は対象外。
+- **Environment（`environment_ids`）**: 指定した Environment の記録に絞ります。続きの要求では同じ集合を渡します（順序と重複は不問、集合が変わると `InvalidCursor`）。
 - **件数**: 1〜100（既定 20、ページごとに変更可）。
 
 | 種類 | Source タグ一致条件（`find`・`search` 共通） | 並べる順に使う時刻 | 見える記録（`find`） |
@@ -140,7 +143,7 @@ flowchart TB
 cursor は DB 非保存の文字列です（[find/cursor.rs](../../crates/memnive-core/src/find/cursor.rs)）。渡された記録時点（省略含む）・1 ページ目時点の最大 `row_id`・切り詰め後 `known_at`・末尾結果の時刻／種類／`row_id`・復元 ID・条件ハッシュを持ちます。
 
 - `find` と `profiles` は続き要求でも cursor 照合前に検索語を検証し、空・NUL は `Invalid` を返します。
-- 条件ハッシュは Scope 集合（順・重複不問）・生の検索語文字列・期間・Source タグ・対象・渡された記録時点から作ります。続き要求には初回と同じ入力（`known_at` も切り詰め前の値または省略のまま）を渡します。
+- 条件ハッシュは Scope 集合（順・重複不問）・Environment 集合（順・重複不問、省略と指定は別）・生の検索語文字列・期間・Source タグ・対象・渡された記録時点から作ります。続き要求には初回と同じ入力（`known_at` も切り詰め前の値または省略のまま）を渡します。
 
 | 続き要求の状態 | 結果 |
 | --- | --- |
@@ -170,13 +173,14 @@ cursor は DB 非保存の文字列です（[find/cursor.rs](../../crates/memniv
 | 意味で直接 | 検索語 Embedding 成功時、同接続先 Vector を持つ原文・Claim・Entity。片ごとの `(cos + 1) / 2` の最大値が下限（既定 `0.78`）以上 |
 | 関係をたどって | `SearchScope::kinds` に Claim を含むとき、直接ヒットした Topic・Entity を入口に関連 Claim を追加（Entity 入口は記録時点で同じ共通プロフィールに所属する Entity の Claim まで展開） |
 
-Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含まれれば入口として探索します（既定の出力種類は原文と Claim）。候補から除外されるのは次の 5 つです。
+Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含まれれば入口として探索します（既定の出力種類は原文と Claim）。候補から除外されるのは次の 6 つです。
 
 1. **可視性・Scope 外**: 記録時点で見えない記録（原文は `saved_at > known_at`、知識は未公開）および読取り Scope 外。
 2. **記録時間開始より前（`known_since`）**: `(known_since, 切り詰め後 known_at]` に可視になった記録（原文 `saved_at > known_since`、知識 `known_from > known_since`）のみ残す。入口の Topic・Entity にはかけず、たどった先の Claim に適用（`known_since < 0` や明示 `known_at` 超過は `Invalid`、切り詰め後 `known_at` 以上は空結果）。
 3. **知識で代表済みの原文**: 記録時点で見える Claim の根拠になっている原文（`include_represented: true` で含める）。Claim 0 件抽出や記録時点後抽出の原文は残ります。
 4. **期間（`period`）外**: 原文は発言日時（なければ保存時刻）、Claim は同 Scope・記録時点以前に保存された根拠 Memory の最新発言日時（なければ保存時刻）、Topic・Entity は公開時刻で判定（入口の Topic・Entity にはかけない）。
 5. **知識の条件で除外**: [知識の条件](#知識の条件) で不一致と確定した記録。
+6. **Environment（`environment_ids`）外**: 指定した Environment に属さない記録。入口の Topic・Entity にはかけない（別の Environment の Entity を入口に、同じ共通プロフィールの Claim へ届くため）。
 
 - **字句スコア（IDF 重み付き被覆率）**: 本文を文（改行、`。`、直後が空白か文末の `.`）で区切り、最大重み文の検索語重み割合（`0..=1`）を使います（[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs)）。2 語以上では `ln((N_matched + 1) / (df(t) + 1)) + 1`（`N_matched`＝字句一致した固有記録数、`df(t)`＝走査種類全体での `Key` 単位出現数、Entity は呼称・説明・プロフィール名を `Key` 単位で 1 文書として数え最高文値を採用）、1 語クエリの重みは常に 1 です。字句一致候補は下限未満でも計測した `similarity` を返します（意味順位は付かない）。
 
@@ -258,7 +262,7 @@ Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含ま
 
 | 種類 | 記録の中身 |
 | --- | --- |
-| 原文 | 属性（入力 ID・会話 ID・話者・発言日時・保存時刻とタイムゾーン・Source タグ）と抜粋（最大 1,000 字。並べ替え最高片の窓、検索語なしは片先頭、未採点は字句一致または最類似片先頭） |
+| 原文 | 属性（入力 ID・Environment ID・会話 ID・話者・発言日時・保存時刻とタイムゾーン・Source タグ）と抜粋（最大 1,000 字。並べ替え最高片の窓、検索語なしは片先頭、未採点は字句一致または最類似片先頭） |
 | Claim | 本文・位置付け・適用期間・発生時刻・根拠区間（記録時点可視のみ）・公開時刻、所属 Topic、関係 Entity 呼称 |
 | Topic | 見出し・分類・記録時点可視の所属 Claim ID（行番号順）・公開時刻（本文は `get_knowledge`） |
 | Entity | 呼称・説明・公開時刻・記録時点の共通プロフィール（名前・作成 Entity の説明・メンバー） |
@@ -388,7 +392,7 @@ if let Some(hit) = page.hits.first() {
 
 - **`recent_conversations`**（[conversations.rs](../../crates/memnive-core/src/conversations.rs)）: 記録時点までに保存された会話 ID 付き原文を対象に、最終発言時刻降順（同点は `row_id` 降順）で 1〜100 件（既定 10）返します。最初・最後の発言の抜粋は先頭最大 **150 字** です。
 - **`conversation_context`**: 記録時点までに保存された同 Scope・同会話（発言日時または保存時刻昇順→`row_id` 昇順）から起点の前後各 0〜50 件を全文で返します（`anchor` 0 始まり、`more_before`/`more_after` 付き）。会話 ID なし原文は起点のみ、不可視起点は `None` です。
-- **`list_conversations`**（[llm/conversations.rs](../../crates/memnive-core/src/llm/conversations.rs)）: Scope に Memory が 1 件以上ある会話（会話 ID なしは入力 ID 単位）を初回 Memory の発言日時（なければ保存時刻）昇順→`row_id` 昇順で 1〜100 件ずつ返します（次ページは `ConversationPosition`、ページ間の忘却・追加で先頭が変わると重複・欠落あり）。各会話には初回入力 ID・最初と最後の時刻・件数・抽出状態（`plan`・`contents`・組 `contents` に失敗印があれば `Failed`〔両段階時は `plan`〕、未抽出・途中状態・`section_rebuild` があれば `Pending`、なければ 0 Claim 含め `Done`）・古いかどうか（`list_outdated_conversations` 同条件、記録なしは古くない）が付きます。
+- **`list_conversations`**（[llm/conversations.rs](../../crates/memnive-core/src/llm/conversations.rs)）: Scope に Memory が 1 件以上ある会話（会話 ID なしは入力 ID 単位）を初回 Memory の発言日時（なければ保存時刻）昇順→`row_id` 昇順で 1〜100 件ずつ返します（次ページは `ConversationPosition`、ページ間の忘却・追加で先頭が変わると重複・欠落あり）。各会話には初回入力 ID・Environment ID・最初と最後の時刻・件数・抽出状態（`plan`・`contents`・組 `contents` に失敗印があれば `Failed`〔両段階時は `plan`〕、未抽出・途中状態・`section_rebuild` があれば `Pending`、なければ 0 Claim 含め `Done`）・古いかどうか（`list_outdated_conversations` 同条件、記録なしは古くない）が付きます。
 
 | 操作 | 動き |
 | --- | --- |

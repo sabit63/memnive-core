@@ -14,7 +14,14 @@ fn pages_follow_first_occurrence_then_row_even_across_interleaved_groups() {
     let foreign = db.scope("other");
     let large = ConversationId::random();
     let late = ConversationId::random();
-    let late_first = memory(&db, scope, late, "saved first", Some(300));
+    let default = TestDb::DEFAULT_ENVIRONMENT;
+    let other = db.environment("other device");
+    let late_first = db.memory_with(&TestMemory {
+        environment_id: other,
+        conversation_id: Some(late),
+        occurred_at: Some(300),
+        ..TestMemory::new(scope, "saved first")
+    });
     for time in 101..141 {
         memory(&db, scope, large, "interleaved", Some(time));
     }
@@ -33,16 +40,19 @@ fn pages_follow_first_occurrence_then_row_even_across_interleaved_groups() {
     );
     let tied = memory(&db, scope, ConversationId::random(), "tied", Some(10));
     memory(&db, foreign, large, "earlier in another scope", Some(1));
-    let fallback = db.memory(scope, "use save time");
+    let fallback = db.memory_with(&TestMemory {
+        environment_id: other,
+        ..TestMemory::new(scope, "use save time")
+    });
     let saved = db.query_i64("SELECT max(saved_at) FROM memory_input");
     let forgotten = db.memory(scope, "forgotten");
     db.forget(scope, &[forgotten], &cancel).unwrap();
     let expected = [
-        (earliest, GroupId::from(large), 10, 140, 41),
-        (standalone, standalone.into(), 10, 200, 2),
-        (tied, db.group_of(tied), 10, 10, 1),
-        (late_first, late.into(), 300, 300, 1),
-        (fallback, fallback.into(), saved, saved, 1),
+        (earliest, GroupId::from(large), 10, 140, 41, default),
+        (standalone, standalone.into(), 10, 200, 2, default),
+        (tied, db.group_of(tied), 10, 10, 1, default),
+        (late_first, late.into(), 300, 300, 1, other),
+        (fallback, fallback.into(), saved, saved, 1, other),
     ];
     for limit in [1, 2, 5, 100] {
         let mut after = None;
@@ -61,6 +71,7 @@ fn pages_follow_first_occurrence_then_row_even_across_interleaved_groups() {
                         s.first_at,
                         s.last_at,
                         s.memories,
+                        s.environment_id,
                     )
                 })
                 .collect();

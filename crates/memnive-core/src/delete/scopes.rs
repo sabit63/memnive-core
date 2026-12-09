@@ -33,6 +33,8 @@ impl Core {
             crate::llm::request::invalidate_scope(w, scope_id)?;
             w.prepare_cached("UPDATE scope SET name = NULL WHERE scope_id = ?")?
                 .execute([scope_id])?;
+            w.prepare_cached("DELETE FROM scope_path WHERE scope_id = ?")?
+                .execute([scope_id])?;
             w.prepare_cached("DELETE FROM scope_alias WHERE scope_id = ?")?
                 .execute([scope_id])?;
             w.mark_deleted();
@@ -44,8 +46,8 @@ impl Core {
     }
 
     /// Empties a Scope and schedules removal of its former contents.
-    /// Its name, aliases and LLM usage stay available. Returns the number
-    /// of Memories the Scope held.
+    /// Its name, aliases, project paths and LLM usage stay available.
+    /// Returns the number of Memories the Scope held.
     ///
     /// Once the write commits, drops every cached query Vector.
     ///

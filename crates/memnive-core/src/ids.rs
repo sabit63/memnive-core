@@ -137,6 +137,10 @@ impl fmt::Display for InvalidId {
 impl std::error::Error for InvalidId {}
 
 uuid_id!(
+    /// The OS environment identified by the caller.
+    EnvironmentId
+);
+uuid_id!(
     /// The partition a record belongs to.
     ScopeId
 );

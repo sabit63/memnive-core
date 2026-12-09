@@ -25,7 +25,7 @@ fn reference(hit: &FindHit) -> SearchRef {
         FindRecord::Memory(attributes) => SearchRef::Memory(attributes.input_id),
         FindRecord::Claim { id, .. } => SearchRef::Claim(*id),
         FindRecord::Topic { id, .. } => SearchRef::Topic(*id),
-        FindRecord::Entity { id } => SearchRef::Entity(*id),
+        FindRecord::Entity { id, .. } => SearchRef::Entity(*id),
     }
 }
 
@@ -329,6 +329,7 @@ fn hits_are_newest_first_then_by_kind_and_row_with_find_summaries() {
     assert_eq!(
         output.hits[1].record,
         FindRecord::Claim {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id: late,
             position: Some(crate::Position::Planned)
         }
@@ -348,6 +349,7 @@ fn hits_are_newest_first_then_by_kind_and_row_with_find_summaries() {
     assert_eq!(
         output.hits[1].record,
         FindRecord::Topic {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id: topic,
             category: TopicCategory::Semantic
         }

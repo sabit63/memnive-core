@@ -4,12 +4,13 @@ use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope, scope_exists};
 use crate::error::{Error, Invalid, InvalidReason, Result};
 use crate::hash::{FieldHasher, sha256};
-use crate::ids::{ConversationId, InputId, ScopeId};
+use crate::ids::{ConversationId, EnvironmentId, InputId, ScopeId};
 use crate::model::MemoryAttributes;
 use crate::text::{index::index_memory, validate_text};
 use crate::time::zone::system_time_zone;
 use crate::types::checked_limit;
 use rusqlite::{OptionalExtension, Row, params};
+use std::cell::OnceCell;
 
 /// Walks the row IDs from the position and stops at the page's last row, so
 /// a whole export reads the table once. Through a `scope_id` index, every
@@ -17,17 +18,21 @@ use rusqlite::{OptionalExtension, Row, params};
 /// alone would serve this order, but other reads of `memory_input` would
 /// then pick it over the time-ordered indexes.
 const EXPORT_MEMORIES_SQL: &str = "SELECT input_id, owner, occurred_at, saved_at, saved_time_zone, \
-     source_tag, conversation_id, body, row_id FROM memory_input NOT INDEXED \
+     source_tag, conversation_id, body, environment_id, row_id FROM memory_input NOT INDEXED \
      WHERE scope_id = ? AND row_id > ? ORDER BY row_id LIMIT ?";
 
 /// Maximum number of raw keys accepted by [`Core::dedupe_scopes`] per call.
 pub const MAX_DEDUPE_KEYS: usize = 1000;
 
-/// One input to save. Only `scope_id` and `body` are required.
+/// One input to save. Only `scope_id`, `environment_id` and `body` are required.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveInput {
     /// The Scope to save into.
     pub scope_id: ScopeId,
+    /// The registered Environment of the input.
+    pub environment_id: EnvironmentId,
+    /// The IANA time zone, defaulting to the system zone.
+    pub time_zone: Option<String>,
     /// The display name of the speaker (1 to 128 scalars).
     pub speaker: Option<String>,
     /// The text as given (1 to 1,048,576 scalars); never split or changed.
@@ -110,10 +115,10 @@ impl Core {
     ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
-    /// - [`crate::Error::Invalid`] for a field out of range.
+    /// - [`crate::Error::Invalid`] for invalid fields, an unknown Environment, or a reserved conversation ID.
     /// - [`crate::Error::Conflict`] if the dedupe key exists with other content.
     pub fn save(&self, input: &SaveInput, cancel: &Cancel) -> Result<InputId> {
-        let zone = system_time_zone();
+        let zone = OnceCell::new();
         self.write(cancel, |writer| match save_one(writer, input, &zone)? {
             SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(id),
             SaveManyOutcome::Conflict => Err(Error::Conflict),
@@ -134,7 +139,7 @@ impl Core {
     /// Returns an error only when the whole call fails; nothing is saved then.
     pub fn save_many(&self, inputs: &[SaveInput], cancel: &Cancel) -> Result<Vec<SaveManyOutcome>> {
         // One lookup for the batch: every input is saved at the same moment.
-        let zone = system_time_zone();
+        let zone = OnceCell::new();
         self.write(cancel, |writer| {
             let mut outcomes = Vec::with_capacity(inputs.len());
             for input in inputs {
@@ -244,7 +249,7 @@ impl Core {
                     attributes: memory.attributes,
                     body: memory.body,
                 });
-                last = row.get(8)?;
+                last = row.get(9)?;
             }
             Ok(ExportPage {
                 memories,
@@ -257,19 +262,19 @@ impl Core {
 /// How `save_many` reports an input whose Scope the database does not know.
 const UNKNOWN_SCOPE: Invalid = Invalid::new("scope_id", InvalidReason::Unknown);
 
-pub(crate) const MEMORY_COLUMNS: &str =
-    "input_id, owner, occurred_at, saved_at, saved_time_zone, source_tag, conversation_id, body";
+pub(crate) const MEMORY_COLUMNS: &str = "input_id, owner, occurred_at, saved_at, saved_time_zone, source_tag, conversation_id, body, environment_id";
 
 pub(crate) fn memory_by_row(reader: &Reader<'_>, row_id: i64) -> Result<Memory> {
     Ok(reader
         .prepare_cached(&format!(
             "SELECT {MEMORY_COLUMNS}, scope_id FROM memory_input WHERE row_id = ?"
         ))?
-        .query_row([row_id], |row| read_memory(row, row.get(8)?))?)
+        .query_row([row_id], |row| read_memory(row, row.get(9)?))?)
 }
 
 pub(crate) fn read_memory(row: &Row<'_>, scope_id: ScopeId) -> rusqlite::Result<Memory> {
     let attributes = MemoryAttributes {
+        environment_id: row.get(8)?,
         input_id: row.get(0)?,
         speaker: row.get(1)?,
         occurred_at: row.get(2)?,
@@ -314,10 +319,32 @@ fn content_hash(input: &SaveInput) -> [u8; 32] {
         .finish()
 }
 
-fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveManyOutcome> {
+fn save_one(
+    writer: &Writer<'_>,
+    input: &SaveInput,
+    system_zone: &OnceCell<String>,
+) -> Result<SaveManyOutcome> {
     if !scope_exists(writer, input.scope_id)? {
         return Ok(SaveManyOutcome::Invalid(UNKNOWN_SCOPE));
     }
+    if !crate::environment::exists(writer, input.environment_id)? {
+        return Ok(SaveManyOutcome::Invalid(crate::environment::UNKNOWN));
+    }
+    let zone = match input
+        .time_zone
+        .as_deref()
+        .map(str::parse::<chrono_tz::Tz>)
+        .transpose()
+    {
+        Ok(Some(tz)) => tz.name(),
+        Ok(None) => system_zone.get_or_init(system_time_zone).as_str(),
+        Err(_) => {
+            return Ok(SaveManyOutcome::Invalid(Invalid::new(
+                "time_zone",
+                InvalidReason::Malformed,
+            )));
+        }
+    };
     if let Err(invalid) = validate_input(input) {
         return Ok(SaveManyOutcome::Invalid(invalid));
     }
@@ -358,14 +385,29 @@ fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveMa
         dedupe_key = Some(key);
         hash = Some(content);
     }
+    if let Some(conversation) = input.conversation_id {
+        let environment: Option<EnvironmentId> = writer
+            .prepare_cached(
+                "SELECT environment_id FROM memory_input
+                 WHERE scope_id = ? AND conversation_id = ? LIMIT 1",
+            )?
+            .query_row(params![input.scope_id, conversation], |row| row.get(0))
+            .optional()?;
+        if environment.is_some_and(|id| id != input.environment_id) {
+            return Ok(SaveManyOutcome::Invalid(Invalid::new(
+                "conversation_id",
+                InvalidReason::Reserved,
+            )));
+        }
+    }
 
     writer.check()?;
     let id = InputId::random();
     writer
         .prepare_cached(
             "INSERT INTO memory_input(input_id, scope_id, owner, body, occurred_at, \
-             saved_at, saved_time_zone, source_tag, conversation_id, dedupe_key, content_hash) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             saved_at, saved_time_zone, source_tag, conversation_id, dedupe_key, content_hash, environment_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?
         .execute(params![
             id,
@@ -379,6 +421,7 @@ fn save_one(writer: &Writer<'_>, input: &SaveInput, zone: &str) -> Result<SaveMa
             input.conversation_id,
             dedupe_key,
             hash,
+            input.environment_id,
         ])?;
     index_memory(writer, writer.last_insert_rowid(), &input.body)?;
     Ok(SaveManyOutcome::Saved(id))

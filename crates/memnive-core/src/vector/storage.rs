@@ -132,7 +132,7 @@ impl SubjectStorage {
         // One bound JSON array keeps the Scope list independent of SQLite's
         // parameter count limit. unhex converts the UUIDs back to BLOBs.
         // Limiting row IDs before loading text keeps the temporary sort small.
-        // The Memory subquery can read candidates from memory_input_by_time.
+        // The Memory subquery can select candidates using only an index on the Scope.
         format!(
             "SELECT s.{id}, s.{text} FROM {table} AS s \
              WHERE s.row_id IN ( \

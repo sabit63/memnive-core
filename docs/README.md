@@ -67,7 +67,7 @@ flowchart LR
 
 | ドキュメント | ステータス | 扱う内容 |
 | --- | --- | --- |
-| [複数の環境での記憶の参照（Environment）と PostgreSQL の保存先の設計](proposals/environment-and-postgresql-backend.md) | Environment は合意済みで未実装。PostgreSQL は将来の拡張 | Memory に付ける Environment のスキーマと操作、読取りでの絞り込み、1 台の Worker の保存先としての PostgreSQL の方針、採らなかった案 |
+| [複数の環境での記憶の参照（Environment）と PostgreSQL の保存先の設計](proposals/environment-and-postgresql-backend.md) | Environment は実装済み。PostgreSQL は将来の拡張 | Memory に付ける Environment のスキーマと操作、読取りでの絞り込み、1 台の Worker の保存先としての PostgreSQL の方針、採らなかった案 |
 
 ## 判断記録（`decisions/`）
 

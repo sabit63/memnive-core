@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use rusqlite::types::ToSql;
-use rusqlite::{Params, Row, named_params};
+use rusqlite::{OptionalExtension, Params, Row, named_params};
 
 use super::conditions::Filters;
 use super::hits::ClaimTimes;
@@ -71,6 +71,7 @@ pub(super) struct Candidate {
 pub(super) struct Snapshot<'a> {
     pub(super) reader: &'a Reader<'a>,
     pub(super) scopes: &'a str,
+    pub(super) environments: Option<&'a str>,
     pub(super) conversations: Option<&'a str>,
     pub(super) known_at: i64,
     pub(super) input: &'a SearchInput,
@@ -301,7 +302,8 @@ impl Snapshot<'_> {
         for (&key, scores) in matches {
             self.reader.check()?;
             if matches!(key.kind, Topic | Entity)
-                && let Some(entry) = self.candidate(key, scores.lexical.clone(), scores.semantic)?
+                && let Some(entry) =
+                    self.candidate(key, scores.lexical.clone(), scores.semantic, None)?
             {
                 topic_entity_entries.push(entry);
             }
@@ -419,7 +421,6 @@ impl Snapshot<'_> {
         source: &Candidate,
         filters: &Filters<'_>,
     ) -> Result<Option<Candidate>> {
-        use rusqlite::OptionalExtension;
         let sql = format!(
             "SELECT r.row_id FROM memory_input AS r WHERE r.row_id = (
                 SELECT n.row_id FROM memory_input AS n
@@ -477,7 +478,9 @@ impl Snapshot<'_> {
                 return Ok(None);
             }
         }
-        let Some(mut candidate) = self.candidate(key, scores.lexical, scores.semantic)? else {
+        let Some(mut candidate) =
+            self.candidate(key, scores.lexical, scores.semantic, self.environments)?
+        else {
             return Ok(None);
         };
         if self
@@ -500,6 +503,7 @@ impl Snapshot<'_> {
         key: Key,
         lexical: Option<LexicalMatch>,
         semantic: Option<SemanticMatch>,
+        environments: Option<&str>,
     ) -> Result<Option<Candidate>> {
         let at = match key.kind {
             Memory => format_args!("coalesce(r.occurred_at, r.saved_at)"),
@@ -512,16 +516,28 @@ impl Snapshot<'_> {
             Memory => "r.saved_at",
             Claim | Topic | Entity => "r.known_from",
         };
+        let mut params: Vec<(&str, &dyn ToSql)> =
+            vec![(":row", &key.row), (":known_at", &self.known_at)];
+        // Profile traversal can add a Claim that bypassed the direct match filters.
+        let (filter, binding) = crate::environment::bind_filter(environments);
+        if let Some((name, ref ids)) = binding {
+            params.push((name, ids));
+        }
         let sql = format!(
-            "SELECT r.scope_id, {at}, {known_from} FROM {} AS r WHERE r.row_id = :row AND {}",
+            "SELECT r.scope_id, {at}, {known_from} FROM {} AS r WHERE r.row_id = :row AND {}{filter}",
             table(key.kind),
             visible("r", key.kind)
         );
-        let (scope, at, known_from): (_, Option<i64>, i64) =
-            self.reader.prepare_cached(&sql)?.query_row(
-                named_params! { ":row": key.row, ":known_at": self.known_at },
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
+        let Some((scope, at, known_from)) = self
+            .reader
+            .prepare_cached(&sql)?
+            .query_row(params.as_slice(), |row| {
+                Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
         Ok(at.map(|at| Candidate {
             key,
             scope,
@@ -543,6 +559,9 @@ impl Snapshot<'_> {
     fn conditions_sql(&self, kind: RecordKind) -> String {
         let visible = visible("r", kind);
         let mut conditions = format!("{visible} AND {}", readable("r"));
+        if matches!(kind, Memory | Claim) && self.environments.is_some() {
+            conditions.push_str(crate::environment::FILTER_SQL);
+        }
         if kind == Memory {
             conditions.push_str(
                 " AND (:from IS NULL OR coalesce(r.occurred_at, r.saved_at) >= :from)
@@ -677,6 +696,11 @@ impl Snapshot<'_> {
     ) -> Vec<(&'static str, &'a dyn ToSql)> {
         let mut params: Vec<(&str, &dyn ToSql)> =
             vec![(":known_at", &self.known_at), (":scopes", &self.scopes)];
+        if matches!(kind, Memory | Claim)
+            && let Some(ids) = &self.environments
+        {
+            params.push((":environments", ids));
+        }
         if kind == Memory {
             if let Some(conversations) = &self.conversations {
                 params.push((":conversations", conversations));

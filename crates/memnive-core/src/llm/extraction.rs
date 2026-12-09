@@ -4,7 +4,7 @@ use super::{LlmWork, SaveLlmOutcome};
 use crate::db::{Reader, Writer};
 use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::ids::{GroupId, ScopeId, TargetKey};
+use crate::ids::{EnvironmentId, GroupId, ScopeId, TargetKey};
 use crate::text::index::{KnowledgeText, index_knowledge};
 use crate::types::Stage;
 use rusqlite::params;
@@ -40,7 +40,7 @@ pub(super) const MARK_GROUP_DONE_SQL: &str = concat!(
 // `INDEXED BY` keeps the lookup by Section. With the `scope_id` term, SQLite
 // would walk every Topic or Entity of the Scope instead.
 pub(super) const PUBLISH_TOPICS_SQL: &str = "UPDATE topic INDEXED BY topic_by_section
-     SET known_from = ?1
+     SET known_from = ?1, environment_id = ?5
      WHERE scope_id = ?2 AND known_from IS NULL AND section_row_id IN (
          SELECT row_id FROM section WHERE scope_id = ?2 AND group_id = ?3
          UNION ALL
@@ -49,7 +49,7 @@ pub(super) const PUBLISH_TOPICS_SQL: &str = "UPDATE topic INDEXED BY topic_by_se
      RETURNING row_id, title";
 
 pub(super) const PUBLISH_ENTITIES_SQL: &str = "UPDATE entity INDEXED BY entity_by_section
-     SET known_from = ?1
+     SET known_from = ?1, environment_id = ?5
      WHERE scope_id = ?2 AND known_from IS NULL AND section_row_id IN (
          SELECT row_id FROM section WHERE scope_id = ?2 AND group_id = ?3
          UNION ALL
@@ -210,19 +210,20 @@ pub(super) fn publish_group(
     group: GroupId,
     max_row: i64,
 ) -> Result<SaveLlmOutcome> {
+    let environment = group_environment(writer, scope, group)?;
     order_draft_entities(writer, scope, group)?;
     let now = writer.now();
     let mut statement = writer.prepare_cached(
-        "UPDATE claim SET known_from = ?1
+        "UPDATE claim SET known_from = ?1, environment_id = ?4
          WHERE scope_id = ?2 AND group_id = ?3 AND known_from IS NULL RETURNING row_id, text",
     )?;
-    let mut rows = statement.query(params![now, scope, group])?;
+    let mut rows = statement.query(params![now, scope, group, environment])?;
     while let Some(row) = rows.next()? {
         writer.check()?;
         let text: String = row.get(1)?;
         index_knowledge(writer, KnowledgeText::Claim, row.get(0)?, &text)?;
     }
-    publish_topics_and_entities(writer, scope, Publication::Group(group))?;
+    publish_topics_and_entities(writer, scope, Publication::Group(group), environment)?;
     super::origin::retain_draft_origins(writer, scope, group)?;
     writer.execute(MARK_GROUP_DONE_SQL, params![scope, group, max_row])?;
     writer.execute(
@@ -230,6 +231,21 @@ pub(super) fn publish_group(
         params![scope, group],
     )?;
     Ok(SaveLlmOutcome::Published)
+}
+
+pub(super) fn group_environment(
+    writer: &Writer<'_>,
+    scope: ScopeId,
+    group: GroupId,
+) -> Result<EnvironmentId> {
+    Ok(writer
+        .prepare_cached(
+            "SELECT environment_id FROM memory_input
+             WHERE scope_id = ?1 AND conversation_id = ?2
+             UNION ALL SELECT environment_id FROM memory_input
+             WHERE scope_id = ?1 AND input_id = ?2 AND conversation_id IS NULL LIMIT 1",
+        )?
+        .query_row(params![scope, group], |row| row.get(0))?)
 }
 
 #[derive(Clone, Copy)]
@@ -242,6 +258,7 @@ pub(super) fn publish_topics_and_entities(
     writer: &Writer<'_>,
     scope: ScopeId,
     publication: Publication,
+    environment: EnvironmentId,
 ) -> Result<()> {
     let now = writer.now();
     let mut topics = writer.prepare_cached(PUBLISH_TOPICS_SQL)?;
@@ -250,14 +267,14 @@ pub(super) fn publish_topics_and_entities(
         Publication::Group(group) => (Some(group), None),
         Publication::Section(section) => (None, Some(section)),
     };
-    let mut rows = topics.query(params![now, scope, group, section])?;
+    let mut rows = topics.query(params![now, scope, group, section, environment])?;
     while let Some(row) = rows.next()? {
         writer.check()?;
         let title: String = row.get(1)?;
         index_knowledge(writer, KnowledgeText::TopicTitle, row.get(0)?, &title)?;
     }
     let mut published = Vec::new();
-    let mut rows = entities.query(params![now, scope, group, section])?;
+    let mut rows = entities.query(params![now, scope, group, section, environment])?;
     while let Some(row) = rows.next()? {
         writer.check()?;
         let row_id = row.get(0)?;

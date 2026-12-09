@@ -23,6 +23,7 @@ mod api;
 mod conversations;
 mod delete;
 mod entity_profiles;
+mod environment;
 mod find;
 mod knowledge;
 mod llm;
@@ -46,10 +47,11 @@ pub use conversations::{
 };
 pub use db::Core;
 pub use delete::RebuiltConversations;
+pub use environment::{Environment, EnvironmentInfo, EnvironmentInfoRecord};
 pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
 pub use ids::{
-    CallId, ClaimId, ConversationId, EntityId, GeneratorId, GroupId, InputId, InvalidId, RequestId,
-    ScopeId, SubmissionId, TargetId, TargetKey, TopicId,
+    CallId, ClaimId, ConversationId, EntityId, EnvironmentId, GeneratorId, GroupId, InputId,
+    InvalidId, RequestId, ScopeId, SubmissionId, TargetId, TargetKey, TopicId,
 };
 // Used by the fixture builders in `testing`.
 #[cfg(any(test, feature = "testing"))]
@@ -89,7 +91,9 @@ pub use profile_history::{
 };
 pub use profiles::{ProfileHit, ProfilesInput, ProfilesOutput};
 pub use related::{RelatedInput, RelatedOutput};
-pub use scope::{AliasKind, Scope, ScopeAlias, ScopeKind, ScopeUpdate};
+pub use scope::{
+    AliasKind, Scope, ScopeAlias, ScopeKind, ScopePath, ScopePathsUpdate, ScopeUpdate,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use search::{
     ChannelContribution, ExplainChannel, RerankParams, SearchEvalOptions, SearchExplainHit,

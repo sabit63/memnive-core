@@ -9,8 +9,8 @@ use crate::knowledge::{collect, profile_row, visibility::published_at};
 use crate::profiles::cursor::{Key, Page};
 use crate::types::{DEFAULT_LIMIT, checked_limit};
 use crate::{
-    Cancel, ClaimId, ClaimView, Core, EntityClaim, EntityId, Error, Result, ScopeId, TopicCategory,
-    TopicId,
+    Cancel, ClaimId, ClaimView, Core, EntityClaim, EntityId, EnvironmentId, Error, Result, ScopeId,
+    TopicCategory, TopicId,
 };
 use rusqlite::{OptionalExtension, named_params};
 use std::collections::BTreeMap;
@@ -84,6 +84,8 @@ pub struct ProfileNameHistory {
 /// A member of the shared profile, including members that have since left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityHistory {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Entity ID.
     pub id: EntityId,
     /// The recorded name.
@@ -124,6 +126,8 @@ pub struct OtherEntity {
 /// A Topic containing one or more Claims on this page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicHistory {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Topic ID.
     pub id: TopicId,
     /// The Topic title.
@@ -297,7 +301,7 @@ impl HistoryRead<'_, '_> {
 
     fn members(&self, after: Option<Key>, take: u32) -> Result<Vec<(Key, EntityHistory)>> {
         let sql = format!(
-            "SELECT max(m.known_from) AS joined, e.row_id, e.entity_id, e.name, e.description, e.known_from
+            "SELECT max(m.known_from) AS joined, e.row_id, e.entity_id, e.name, e.description, e.known_from, e.environment_id
              FROM entity_profile_member m CROSS JOIN entity e ON e.row_id = m.entity_row_id
              WHERE m.profile_row_id = :profile AND e.scope_id = :scope AND {} AND {}
                AND (m.known_to IS NULL OR m.known_from < m.known_to)
@@ -323,6 +327,7 @@ impl HistoryRead<'_, '_> {
                     name: r.get(3)?,
                     description: r.get(4)?,
                     known_from: r.get(5)?,
+                    environment_id: r.get(6)?,
                     claims: Vec::new(),
                     present: Vec::new(),
                 };

@@ -65,6 +65,7 @@ flowchart TB
 | --- | --- | --- |
 | DB と実行制御 | `Core::open` での排他ロック・ファイル権限（Unix `0600`）・symlink 拒否・スキーマ検証・同期 API と取消し確認（[DBの設計](database.md#dbを開く)） | DB パス解決、本人権限のフォルダ準備、`spawn_blocking`、要求の実行順と取消しの調整 |
 | 認可と Scope | 渡された Scope ID の範囲内でのみ読み書きする（範囲を広げも狭めもしない）。Scope の CRUD と別名の一意性管理 | 接続の認可、接続ごとの許可・既定 Scope の保持（DB に保存せず MCP 起動設定等で管理）、git remote の正規化と URL 認証情報の除去 |
+| Environment | 登録と端末情報の履歴、保存時の検査、公開時の Claim・Topic・Entity への転記、読取りの絞り込み | ID の計算（端末の Fingerprint）、保存のたびの Environment とタイムゾーンの指定、自分の環境かどうかの印、使われなくなった Environment の表示の判断 |
 | 保存の前処理 | 入力検証、重複判定キー照合、原文・字句索引の同一トランザクション保存 | Source タグの決定（例: 明示記憶の `explicit`）、本文と Source の伏字化、重複判定キー（通常保存は `requestId`、JSONL 取込みは行から別接頭辞で生成）と会話 ID の付与、Hook の受付・待機・再送と取込み記録 |
 | 読取りの入口 | `find`・`search`・`has_knowledge`・`related`・`profiles`・`profile_history`・会話読取り（`recent_conversations`・`conversation_context`・`list_conversations`）・`get`・`get_knowledge`・`export_memories` とステートレスな cursor（[検索・読取り設計](search.md)） | MCP／Dashboard／CLI 向けの形式変換と文字予算、参照札（`ref`：保存せず使用時に Scope 確認）、cursor の持ち回し、`get` の 256KiB 超過時の分割読直し、検索時の Embedding 許可・接続先ごとの `min_similarity` と `query_vector_cache` 設定、結果を持ち越さない制御 |
 | 忘却と作り直し | 1 トランザクションでの忘却・作り直し・`section_rebuild` の付与 | preview の読取りと execute の実行（計画・要求記録は DB に保存しない）、`rebuild_*` の実行 |
@@ -87,13 +88,14 @@ flowchart TB
 
 | 要素 | 保存する内容 | 役割 |
 | --- | --- | --- |
-| Scope | ID・種類（`global` か `project`）・名前・別名 | 保存・読取りの単位。知識は Scope の中で完結します |
-| Memory | 原文・話者・発言日時・保存時刻とタイムゾーン・Source タグ・会話 ID・重複判定キー | 1 件の保存の入力。分割せず 1 行で持ちます |
+| Scope | ID・種類（`global` か `project`）・名前・別名・Environment ごとのプロジェクトパス | 保存・読取りの単位。知識は Scope の中で完結します |
+| Environment | ID・登録時刻・端末情報（端末名・OS・OS の版）の履歴 | Memory を保存した端末の OS 環境。読取りの絞り込みと表示に使います |
+| Memory | 原文・話者・発言日時・保存時刻とタイムゾーン・Source タグ・会話 ID・重複判定キー・Environment | 1 件の保存の入力。分割せず 1 行で持ちます |
 | 抽出のまとまり | 表は持たず、会話 ID（なければ入力 ID）で表します | Claim 抽出で一緒に読む Memory の集まり |
 | 組（`section`） | Scope と、どのまとまりの組か | Topic・Entity 作成に一緒に送った Claim の範囲。Topic と Entity の単位です |
-| Claim | 本文・位置付け・適用期間・発生時刻・根拠の区間・組・公開した時刻 | 検索・期間・位置付けを判定する内容の単位 |
-| Topic | 見出し・分類・所属 Claim（Claim の行番号順）・組・公開した時刻 | 組の中の関連する Claim を見出し付きでまとめます |
-| Entity | 呼称・説明・関連と適用対象の Claim・組・公開した時刻 | 話題の対象。同一性判断の材料です |
+| Claim | 本文・位置付け・適用期間・発生時刻・根拠の区間・組・公開した時刻・Environment | 検索・期間・位置付けを判定する内容の単位 |
+| Topic | 見出し・分類・所属 Claim（Claim の行番号順）・組・公開した時刻・Environment | 組の中の関連する Claim を見出し付きでまとめます |
+| Entity | 呼称・説明・関連と適用対象の Claim・組・公開した時刻・Environment | 話題の対象。同一性判断の材料です |
 | 共通プロフィール | 所属する Entity・名前・作った Entity。所属と名前は記録期間を持ちます | 同じ対象の Entity の集まりを表します。表示と検索に使います |
 | 候補の組 | 同一性判断で比べる Entity 同士の組 | LLM で比べる組を、決めたときに固定します |
 
@@ -191,15 +193,26 @@ Entity が同じ対象であることは共通プロフィールへの所属（`
 
 ### Scope
 
-Scope は ID・種類（`global` か `project`）・名前・別名（プロジェクトパス・git remote・表示名・取込みラベル）を持ち、`create_scope`・`update_scope`・`list_scopes` で管理します（[scope.rs](../../crates/memnive-core/src/scope.rs)）。
+Scope は ID・種類（`global` か `project`）・名前・別名（git remote・表示名・取込みラベル）・プロジェクトパスを持ち、`create_scope`・`update_scope`・`list_scopes` で管理します（[scope.rs](../../crates/memnive-core/src/scope.rs)）。
 
 - `global` Scope は 1 つだけです。
 - 別名は「種類と値の組」で一意です（同じ文字列でも別種類なら併用できます）。
+- プロジェクトパス（1〜4,096 字）は Environment ごとに持ち、「Environment とパスの組」で一意です。同じパスが別の端末では別のプロジェクトを指しうるためです。`update_scope` は指定した Environment の分だけを入れ替え、ほかの Environment のパスは残します。使用中の組は `ScopeConflict`、知らない Environment は `Invalid` で拒みます。パスから Scope を探す操作は持たず、呼び出し側が `list_scopes` の結果から探します。
 - 知らない Scope ID や削除中（名前が `NULL`）の Scope ID は `UnknownScope` で拒みます（`save_many` はその入力だけを不正として飛ばします。読取り続き要求での例外は [検索・読取り設計](search.md#読取りの操作) を参照）。
+
+### Environment
+
+Environment は Memory を保存した端末の OS 環境です（[environment.rs](../../crates/memnive-core/src/environment.rs)）。Scope を分けず、Memory に付けます。使うのは読取りの絞り込みと表示だけで、忘却・Scope の削除・作り直し・LLM の入力・同一性判断・Vector は Environment で分岐しません。
+
+- **ID**: 呼び出し側が渡す 16 バイトです。`core` は中身を解釈しません。既定の Environment は持たず、保存では必ず指定します。
+- **`register_environment`**: ID と端末情報（端末名・OS・OS の版、各 1〜64 字）を受け取ります。行がなければ作ります。最新の端末情報と同じなら何も書かず、違えばその時刻からの履歴を 1 行足します。
+- **`list_environments`**: すべての Environment を、端末情報の履歴（古い順）と、最後に Memory を保存した時刻付きで返します。この時刻は読むときに索引から求め、Memory がなければ `None` です。削除中の Scope の Memory は数えません。
+- **削除の操作はありません。** Memory をすべて忘却しても、Environment と端末情報の履歴は残ります。
+- **知識への転記**: Claim・Topic・Entity は、公開のときに、抽出のまとまりの Memory の Environment を受け継ぎます。1 つの会話の Memory は必ず 1 つの Environment に属するため（下の保存の検査）、まとまりの Environment は 1 つに決まります。共通プロフィールは Environment をまたいでまとまります。
 
 ### 保存の入力
 
-`save` の入力（`SaveInput`）は Scope ID・話者・本文・発言日時・Source タグ・会話 ID・重複判定キーの 7 項目で、Scope ID と本文以外は省略可能です（[memory.rs](../../crates/memnive-core/src/memory.rs)）。`core` が入力 ID・保存時刻（`saved_at`）・システムタイムゾーン（`saved_time_zone`）を付与し、本文と字句索引を同一トランザクションで保存してコミット後に入力 ID を返します。
+`save` の入力（`SaveInput`）は Scope ID・Environment ID・タイムゾーン・話者・本文・発言日時・Source タグ・会話 ID・重複判定キーの 9 項目で、Scope ID・Environment ID・本文以外は省略可能です（[memory.rs](../../crates/memnive-core/src/memory.rs)）。`core` が入力 ID・保存時刻（`saved_at`）を付与し、本文と字句索引を同一トランザクションで保存してコミット後に入力 ID を返します。
 
 | 項目 | 制約 |
 | --- | --- |
@@ -207,11 +220,13 @@ Scope は ID・種類（`global` か `project`）・名前・別名（プロジ�
 | 話者 | 1〜128 字 |
 | Source タグ | 1〜500 字 |
 | 発言日時 | UTC Unix ミリ秒で 0 以上 |
-| 会話 ID | 16 バイト。同一 Scope の既存入力 ID と同じ値は重複判定より先に拒否（会話 ID なしのまとまり ID との衝突を防ぐため） |
+| Environment ID | 登録済みの Environment。知らない ID は `Invalid`（`save_many` はその入力だけを不正として飛ばす） |
+| タイムゾーン | IANA の名前。省略時は `core` が動くマシンのゾーン。解釈できない値は `Invalid`。`saved_time_zone` として保存する |
+| 会話 ID | 16 バイト。同一 Scope の既存入力 ID と同じ値は重複判定より先に拒否（会話 ID なしのまとまり ID との衝突を防ぐため）。同一 Scope の同じ会話 ID に別の Environment の Memory がある場合は、重複判定の後に同じ理由（`conversation_id`・`Reserved`）で拒否 |
 | 重複判定キー | 任意のバイト列。DB にはキーの SHA-256 と保存内容ハッシュを保持 |
 
 - 字数は Unicode スカラー値で数え、空文字列と NUL 文字を含む文字列は拒みます（スキーマにも同じ `CHECK` があります）。
-- **重複判定**: 同一 Scope 内で照合します。同じキーで保存内容（話者・本文・発言日時・Source タグ・会話 ID）が一致すれば保存せず最初の入力 ID を返し、異なれば `Conflict` です。別 Scope のキーとは照合しません。キーは Memory 行にあるため、忘却後に同じキーで再送すると新しい入力になります。
+- **重複判定**: 同一 Scope 内で照合します。同じキーで保存内容（話者・本文・発言日時・Source タグ・会話 ID）が一致すれば保存せず最初の入力 ID を返し、異なれば `Conflict` です。保存内容に Environment とタイムゾーンは含めません。同じキー・同じ内容の再送は、Environment が違っても重複として扱います（会話と Environment の検査は重複判定の後に行います）。別 Scope のキーとは照合しません。キーは Memory 行にあるため、忘却後に同じキーで再送すると新しい入力になります。
 - **一括保存（`save_many`）**: 1 トランザクションで保存し、入力ごとに保存・重複・競合・不正（理由付き、不明 Scope 含む）を返します。
 
 ### 長い本文の区切り
@@ -294,8 +309,8 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 
 | 操作 | 動き |
 | --- | --- |
-| `delete_scope` | Scope 名を `NULL` にして別名を消し、当時の Memory 件数を返して戻ります。以降すべての操作で `UnknownScope` として拒まれます。`global` は `GlobalScopeUndeletable` で拒みます |
-| `clear_scope` | 名前のない隠し Scope を作って原文と知識の持ち主を付け替え、途中状態・失敗印・抽出記録を最初の書込みで消し、当時の Memory 件数を返して戻ります。元の Scope は空のまま即座に使え、名前・別名・LLM 使用量記録は残ります |
+| `delete_scope` | Scope 名を `NULL` にして別名とプロジェクトパスを消し、当時の Memory 件数を返して戻ります。以降すべての操作で `UnknownScope` として拒まれます。`global` は `GlobalScopeUndeletable` で拒みます |
+| `clear_scope` | 名前のない隠し Scope を作って原文と知識の持ち主を付け替え、途中状態・失敗印・抽出記録を最初の書込みで消し、当時の Memory 件数を返して戻ります。元の Scope は空のまま即座に使え、名前・別名・プロジェクトパス・LLM 使用量記録は残ります |
 
 - どちらも最初の書込み確定後に検索語 Vector キャッシュを全消去し、中身を消す専用スレッドの完了は待ちません。
 - **最初の書込みコスト**: 1 回の書込みの間だけ他書込みが待ちます。`delete_scope` は Memory 件数に比例、`clear_scope` は付け替え行数に比例します（合成データ：Memory 40,000・Claim 20,000・Entity 4,000・8 次元 Vector で `clear_scope` 応答約 0.46 秒・バックグラウンド消去完了約 10.8 秒、100,000 件で約 1.1 秒・約 34 秒）。
@@ -315,7 +330,8 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 
 - JSONL の行・ヘッダ・フッタ Hash は呼び出し側が作ります。取込み時は元の入力 ID から作った重複判定キーと会話 ID を付けて `save_many` に渡すと、再取込みで重複せず同じ会話単位で抽出されます。
 - 忘却記録は運ばないため、取込み先に既存する原文・知識は元で忘却済みでも残ります。
-- 取込みは新しい保存になるため、入力 ID・保存時刻・タイムゾーンは取込み先で付け直されます（日時境界の再解決結果が変わる場合があります）。
+- 取込みは新しい保存になるため、入力 ID・保存時刻は取込み先で付け直されます。タイムゾーンは、書き出した値が IANA の名前なら、呼び出し側が `time_zone` に渡して引き継げます（省くと取込み先のマシンのゾーンになり、日時境界の再解決結果が変わる場合があります）。
+- 書き出す属性に Environment ID を含みます。取込み先にない Environment は、取込みの前に `register_environment` で登録します。端末情報を運ぶのは呼び出し側です。
 - ページごとの読取りであり全ページ共通のスナップショットはありません（続き位置は直前ページの最大 `row_id` のみのため、途中の新規保存は後ページに入り、途中の忘却は入りません）。
 
 ### バックアップと復元
@@ -335,7 +351,7 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 | 公開 API 全体 | [lib.rs](../../crates/memnive-core/src/lib.rs) |
 | スキーマ定義 | [schema.sql](../../crates/memnive-core/src/schema.sql)、[schema.rs](../../crates/memnive-core/src/schema.rs) |
 | 接続・取消し・記録時刻 | [db.rs](../../crates/memnive-core/src/db.rs)、[db/open.rs](../../crates/memnive-core/src/db/open.rs)、[cancel.rs](../../crates/memnive-core/src/cancel.rs) |
-| Scope と保存・本文分割 | [scope.rs](../../crates/memnive-core/src/scope.rs)、[memory.rs](../../crates/memnive-core/src/memory.rs)、[text/split.rs](../../crates/memnive-core/src/text/split.rs) |
+| Scope・Environment と保存・本文分割 | [scope.rs](../../crates/memnive-core/src/scope.rs)、[environment.rs](../../crates/memnive-core/src/environment.rs)、[memory.rs](../../crates/memnive-core/src/memory.rs)、[text/split.rs](../../crates/memnive-core/src/text/split.rs) |
 | 共通プロフィール | [entity_profiles.rs](../../crates/memnive-core/src/entity_profiles.rs) |
 | 時間の境界とタイムゾーン | [model.rs](../../crates/memnive-core/src/model.rs)、[time/bounds.rs](../../crates/memnive-core/src/time/bounds.rs)、[time/zone.rs](../../crates/memnive-core/src/time/zone.rs) |
 | 忘却・作り直し・Scope 削除 | [delete.rs](../../crates/memnive-core/src/delete.rs)、[delete/forget.rs](../../crates/memnive-core/src/delete/forget.rs)、[delete/records.rs](../../crates/memnive-core/src/delete/records.rs)、[delete/scopes.rs](../../crates/memnive-core/src/delete/scopes.rs)、[db/sweeper.rs](../../crates/memnive-core/src/db/sweeper.rs) |

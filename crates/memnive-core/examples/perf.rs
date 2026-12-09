@@ -222,6 +222,8 @@ fn measure_concurrent_saves(
 ) -> (Duration, Vec<InputId>) {
     let cancel = Cancel::new();
     let input = SaveInput {
+        environment_id: TestDb::DEFAULT_ENVIRONMENT,
+        time_zone: None,
         scope_id: scope,
         speaker: None,
         body: "Memory saved during Claim Vector storage".into(),
@@ -278,6 +280,8 @@ fn build(db: &TestDb, random: &mut Random, count: usize, dimensions: usize) -> D
                         conversations.push(conversation(index / 20));
                     }
                     SaveInput {
+                        environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                        time_zone: None,
                         scope_id: scope,
                         speaker: Some(if index % 2 == 0 { "user" } else { "assistant" }.into()),
                         body: format!("{COMMON} memo{index} {}", random.sentence(60)),
@@ -757,6 +761,8 @@ fn outdated_conversations(db: &TestDb) {
     for start in (0..CONVERSATIONS).step_by(LIMIT as usize) {
         let inputs = (start..start + LIMIT as usize)
             .map(|index| SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
                 scope_id: scope,
                 speaker: None,
                 body: "A Memory with no Claim".into(),
@@ -800,6 +806,8 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
     let (_, time) = timed(|| {
         db.save(
             &SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
                 scope_id: scope,
                 speaker: None,
                 body: format!("{COMMON} {}", random.sentence(60)),
@@ -883,6 +891,8 @@ fn writes(db: &TestDb, random: &mut Random, data: &Data) {
             let mut slowest = Duration::ZERO;
             for _ in 0..50 {
                 let input = SaveInput {
+                    environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                    time_zone: None,
                     scope_id: foreground_scope,
                     speaker: None,
                     body: random.sentence(60),

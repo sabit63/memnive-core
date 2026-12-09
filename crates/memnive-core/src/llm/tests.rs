@@ -340,7 +340,11 @@ fn publication_finds_topics_and_entities_by_their_sections() {
         (super::extraction::PUBLISH_ENTITIES_SQL, "entity"),
     ] {
         assert_eq!(
-            access_paths(&db, sql, params![1_i64, scope, group, 1_i64]),
+            access_paths(
+                &db,
+                sql,
+                params![1_i64, scope, group, 1_i64, TestDb::DEFAULT_ENVIRONMENT]
+            ),
             [
                 format!("SEARCH {table} USING INDEX {table}_by_section (section_row_id=?)"),
                 "SEARCH section USING COVERING INDEX section_by_group (scope_id=? AND group_id=?)"
@@ -376,7 +380,12 @@ fn publication_leaves_rows_of_another_scope_that_point_at_its_sections() {
             params![crate::EntityId::random(), other, section],
         )?;
         for publication in [Publication::Group(group), Publication::Section(section)] {
-            super::extraction::publish_topics_and_entities(writer, scope, publication)?;
+            super::extraction::publish_topics_and_entities(
+                writer,
+                scope,
+                publication,
+                TestDb::DEFAULT_ENVIRONMENT,
+            )?;
         }
         Ok(())
     })
@@ -876,20 +885,51 @@ fn plan_applies_the_limit_after_ordering_by_saved_time_scope_and_group() {
     assert_eq!(list(&db, Stage::Plan, &[a, b], 1), selected[..1]);
 }
 
+fn assert_published_environment(db: &TestDb, scope: ScopeId, environment: crate::EnvironmentId) {
+    let hits = db
+        .find(
+            &crate::FindInput {
+                scope_ids: vec![scope],
+                targets: crate::FindTargets {
+                    memory: false,
+                    claim: true,
+                    topic: true,
+                    entity: true,
+                },
+                ..Default::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap()
+        .hits;
+    for kind in [
+        crate::RecordKind::Claim,
+        crate::RecordKind::Topic,
+        crate::RecordKind::Entity,
+    ] {
+        assert!(hits.iter().any(|hit| hit.record.kind() == kind));
+    }
+    assert!(
+        hits.iter()
+            .all(|hit| hit.record.environment_id() == environment)
+    );
+}
+
 #[test]
 fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     let db = TestDb::new();
     let scope = db.scope("project");
     let conversation = ConversationId::from_bytes([2; 16]);
     let first_date = timestamp("2026-11-01T03:00:00Z").unwrap();
-    let second = memory(
-        &db,
-        scope,
-        conversation,
-        "後から話した",
-        Some(first_date + 10_125),
-    );
+    let environment_id = db.environment("orchard");
+    let second = db.memory_with(&TestMemory {
+        environment_id,
+        conversation_id: Some(conversation),
+        occurred_at: Some(first_date + 10_125),
+        ..TestMemory::new(scope, "後から話した")
+    });
     let first = db.memory_with(&TestMemory {
+        environment_id,
         conversation_id: Some(conversation),
         speaker: Some("担当者"),
         occurred_at: Some(first_date),
@@ -999,6 +1039,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     assert_ne!(changed.ticket, contents.ticket);
     assert_eq!(save(&db, &contents.ticket, &output), Stale);
     assert_eq!(save(&db, &changed.ticket, &output), Published);
+    assert_published_environment(&db, scope, environment_id);
     assert_eq!(save(&db, &changed.ticket, output), Stale);
     assert_eq!(db.count("extraction_done"), 2);
     assert_eq!(db.count("extraction_draft"), 0);
@@ -2296,9 +2337,14 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
     let db = TestDb::new();
     let scope = db.scope("project");
     let conversation = ConversationId::from_bytes([5; 16]);
-    let a = memory(&db, scope, conversation, "A", None);
-    let b = memory(&db, scope, conversation, "B", None);
-    let c = memory(&db, scope, conversation, "C", None);
+    let environment_id = db.environment("field");
+    let [a, b, c] = ["A", "B", "C"].map(|body| {
+        db.memory_with(&TestMemory {
+            environment_id,
+            conversation_id: Some(conversation),
+            ..TestMemory::new(scope, body)
+        })
+    });
     db.mark_extracted(&[a, b, c]);
     let ca = db.claim(scope, "Claim A", &[a]);
     let cb = db.claim(scope, "Claim B", &[b]);
@@ -2355,6 +2401,7 @@ fn forget_rebuilds_only_surviving_claims_and_invalidates_the_previous_section_ti
         save(&db, &next.ticket, organized("c1", "New topic")),
         Published
     );
+    assert_published_environment(&db, scope, environment_id);
     assert_eq!(save(&db, &next.ticket, EMPTY_CONTENTS), Stale);
     assert_eq!(
         origins::origins(&db, scope, conversation.into()),

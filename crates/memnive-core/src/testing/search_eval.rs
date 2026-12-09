@@ -1065,9 +1065,10 @@ impl EvalWorkspace {
             validate_vector_cache(cache, &corpus, &queries)?;
         }
 
-        // The first recorded write is 2026-11-25 00:00 UTC. Subsequent writes
+        // Register the Environment one millisecond before the first corpus write
+        // at 2026-11-25 00:00 UTC. Subsequent writes
         // advance by one millisecond through the normal monotonic write clock.
-        let db = TestDb::with_clock(|| 1_795_564_800_000);
+        let db = TestDb::with_clock(|| 1_795_564_800_000 - 1);
         let mut scopes = HashMap::new();
         for spec in &corpus.scopes {
             let scope_id = match spec.kind.as_str() {
@@ -1566,6 +1567,7 @@ impl EvalWorkspace {
             .transpose()?;
 
         Ok(SearchInput {
+            environment_ids: None,
             scope_ids,
             query: spec.query.clone(),
             query_vector_cache: false,

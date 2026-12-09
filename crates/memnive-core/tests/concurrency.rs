@@ -44,6 +44,8 @@ fn body(index: usize) -> String {
 fn save(core: &Core, scope: ScopeId, index: usize) -> InputId {
     core.save(
         &SaveInput {
+            environment_id: common::ENVIRONMENT,
+            time_zone: None,
             scope_id: scope,
             speaker: None,
             body: body(index),
@@ -61,9 +63,10 @@ fn save(core: &Core, scope: ScopeId, index: usize) -> InputId {
 fn operations_from_many_threads_leave_a_sound_database() {
     let directory = directory("concurrency");
     let core = Core::open(directory.join("core.db")).unwrap();
+    common::register_environment(&core);
     let cancel = Cancel::new();
     let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
         .unwrap();
     let target = VectorTarget {
         id: TargetId::from_bytes([9; 32]),
@@ -240,15 +243,18 @@ fn operations_from_many_threads_leave_a_sound_database() {
 fn another_scope_accepts_writes_between_deletion_batches() {
     let directory = directory("scope-deletion");
     let core = Core::open(directory.join("core.db")).unwrap();
+    common::register_environment(&core);
     let cancel = Cancel::new();
     let old = core
-        .create_scope(ScopeKind::Project, "remove", &[], &cancel)
+        .create_scope(ScopeKind::Project, "remove", &[], &[], &cancel)
         .unwrap();
     let keep = core
-        .create_scope(ScopeKind::Project, "keep", &[], &cancel)
+        .create_scope(ScopeKind::Project, "keep", &[], &[], &cancel)
         .unwrap();
     let inputs: Vec<_> = (0..700)
         .map(|entry| SaveInput {
+            environment_id: common::ENVIRONMENT,
+            time_zone: None,
             scope_id: old,
             body: (0..60)
                 .map(|word| format!("entry{entry}word{word}"))
@@ -305,7 +311,7 @@ fn another_scope_accepts_writes_between_deletion_batches() {
 }
 
 mod llm {
-    use super::directory;
+    use super::{common, directory};
     use memnive_core::{
         ApiError, ApiErrorKind, Cancel, ConversationId, Core, Error, FindInput, FindTargets,
         Generator, GeneratorId, LlmPolicy, LlmRequest, LlmStep, LlmStepOutcome, LlmWorkQuery,
@@ -323,14 +329,17 @@ mod llm {
 
     fn conversations(path: &Path) -> (Core, ScopeId) {
         let core = Core::open(path).unwrap();
+        common::register_environment(&core);
         let cancel = Cancel::new();
         let scope = core
-            .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+            .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
             .unwrap();
         for group in 0..CONVERSATIONS {
             for turn in 0..2 {
                 core.save(
                     &SaveInput {
+                        environment_id: common::ENVIRONMENT,
+                        time_zone: None,
                         scope_id: scope,
                         speaker: None,
                         body: format!("Harbor {group} entry {turn}"),

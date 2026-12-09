@@ -91,7 +91,7 @@ fn missing_memory_loads_text_after_selecting_ordered_row_ids() {
         accesses,
         [
             "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
-            "SEARCH s USING COVERING INDEX memory_input_by_time (scope_id=?)",
+            "SEARCH s USING COVERING INDEX sqlite_autoindex_memory_input_2 (scope_id=?)",
             "SCAN json_each VIRTUAL TABLE INDEX 1:",
             "SEARCH memory_vector USING COVERING INDEX sqlite_autoindex_memory_vector_1 (target_id=? AND input_row_id=?)",
             "SEARCH vector_failure USING PRIMARY KEY (target_id=? AND input_row_id=?)",
@@ -960,7 +960,7 @@ fn entity_vectors_store_only_the_new_subjects_five_nearest_eligible_peers() {
     }
     db.write(&cancel, |writer| {
         writer.execute(
-            "UPDATE entity SET known_from = NULL WHERE entity_id = ?",
+            "UPDATE entity SET known_from = NULL, environment_id = NULL WHERE entity_id = ?",
             [draft],
         )?;
         // Seed a draft peer with a Vector because saving Vectors requires published Entities.
@@ -1080,6 +1080,8 @@ fn a_memory_can_be_saved_between_comparison_and_vector_write() {
     db.before_vector_write(move |core| {
         core.save(
             &SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
                 scope_id: scope,
                 speaker: None,
                 body: "another Memory".into(),

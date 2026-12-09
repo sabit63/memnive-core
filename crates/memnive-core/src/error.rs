@@ -106,7 +106,7 @@ pub enum Error {
     UnknownScope,
     /// The Global Scope cannot be deleted; clear it instead.
     GlobalScopeUndeletable,
-    /// A second Global Scope, a duplicate name or a duplicate alias.
+    /// A second Global Scope, a duplicate name or alias, or a project path already in use.
     ScopeConflict,
     /// A field of the input is out of range.
     Invalid(Invalid),

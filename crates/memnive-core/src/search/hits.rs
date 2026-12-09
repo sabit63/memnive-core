@@ -46,9 +46,14 @@ impl Snapshot<'_> {
             Topic => SearchRecord::Topic(self.topic(row_id, candidate.scope)?),
             Entity => {
                 let (entity, description, known_from) = self.reader.prepare_cached(
-                    "SELECT entity_id, name, description, known_from FROM entity WHERE row_id = ?",
+                    "SELECT entity_id, name, description, known_from, environment_id FROM entity WHERE row_id = ?",
                 )?.query_row([row_id], |row| {
-                    Ok((SearchEntity { id: row.get(0)?, name: row.get(1)? }, row.get(2)?, row.get(3)?))
+                    let entity = SearchEntity {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        environment_id: row.get(4)?,
+                    };
+                    Ok((entity, row.get(2)?, row.get(3)?))
                 })?;
                 SearchRecord::Entity {
                     entity,
@@ -70,13 +75,13 @@ impl Snapshot<'_> {
 
     fn claim_hit(&self, candidate: &mut Candidate) -> Result<SearchRecord> {
         let row_id = candidate.key.row;
-        let (id, text, position, known_from): (_, _, Option<String>, _) = self
+        let (id, text, position, known_from, environment_id): (_, _, Option<String>, _, _) = self
             .reader
             .prepare_cached(
-                "SELECT claim_id, text, position, known_from FROM claim WHERE row_id = ?",
+                "SELECT claim_id, text, position, known_from, environment_id FROM claim WHERE row_id = ?",
             )?
             .query_row([row_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             })?;
         let times = if let Some(times) = candidate.claim_times.take() {
             times
@@ -91,6 +96,7 @@ impl Snapshot<'_> {
             text,
             position: read_position(position.as_deref())?,
             known_from,
+            environment_id,
             evidence,
             valid_from: times.valid_from,
             valid_to: times.valid_to,
@@ -107,11 +113,14 @@ impl Snapshot<'_> {
             self.reader.check()?;
             entities.push(
                 self.reader
-                    .prepare_cached("SELECT entity_id, name FROM entity WHERE row_id = ?")?
+                    .prepare_cached(
+                        "SELECT entity_id, name, environment_id FROM entity WHERE row_id = ?",
+                    )?
                     .query_row([entity_row], |row| {
                         Ok(SearchEntity {
                             id: row.get(0)?,
                             name: row.get(1)?,
+                            environment_id: row.get(2)?,
                         })
                     })?,
             );
@@ -142,13 +151,13 @@ impl Snapshot<'_> {
     }
 
     fn topic(&self, row: i64, scope: ScopeId) -> Result<SearchTopic> {
-        let (id, title, category, known_from): (_, _, String, _) = self
+        let (id, title, category, known_from, environment_id): (_, _, String, _, _) = self
             .reader
             .prepare_cached(
-                "SELECT topic_id, title, category, known_from FROM topic WHERE row_id = ?",
+                "SELECT topic_id, title, category, known_from, environment_id FROM topic WHERE row_id = ?",
             )?
             .query_row([row], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             })?;
         let category = TopicCategory::from_stored(&category)
             .ok_or(Error::Corrupt("unknown Topic category"))?;
@@ -168,6 +177,7 @@ impl Snapshot<'_> {
             category,
             claims,
             known_from,
+            environment_id,
         })
     }
 

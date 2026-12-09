@@ -3,7 +3,7 @@
 use crate::cancel::Cancel;
 use crate::db::{self, Core};
 use crate::error::{Error, Result};
-use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
+use crate::ids::{ClaimId, EntityId, EnvironmentId, ScopeId, TopicId};
 use crate::model::{MemoryAttributes, Position, TopicCategory};
 use crate::text::index::{Combine, match_expression};
 use crate::text::words::words;
@@ -49,6 +49,8 @@ impl Default for FindTargets {
 pub struct FindInput {
     /// The Scopes to read.
     pub scope_ids: Vec<ScopeId>,
+    /// The Environments to include, or all Environments when absent.
+    pub environment_ids: Option<Vec<EnvironmentId>>,
     /// The words; a record must contain all of them.
     pub words: Option<String>,
     /// The period for the time used to order each hit.
@@ -75,6 +77,8 @@ pub enum FindRecord {
     Claim {
         /// The Claim ID.
         id: ClaimId,
+        /// The Environment of this record.
+        environment_id: EnvironmentId,
         /// The position of the Claim, if it has one.
         position: Option<Position>,
     },
@@ -82,6 +86,8 @@ pub enum FindRecord {
     Topic {
         /// The Topic ID.
         id: TopicId,
+        /// The Environment of this record.
+        environment_id: EnvironmentId,
         /// What the Topic gathers.
         category: TopicCategory,
     },
@@ -89,10 +95,23 @@ pub enum FindRecord {
     Entity {
         /// The Entity ID.
         id: EntityId,
+        /// The Environment of this record.
+        environment_id: EnvironmentId,
     },
 }
 
 impl FindRecord {
+    /// The Environment of the record.
+    #[must_use]
+    pub const fn environment_id(&self) -> EnvironmentId {
+        match self {
+            Self::Memory(memory) => memory.environment_id,
+            Self::Claim { environment_id, .. }
+            | Self::Topic { environment_id, .. }
+            | Self::Entity { environment_id, .. } => *environment_id,
+        }
+    }
+
     /// The kind of the record.
     #[must_use]
     pub const fn kind(&self) -> RecordKind {
@@ -143,6 +162,8 @@ impl Core {
     pub fn find(&self, input: &FindInput, cancel: &Cancel) -> Result<FindOutput> {
         cancel.check()?;
         let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
+        let environments =
+            crate::environment::encode_filter(input.environment_ids.as_deref(), cancel)?;
         let period = input.period.unwrap_or_default();
         period.require_ordered()?;
         if let Some(tag) = &input.source_tag {
@@ -213,6 +234,7 @@ impl Core {
             }
             let query = query::Query {
                 scopes: &scopes,
+                environments: environments.as_deref(),
                 period,
                 source_tag: input.source_tag.as_deref(),
                 known_at,

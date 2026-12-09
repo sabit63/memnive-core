@@ -14,7 +14,7 @@ use crate::text::{
     words::words,
 };
 use crate::types::{DEFAULT_LIMIT, checked_limit};
-use crate::{Cancel, Core, EntityId, Error, Result, ScopeId};
+use crate::{Cancel, Core, EntityId, EnvironmentId, Error, Result, ScopeId};
 use cursor::{Key, Page};
 use rusqlite::named_params;
 
@@ -38,6 +38,8 @@ pub struct ProfilesInput {
 /// One shared profile, with an Entity to read its history from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileHit {
+    /// The Environment of the representative Entity.
+    pub environment_id: EnvironmentId,
     /// The Scope of the profile.
     pub scope_id: ScopeId,
     /// A member Entity. Pass it to `profile_history`.
@@ -134,6 +136,7 @@ impl Core {
                         entity_name: row.get(4)?,
                         name: row.get(5)?,
                         entities: row.get(6)?,
+                        environment_id: row.get(7)?,
                     };
                     Ok((key, hit))
                 },
@@ -168,7 +171,7 @@ fn profiles_sql() -> String {
                first_value(matched) OVER preferred AS any_match
         FROM members WINDOW preferred AS (PARTITION BY profile ORDER BY matched DESC, joined DESC, entity DESC)
     )
-    SELECT r.joined, r.entity, r.scope_id, e.entity_id, e.name, n.name, r.total
+    SELECT r.joined, r.entity, r.scope_id, e.entity_id, e.name, n.name, r.total, e.environment_id
     FROM ranked r JOIN entity e ON e.row_id = r.selected
     LEFT JOIN entity_profile_name n ON n.profile_row_id = r.profile AND {name_open}
     WHERE r.rank = 1 AND (:last_at IS NULL OR (r.joined, r.entity) < (:last_at, :last_row))

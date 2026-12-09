@@ -14,6 +14,7 @@ use crate::types::{Period, RecordKind};
 
 pub(super) struct Query<'a> {
     pub(super) scopes: &'a str,
+    pub(super) environments: Option<&'a str>,
     pub(super) period: Period,
     pub(super) source_tag: Option<&'a str>,
     pub(super) known_at: i64,
@@ -78,6 +79,10 @@ impl Query<'_> {
             (":kind", &kind_rank),
             (":take", &self.take),
         ];
+        let (environment_filter, binding) = crate::environment::bind_filter(self.environments);
+        if let Some((name, ref ids)) = binding {
+            params.push((name, ids));
+        }
         let published;
         let visible = if kind == RecordKind::Memory {
             params.push((":memory_max", &self.memory_max));
@@ -107,7 +112,7 @@ impl Query<'_> {
                  WHERE r.scope_id IN (
                      SELECT scope.scope_id FROM json_each(:scopes)
                      JOIN scope ON scope.scope_id = unhex(value, '-') AND scope.name IS NOT NULL
-                 )
+                 ){environment_filter}
                    AND {visible} {match_filter} {tag_filter}
              )
              WHERE at IS NOT NULL AND (:from IS NULL OR at >= :from) AND (:to IS NULL OR at < :to)
@@ -244,12 +249,12 @@ impl PageKey {
                 )
             }
             RecordKind::Claim => {
-                let (scope, claim_id, position, text): (_, _, Option<String>, _) = reader
+                let (scope, claim_id, position, text, environment_id): (_, _, Option<String>, _, _) = reader
                     .prepare_cached(
-                        "SELECT scope_id, claim_id, position, text FROM claim WHERE row_id = ?",
+                        "SELECT scope_id, claim_id, position, text, environment_id FROM claim WHERE row_id = ?",
                     )?
                     .query_row(id, |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
                     })?;
                 let position = position
                     .as_deref()
@@ -262,18 +267,19 @@ impl PageKey {
                     scope,
                     FindRecord::Claim {
                         id: claim_id,
+                        environment_id,
                         position,
                     },
                     text,
                 )
             }
             RecordKind::Topic => {
-                let (scope, topic_id, category, title): (_, _, String, _) = reader
+                let (scope, topic_id, category, title, environment_id): (_, _, String, _, _) = reader
                     .prepare_cached(
-                        "SELECT scope_id, topic_id, category, title FROM topic WHERE row_id = ?",
+                        "SELECT scope_id, topic_id, category, title, environment_id FROM topic WHERE row_id = ?",
                     )?
                     .query_row(id, |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
                     })?;
                 let category = TopicCategory::from_stored(&category)
                     .ok_or(Error::Corrupt("unknown Topic category"))?;
@@ -281,6 +287,7 @@ impl PageKey {
                     scope,
                     FindRecord::Topic {
                         id: topic_id,
+                        environment_id,
                         category,
                     },
                     title,
@@ -288,7 +295,7 @@ impl PageKey {
             }
             RecordKind::Entity => reader
                 .prepare_cached(
-                    "SELECT scope_id, entity_id, name, description FROM entity WHERE row_id = ?",
+                    "SELECT scope_id, entity_id, name, description, environment_id FROM entity WHERE row_id = ?",
                 )?
                 .query_row(id, |row| {
                     let mut text: String = row.get(2)?;
@@ -296,7 +303,7 @@ impl PageKey {
                         text.push('\n');
                         text.push_str(&description);
                     }
-                    Ok((row.get(0)?, FindRecord::Entity { id: row.get(1)? }, text))
+                    Ok((row.get(0)?, FindRecord::Entity { id: row.get(1)?, environment_id: row.get(4)? }, text))
                 })?,
         };
         // The index matches whole words exactly, so the words of the query

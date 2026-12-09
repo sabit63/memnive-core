@@ -15,16 +15,15 @@ fn create_and_list_round_trip_scopes_and_aliases_in_order() {
     let db = TestDb::new();
     let cancel = Cancel::new();
     let global = db
-        .create_scope(ScopeKind::Global, "z-global", &[], &cancel)
+        .create_scope(ScopeKind::Global, "z-global", &[], &[], &cancel)
         .unwrap();
     let aliases = [
         alias(AliasKind::DisplayName, "Project"),
         alias(AliasKind::GitRemote, " ssh://example.com/project.git "),
         alias(AliasKind::ImportLabel, " 同じ "),
-        alias(AliasKind::ProjectPath, " project/../other "),
     ];
     let project = db
-        .create_scope(ScopeKind::Project, "a-project", &aliases, &cancel)
+        .create_scope(ScopeKind::Project, "a-project", &aliases, &[], &cancel)
         .unwrap();
     assert_ne!(global, project);
     assert_eq!(
@@ -34,12 +33,14 @@ fn create_and_list_round_trip_scopes_and_aliases_in_order() {
                 id: project,
                 kind: ScopeKind::Project,
                 name: "a-project".into(),
+                paths: vec![],
                 aliases: aliases.to_vec()
             },
             Scope {
                 id: global,
                 kind: ScopeKind::Global,
                 name: "z-global".into(),
+                paths: vec![],
                 aliases: vec![]
             },
         ]
@@ -67,6 +68,7 @@ fn create_rejects_global_name_and_alias_conflicts_atomically() {
         ScopeKind::Project,
         "first",
         std::slice::from_ref(&original),
+        &[],
         &cancel,
     )
     .unwrap();
@@ -74,6 +76,7 @@ fn create_rejects_global_name_and_alias_conflicts_atomically() {
         ScopeKind::Project,
         "second",
         std::slice::from_ref(&also),
+        &[],
         &cancel,
     )
     .unwrap();
@@ -93,7 +96,7 @@ fn create_rejects_global_name_and_alias_conflicts_atomically() {
     ] {
         assert!(
             matches!(
-                db.create_scope(kind, name, &aliases, &cancel),
+                db.create_scope(kind, name, &aliases, &[], &cancel),
                 Err(Error::ScopeConflict)
             ),
             "{name}"
@@ -109,12 +112,13 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
     let cancel = Cancel::new();
     let max_name = "😀".repeat(64);
     let _ = db.scope("x");
-    let max_alias = alias(AliasKind::ProjectPath, "界".repeat(4_096));
+    let max_alias = alias(AliasKind::ImportLabel, "界".repeat(4_096));
     let scope = db
         .create_scope(
             ScopeKind::Project,
             &max_name,
             std::slice::from_ref(&max_alias),
+            &[],
             &cancel,
         )
         .unwrap();
@@ -139,11 +143,11 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
         for (field, result) in [
             (
                 "name",
-                db.create_scope(ScopeKind::Project, &name, &[], &cancel),
+                db.create_scope(ScopeKind::Project, &name, &[], &[], &cancel),
             ),
             (
                 "value",
-                db.create_scope(ScopeKind::Project, "x", &aliases, &cancel),
+                db.create_scope(ScopeKind::Project, "x", &aliases, &[], &cancel),
             ),
         ] {
             assert!(
@@ -154,6 +158,7 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
             (
                 "name",
                 ScopeUpdate {
+                    paths: None,
                     name: Some(name),
                     aliases: None,
                 },
@@ -161,6 +166,7 @@ fn create_and_update_validate_scalar_ranges_and_nul() {
             (
                 "value",
                 ScopeUpdate {
+                    paths: None,
                     name: Some("x".into()),
                     aliases: Some(aliases.into()),
                 },
@@ -180,18 +186,20 @@ fn update_only_replaces_provided_fields_and_rolls_back_conflicts() {
     let db = TestDb::new();
     let cancel = Cancel::new();
     let scope = db.scope("project");
-    let initial = alias(AliasKind::ProjectPath, "/first");
-    let other = alias(AliasKind::ProjectPath, "/other");
+    let initial = alias(AliasKind::ImportLabel, "/first");
+    let other = alias(AliasKind::ImportLabel, "/other");
     db.create_scope(
         ScopeKind::Project,
         "other",
         std::slice::from_ref(&other),
+        &[],
         &cancel,
     )
     .unwrap();
     db.update_scope(
         scope,
         &ScopeUpdate {
+            paths: None,
             name: None,
             aliases: Some(vec![initial.clone()]),
         },
@@ -201,6 +209,7 @@ fn update_only_replaces_provided_fields_and_rolls_back_conflicts() {
     db.update_scope(
         scope,
         &ScopeUpdate {
+            paths: None,
             name: Some("renamed".into()),
             aliases: None,
         },
@@ -219,12 +228,14 @@ fn update_only_replaces_provided_fields_and_rolls_back_conflicts() {
 
     for update in [
         ScopeUpdate {
+            paths: None,
             name: Some("other".into()),
             aliases: None,
         },
         ScopeUpdate {
+            paths: None,
             name: Some("rolled back".into()),
-            aliases: Some(vec![alias(AliasKind::ProjectPath, "/new"), other]),
+            aliases: Some(vec![alias(AliasKind::ImportLabel, "/new"), other]),
         },
     ] {
         let before = db.list_scopes(&cancel).unwrap();
@@ -234,10 +245,11 @@ fn update_only_replaces_provided_fields_and_rolls_back_conflicts() {
         ));
         assert_eq!(db.list_scopes(&cancel).unwrap(), before);
     }
-    let new = alias(AliasKind::ProjectPath, "/new");
+    let new = alias(AliasKind::ImportLabel, "/new");
     db.update_scope(
         scope,
         &ScopeUpdate {
+            paths: None,
             name: None,
             aliases: Some(vec![new.clone()]),
         },
@@ -249,6 +261,7 @@ fn update_only_replaces_provided_fields_and_rolls_back_conflicts() {
     db.update_scope(
         scope,
         &ScopeUpdate {
+            paths: None,
             name: None,
             aliases: Some(vec![]),
         },
@@ -261,4 +274,71 @@ fn update_only_replaces_provided_fields_and_rolls_back_conflicts() {
         db.update_scope(ScopeId::random(), &ScopeUpdate::default(), &cancel),
         Err(Error::UnknownScope)
     ));
+}
+
+#[test]
+fn project_paths_are_unique_and_replaced_within_one_environment() {
+    use crate::{EnvironmentId, ScopePath, ScopePathsUpdate};
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let a = TestDb::DEFAULT_ENVIRONMENT;
+    let b = db.environment("other");
+    let path = |environment_id, value: &str| ScopePath {
+        environment_id,
+        path: value.into(),
+    };
+    let create =
+        |name, paths: &[ScopePath]| db.create_scope(ScopeKind::Project, name, &[], paths, &cancel);
+    let first = create("first", &[path(a, "/repo"), path(b, "/old")]).unwrap();
+    let other = create("other", &[path(b, "/repo")]).unwrap();
+    let update = |environment_id, paths| {
+        db.update_scope(
+            first,
+            &ScopeUpdate {
+                paths: Some(ScopePathsUpdate {
+                    environment_id,
+                    paths,
+                }),
+                ..Default::default()
+            },
+            &cancel,
+        )
+    };
+    assert!(matches!(
+        create("conflict", &[path(a, "/repo")]),
+        Err(Error::ScopeConflict)
+    ));
+    assert!(matches!(
+        update(b, vec!["/repo".into()]),
+        Err(Error::ScopeConflict)
+    ));
+    let listed = || {
+        db.list_scopes(&cancel)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == first)
+            .unwrap()
+            .paths
+    };
+    assert!(listed().contains(&path(b, "/old")));
+    assert!(
+        matches!(update(EnvironmentId::random(), vec![]), Err(Error::Invalid(e)) if e == crate::environment::UNKNOWN)
+    );
+    assert!(
+        matches!(create("missing", &[path(EnvironmentId::random(), "/x")]), Err(Error::Invalid(e)) if e == crate::environment::UNKNOWN)
+    );
+    for (invalid, reason) in [
+        (String::new(), InvalidReason::Empty),
+        ("界".repeat(4097), InvalidReason::TooLong),
+    ] {
+        assert!(
+            matches!(update(b, vec![invalid]), Err(Error::Invalid(e)) if e == Invalid::new("path", reason))
+        );
+    }
+    update(b, vec!["/new".into()]).unwrap();
+    let mut expected = vec![path(a, "/repo"), path(b, "/new")];
+    expected.sort();
+    assert_eq!(listed(), expected);
+    db.delete_scope(other, &cancel).unwrap();
+    update(b, vec!["/repo".into()]).unwrap();
 }

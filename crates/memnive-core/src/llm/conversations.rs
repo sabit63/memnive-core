@@ -4,7 +4,7 @@ use super::AcceptedGenerators;
 use super::outdated::OutdatedOrigins;
 use crate::db::{Core, Reader, require_scope};
 use crate::types::checked_limit;
-use crate::{Cancel, GroupId, InputId, Result, ScopeId, Stage, TargetKey};
+use crate::{Cancel, EnvironmentId, GroupId, InputId, Result, ScopeId, Stage, TargetKey};
 use rusqlite::params;
 
 // A conversation ID can equal the input ID of a standalone Memory.
@@ -12,7 +12,7 @@ macro_rules! first_memories_sql {
     ($range:literal, $order_and_limit:literal) => {
         concat!(
             "SELECT m.row_id, m.input_id, coalesce(m.conversation_id, m.input_id),
-                    coalesce(m.occurred_at, m.saved_at) AS first_at
+                    coalesce(m.occurred_at, m.saved_at) AS first_at, m.environment_id
              FROM memory_input m INDEXED BY memory_input_by_time
              WHERE m.scope_id = ?1 AND ",
             $range,
@@ -70,6 +70,8 @@ pub enum ConversationExtraction {
 pub struct ConversationSummary {
     /// The conversation ID, or the input ID of a standalone Memory.
     pub group_id: GroupId,
+    /// The Environment of the first Memory.
+    pub environment_id: EnvironmentId,
     /// The earliest Memory, breaking ties by row ID.
     pub first_input_id: InputId,
     /// Earliest occurrence time (falling back to save time), in UTC Unix milliseconds.
@@ -171,6 +173,7 @@ impl Core {
                         })?;
                     conversations.push(ConversationSummary {
                         group_id,
+                        environment_id: row.get(4)?,
                         first_input_id: row.get(1)?,
                         first_at,
                         last_at,

@@ -41,7 +41,7 @@ impl HistoryRead<'_, '_> {
         let keys = serde_json::to_string(&claims.keys().collect::<Vec<_>>())
             .map_err(|_| Error::Corrupt("failed to encode page Claims"))?;
         let sql = format!(
-            "SELECT t.row_id,t.topic_id,t.title,t.category,t.known_from,m.claim_row_id
+            "SELECT t.row_id,t.topic_id,t.title,t.category,t.known_from,m.claim_row_id,t.environment_id
             FROM json_each(:keys) k CROSS JOIN topic_member m ON m.claim_row_id=k.value
             CROSS JOIN topic t ON t.row_id=m.topic_row_id WHERE t.scope_id=:scope AND {}
             ORDER BY t.row_id,m.claim_row_id",
@@ -66,6 +66,7 @@ impl HistoryRead<'_, '_> {
             let topic = match topics.entry(r.get::<_, i64>(0)?) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(TopicHistory {
+                    environment_id: r.get(6)?,
                     id: r.get(1)?,
                     title: r.get(2)?,
                     category: TopicCategory::from_stored(&r.get::<_, String>(3)?)

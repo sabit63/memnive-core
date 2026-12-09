@@ -134,5 +134,16 @@ pub(super) fn fingerprint(input: &FindInput, cancel: &Cancel) -> Result<[u8; 32]
     if let Some(tag) = &input.source_tag {
         hash.text(tag);
     }
+    if let Some(ids) = &input.environment_ids {
+        let mut ids = ids.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        hash.text("environment_ids")
+            .bytes(&(ids.len() as u64).to_le_bytes());
+        for id in ids {
+            cancel.check()?;
+            hash.bytes(id.as_bytes());
+        }
+    }
     Ok(hash.finish())
 }

@@ -1,3 +1,20 @@
+CREATE TABLE environment (
+    environment_id BLOB PRIMARY KEY CHECK (length(environment_id) = 16),
+    created_at INTEGER NOT NULL CHECK (created_at >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE environment_info (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    environment_id BLOB NOT NULL REFERENCES environment(environment_id),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+    os TEXT NOT NULL CHECK (length(os) BETWEEN 1 AND 64),
+    os_version TEXT NOT NULL CHECK (length(os_version) BETWEEN 1 AND 64),
+    known_from INTEGER NOT NULL CHECK (known_from >= 0)
+) STRICT;
+
+CREATE INDEX environment_info_by_environment
+    ON environment_info(environment_id, known_from);
+
 CREATE TABLE memory_input (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     input_id BLOB NOT NULL UNIQUE CHECK (length(input_id) = 16),
@@ -12,6 +29,7 @@ CREATE TABLE memory_input (
     conversation_id BLOB CHECK (conversation_id IS NULL OR length(conversation_id) = 16),
     dedupe_key BLOB CHECK (dedupe_key IS NULL OR length(dedupe_key) = 32),
     content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
+    environment_id BLOB NOT NULL REFERENCES environment(environment_id),
     -- Keep body last so reads of other columns never traverse its overflow pages.
     body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1048576
         AND instr(CAST(body AS BLOB), x'00') = 0),
@@ -49,9 +67,9 @@ CREATE TABLE vector_failure (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX memory_input_by_time
-    ON memory_input(scope_id, coalesce(occurred_at, saved_at), row_id);
+    ON memory_input(scope_id, coalesce(occurred_at, saved_at), row_id, environment_id);
 CREATE INDEX memory_input_by_conversation
-    ON memory_input(scope_id, conversation_id, coalesce(occurred_at, saved_at), row_id);
+    ON memory_input(scope_id, conversation_id, coalesce(occurred_at, saved_at), row_id, environment_id);
 CREATE INDEX memory_vector_by_input ON memory_vector(input_row_id);
 CREATE INDEX vector_failure_by_input ON vector_failure(input_row_id);
 
@@ -64,10 +82,19 @@ CREATE TABLE scope (
 
 CREATE UNIQUE INDEX scope_single_global ON scope(kind) WHERE kind = 'global';
 
+CREATE TABLE scope_path (
+    environment_id BLOB NOT NULL REFERENCES environment(environment_id),
+    path TEXT NOT NULL CHECK (length(path) BETWEEN 1 AND 4096),
+    scope_id BLOB NOT NULL REFERENCES scope(scope_id),
+    PRIMARY KEY (environment_id, path)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX scope_path_by_scope ON scope_path(scope_id);
+
 CREATE TABLE scope_alias (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     kind TEXT NOT NULL CHECK (kind IN
-        ('project_path', 'git_remote', 'display_name', 'import_label')),
+        ('git_remote', 'display_name', 'import_label')),
     value TEXT NOT NULL CHECK (length(value) BETWEEN 1 AND 4096),
     PRIMARY KEY (kind, value)
 ) STRICT, WITHOUT ROWID;
@@ -123,7 +150,9 @@ CREATE TABLE claim (
     text TEXT NOT NULL CHECK (length(CAST(text AS BLOB)) BETWEEN 1 AND 16384),
     position TEXT CHECK (position IN ('asserted', 'proposed', 'planned',
         'approved', 'performed', 'withdrawn', 'unconfirmed')),
+    environment_id BLOB REFERENCES environment(environment_id),
     known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0),
+    CHECK ((known_from IS NULL) = (environment_id IS NULL)),
     CHECK (known_from IS NULL OR section_row_id IS NOT NULL)
 ) STRICT;
 
@@ -167,7 +196,9 @@ CREATE TABLE topic (
     section_row_id INTEGER NOT NULL REFERENCES section(row_id),
     title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 512),
     category TEXT NOT NULL CHECK (category IN ('episodic', 'semantic', 'procedural')),
-    known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0)
+    environment_id BLOB REFERENCES environment(environment_id),
+    known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0),
+    CHECK ((known_from IS NULL) = (environment_id IS NULL))
 ) STRICT;
 
 CREATE INDEX topic_by_section ON topic(section_row_id);
@@ -190,7 +221,9 @@ CREATE TABLE entity (
     name_key TEXT NOT NULL,
     description TEXT CHECK (description IS NULL
         OR length(CAST(description AS BLOB)) BETWEEN 1 AND 16384),
-    known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0)
+    environment_id BLOB REFERENCES environment(environment_id),
+    known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0),
+    CHECK ((known_from IS NULL) = (environment_id IS NULL))
 ) STRICT;
 
 CREATE TABLE entity_claim (

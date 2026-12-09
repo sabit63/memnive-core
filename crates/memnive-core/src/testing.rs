@@ -8,7 +8,9 @@
 
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
-use crate::ids::{ClaimId, ConversationId, EntityId, GroupId, InputId, ScopeId, TopicId};
+use crate::ids::{
+    ClaimId, ConversationId, EntityId, EnvironmentId, GroupId, InputId, ScopeId, TopicId,
+};
 use crate::llm::write_name_candidates;
 use crate::model::{Position, TimeAxis, TimeBound, TopicCategory};
 use crate::text::index::{KnowledgeText, index_knowledge, index_memory};
@@ -99,6 +101,8 @@ impl Default for TestDb {
 /// required; fill the rest with struct update syntax.
 #[derive(Clone, Debug)]
 pub struct TestMemory<'a> {
+    /// The Environment that supplied the Memory.
+    pub environment_id: EnvironmentId,
     /// The Scope.
     pub scope_id: ScopeId,
     /// The body.
@@ -127,6 +131,7 @@ impl<'a> TestMemory<'a> {
             source_tag: None,
             conversation_id: None,
             saved_time_zone: "UTC",
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
         }
     }
 }
@@ -191,6 +196,29 @@ pub(crate) fn entity_peers(db: &TestDb, entity: EntityId) -> Vec<EntityId> {
 }
 
 impl TestDb {
+    /// The Environment registered in every test database.
+    pub const DEFAULT_ENVIRONMENT: EnvironmentId = EnvironmentId::from_bytes([1; 16]);
+
+    fn register_device(core: &Core, id: EnvironmentId, name: &str) {
+        core.register_environment(
+            id,
+            &crate::EnvironmentInfo {
+                name: name.into(),
+                os: "test".into(),
+                os_version: "1".into(),
+            },
+            &Cancel::new(),
+        )
+        .expect("register test Environment");
+    }
+
+    /// Registers another Environment for fixture Memories.
+    #[must_use]
+    pub fn environment(&self, name: &str) -> EnvironmentId {
+        let id = EnvironmentId::random();
+        Self::register_device(self, id, name);
+        id
+    }
     /// Creates and opens an empty database.
     ///
     /// # Panics
@@ -207,6 +235,7 @@ impl TestDb {
         std::fs::create_dir_all(&directory).expect("create the test directory");
         let core = Core::open_with_clock(&directory.join("core.db"), record_clock)
             .expect("open the test database");
+        Self::register_device(&core, Self::DEFAULT_ENVIRONMENT, "default");
         Self {
             core: Some(core),
             directory,
@@ -338,8 +367,8 @@ impl TestDb {
         self.put(|w| {
             w.execute(
                 "INSERT INTO memory_input(input_id, scope_id, owner, body, occurred_at, \
-                 saved_at, saved_time_zone, source_tag, conversation_id) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 saved_at, saved_time_zone, source_tag, conversation_id, environment_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     input_id,
                     memory.scope_id,
@@ -350,6 +379,7 @@ impl TestDb {
                     memory.saved_time_zone,
                     memory.source_tag,
                     memory.conversation_id,
+                    memory.environment_id,
                 ],
             )?;
             index_memory(w, w.last_insert_rowid(), memory.body).expect("index the Memory");
@@ -430,7 +460,7 @@ impl TestDb {
             };
             w.execute(
                 "INSERT INTO claim(claim_id, scope_id, group_id, section_row_id, text, \
-                 position, known_from) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 position, known_from, environment_id) VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT environment_id FROM memory_input WHERE input_id = ?))",
                 params![
                     claim_id,
                     claim.scope_id,
@@ -439,6 +469,7 @@ impl TestDb {
                     claim.text,
                     claim.position.map(Position::as_str),
                     claim.published.then(|| w.now()),
+                    claim.published.then_some(first),
                 ],
             )?;
             let claim_row = w.last_insert_rowid();
@@ -531,7 +562,7 @@ impl TestDb {
             let section = self.section_of(w, claims);
             w.execute(
                 "INSERT INTO topic(topic_id, scope_id, section_row_id, title, category, \
-                 known_from) VALUES (?, ?, ?, ?, ?, ?)",
+                 known_from, environment_id) VALUES (?, ?, ?, ?, ?, ?, (SELECT environment_id FROM claim WHERE claim_id = ?))",
                 params![
                     topic_id,
                     scope_id,
@@ -539,6 +570,7 @@ impl TestDb {
                     title,
                     category.as_str(),
                     w.now(),
+                    claims[0],
                 ],
             )?;
             let topic_row = w.last_insert_rowid();
@@ -580,7 +612,7 @@ impl TestDb {
             let name_key = crate::llm::name_key(name);
             w.execute(
                 "INSERT INTO entity(entity_id, scope_id, section_row_id, name, name_key, \
-                 description, known_from) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 description, known_from, environment_id) VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT environment_id FROM claim WHERE claim_id = ?))",
                 params![
                     entity_id,
                     scope_id,
@@ -588,7 +620,8 @@ impl TestDb {
                     name,
                     name_key,
                     description,
-                    w.now()
+                    w.now(),
+                    ids[0]
                 ],
             )?;
             let entity_row = w.last_insert_rowid();

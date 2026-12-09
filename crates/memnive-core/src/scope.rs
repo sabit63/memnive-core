@@ -3,7 +3,7 @@
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
 use crate::error::{Error, Result};
-use crate::ids::ScopeId;
+use crate::ids::{EnvironmentId, ScopeId};
 use crate::text::validate_text;
 use rusqlite::{ffi, params};
 
@@ -34,8 +34,6 @@ impl ScopeKind {
 /// What an alias of a Scope names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AliasKind {
-    /// The path of a project.
-    ProjectPath,
     /// A git remote, already normalized by the caller.
     GitRemote,
     /// A display name.
@@ -47,7 +45,6 @@ pub enum AliasKind {
 impl AliasKind {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::ProjectPath => "project_path",
             Self::GitRemote => "git_remote",
             Self::DisplayName => "display_name",
             Self::ImportLabel => "import_label",
@@ -55,14 +52,9 @@ impl AliasKind {
     }
 
     fn from_stored(kind: &str) -> Option<Self> {
-        [
-            Self::ProjectPath,
-            Self::GitRemote,
-            Self::DisplayName,
-            Self::ImportLabel,
-        ]
-        .into_iter()
-        .find(|value| value.as_str() == kind)
+        [Self::GitRemote, Self::DisplayName, Self::ImportLabel]
+            .into_iter()
+            .find(|value| value.as_str() == kind)
     }
 }
 
@@ -75,7 +67,25 @@ pub struct ScopeAlias {
     pub value: String,
 }
 
-/// A Scope and its aliases.
+/// A project path in one Environment. No two Scopes share one.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopePath {
+    /// The Environment where the path is used.
+    pub environment_id: EnvironmentId,
+    /// The project path as given.
+    pub path: String,
+}
+
+/// Replaces the paths of a Scope in one Environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopePathsUpdate {
+    /// The Environment whose paths are replaced.
+    pub environment_id: EnvironmentId,
+    /// The new paths in that Environment.
+    pub paths: Vec<String>,
+}
+
+/// A Scope with its aliases and project paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
     /// The Scope ID.
@@ -86,6 +96,8 @@ pub struct Scope {
     pub name: String,
     /// The aliases.
     pub aliases: Vec<ScopeAlias>,
+    /// Project paths ordered by Environment and path.
+    pub paths: Vec<ScopePath>,
 }
 
 /// What `update_scope` changes; a `None` field is left as it is.
@@ -95,25 +107,32 @@ pub struct ScopeUpdate {
     pub name: Option<String>,
     /// The new aliases, replacing all the old ones.
     pub aliases: Option<Vec<ScopeAlias>>,
+    /// The paths to replace in one Environment.
+    pub paths: Option<ScopePathsUpdate>,
 }
 
 impl Core {
-    /// Creates a Scope and returns its ID.
+    /// Creates a Scope with its aliases and Environment-specific paths.
     ///
     /// # Errors
-    /// - [`crate::Error::Invalid`] for a name or alias out of range.
+    /// - [`crate::Error::Invalid`] for invalid text or an unknown Environment.
     /// - [`crate::Error::ScopeConflict`] for a second Global Scope, a name in
-    ///   use or an alias in use.
+    ///   use, or an alias or path in use.
     pub fn create_scope(
         &self,
         kind: ScopeKind,
         name: &str,
         aliases: &[ScopeAlias],
+        paths: &[ScopePath],
         cancel: &Cancel,
     ) -> Result<ScopeId> {
         cancel.check()?;
         validate_text("name", name, 64)?;
         validate_aliases(aliases, cancel)?;
+        for path in paths {
+            cancel.check()?;
+            validate_text("path", &path.path, 4_096)?;
+        }
         self.write(cancel, |writer| {
             let id = ScopeId::random();
             writer
@@ -123,16 +142,20 @@ impl Core {
                 .execute(params![id, kind.as_str(), name, writer.now()])
                 .map_err(scope_name_or_kind_conflict)?;
             insert_aliases(writer, id, aliases)?;
+            for path in paths {
+                require_environment(writer, path.environment_id)?;
+                insert_path(writer, id, path.environment_id, &path.path)?;
+            }
             Ok(id)
         })
     }
 
-    /// Changes the name or the aliases of a Scope.
+    /// Updates a Scope and replaces any supplied aliases or paths.
     ///
     /// # Errors
     /// - [`crate::Error::UnknownScope`] for an unknown Scope.
-    /// - [`crate::Error::Invalid`] for a name or alias out of range.
-    /// - [`crate::Error::ScopeConflict`] for a name or alias in use.
+    /// - [`crate::Error::Invalid`] for invalid text or an unknown Environment.
+    /// - [`crate::Error::ScopeConflict`] for a name, alias or path in use.
     pub fn update_scope(
         &self,
         scope_id: ScopeId,
@@ -145,6 +168,12 @@ impl Core {
         }
         if let Some(aliases) = &update.aliases {
             validate_aliases(aliases, cancel)?;
+        }
+        if let Some(paths) = &update.paths {
+            for path in &paths.paths {
+                cancel.check()?;
+                validate_text("path", path, 4_096)?;
+            }
         }
         self.write(cancel, |writer| {
             require_scope(writer, scope_id)?;
@@ -160,11 +189,22 @@ impl Core {
                     .execute([scope_id])?;
                 insert_aliases(writer, scope_id, aliases)?;
             }
+            if let Some(paths) = &update.paths {
+                require_environment(writer, paths.environment_id)?;
+                writer
+                    .prepare_cached(
+                        "DELETE FROM scope_path WHERE scope_id = ? AND environment_id = ?",
+                    )?
+                    .execute(params![scope_id, paths.environment_id])?;
+                for path in &paths.paths {
+                    insert_path(writer, scope_id, paths.environment_id, path)?;
+                }
+            }
             Ok(())
         })
     }
 
-    /// Lists every Scope with its aliases.
+    /// Lists every Scope with its aliases and project paths.
     ///
     /// # Errors
     /// Returns an error if the read fails.
@@ -189,6 +229,7 @@ impl Core {
                             .ok_or(Error::Corrupt("unknown Scope kind"))?,
                         name: row.get(2)?,
                         aliases: Vec::new(),
+                        paths: Vec::new(),
                     });
                 }
                 if let (Some(scope), Some(kind)) =
@@ -201,9 +242,55 @@ impl Core {
                     });
                 }
             }
+            let positions: std::collections::HashMap<_, _> = scopes
+                .iter()
+                .enumerate()
+                .map(|(i, scope)| (scope.id, i))
+                .collect();
+            let mut paths = reader.prepare_cached(
+                "SELECT scope_id, environment_id, path FROM scope_path ORDER BY environment_id, path",
+            )?;
+            let mut rows = paths.query([])?;
+            while let Some(row) = rows.next()? {
+                reader.check()?;
+                if let Some(&i) = positions.get(&row.get::<_, ScopeId>(0)?) {
+                    scopes[i].paths.push(ScopePath {
+                        environment_id: row.get(1)?,
+                        path: row.get(2)?,
+                    });
+                }
+            }
             Ok(scopes)
         })
     }
+}
+
+fn require_environment(writer: &Writer<'_>, environment: EnvironmentId) -> Result<()> {
+    writer.check()?;
+    if !crate::environment::exists(writer, environment)? {
+        return Err(crate::environment::UNKNOWN.into());
+    }
+    Ok(())
+}
+
+fn insert_path(
+    writer: &Writer<'_>,
+    scope: ScopeId,
+    environment: EnvironmentId,
+    path: &str,
+) -> Result<()> {
+    writer.check()?;
+    if writer
+        .prepare_cached(
+            "INSERT INTO scope_path(environment_id, path, scope_id) VALUES (?, ?, ?)
+             ON CONFLICT(environment_id, path) DO NOTHING",
+        )?
+        .execute(params![environment, path, scope])?
+        == 0
+    {
+        return Err(Error::ScopeConflict);
+    }
+    Ok(())
 }
 
 fn validate_aliases(aliases: &[ScopeAlias], cancel: &Cancel) -> Result<()> {

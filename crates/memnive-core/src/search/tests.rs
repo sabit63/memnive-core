@@ -3897,3 +3897,25 @@ fn conversations_filter_direct_semantic_and_propagated_memory_hits() {
         );
     }
 }
+
+#[test]
+fn semantic_hits_respect_the_environment_filter() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let other = db.environment("other");
+    let kept = db.memory_with(&TestMemory {
+        environment_id: other,
+        ..TestMemory::new(scope, "first")
+    });
+    let excluded = db.memory(scope, "second");
+    for id in [kept, excluded] {
+        db.vector(&target(), VectorSubjectId::Memory(id), &[1.0, 0.0]);
+    }
+    let mut query = input(scope, "different");
+    let embedder = fixed(target());
+    assert_eq!(run_with(&db, &query, &embedder).hits.len(), 2);
+    query.environment_ids = Some(vec![other]);
+    let output = run_with(&db, &query, &embedder);
+    assert_eq!(records(&output), [SearchRef::Memory(kept)]);
+    assert_eq!(output.hits[0].record.environment_id(), other);
+}

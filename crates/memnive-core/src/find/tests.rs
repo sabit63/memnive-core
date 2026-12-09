@@ -168,7 +168,7 @@ fn source_tag_matches_knowledge_through_any_supporting_memory() {
     );
     assert!(
         hits.iter()
-            .any(|hit| matches!(hit.record, FindRecord::Entity { id } if id == entity))
+            .any(|hit| matches!(hit.record, FindRecord::Entity { id, .. } if id == entity))
     );
 }
 
@@ -343,6 +343,7 @@ fn all_words_and_whole_tokens_are_required_and_represented_memories_are_kept() {
     assert_eq!(
         hit.record,
         FindRecord::Memory(MemoryAttributes {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             conversation_id,
             input_id: id,
             speaker: Some("speaker".into()),
@@ -517,11 +518,18 @@ fn mixed_pages_keep_kind_ties_and_entity_matches_across_its_fields_once() {
             matches!(&hits[index].record, FindRecord::Memory(attributes) if attributes.input_id == id)
         );
     }
-    assert_eq!(hits[1].record, FindRecord::Entity { id: entity });
+    assert_eq!(
+        hits[1].record,
+        FindRecord::Entity {
+            id: entity,
+            environment_id: TestDb::DEFAULT_ENVIRONMENT
+        }
+    );
     assert_eq!(hits[1].excerpt.text, "alpha\nbeta beta");
     assert_eq!(
         hits[3].record,
         FindRecord::Topic {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id: topic,
             category: TopicCategory::Semantic
         }
@@ -529,6 +537,7 @@ fn mixed_pages_keep_kind_ties_and_entity_matches_across_its_fields_once() {
     assert_eq!(
         hits[5].record,
         FindRecord::Claim {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id: claim,
             position: Some(Position::Asserted)
         }
@@ -607,6 +616,7 @@ fn cursor_freezes_memory_row_ids_and_clamped_knowledge_time() {
     assert_eq!(
         rest.hits[1].record,
         FindRecord::Claim {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id: published,
             position: None
         }
@@ -655,6 +665,7 @@ fn continuation_survives_forget_of_the_anchor_and_delete_of_a_scope() {
     assert_eq!(
         page.hits[0].record,
         FindRecord::Claim {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id: survivor_claim,
             position: None
         }

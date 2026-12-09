@@ -1,6 +1,6 @@
 //! Organizes one group of new Claims or rebuilds a section from its surviving Claims.
 
-use super::extraction::{Publication, publish_topics_and_entities};
+use super::extraction::{Publication, group_environment, publish_topics_and_entities};
 use super::{
     LlmRejection, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket, input_hasher,
     markdown, nullable, origin, prompt, short_id,
@@ -321,7 +321,8 @@ pub(super) fn save(
         }
         Context::Section { row, .. } => {
             response.store(writer, scope, row)?;
-            publish_topics_and_entities(writer, scope, Publication::Section(row))?;
+            let environment = group_environment(writer, scope, group)?;
+            publish_topics_and_entities(writer, scope, Publication::Section(row), environment)?;
             writer.execute(
                 "DELETE FROM section_rebuild WHERE section_row_id = ?",
                 [row],

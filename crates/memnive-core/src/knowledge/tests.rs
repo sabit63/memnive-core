@@ -86,6 +86,7 @@ fn claim_returns_stored_boundaries_and_evidence_in_citation_order() {
         db.get_knowledge(scope, KnowledgeRef::Claim(id), known_from, &Cancel::new())
             .unwrap(),
         Some(Knowledge::Claim(ClaimView {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id,
             text: "a statement".into(),
             position: Some(Position::Proposed),
@@ -122,6 +123,7 @@ fn topic_returns_members_in_claim_row_order() {
         db.get_knowledge(scope, KnowledgeRef::Topic(id), i64::MAX, &Cancel::new())
             .unwrap(),
         Some(Knowledge::Topic(TopicView {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
             id,
             title: "topic heading".into(),
             category: TopicCategory::Semantic,
@@ -203,11 +205,11 @@ fn public_knowledge_requires_a_known_scope_and_a_visible_row() {
     let draft_claim = db.claim_with(&draft);
     db.write(&cancel, |w| {
         w.execute(
-            "UPDATE topic SET known_from = NULL WHERE topic_id = ?",
+            "UPDATE topic SET known_from = NULL, environment_id = NULL WHERE topic_id = ?",
             [topic],
         )?;
         w.execute(
-            "UPDATE entity SET known_from = NULL WHERE entity_id = ?",
+            "UPDATE entity SET known_from = NULL, environment_id = NULL WHERE entity_id = ?",
             [entity],
         )?;
         Ok(())
@@ -266,6 +268,7 @@ fn entity_reads_the_profile_open_at_the_requested_time() {
         }
     );
     let expected = EntityView {
+        environment_id: TestDb::DEFAULT_ENVIRONMENT,
         id: a,
         name: "name".into(),
         description: Some("description".into()),

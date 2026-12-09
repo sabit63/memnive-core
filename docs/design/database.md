@@ -84,9 +84,11 @@
 
 - **`memory_input.body` は最後の列に置きます。** 最大 1,048,576 字（UTF-8 最大 4 MiB）の overflow ページを跨がずに時刻や会話 ID を読めるようにするためです（SQLite 単体計測で 500KB 本文 300 行の会話 ID 読取りが約 40ms → 約 0.09ms）。新規列も `body` の前に追加します。
 
+- **`memory_input` の時刻順索引と会話索引は、末尾に `environment_id` を持ちます。** 検索語のない `find` の Memory と `recent_conversations` が、Environment の条件を表の行を読まずに判定できます。保存時の「会話と Environment」の検査も索引だけで済みます。`list_environments` は、索引だけで Environment ごとの最後の Memory を選び、その 1 行から保存時刻を読みます。Environment 専用の索引は置きません（`find` には効くが会話一覧には効かず、保存のたびに書く索引が 1 つ増えるため。計測値は[設計案](../proposals/environment-and-postgresql-backend.md#32-スキーマ)）。
+
 #### 外部キーと部分索引
 
-- **外部キー参照元には索引を置きます。** 参照先削除時の全件走査を防ぐためです（進行中会話ごとに 1 行のみの `extraction_draft` を除く）。
+- **外部キー参照元には索引を置きます。** 参照先削除時の全件走査を防ぐためです（進行中会話ごとに 1 行のみの `extraction_draft` を除く）。`environment` を参照する列（`memory_input`・`claim`・`topic`・`entity`）には置きません。Environment は削除しないためです。`scope_path` は Scope の削除で消すので、`scope_path_by_scope` を置きます。
 - **開いた所属と名前だけの部分索引**: 現在有効な行の読取りが過去履歴を走査しないよう、`entity_profile_member` と `entity_profile_name` に開いた行のみの一意部分索引を置きます（「1 Entity に開いた所属は 1 つ」「1 プロフィールに開いた名前は 1 つ」の制約も兼ねます）。名前候補検索用の `entity_profile_name_by_key` も開いた名前のみの部分索引（非一意）です。
 
 #### 実行計画の固定

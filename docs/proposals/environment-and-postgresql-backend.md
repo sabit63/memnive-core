@@ -1,8 +1,8 @@
 # 複数の環境での記憶の参照（Environment）と PostgreSQL の保存先の設計
 
 - **作成日**: 2026-11-22
-- **最終更新**: 2026-12-09（各端末の Worker が PostgreSQL に直接つなぐ形と、`Scope × Environment` のパーティションをやめた。Worker を 1 台にして Environment を Memory に付ける形へ全面改訂）
-- **ステータス**: Environment は合意済みで未実装。PostgreSQL は将来の拡張で、着手しない
+- **最終更新**: 2026-12-09（各端末の Worker が PostgreSQL に直接つなぐ形と、`Scope × Environment` のパーティションをやめた。Worker を 1 台にして Environment を Memory に付ける形へ全面改訂。同日に Phase 1 を実装し、実装で決めた点を 3.3 に足した）
+- **ステータス**: Environment（Phase 1）は実装済み。PostgreSQL は将来の拡張で、着手しない
 - **関連文書**:
   - [アーキテクチャとデータモデル](../design/architecture.md)
   - [検索・読取り設計](../design/search.md)
@@ -129,6 +129,8 @@ Environment は、記憶を保存した端末の OS 環境を表します。
        scope_id BLOB NOT NULL REFERENCES scope(scope_id),
        PRIMARY KEY (environment_id, path)
    ) STRICT, WITHOUT ROWID;
+
+   CREATE INDEX scope_path_by_scope ON scope_path(scope_id);
    ```
 
 6. **索引**: 専用の索引は足さない。`memory_input` の今の 2 つの索引の末尾に `environment_id` を足す。索引の名前は変えない。`claim`・`topic`・`entity` には索引を足さない。
@@ -162,7 +164,7 @@ Environment は、記憶を保存した端末の OS 環境を表します。
 | Environment の登録・更新（新規） | ID と端末の情報を受け取る。行が無ければ作る。情報が変わっていれば履歴の行を足す |
 | `list_environments`（新規） | Environment と、端末の情報の履歴と、その Environment で最後に保存した時刻を返す。時刻が無ければ、その Environment の Memory は 0 件 |
 | 保存（`SaveInput`） | `environment_id` を必須で足す。`time_zone` を任意で足す。省くと、今のとおり `core` が動くマシンのゾーンになる。IANA の名前として解釈できない値は、その入力を不正とする |
-| `search`・`find`・会話の一覧 | `environment_ids` を任意で足す。省くと全環境が対象になる。各ヒットに `environment_id` を返す。`find` の続きの cursor の条件に `environment_ids` を含める |
+| `search`・`find`・会話の一覧（`recent_conversations`） | `environment_ids` を任意で足す。省くと全環境が対象になる。各ヒットに `environment_id` を返す。`find` の続きの cursor の条件に `environment_ids` を含める |
 | `profiles` | `environment_ids` は足さない。各ヒットに、代表の Entity の `environment_id` を返す |
 | `get`・`related`・`profile_history` など、ID から読む操作 | 環境で絞らない。返す記録に `environment_id` を付ける |
 | プロジェクトパスの登録と照合 | Environment ごとに行う。Environment は必ず示す |
@@ -175,6 +177,19 @@ Environment は、記憶を保存した端末の OS 環境を表します。
 - **`profiles` を環境で絞らない理由**: 1 つの共通プロフィールに複数の環境の Entity が属する。共通プロフィールは環境をまたいでまとめるものなので、環境で絞らない。
 - **別の DB への取込み**: 同じ端末はどの DB でも同じ ID なので、環境の対応は保てる。取込み先に無い Environment は、先に登録する必要がある。呼び出し側は、書き出しに Environment の最新の情報（端末名・OS・OS の版）を含め、取込みでは取込み先に無い Environment だけをその情報で登録する。取込み先にすでにある Environment には何もしない。情報のない Environment は作らない。
 - Environment を削除する操作は作らない。Memory をすべて忘却しても、Environment の行と端末の情報の履歴は残る。
+
+実装のときに決めた点は次のとおり。
+
+- **プロジェクトパスの更新**: `update_scope` は、指定した Environment の分だけを入れ替える。ほかの Environment のパスは残す。パスから Scope を探す操作は足さず、呼び出し側が `list_scopes` の結果から探す。
+- **絞り込みの ID**: `environment_ids` の知らない ID は検査せず、何にも一致しないだけとする。空の一覧は不正とする。
+- **ID で指した記録は絞らない**: `search` の `related_to`・`applies_to` の根は、絞った Environment の外にあっても読む。絞るのは結果だけとする。
+- **関係たどりの入口は絞らない**: `search` は、入口の Topic・Entity を Environment で絞らず、最終の候補で絞る。`period` や `known_since` と同じ扱いにする。別の Environment の Entity に一致した検索語から、同じ共通プロフィールに属する、絞った Environment の Claim へ届く。
+- **会話と Environment が食い違う保存**: 「会話 ID が使えない」と同じ不正（`conversation_id`・`Reserved`）で返す。呼び出し側の対処が同じ（別の会話 ID を使う）ため。
+- **重複判定**: 保存内容のハッシュに Environment とタイムゾーンを含めない。同じキー・同じ内容を別の Environment から送ると、会話 ID の有無に関係なく、重複として最初の入力 ID を返す。会話と Environment の検査は重複判定の後に行う。Fingerprint が変わった端末が同じ履歴を取り込み直しても、すでにある分は飛ばせる。
+- **Claim・Topic・Entity の列**: 下書きの間は `NULL` で、公開のときに書く。「公開時刻があるなら Environment もある」を行の中の `CHECK` で保つ。
+- **返す型**: Memory は属性に、Claim・Topic・Entity は各記録に `environment_id` を持つ。ヒットの段には重ねて持たせない。
+- **`list_environments` の最終保存時刻**: 削除中の Scope の Memory は数えない。
+- **`list_conversations`**: 各会話の Environment を返す。絞り込みは足さない。
 
 ### 3.4 Environment を使う場面
 
@@ -298,7 +313,7 @@ Worker を止めた状態で、表ごと写す明示の操作を 1 つ持ちま�
 
 ## 5. 進め方
 
-### Phase 1: Environment（SQLite）
+### Phase 1: Environment（SQLite。実装済み）
 
 1. `environment`・`environment_info`・`scope_path` を足し、`memory_input`・`claim`・`topic`・`entity` に `environment_id` を足す。`memory_input` の 2 つの索引の末尾に `environment_id` を足す。
 2. Environment の登録・更新と `list_environments` を足す。

@@ -14,7 +14,7 @@ pub(crate) fn claim(
     known_at: i64,
 ) -> Result<Option<ClaimView>> {
     let sql = format!(
-        "SELECT c.row_id, c.text, c.position, c.known_from FROM claim AS c
+        "SELECT c.row_id, c.text, c.position, c.known_from, c.environment_id FROM claim AS c
          WHERE c.scope_id = :scope AND c.claim_id = :id AND {}",
         published_at("c")
     );
@@ -28,11 +28,12 @@ pub(crate) fn claim(
                     row.get(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get(3)?,
+                    row.get(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((row_id, text, position, known_from)) = row else {
+    let Some((row_id, text, position, known_from, environment_id)) = row else {
         return Ok(None);
     };
 
@@ -51,6 +52,7 @@ pub(crate) fn claim(
         occurred,
         evidence,
         known_from,
+        environment_id,
     }))
 }
 
@@ -156,7 +158,7 @@ pub(super) fn topic(
     known_at: i64,
 ) -> Result<Option<TopicView>> {
     let sql = format!(
-        "SELECT t.row_id, t.title, t.category, t.known_from FROM topic AS t
+        "SELECT t.row_id, t.title, t.category, t.known_from, t.environment_id FROM topic AS t
          WHERE t.scope_id = :scope AND t.topic_id = :id AND {}",
         published_at("t")
     );
@@ -170,11 +172,12 @@ pub(super) fn topic(
                     row.get(1)?,
                     row.get::<_, String>(2)?,
                     row.get(3)?,
+                    row.get(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((row_id, title, category, known_from)) = row else {
+    let Some((row_id, title, category, known_from, environment_id)) = row else {
         return Ok(None);
     };
     let category =
@@ -201,6 +204,7 @@ pub(super) fn topic(
         category,
         claims,
         known_from,
+        environment_id,
     }))
 }
 
@@ -211,7 +215,7 @@ pub(super) fn entity(
     known_at: i64,
 ) -> Result<Option<EntityView>> {
     let sql = format!(
-        "SELECT e.row_id, e.name, e.description, e.known_from FROM entity AS e
+        "SELECT e.row_id, e.name, e.description, e.known_from, e.environment_id FROM entity AS e
          WHERE e.scope_id = :scope AND e.entity_id = :id AND {}",
         published_at("e")
     );
@@ -219,10 +223,18 @@ pub(super) fn entity(
         .prepare_cached(&sql)?
         .query_row(
             named_params! { ":scope": scope, ":id": id, ":known_at": known_at },
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((row_id, name, description, known_from)) = row else {
+    let Some((row_id, name, description, known_from, environment_id)) = row else {
         return Ok(None);
     };
     let claims = collect(
@@ -254,6 +266,7 @@ pub(super) fn entity(
         claims,
         profile,
         known_from,
+        environment_id,
     }))
 }
 

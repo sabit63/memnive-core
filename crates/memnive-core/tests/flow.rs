@@ -4,9 +4,9 @@ mod common;
 
 use common::FixedEmbedder;
 use memnive_core::{
-    AliasKind, CallId, Cancel, Core, Error, FindInput, GeneratorId, LlmCallResult, LlmUsageRecord,
-    LlmWorkQuery, Period, SaveInput, SaveManyOutcome, ScopeAlias, ScopeId, ScopeKind, Stage,
-    TargetId, TargetKey, VectorPolicy, VectorStep, VectorStepOutcome, VectorSubject, VectorTarget,
+    CallId, Cancel, Core, Error, FindInput, GeneratorId, LlmCallResult, LlmUsageRecord,
+    LlmWorkQuery, Period, SaveInput, SaveManyOutcome, ScopeId, ScopeKind, Stage, TargetId,
+    TargetKey, VectorPolicy, VectorStep, VectorStepOutcome, VectorSubject, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let core = Core::open(directory.join("core.db")).unwrap();
+        common::register_environment(&core);
         Self {
             core: Some(core),
             directory,
@@ -73,6 +74,8 @@ impl Drop for Fixture {
 
 fn input(scope_id: ScopeId, body: &str) -> SaveInput {
     SaveInput {
+        environment_id: common::ENVIRONMENT,
+        time_zone: None,
         scope_id,
         speaker: None,
         body: body.to_owned(),
@@ -120,7 +123,7 @@ fn a_forgotten_memory_leaves_no_trace_and_its_key_can_be_used_again() {
     let cancel = Cancel::new();
     let core = db.core();
     let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
         .unwrap();
 
     let secret = SaveInput {
@@ -184,15 +187,16 @@ fn scopes_keep_their_records_apart_until_they_are_deleted() {
     let cancel = Cancel::new();
     let core = db.core();
     let global = core
-        .create_scope(ScopeKind::Global, "global", &[], &cancel)
+        .create_scope(ScopeKind::Global, "global", &[], &[], &cancel)
         .unwrap();
     let project = core
         .create_scope(
             ScopeKind::Project,
             "harbor",
-            &[ScopeAlias {
-                kind: AliasKind::ProjectPath,
-                value: "/work/harbor".to_owned(),
+            &[],
+            &[memnive_core::ScopePath {
+                environment_id: common::ENVIRONMENT,
+                path: "/work/harbor".to_owned(),
             }],
             &cancel,
         )
@@ -258,12 +262,12 @@ fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
     let db = Fixture::new("clear-scope");
     let core = db.core();
     let cancel = Cancel::new();
-    let aliases = [ScopeAlias {
-        kind: AliasKind::ProjectPath,
-        value: "/work/cormorant".into(),
+    let paths = [memnive_core::ScopePath {
+        environment_id: common::ENVIRONMENT,
+        path: "/work/cormorant".into(),
     }];
     let scope = core
-        .create_scope(ScopeKind::Project, "cormorant", &aliases, &cancel)
+        .create_scope(ScopeKind::Project, "cormorant", &[], &paths, &cancel)
         .unwrap();
     let old = core
         .save(&input(scope, "driftwoodarchive"), &cancel)
@@ -291,7 +295,7 @@ fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
     let usage = core.llm_usage(scope, Period::default(), &cancel).unwrap();
     assert_eq!(usage.len(), 1);
     let scopes = core.list_scopes(&cancel).unwrap();
-    assert_eq!(scopes[0].aliases, aliases);
+    assert_eq!(scopes[0].paths, paths);
     let find = |word: &str| {
         core.find(
             &FindInput {
@@ -324,7 +328,7 @@ fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
         "sanderlings"
     );
     let empty = core
-        .create_scope(ScopeKind::Project, "empty", &[], &cancel)
+        .create_scope(ScopeKind::Project, "empty", &[], &[], &cancel)
         .unwrap();
     assert_eq!(core.clear_scope(empty, &cancel).unwrap(), 0);
     assert_eq!(core.pending_scope_deletions(&cancel).unwrap(), 0);
@@ -336,10 +340,10 @@ fn scope_deletion_finishes_after_the_database_is_reopened() {
     let cancel = Cancel::new();
     let core = db.core();
     let scope = core
-        .create_scope(ScopeKind::Project, "remove", &[], &cancel)
+        .create_scope(ScopeKind::Project, "remove", &[], &[], &cancel)
         .unwrap();
     let keep = core
-        .create_scope(ScopeKind::Project, "keep", &[], &cancel)
+        .create_scope(ScopeKind::Project, "keep", &[], &[], &cancel)
         .unwrap();
     let old = vec![input(scope, "wigeonarchive"); 501];
     let count = core.save_many(&old, &cancel).unwrap().len();
@@ -365,7 +369,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     let cancel = Cancel::new();
     let core = db.core();
     let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
         .unwrap();
     let conversation = ConversationId::from_bytes([7; 16]);
     core.save(
@@ -440,7 +444,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     let cancel = Cancel::new();
     let core = db.core();
     let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &cancel)
+        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
         .unwrap();
     let conversation = ConversationId::from_bytes([8; 16]);
     let in_conversation = |text: &str| SaveInput {

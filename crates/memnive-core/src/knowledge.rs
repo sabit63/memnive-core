@@ -3,7 +3,7 @@
 use crate::cancel::Cancel;
 use crate::db::{self, Core};
 use crate::error::Result;
-use crate::ids::{ClaimId, EntityId, ScopeId, TopicId};
+use crate::ids::{ClaimId, EntityId, EnvironmentId, ScopeId, TopicId};
 use crate::model::{EvidenceSpan, Position, TimeBound, TopicCategory};
 
 mod read;
@@ -27,6 +27,8 @@ pub enum KnowledgeRef {
 /// A Claim as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimView {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Claim ID.
     pub id: ClaimId,
     /// The one statement the Claim makes.
@@ -48,6 +50,8 @@ pub struct ClaimView {
 /// A Topic as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicView {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Topic ID.
     pub id: TopicId,
     /// The title.
@@ -93,6 +97,8 @@ pub struct ProfileView {
 /// An Entity as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityView {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Entity ID.
     pub id: EntityId,
     /// The name.

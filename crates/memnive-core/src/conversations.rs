@@ -7,8 +7,8 @@ use crate::memory::{MEMORY_COLUMNS, memory_by_row, read_memory};
 use crate::text::lexical::{RECENT_EXCERPT_LIMIT, excerpt};
 use crate::types::checked_limit;
 use crate::{
-    Cancel, ConversationId, Core, Error, Excerpt, InputId, Invalid, InvalidReason, Memory,
-    MemoryAttributes, Result, ScopeId,
+    Cancel, ConversationId, Core, EnvironmentId, Error, Excerpt, InputId, Invalid, InvalidReason,
+    Memory, MemoryAttributes, Result, ScopeId,
 };
 
 /// The Scopes and record time for the most recent conversations.
@@ -16,6 +16,8 @@ use crate::{
 pub struct RecentConversationsInput {
     /// The Scopes to read.
     pub scope_ids: Vec<ScopeId>,
+    /// The Environments to include, or all Environments when absent.
+    pub environment_ids: Option<Vec<EnvironmentId>>,
     /// The record time, defaulting to the time of the last write.
     pub known_at: Option<i64>,
     /// The most conversations to return (1 to 100, defaulting to 10).
@@ -117,14 +119,21 @@ pub struct ConversationContext {
 }
 
 // Only row IDs and ordering keys enter the window. Load bodies after LIMIT.
-const RECENT_SQL: &str = "
+fn recent_sql(environments: bool) -> String {
+    let filter = if environments {
+        " AND environment_id IN (SELECT unhex(value, '-') FROM json_each(?4))"
+    } else {
+        ""
+    };
+    format!(
+        "
     WITH utterances AS (
         SELECT scope_id, conversation_id, coalesce(occurred_at, saved_at) AS at, row_id,
                first_value(row_id) OVER conversation AS first_row,
                last_value(row_id) OVER conversation AS last_row,
                count(*) OVER conversation AS memories
         FROM memory_input INDEXED BY memory_input_by_conversation
-        WHERE scope_id IN (SELECT unhex(value, '-') FROM json_each(?1))
+        WHERE scope_id IN (SELECT unhex(value, '-') FROM json_each(?1)){filter}
           AND conversation_id IS NOT NULL AND saved_at <= ?2
         WINDOW conversation AS (
             PARTITION BY scope_id, conversation_id ORDER BY coalesce(occurred_at, saved_at), row_id
@@ -132,7 +141,9 @@ const RECENT_SQL: &str = "
         )
     )
     SELECT scope_id, conversation_id, memories, first_row, last_row FROM utterances
-    WHERE row_id = last_row ORDER BY at DESC, last_row DESC LIMIT ?3";
+    WHERE row_id = last_row ORDER BY at DESC, last_row DESC LIMIT ?3"
+    )
+}
 
 #[derive(Clone, Copy)]
 enum Side {
@@ -170,6 +181,8 @@ impl Core {
     ) -> Result<RecentConversationsOutput> {
         cancel.check()?;
         let limit = checked_limit(input.limit.unwrap_or(10))?;
+        let environments =
+            crate::environment::encode_filter(input.environment_ids.as_deref(), cancel)?;
         self.read(cancel, |reader| {
             let mut scopes = Vec::with_capacity(input.scope_ids.len());
             for &scope in &input.scope_ids {
@@ -180,8 +193,12 @@ impl Core {
             let known_at = known_at(reader, input.known_at)?;
             let scopes = serde_json::to_string(&scopes)
                 .map_err(|_| Error::Corrupt("failed to encode conversation Scopes"))?;
-            let mut statement = reader.prepare_cached(RECENT_SQL)?;
-            let mut rows = statement.query(params![scopes, known_at, limit])?;
+            let mut statement = reader.prepare_cached(&recent_sql(environments.is_some()))?;
+            let mut rows = if let Some(ids) = &environments {
+                statement.query(params![scopes, known_at, limit, ids])?
+            } else {
+                statement.query(params![scopes, known_at, limit])?
+            };
             let mut conversations = Vec::new();
             while let Some(row) = rows.next()? {
                 reader.check()?;
@@ -233,7 +250,7 @@ impl Core {
                  WHERE scope_id = ? AND input_id = ? AND saved_at <= ?"
                 ))?
                 .query_row(params![input.scope_id, input.input_id, known_at], |row| {
-                    Ok((read_memory(row, input.scope_id)?, row.get::<_, i64>(8)?))
+                    Ok((read_memory(row, input.scope_id)?, row.get::<_, i64>(9)?))
                 })
                 .optional()?;
             let Some((memory, row_id)) = anchor else {

@@ -122,6 +122,7 @@ fn group_failures(db: &TestDb, scope: ScopeId, group: GroupId) {
 fn scope_metadata(db: &TestDb, scope: ScopeId, group: GroupId, alias: &str) {
     db.write(&Cancel::new(), |w| {
         w.execute("INSERT INTO scope_alias VALUES (?, 'display_name', ?)", params![scope, alias])?;
+        w.execute("INSERT INTO scope_path(environment_id, path, scope_id) VALUES (?, ?, ?)", params![TestDb::DEFAULT_ENVIRONMENT, format!("/{alias}"), scope])?;
         w.execute(
             "INSERT INTO llm_usage(call_id, scope_id, stage, target_key, provider_id,
              model_id, started_at, duration_ms, result, batch) VALUES (?, ?, ?, ?, 'test', 'model', ?, 1, 'completed', 0)",
@@ -257,6 +258,7 @@ type Snapshot = Vec<(&'static str, Vec<Vec<Value>>)>;
 const SCOPED: &[(&str, &str)] = &[
     ("scope", "scope_id = ?1"),
     ("scope_alias", "scope_id = ?1"),
+    ("scope_path", "scope_id = ?1"),
     ("llm_usage", "scope_id = ?1"),
     ("memory_input", "scope_id = ?1"),
     ("memory_fts", "rowid IN inputs"),
@@ -594,7 +596,16 @@ fn check_scope_erasure(clear: bool) {
     db.wait_for_scope_deletions();
     let own_after = snapshot(&db, Some(scope));
     for ((table, before), (_, after)) in own_before.iter().zip(&own_after) {
-        if clear && ["scope", "scope_alias", "llm_usage", "llm_judgment_round"].contains(table) {
+        if clear
+            && [
+                "scope",
+                "scope_alias",
+                "scope_path",
+                "llm_usage",
+                "llm_judgment_round",
+            ]
+            .contains(table)
+        {
             assert_eq!(after, before, "{table}");
         } else {
             assert!(after.is_empty(), "{table}");
@@ -653,12 +664,15 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
             ScopeKind::Project,
             "harbor",
             std::slice::from_ref(&alias),
+            &[],
             &cancel,
         )
         .unwrap()
     };
     let scope = create();
     let input = SaveInput {
+        environment_id: TestDb::DEFAULT_ENVIRONMENT,
+        time_zone: None,
         scope_id: scope,
         speaker: None,
         body: "harbor lighthouse".into(),
@@ -1011,6 +1025,7 @@ fn check_rebuild(by_topic: bool) {
         if [
             "scope",
             "scope_alias",
+            "scope_path",
             "llm_usage",
             "memory_input",
             "memory_fts",

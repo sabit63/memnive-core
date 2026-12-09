@@ -3,7 +3,7 @@
 //! Each enum knows the text stored in its column, so no module spells a
 //! stored value by hand.
 
-use crate::ids::{ConversationId, InputId};
+use crate::ids::{ConversationId, EnvironmentId, InputId};
 
 macro_rules! stored_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
@@ -132,6 +132,8 @@ impl TimeBound {
 /// The attributes of a saved Memory, without its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryAttributes {
+    /// The Environment where the Memory was saved.
+    pub environment_id: EnvironmentId,
     /// The input ID issued by the core.
     pub input_id: InputId,
     /// The conversation it belongs to, if given.

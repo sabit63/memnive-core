@@ -12,6 +12,8 @@ use rusqlite::params;
 
 fn input(scope_id: ScopeId, body: impl Into<String>) -> SaveInput {
     SaveInput {
+        environment_id: TestDb::DEFAULT_ENVIRONMENT,
+        time_zone: None,
         scope_id,
         speaker: None,
         body: body.into(),
@@ -580,4 +582,110 @@ fn export_pages_in_row_order_with_full_attributes() {
         db.export_memories(ScopeId::random(), 1, None, &cancel),
         Err(Error::UnknownScope)
     ));
+}
+
+#[test]
+fn saves_check_the_conversation_environment_after_deduplication() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("one");
+    let second = db.environment("second");
+    let base = SaveInput {
+        environment_id: second,
+        conversation_id: Some(ConversationId::random()),
+        dedupe_key: Some(vec![42]),
+        time_zone: Some("Pacific/Auckland".into()),
+        ..input(scope, "one")
+    };
+    let unknown = Invalid::new("environment_id", InvalidReason::Unknown);
+    let malformed = Invalid::new("time_zone", InvalidReason::Malformed);
+    let reserved = Invalid::new("conversation_id", InvalidReason::Reserved);
+    let bad_id = SaveInput {
+        environment_id: crate::EnvironmentId::random(),
+        ..base.clone()
+    };
+    let bad_zone = SaveInput {
+        time_zone: Some("missing/zone".into()),
+        ..base.clone()
+    };
+    assert!(matches!(db.save(&bad_id, &cancel), Err(Error::Invalid(e)) if e == unknown));
+    assert!(matches!(db.save(&bad_zone, &cancel), Err(Error::Invalid(e)) if e == malformed));
+    let other_device = SaveInput {
+        environment_id: TestDb::DEFAULT_ENVIRONMENT,
+        ..base.clone()
+    };
+    let next = SaveInput {
+        time_zone: None,
+        dedupe_key: None,
+        ..base.clone()
+    };
+    let results = db
+        .save_many(
+            &[base.clone(), bad_id, bad_zone, other_device.clone(), next],
+            &cancel,
+        )
+        .unwrap();
+    let [
+        SaveManyOutcome::Saved(first),
+        SaveManyOutcome::Invalid(a),
+        SaveManyOutcome::Invalid(b),
+        SaveManyOutcome::Duplicate(duplicate),
+        SaveManyOutcome::Saved(next),
+    ] = results.as_slice()
+    else {
+        panic!("unexpected outcomes: {results:?}")
+    };
+    assert_eq!((*a, *b), (unknown, malformed));
+    assert_eq!(duplicate, first);
+    let reserved_id = SaveInput {
+        conversation_id: Some(ConversationId::from_bytes(*first.as_bytes())),
+        ..other_device.clone()
+    };
+    assert!(matches!(db.save(&reserved_id, &cancel), Err(Error::Invalid(e)) if e == reserved));
+    let conflict = SaveInput {
+        body: "changed".into(),
+        ..other_device.clone()
+    };
+    assert!(matches!(db.save(&conflict, &cancel), Err(Error::Conflict)));
+    for dedupe_key in [None, Some(vec![43])] {
+        let new = SaveInput {
+            dedupe_key,
+            ..other_device.clone()
+        };
+        assert!(matches!(db.save(&new, &cancel), Err(Error::Invalid(e)) if e == reserved));
+    }
+    let attributes = |id| db.get(scope, id, &cancel).unwrap().unwrap().attributes;
+    assert_eq!(attributes(*first).saved_time_zone, "Pacific/Auckland");
+    assert_eq!(attributes(*next).saved_time_zone, system_time_zone());
+    let exported = db.export_memories(scope, 10, None, &cancel).unwrap();
+    assert_eq!(exported.memories.len(), 2);
+    assert!(
+        exported
+            .memories
+            .iter()
+            .all(|m| m.attributes.environment_id == second)
+    );
+    let another_scope = SaveInput {
+        scope_id: db.scope("two"),
+        ..other_device
+    };
+    db.save(&another_scope, &cancel).unwrap();
+    let standalone = SaveInput {
+        conversation_id: None,
+        dedupe_key: Some(vec![1]),
+        ..base
+    };
+    let original = db.save(&standalone, &cancel).unwrap();
+    assert_eq!(
+        db.save(
+            &SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
+                ..standalone
+            },
+            &cancel
+        )
+        .unwrap(),
+        original
+    );
 }

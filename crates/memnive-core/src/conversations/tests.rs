@@ -49,6 +49,7 @@ fn recent_conversations_count_and_order_only_visible_utterances_in_scope() {
 
     let mut input = RecentConversationsInput {
         scope_ids: vec![scope, other, scope],
+        environment_ids: None,
         known_at: Some(known_at),
         limit: None,
     };
@@ -364,13 +365,18 @@ fn conversation_reads_validate_limits_scopes_and_record_time() {
 fn conversation_access_paths_seek_in_requested_scopes_and_conversations() {
     let db = TestDb::new();
     let scope = db.global_scope();
+    let recent = recent_sql(false);
+    let recent_filtered = recent_sql(true);
+    let scopes = serde_json::json!([scope.to_string()]).to_string();
+    let environments = serde_json::json!([TestDb::DEFAULT_ENVIRONMENT.to_string()]).to_string();
     let sql_before = Side::Before.sql();
     let sql_after = Side::After.sql();
     let neighbour_params = params![scope, ConversationId::random(), 100, 10, 1, 2];
     for (sql, bindings, prefix) in [
+        (recent.as_str(), params![scopes, 100, 10], "scope_id=?"),
         (
-            RECENT_SQL,
-            params![serde_json::json!([scope.to_string()]).to_string(), 100, 10],
+            recent_filtered.as_str(),
+            params![scopes, 100, 10, environments],
             "scope_id=?",
         ),
         (
@@ -401,7 +407,7 @@ fn conversation_access_paths_seek_in_requested_scopes_and_conversations() {
             !paths.iter().any(|p| p.starts_with("SCAN memory_input")),
             "{paths:?}"
         );
-        if sql != RECENT_SQL {
+        if sql == sql_before || sql == sql_after {
             assert!(
                 !paths.iter().any(|p| p.contains("TEMP B-TREE")),
                 "{paths:?}"

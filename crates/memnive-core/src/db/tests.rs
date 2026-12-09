@@ -333,6 +333,8 @@ fn reopening_resumes_a_scope_with_a_partially_merged_index() {
     let kept = db.memory(keep, "amethystmarker");
     let inputs: Vec<_> = (0..250)
         .map(|entry| SaveInput {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
+            time_zone: None,
             scope_id: keep,
             body: (0..80)
                 .map(|word| format!("entry{entry:03}word{word:02}"))
@@ -427,6 +429,8 @@ fn a_full_disk_during_scope_merges_truncates_the_wal_before_the_retry() {
     let _deleted = db.memory(hidden, "xerasuremarker");
     let inputs: Vec<_> = (0..5)
         .map(|entry| SaveInput {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
+            time_zone: None,
             scope_id: keep,
             body: (0..80)
                 .map(|word| format!("entry{entry:03}word{word:02}"))
@@ -640,6 +644,7 @@ fn known_at_of(db: &TestDb, requested: Option<i64>) -> i64 {
 #[test]
 fn a_failed_or_cancelled_write_leaves_nothing() {
     let db = TestDb::new();
+    let before = db.last_write_at();
     let insert = |w: &Writer<'_>| -> Result<()> {
         w.execute(
             "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, 'project', 'p', ?)",
@@ -668,7 +673,7 @@ fn a_failed_or_cancelled_write_leaves_nothing() {
         Err(Error::Cancelled)
     ));
     assert_eq!(db.count("scope"), 0);
-    assert_eq!(db.query_i64("SELECT last_write_at FROM core_state"), 0);
+    assert_eq!(db.last_write_at(), before);
 
     db.write(&Cancel::new(), insert).unwrap();
     assert_eq!(db.count("scope"), 1);
@@ -1372,6 +1377,8 @@ fn seed_large_database(db: &TestDb, scope: ScopeId) {
     let filler = "p".repeat(5_000);
     let inputs: Vec<_> = (0..250)
         .map(|index| SaveInput {
+            environment_id: TestDb::DEFAULT_ENVIRONMENT,
+            time_zone: None,
             scope_id: scope,
             body: format!("seed{index:03} {filler}"),
             speaker: None,
@@ -1405,6 +1412,8 @@ fn a_backup_pins_its_snapshot_across_concurrent_saves() {
     let before = db
         .save(
             &SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
                 scope_id: scope,
                 body: "saved before backup".into(),
                 speaker: None,
@@ -1445,6 +1454,8 @@ fn a_backup_pins_its_snapshot_across_concurrent_saves() {
             let saved = shared
                 .save(
                     &SaveInput {
+                        environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                        time_zone: None,
                         scope_id: scope,
                         body: "saved during backup".into(),
                         speaker: None,
@@ -1495,6 +1506,8 @@ fn a_backup_retries_when_a_concurrent_forget_commits_during_copy() {
     let kept = db
         .save(
             &SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
                 scope_id: scope,
                 body: "kept during backup".into(),
                 speaker: None,
@@ -1509,6 +1522,8 @@ fn a_backup_retries_when_a_concurrent_forget_commits_during_copy() {
     let forgotten = db
         .save(
             &SaveInput {
+                environment_id: TestDb::DEFAULT_ENVIRONMENT,
+                time_zone: None,
                 scope_id: scope,
                 body: "forgottenmarker removed during backup".into(),
                 speaker: None,

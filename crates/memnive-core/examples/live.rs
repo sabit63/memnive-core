@@ -105,8 +105,19 @@ fn main() {
     }
 
     // The knowledge flow on a new database.
+    let environment_id = memnive_core::EnvironmentId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
+    core.register_environment(
+        environment_id,
+        &memnive_core::EnvironmentInfo {
+            name: "live example".into(),
+            os: std::env::consts::OS.into(),
+            os_version: "unspecified".into(),
+        },
+        &cancel,
+    )
+    .expect("register the example Environment");
     let scope = core
-        .create_scope(ScopeKind::Project, "live", &[], &cancel)
+        .create_scope(ScopeKind::Project, "live", &[], &[], &cancel)
         .unwrap();
     let first = ConversationId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
     let second = ConversationId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
@@ -146,6 +157,8 @@ fn main() {
     ] {
         core.save(
             &SaveInput {
+                environment_id,
+                time_zone: None,
                 scope_id: scope,
                 speaker: Some(speaker.to_owned()),
                 body: body.to_owned(),

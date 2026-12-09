@@ -5,7 +5,7 @@ use crate::cancel::Cancel;
 use crate::conversations::ScopedConversation;
 use crate::db::{self, Core};
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TopicId};
+use crate::ids::{ClaimId, EntityId, EnvironmentId, InputId, ScopeId, TopicId};
 use crate::knowledge::{ClaimView, ProfileView};
 use crate::model::{MemoryAttributes, Position, TopicCategory};
 use crate::text::index::{Combine, match_expression};
@@ -210,6 +210,8 @@ pub struct SearchRanking {
 pub struct SearchInput {
     /// The Scopes to read.
     pub scope_ids: Vec<ScopeId>,
+    /// The Environments to include, or all Environments when absent.
+    pub environment_ids: Option<Vec<EnvironmentId>>,
     /// The query.
     pub query: String,
     /// Whether to reuse and store query Vectors in memory. Defaults to `false`.
@@ -245,6 +247,8 @@ pub struct SearchInput {
 /// A published Topic heading and its visible membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchTopic {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Topic ID.
     pub id: TopicId,
     /// The full heading.
@@ -260,6 +264,8 @@ pub struct SearchTopic {
 /// A published Entity's own name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchEntity {
+    /// The Environment of this record.
+    pub environment_id: EnvironmentId,
     /// The Entity ID.
     pub id: EntityId,
     /// The Entity's name.
@@ -301,6 +307,17 @@ pub enum SearchRecord {
 }
 
 impl SearchRecord {
+    /// The Environment of the record.
+    #[must_use]
+    pub const fn environment_id(&self) -> EnvironmentId {
+        match self {
+            Self::Memory { attributes, .. } => attributes.environment_id,
+            Self::Claim { claim, .. } => claim.environment_id,
+            Self::Topic(topic) => topic.environment_id,
+            Self::Entity { entity, .. } => entity.environment_id,
+        }
+    }
+
     /// The kind of this record.
     #[must_use]
     pub const fn kind(&self) -> RecordKind {
@@ -506,6 +523,7 @@ struct PreparedSearch {
     terms: Vec<String>,
     expression: Option<String>,
     scopes: String,
+    environments: Option<String>,
     conversations: Option<String>,
     limit: usize,
 }
@@ -521,6 +539,7 @@ impl PreparedSearch {
         Ok(candidates::Snapshot {
             reader,
             scopes: &self.scopes,
+            environments: self.environments.as_deref(),
             conversations: self.conversations.as_deref(),
             query_vector: self.query_vector.as_ref(),
             known_at,
@@ -638,6 +657,8 @@ impl Core {
         validate_text("query", &input.query, usize::MAX)?;
         let limit = checked_limit(input.limit.unwrap_or(DEFAULT_LIMIT))?;
         conditions::validate(input)?;
+        let environments =
+            crate::environment::encode_filter(input.environment_ids.as_deref(), cancel)?;
         if !(0.0..=1.0).contains(&input.min_similarity.unwrap_or(DEFAULT_SIMILARITY)) {
             return Err(Invalid::new("min_similarity", InvalidReason::OutOfRange).into());
         }
@@ -672,6 +693,7 @@ impl Core {
             terms,
             expression,
             scopes,
+            environments,
             conversations,
             limit: limit as usize,
         })
