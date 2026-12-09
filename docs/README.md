@@ -68,6 +68,7 @@ flowchart LR
 | ドキュメント | ステータス | 扱う内容 |
 | --- | --- | --- |
 | [複数の環境での記憶の参照（Environment）と PostgreSQL の保存先の設計](proposals/environment-and-postgresql-backend.md) | Environment は実装済み。PostgreSQL は将来の拡張 | Memory に付ける Environment のスキーマと操作、読取りでの絞り込み、1 台の Worker の保存先としての PostgreSQL の方針、採らなかった案 |
+| [Claim 抽出の粒度調整と Entity ノイズ抑止の修正・検証方針](proposals/claim-granularity-and-entity-noise.md) | 路線 1 で方針合意済み（未実装・プロンプト評価前） | 全 23 件の実測分布と費用対効果比較に基づく路線 1 の採用判断、`plan.txt`（純増 ≤200 B 制約）の改訂方針、実測ゲート（案 A・`contents.txt`）と `prompt_eval` 検証手順 |
 
 ## 判断記録（`decisions/`）
 
