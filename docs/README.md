@@ -67,7 +67,7 @@ flowchart LR
 
 | ドキュメント | ステータス | 扱う内容 |
 | --- | --- | --- |
-| [PostgreSQL 直接接続と Environment 分離による複数環境横断参照の設計](proposals/client-server-temporal-knowledge-graph.md) | 設計検討中 | SQLite / PostgreSQL 統一スキーマでの `Scope × Environment` 分離、横断参照、`pgvector` 任意構成、複数端末同時接続の設計 |
+| [複数の環境での記憶の参照（Environment）と PostgreSQL の保存先の設計](proposals/environment-and-postgresql-backend.md) | Environment は合意済みで未実装。PostgreSQL は将来の拡張 | Memory に付ける Environment のスキーマと操作、読取りでの絞り込み、1 台の Worker の保存先としての PostgreSQL の方針、採らなかった案 |
 
 ## 判断記録（`decisions/`）
 
