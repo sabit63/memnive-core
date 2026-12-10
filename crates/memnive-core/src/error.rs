@@ -96,8 +96,10 @@ pub enum Error {
     StaleWal,
     /// The file is not a core database (`application_id` differs).
     NotCoreDatabase,
-    /// The database was made with a different schema than this build.
+    /// The database has older schema or lexical rules, or different DDL.
     SchemaMismatch,
+    /// The database's schema or lexical rules are newer than this build's.
+    NewerDatabase,
     /// The linked SQLite lacks a required capability.
     SqliteUnsupported(&'static str),
     /// The cancel flag stopped the operation. Committed writes remain.
@@ -141,6 +143,9 @@ impl fmt::Display for Error {
             Self::NotCoreDatabase => f.write_str("the file is not a core database"),
             Self::SchemaMismatch => {
                 f.write_str("the database has a different schema than this build")
+            }
+            Self::NewerDatabase => {
+                f.write_str("the database was made by a newer core than this build")
             }
             Self::SqliteUnsupported(what) => write!(f, "SQLite lacks {what}"),
             Self::Cancelled => f.write_str("the operation was cancelled"),

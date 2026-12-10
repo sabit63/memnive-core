@@ -2,10 +2,10 @@
 
 use super::{Conn, Connections, Core, Database, READERS, sweeper::Sweeper, truncate_wal};
 use crate::error::{Error, Result};
-use crate::schema::{APPLICATION_ID, SCHEMA};
+use crate::schema::{APPLICATION_ID, SCHEMA, SCHEMA_VERSION};
 use crate::text::index::RULES_VERSION;
 use crate::time::system_now_ms;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -121,23 +121,28 @@ pub(super) fn require_application_id(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a database whose schema differs from this build's, whose
-/// full-text indexes were built under other rules, or whose full-text
-/// indexes keep deleted words.
+/// Checks the schema version, stored definitions, lexical rules and FTS5 secure-delete.
 pub(super) fn require_schema(db: &Connection) -> Result<()> {
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| not_a_database(error.into()))?;
+    require_version(version, SCHEMA_VERSION)?;
+
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
     let rows = schema_rows(db).map_err(|error| not_a_database(error.into()))?;
     if rows != schema_rows(&expected)? {
         return Err(Error::SchemaMismatch);
     }
-    // The stored terms are only rebuilt by making the database again.
     let rules: i64 = db
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|error| not_a_database(error.into()))?;
-    if rules != RULES_VERSION {
-        return Err(Error::SchemaMismatch);
-    }
+        .query_row(
+            "SELECT rules_version FROM core_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Corrupt("core_state row is missing"))?;
+    require_version(rules, RULES_VERSION)?;
     // FTS5 reads a setting key as UTF-8 C text, up to its first NUL, and
     // matches it without regard to case; the last matching row wins.
     // `printf('%s', k)` reads the key the same way. Every row it would
@@ -166,8 +171,8 @@ type SchemaRow = (String, String, String, String);
 
 /// Reads the definitions word for word, leaving out SQLite's internal
 /// objects. FTS5 shadow tables are compared too, as this SQLite writes them:
-/// a SQLite that words them differently makes earlier files unopenable
-/// until the schema gets a version and migrations.
+/// a bundled SQLite that words them differently fails earlier files here, so
+/// that update ships with a migration.
 pub(super) fn schema_rows(db: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
     let mut statement = db.prepare(
         r"SELECT type, name, tbl_name, sql FROM sqlite_schema
@@ -181,13 +186,35 @@ pub(super) fn schema_rows(db: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
         .collect()
 }
 
-/// Writes the schema, the application ID and the version of the index rules
-/// in one transaction, before WAL is on. If this stops midway the file stays
-/// empty and the next open starts over.
+/// A version above this build's was written by a newer core; one below it
+/// predates this build's format.
+fn require_version(stored: i64, supported: i64) -> Result<()> {
+    match stored.cmp(&supported) {
+        std::cmp::Ordering::Greater => Err(Error::NewerDatabase),
+        std::cmp::Ordering::Less => Err(Error::SchemaMismatch),
+        std::cmp::Ordering::Equal => Ok(()),
+    }
+}
+
+/// The statements that make a new database: the schema, the `core_state`
+/// row with the lexical rules version, and the header marks. Only the Rust
+/// constants hold the versions.
+pub(super) fn new_database_sql() -> String {
+    format!(
+        "{SCHEMA}
+         INSERT INTO core_state (id, last_write_at, rules_version, restore_id)
+         VALUES (1, 0, {RULES_VERSION}, randomblob(16));
+         PRAGMA application_id = {APPLICATION_ID};
+         PRAGMA user_version = {SCHEMA_VERSION};"
+    )
+}
+
+/// Writes the schema, initial state and header pragmas in one transaction
+/// before enabling WAL. An interrupted creation can start over on the next open.
 fn create_schema(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
-        "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA application_id = {APPLICATION_ID};\n\
-         PRAGMA user_version = {RULES_VERSION};\nCOMMIT;"
+        "BEGIN IMMEDIATE;\n{}\nCOMMIT;",
+        new_database_sql()
     ))?;
     Ok(())
 }
@@ -202,8 +229,9 @@ impl Core {
     /// - [`Error::StaleWal`] if a `-wal` or `-shm` file sits beside a missing
     ///   or empty database.
     /// - [`Error::NotCoreDatabase`] if the file is not a core database.
-    /// - [`Error::SchemaMismatch`] if the existing database has a different
-    ///   schema or was indexed under other lexical rules.
+    /// - [`Error::NewerDatabase`] if the schema or lexical rules version is newer.
+    /// - [`Error::SchemaMismatch`] if either version is older or the DDL differs.
+    /// - [`Error::Corrupt`] if the core state row is missing or FTS5 secure-delete is off.
     /// - [`Error::SqliteUnsupported`] if SQLite lacks FTS5 `secure-delete`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_clock(db_path.as_ref(), system_now_ms)
