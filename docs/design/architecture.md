@@ -326,7 +326,7 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 
 ### 書き出し（`export_memories`）
 
-`export_memories` は Scope の Memory を全属性・全文・会話 ID 付きで `row_id` 順のページで返します。Claim・Topic・Entity・判断・Vector は返さず、取込み先で作り直します（`core` の版をまたぐ移行手段は JSONL のみとし、知識スキーマ変更の影響を断つため）。
+`export_memories` は Scope の Memory を全属性・全文・会話 ID 付きで `row_id` 順のページで返します。Claim・Topic・Entity・判断・Vector は返さず、取込み先で作り直します（JSONL の形を知識スキーマの変更から切り離すため）。公開版の間で `core` を上げるときは、JSONL を使わずに `Core::open` が DB を移行します（[DBの設計](database.md#スキーマ版と互換性)）。
 
 - JSONL の行・ヘッダ・フッタ Hash は呼び出し側が作ります。取込み時は元の入力 ID から作った重複判定キーと会話 ID を付けて `save_many` に渡すと、再取込みで重複せず同じ会話単位で抽出されます。
 - 忘却記録は運ばないため、取込み先に既存する原文・知識は元で忘却済みでも残ります。
@@ -339,7 +339,7 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 `backup` は開いたまま DB 全体の写しを 1 ファイルで作り、`Core::restore` は DB を閉じた状態で写しを戻します。
 
 - 復元のたびにランダムな復元 ID（`restore_id`）を採番するため、復元前に配った `find`・`related`・`profiles`・`profile_history` の cursor と `entity` 準備の札は `CursorExpired`／`Stale` で確実に失効します。
-- 忘却記録を持たないため、復元するとバックアップ後に忘却した内容も戻ります。写しは同じスキーマの `core` でのみ復元できます。
+- 忘却記録を持たないため、復元するとバックアップ後に忘却した内容も戻ります。新しい版の `core` で作った写しは、古い `core` では復元できません（[DBの設計](database.md#スキーマ版と互換性)）。
 - ファイル権限・スナップショット固定・整合性検証・WAL 処理の物理詳細は [DBの設計](database.md#バックアップと復元) を参照してください。
 
 ---
