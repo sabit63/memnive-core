@@ -9,8 +9,8 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 
 # Behavior-neutral idioms adopted from clippy::pedantic, plus restriction
 # lints that keep every unsafe block and lint suppression explained.

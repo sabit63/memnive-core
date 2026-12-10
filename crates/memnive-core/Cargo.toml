@@ -13,7 +13,7 @@ testing = []
 icu_normalizer = "=2.4.0"
 icu_casemap = "=2.4.0"
 icu_properties = "=2.4.0"
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 memnive-ipadic = { path = "../memnive-ipadic" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "backup", "cache", "hooks"] }
 base64 = "=0.23.1"
@@ -30,7 +30,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "macros"] }
 url = "2.5.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [lints]
 workspace = true
