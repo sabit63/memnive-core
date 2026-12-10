@@ -51,14 +51,14 @@
 既存 DB のオープン時と復元時は、次の順に検査します。
 
 1. `PRAGMA application_id` で `core` の DB か確かめます。違えば `NotCoreDatabase` で拒みます。
-2. `PRAGMA user_version` のスキーマ版を、このビルドの `SCHEMA_VERSION`（[schema.rs](../../crates/memnive-core/src/schema.rs)）と比べます。大きければ `NewerDatabase`、小さければ `SchemaMismatch` で拒みます。
+2. `PRAGMA user_version` のスキーマ版を、このビルドの `SCHEMA_VERSION`（[schema.rs](../../crates/memnive-core/src/schema.rs)）と比べます。大きければ `NewerDatabase`、小さければ `SchemaMismatch` で拒みます。大きいかどうかは、接続の設定（`synchronous` など）と復元の整合性検査より前に確かめます。
 3. 表・索引・仮想表などの定義を、このビルドの `schema.sql` から作った定義と照合します。不一致なら `SchemaMismatch` で拒みます（`sqlite_` 内部オブジェクトは対象外）。
 4. `core_state.rules_version` の字句索引の規則版を、このビルドの `RULES_VERSION`（[text/index.rs](../../crates/memnive-core/src/text/index.rs)）と比べます。大きければ `NewerDatabase`、小さければ `SchemaMismatch` で拒みます。`core_state` の行がなければ `Corrupt` で拒みます。
 5. FTS5 の `secure-delete` を確かめます。無効なら `Corrupt` で拒みます。
 
 各検査の決まりは次のとおりです。
 
-- **スキーマ版は定義より先に読みます。** スキーマ版はファイルの先頭部分にあり、表を読まずに取れます。そのため、表の形が違う版の DB でも、定義を照合する前に新旧を判定できます。
+- **スキーマ版は、スキーマを解析する操作より先に読みます。** `application_id` と `user_version` はファイルの先頭部分にあり、SQLite はスキーマを解析せずに読めます。一方、`synchronous`・`page_count`・`journal_mode`・`integrity_check` はスキーマを解析し、解析できなければ失敗します。新しい版の DB は、このビルドの SQLite が解析できない定義を持つことがあります。そのような DB でも SQLite のエラーではなく `NewerDatabase` を返すため、スキーマ版を最初に読みます。
 - **字句索引の規則版も照合します。** 語の境界・正規化・部分語展開・IPADIC・ストップワード・符号化の規則が変わると、検索語が既存の索引に当たらず、結果が黙って減ります。そのため DB の作成時に `RULES_VERSION` を `core_state.rules_version` に書き込み、オープン時と復元時に比べます。規則版の列は定義の照合を通った後に読むため、列が欠けた DB はその前に `SchemaMismatch` になります。
 - **FTS5 の影の表も DDL 文のまま比較します。** 同梱 SQLite の更新で影の表の文が変わると、それまでの DB は `SchemaMismatch` で開けなくなります。そうなる SQLite の更新は、移行を伴うリリースとして扱います（[スキーマ版と互換性](#スキーマ版と互換性)）。
 - **FTS5 の `secure-delete` を検証します。** 2 つの FTS5 索引（`memory_fts`・`knowledge_fts`）で `secure-delete` が有効であることを確かめ、無効なら `Corrupt` で拒みます。FTS5 は設定キーを最初の NUL 文字まで大小区別なしで読み後の行で上書きするため、`secure-delete` と解釈される全行が整数 `1` であることを要求します（Sweeper は自トランザクション内のみ無効にするため、確定済み DB では常に有効です）。
@@ -71,15 +71,18 @@
 - **初回の公開版の DB がスキーマ版 1 です。** 公開までは `schema.sql` を直接書き換え、版は 1 のままにします。公開前に作った DB とバックアップは開けません。中身を移すときは JSONL で書き出して取り込み直します。
 - **保存形式を変える公開版で、スキーマ版を 1 上げます。** 対象は DDL の変更だけではありません。`name_key` の正規化規則、BLOB の形式、列の値の意味のように、保存したデータの読み方が変わる変更も含みます。保存形式が同じリリースでは版を据え置きます。字句索引の規則は、スキーマ版と別に規則版が持ちます。
 - **古い `core` は新しい DB を開きません。** スキーマ版か規則版がこのビルドより大きい DB とバックアップは、`NewerDatabase` で拒みます。呼び出し側は、DB を作り直すのではなく `core` を更新するよう案内できます。
-- **移行は `Core::open` が自動で行い、元に戻しません。** 排他ロックを取った後、読取り接続と Sweeper を始める前に、DB をその場で書き換えます。移行前のバックアップは呼び出し側（Worker）が `Core::backup` で取ります。`Core::restore` は、写しの一時コピーに同じ移行を当ててから DB と入れ替えます。
+- **古い `core` は新しい DB を復元で上書きしません。** 置き換え先の DB のスキーマ版か規則版がこのビルドより大きければ、`Core::restore` は `NewerDatabase` で拒み、何も変えません。古い `core` に戻して写しを復元するときは、新しい版の DB と隣接ファイルを退避してから復元します。
+- **移行は `Core::open` が自動で行い、元に戻しません。** 排他ロックを取った後、読取り接続と Sweeper を始める前に、DB をその場で書き換えます。`Core::restore` は、写しの一時コピーに同じ移行を当ててから DB と入れ替えます。
+- **移行前の写しの取り方は、移行を実装するリリースで決めます。** `Core::backup` は開いた DB にしか使えません。そのため、新しい `core` は移行の後でしか写しを取れず、移行前の写しにはなりません。`Core::open` が移行の前に写しを自動で残すか、呼び出し側が写しの宛先を渡して移行させるかを、そのときに決めます。
 - **古い版からは 1 版ずつ順に移行します。** v1 → v2 → v3 のように、版ごとの移行を順に当てます。v1 以降のどの公開版の DB とバックアップも、今の版まで移行できます。古い版の対応を打ち切るときは、打ち切る版と理由をこの節に書きます。
 - **字句索引の規則が変わったら、索引を作り直して移行します。** スキーマ版の移行を終えた後、規則版が古ければ、今の規則で字句索引を作り直します。規則が何度変わっても作り直しは 1 回で済むため、規則版はスキーマ版と別に持ちます。作り直しは、公開後に初めて規則を変えるリリースで実装します。公開前は作り直しを持たず、規則版の古い DB を `SchemaMismatch` で拒みます（[過剰実装と判断した指摘一覧](../decisions/over-engineering.md#4-検索findテキスト処理)）。
+- **公開版ごとにテスト用 DB を残します。** [tests/fixtures/v1.db](../../crates/memnive-core/tests/fixtures/v1.db) は、すべての表に行を入れたスキーマ版 1 の DB です。`Core::backup` の写しと同じく、WAL を伴わない単一ファイルです。[v1.txt](../../crates/memnive-core/tests/fixtures/v1.txt) は全行の書き出しで、移行の後にデータが残っているかを確かめる期待値です。通常のテストが、期待値との一致、`Core::open` と `Core::restore` が通ること、新しく足した表にも行があることを確かめます。公開までに `schema.sql` を変えたら、`regenerate_v1_fixture` で作り直します（手順は [db/fixture_tests.rs](../../crates/memnive-core/src/db/fixture_tests.rs) の先頭）。公開後は v1 を作り直さず、版を上げるたびにその版のテスト用 DB を足します。
 
 版と定義の検査が返すエラーは次のとおりです。
 
 | DB の状態 | エラー |
 | --- | --- |
-| スキーマ版か規則版が、このビルドより大きい | `NewerDatabase` |
+| スキーマ版か規則版が、このビルドより大きい（復元の置き換え先も含む） | `NewerDatabase` |
 | スキーマ版か規則版が、このビルドより小さい（移行を実装するまで） | `SchemaMismatch` |
 | 版は同じだが、定義が `schema.sql` と違う（外部ツールで書き換えた DB など） | `SchemaMismatch` |
 | `core_state` の行がない、または FTS5 の `secure-delete` が無効 | `Corrupt` |
@@ -211,7 +214,7 @@ Vector の接続先登録・分割・実行・候補組生成の仕様は [知�
 - **原子的な公開**: 一時名で作り終えてからハードリンクで宛先名を付けるため、書きかけの写しは宛先に見えません（ハードリンク非対応 FS には直接作成不可）。宛先に既存ファイルまたは `-journal`・`-wal`・`-shm` がある場合は拒みます。写しは WAL を伴わない単一ファイルです。
 - **復元手順と安全性（`Core::restore`）**:
   1. ロックを取得し、写しを DB と同じフォルダの一時ファイルへコピーして種類の印と整合性を確認します。
-  2. 版と定義を照合し、FTS5 `secure-delete` を検証します。検査の順とエラーはオープン時と同じです（[スキーマと FTS5 の検証](#スキーマと-fts5-の検証)）。
+  2. 版と定義を照合し、FTS5 `secure-delete` を検証します。検査の順とエラーはオープン時と同じです（[スキーマと FTS5 の検証](#スキーマと-fts5-の検証)）。置き換え先の DB が新しい版なら、`NewerDatabase` で拒みます。
   3. 旧 DB の WAL を切り詰めます（ロックを知らない接続が読んでいて切り詰めきれない場合は何も変えず「使用中」で中止）。残存する `-journal`・`-wal`・`-shm` を削除してから入れ替え、古い WAL の誤適用を防ぎます。
   4. **復元 ID の再生成**: 復元のたびにランダムな `restore_id` を生成し、`row_id` の巻き戻りで旧 `find` 等の cursor や `entity` 準備の札が誤一致するのを防ぎます。
   5. **最終記録時刻の引き継ぎ**: `last_write_at` は元 DB と写しの大きい方を使い、復元後の書込みが復元前の記録時点より後になることを保ちます。
@@ -228,4 +231,5 @@ Vector の接続先登録・分割・実行・候補組生成の仕様は [知�
 | 接続・ロック・開く処理・取消し | [db.rs](../../crates/memnive-core/src/db.rs)、[db/open.rs](../../crates/memnive-core/src/db/open.rs)、[cancel.rs](../../crates/memnive-core/src/cancel.rs) |
 | Scope 削除専用スレッド | [db/sweeper.rs](../../crates/memnive-core/src/db/sweeper.rs)、[delete/scopes.rs](../../crates/memnive-core/src/delete/scopes.rs) |
 | バックアップと復元 | [db/backup.rs](../../crates/memnive-core/src/db/backup.rs)、[db/backup/windows.rs](../../crates/memnive-core/src/db/backup/windows.rs) |
+| スキーマ版のテスト用 DB | [db/fixture_tests.rs](../../crates/memnive-core/src/db/fixture_tests.rs)、[tests/fixtures/](../../crates/memnive-core/tests/fixtures) |
 | 字句索引・Unicode・IPADIC | [text/index.rs](../../crates/memnive-core/src/text/index.rs)、[text/words.rs](../../crates/memnive-core/src/text/words.rs)、[text/unicode.rs](../../crates/memnive-core/src/text/unicode.rs)、[text/unicode/casefold.rs](../../crates/memnive-core/src/text/unicode/casefold.rs) |
