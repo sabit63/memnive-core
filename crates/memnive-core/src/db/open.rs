@@ -281,6 +281,11 @@ impl Core {
             // The writer's settings parse the schema; read the header first.
             let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(|error| not_a_database(error.into()))?;
+            // Leave a newer core's WAL untouched when this connection closes.
+            db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )?;
             refuse_newer_schema(&db)?;
         }
         let writer = Conn::writer(path).map_err(not_a_database)?;

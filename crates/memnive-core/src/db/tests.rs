@@ -6,6 +6,7 @@ use crate::schema::{APPLICATION_ID, SCHEMA_VERSION};
 use crate::testing::TestDb;
 use crate::text::index::RULES_VERSION;
 use crate::{FindInput, SaveInput, SearchInput};
+use rusqlite::config::DbConfig;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -205,6 +206,34 @@ fn text_columns_reject_embedded_nul() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn refusing_a_newer_database_preserves_the_wal() {
+    let mut db = TestDb::new();
+    let path = db.db_path();
+    db.close();
+
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    writer
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(writer);
+
+    let wal = beside(&path, "-wal");
+    let main_before = fs::read(&path).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+    assert!(
+        !wal_before.is_empty(),
+        "newer schema version remains in WAL"
+    );
+
+    assert!(matches!(Core::open(&path), Err(Error::NewerDatabase)));
+    assert_eq!(fs::read(&path).unwrap(), main_before);
+    assert_eq!(fs::read(&wal).unwrap(), wal_before);
 }
 
 #[test]
@@ -1317,6 +1346,34 @@ fn the_secure_delete_check_reads_keys_of_a_utf16_database() {
     db.execute_batch("INSERT INTO memory_fts_config(k, v) VALUES ('Secure-Delete', 0)")
         .unwrap();
     assert!(matches!(require_schema(&db), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn text_check_rejects_nul_but_allows_text_in_a_utf16_database() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA encoding = 'UTF-16le'").unwrap();
+    db.execute_batch(&new_database_sql()).unwrap();
+    db.execute_batch("INSERT INTO environment VALUES (zeroblob(16), 0)")
+        .unwrap();
+
+    db.execute(
+        "INSERT INTO environment_info (environment_id, name, os, os_version, known_from)
+         VALUES (zeroblob(16), 'default', 'os', 'version', 0)",
+        [],
+    )
+    .unwrap();
+    let error = db
+        .execute(
+            "INSERT INTO environment_info (environment_id, name, os, os_version, known_from)
+             VALUES (zeroblob(16), ?1, 'os', 'version', 1)",
+            ["with\0nul"],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_extended_error_code(),
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+        "environment_info.name: {error}"
+    );
 }
 
 #[test]

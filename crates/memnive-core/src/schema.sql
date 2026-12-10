@@ -7,11 +7,11 @@ CREATE TABLE environment_info (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     environment_id BLOB NOT NULL REFERENCES environment(environment_id),
     name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64
-        AND instr(CAST(name AS BLOB), x'00') = 0),
+        AND instr(name, char(0)) = 0),
     os TEXT NOT NULL CHECK (length(os) BETWEEN 1 AND 64
-        AND instr(CAST(os AS BLOB), x'00') = 0),
+        AND instr(os, char(0)) = 0),
     os_version TEXT NOT NULL CHECK (length(os_version) BETWEEN 1 AND 64
-        AND instr(CAST(os_version AS BLOB), x'00') = 0),
+        AND instr(os_version, char(0)) = 0),
     known_from INTEGER NOT NULL CHECK (known_from >= 0)
 ) STRICT;
 
@@ -23,20 +23,20 @@ CREATE TABLE memory_input (
     input_id BLOB NOT NULL UNIQUE CHECK (length(input_id) = 16),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     owner TEXT CHECK (owner IS NULL OR (length(owner) BETWEEN 1 AND 128
-        AND instr(CAST(owner AS BLOB), x'00') = 0)),
+        AND instr(owner, char(0)) = 0)),
     occurred_at INTEGER CHECK (occurred_at IS NULL OR occurred_at >= 0),
     saved_at INTEGER NOT NULL CHECK (saved_at >= 0),
     saved_time_zone TEXT NOT NULL CHECK (length(saved_time_zone) BETWEEN 1 AND 64
-        AND instr(CAST(saved_time_zone AS BLOB), x'00') = 0),
+        AND instr(saved_time_zone, char(0)) = 0),
     source_tag TEXT CHECK (source_tag IS NULL OR (length(source_tag) BETWEEN 1 AND 500
-        AND instr(CAST(source_tag AS BLOB), x'00') = 0)),
+        AND instr(source_tag, char(0)) = 0)),
     conversation_id BLOB CHECK (conversation_id IS NULL OR length(conversation_id) = 16),
     dedupe_key BLOB CHECK (dedupe_key IS NULL OR length(dedupe_key) = 32),
     content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
     environment_id BLOB NOT NULL REFERENCES environment(environment_id),
     -- Keep body last so reads of other columns never traverse its overflow pages.
     body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1048576
-        AND instr(CAST(body AS BLOB), x'00') = 0),
+        AND instr(body, char(0)) = 0),
     UNIQUE (scope_id, dedupe_key),
     CHECK ((dedupe_key IS NULL) = (content_hash IS NULL))
 ) STRICT;
@@ -81,7 +81,7 @@ CREATE TABLE scope (
     scope_id BLOB PRIMARY KEY CHECK (length(scope_id) = 16),
     kind TEXT NOT NULL CHECK (kind IN ('global', 'project')),
     name TEXT UNIQUE CHECK (name IS NULL OR (length(name) BETWEEN 1 AND 64
-        AND instr(CAST(name AS BLOB), x'00') = 0)),
+        AND instr(name, char(0)) = 0)),
     created_at INTEGER NOT NULL CHECK (created_at >= 0)
 ) STRICT, WITHOUT ROWID;
 
@@ -90,7 +90,7 @@ CREATE UNIQUE INDEX scope_single_global ON scope(kind) WHERE kind = 'global';
 CREATE TABLE scope_path (
     environment_id BLOB NOT NULL REFERENCES environment(environment_id),
     path TEXT NOT NULL CHECK (length(path) BETWEEN 1 AND 4096
-        AND instr(CAST(path AS BLOB), x'00') = 0),
+        AND instr(path, char(0)) = 0),
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     PRIMARY KEY (environment_id, path)
 ) STRICT, WITHOUT ROWID;
@@ -102,7 +102,7 @@ CREATE TABLE scope_alias (
     kind TEXT NOT NULL CHECK (kind IN
         ('git_remote', 'display_name', 'import_label')),
     value TEXT NOT NULL CHECK (length(value) BETWEEN 1 AND 4096
-        AND instr(CAST(value AS BLOB), x'00') = 0),
+        AND instr(value, char(0)) = 0),
     PRIMARY KEY (kind, value)
 ) STRICT, WITHOUT ROWID;
 
@@ -124,14 +124,14 @@ CREATE TABLE llm_usage (
     stage TEXT NOT NULL CHECK (stage IN ('plan', 'contents', 'entity')),
     target_key BLOB NOT NULL CHECK (length(target_key) = 32),
     provider_id TEXT NOT NULL CHECK (length(provider_id) BETWEEN 1 AND 256
-        AND instr(CAST(provider_id AS BLOB), x'00') = 0),
+        AND instr(provider_id, char(0)) = 0),
     model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 256
-        AND instr(CAST(model_id AS BLOB), x'00') = 0),
+        AND instr(model_id, char(0)) = 0),
     started_at INTEGER NOT NULL CHECK (started_at >= 0),
     duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
     result TEXT NOT NULL CHECK (result IN ('completed', 'failed')),
     failure_reason TEXT CHECK (failure_reason IS NULL OR (length(failure_reason) BETWEEN 1 AND 64
-        AND instr(CAST(failure_reason AS BLOB), x'00') = 0)),
+        AND instr(failure_reason, char(0)) = 0)),
     input_tokens INTEGER CHECK (input_tokens >= 0),
     output_tokens INTEGER CHECK (output_tokens >= 0),
     cached_input_tokens INTEGER CHECK (cached_input_tokens >= 0),
@@ -157,7 +157,7 @@ CREATE TABLE claim (
     group_id BLOB NOT NULL CHECK (length(group_id) = 16),
     section_row_id INTEGER REFERENCES section(row_id),
     text TEXT NOT NULL CHECK (length(CAST(text AS BLOB)) BETWEEN 1 AND 16384
-        AND instr(CAST(text AS BLOB), x'00') = 0),
+        AND instr(text, char(0)) = 0),
     position TEXT CHECK (position IN ('asserted', 'proposed', 'planned',
         'approved', 'performed', 'withdrawn', 'unconfirmed')),
     environment_id BLOB REFERENCES environment(environment_id),
@@ -184,7 +184,7 @@ CREATE TABLE claim_time (
     axis TEXT NOT NULL CHECK (axis IN
         ('valid_from', 'valid_to', 'occurred_from', 'occurred_to')),
     kind TEXT NOT NULL CHECK (kind IN ('unknown', 'unbounded', 'absolute', 'relative')),
-    value TEXT CHECK (value IS NULL OR (instr(CAST(value AS BLOB), x'00') = 0)),
+    value TEXT CHECK (value IS NULL OR (instr(value, char(0)) = 0)),
     basis_position INTEGER,
     offset_days INTEGER,
     resolved_at INTEGER,
@@ -205,7 +205,7 @@ CREATE TABLE topic (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     section_row_id INTEGER NOT NULL REFERENCES section(row_id),
     title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 512
-        AND instr(CAST(title AS BLOB), x'00') = 0),
+        AND instr(title, char(0)) = 0),
     category TEXT NOT NULL CHECK (category IN ('episodic', 'semantic', 'procedural')),
     environment_id BLOB REFERENCES environment(environment_id),
     known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0),
@@ -229,10 +229,10 @@ CREATE TABLE entity (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     section_row_id INTEGER NOT NULL REFERENCES section(row_id),
     name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512
-        AND instr(CAST(name AS BLOB), x'00') = 0),
-    name_key TEXT NOT NULL CHECK (instr(CAST(name_key AS BLOB), x'00') = 0),
+        AND instr(name, char(0)) = 0),
+    name_key TEXT NOT NULL CHECK (instr(name_key, char(0)) = 0),
     description TEXT CHECK (description IS NULL OR (length(CAST(description AS BLOB)) BETWEEN 1 AND 16384
-        AND instr(CAST(description AS BLOB), x'00') = 0)),
+        AND instr(description, char(0)) = 0)),
     environment_id BLOB REFERENCES environment(environment_id),
     known_from INTEGER CHECK (known_from IS NULL OR known_from >= 0),
     CHECK ((known_from IS NULL) = (environment_id IS NULL))
@@ -308,8 +308,8 @@ CREATE TABLE entity_profile_name (
     profile_row_id INTEGER NOT NULL REFERENCES entity_profile(row_id),
     creator_entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512
-        AND instr(CAST(name AS BLOB), x'00') = 0),
-    name_key TEXT NOT NULL CHECK (instr(CAST(name_key AS BLOB), x'00') = 0),
+        AND instr(name, char(0)) = 0),
+    name_key TEXT NOT NULL CHECK (instr(name_key, char(0)) = 0),
     known_from INTEGER NOT NULL CHECK (known_from >= 0),
     known_to INTEGER CHECK (known_to IS NULL OR known_to >= known_from)
 ) STRICT;
@@ -367,9 +367,9 @@ CREATE INDEX extraction_chunk_by_claim ON extraction_chunk_claim(claim_row_id);
 CREATE TABLE llm_batch (
     submission_id BLOB PRIMARY KEY CHECK (length(submission_id) = 16),
     provider_id TEXT NOT NULL CHECK (length(provider_id) BETWEEN 1 AND 256
-        AND instr(CAST(provider_id AS BLOB), x'00') = 0),
+        AND instr(provider_id, char(0)) = 0),
     model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 256
-        AND instr(CAST(model_id AS BLOB), x'00') = 0),
+        AND instr(model_id, char(0)) = 0),
     state TEXT NOT NULL CHECK (state IN ('unknown', 'submitted', 'deleting')),
     cancel_requested INTEGER NOT NULL CHECK (cancel_requested IN (0, 1)),
     receipt BLOB,
@@ -440,7 +440,7 @@ CREATE TABLE llm_request_reference (
 CREATE INDEX llm_request_by_reference ON llm_request_reference(kind,record_row_id);
 
 CREATE TABLE llm_retry_reference (
-    stage TEXT NOT NULL CHECK (instr(CAST(stage AS BLOB), x'00') = 0),
+    stage TEXT NOT NULL CHECK (instr(stage, char(0)) = 0),
     scope_id BLOB NOT NULL, target_key BLOB NOT NULL, chunk_index INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('claim', 'entity')), record_row_id INTEGER NOT NULL,
     PRIMARY KEY (stage,scope_id,target_key,chunk_index,kind,record_row_id),
