@@ -4,17 +4,19 @@
 mod windows;
 
 use super::open::{
-    LockFile, beside, is_new, refuse_symbolic_link, require_application_id, require_schema,
-    require_sqlite_features, temporary_beside,
+    LockFile, beside, is_new, not_a_database, refuse_newer_schema, refuse_symbolic_link,
+    require_application_id, require_schema, require_sqlite_features, temporary_beside,
 };
 use super::{Core, core_state, truncate_wal};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
+use crate::schema::SCHEMA_VERSION;
+use crate::text::index::RULES_VERSION;
 #[cfg(not(windows))]
 use create_temporary as create_private;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -208,7 +210,8 @@ impl Core {
     ///   replace is not a core database.
     /// - [`Error::Corrupt`] if the backup fails SQLite's integrity check,
     ///   is missing its core state row or has FTS5 secure-delete turned off.
-    /// - [`Error::NewerDatabase`] if the backup's schema or lexical rules version is newer.
+    /// - [`Error::NewerDatabase`] if the backup or the database it would replace
+    ///   was created by a newer core.
     /// - [`Error::SchemaMismatch`] if either version is older or the DDL differs.
     /// - If the old database is damaged and cannot be read, restore fails.
     ///   Move it and any `-wal`, `-shm`, or `-journal` files aside before
@@ -263,6 +266,28 @@ fn old_database_error(error: Error) -> Error {
     }
 }
 
+/// Refuses to replace a database a newer core wrote: a newer schema, or the
+/// same schema with newer lexical rules.
+fn refuse_newer_destination(db: &Connection) -> Result<()> {
+    refuse_newer_schema(db)?;
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| not_a_database(error.into()))?;
+    if version == SCHEMA_VERSION {
+        let rules: Option<i64> = db
+            .query_row(
+                "SELECT rules_version FROM core_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if rules.is_some_and(|rules| rules > RULES_VERSION) {
+            return Err(Error::NewerDatabase);
+        }
+    }
+    Ok(())
+}
+
 fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: File) -> Result<()> {
     io::copy(&mut source, &mut copy)?;
     copy.sync_all()?;
@@ -270,6 +295,7 @@ fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: Fi
 
     let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     require_application_id(&copy)?;
+    refuse_newer_schema(&copy)?;
     require_integrity(&copy)?;
     require_schema(&copy)?;
     leave_wal(&copy)?;
@@ -282,6 +308,7 @@ fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: Fi
         // Closing the old connection after a failed rewrite must not checkpoint it.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         require_application_id(&db).map_err(old_database_error)?;
+        refuse_newer_destination(&db).map_err(old_database_error)?;
         Some(db)
     };
     let last_write_at = match &old_db {

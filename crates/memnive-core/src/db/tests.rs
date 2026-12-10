@@ -7,6 +7,7 @@ use crate::testing::TestDb;
 use crate::text::index::RULES_VERSION;
 use crate::{FindInput, SaveInput, SearchInput};
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Sender};
 
@@ -102,6 +103,18 @@ fn restore_leftovers(db: &TestDb) -> usize {
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.starts_with(".restore-"))
         .count()
+}
+
+fn make_newer_unparseable_database(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "PRAGMA user_version = {}; \
+             PRAGMA writable_schema = ON; \
+             UPDATE sqlite_schema SET sql = sql || ' FUTURE_SYNTAX' WHERE name = 'scope';",
+            SCHEMA_VERSION + 1
+        ))
+        .unwrap();
 }
 
 fn restore_id(db: &TestDb) -> [u8; 16] {
@@ -1195,6 +1208,70 @@ fn open_and_restore_reject_incompatible_versions_and_missing_state() {
     for error in errors_after("DELETE FROM core_state") {
         assert!(matches!(error, Error::Corrupt(_)), "{error:?}");
     }
+}
+
+#[test]
+fn open_and_restore_refuse_a_newer_unparseable_copy_and_keep_the_old_database() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let kept = db.memory(scope, "still here");
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    db.close();
+
+    make_newer_unparseable_database(&copy);
+    assert!(matches!(Core::open(&copy), Err(Error::NewerDatabase)));
+
+    let original = fs::read(db.db_path()).unwrap();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::NewerDatabase)
+    ));
+    assert_eq!(fs::read(db.db_path()).unwrap(), original);
+    assert_eq!(restore_leftovers(&db), 0);
+
+    db.reopen();
+    assert!(db.memory_row(kept).is_some());
+}
+
+#[test]
+fn restore_refuses_a_newer_unparseable_destination_without_changing_its_bytes() {
+    let mut db = TestDb::new();
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    db.close();
+
+    make_newer_unparseable_database(&db.db_path());
+    let original = fs::read(db.db_path()).unwrap();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::NewerDatabase)
+    ));
+    assert_eq!(fs::read(db.db_path()).unwrap(), original);
+    assert_eq!(restore_leftovers(&db), 0);
+}
+
+#[test]
+fn restore_refuses_a_destination_with_newer_rules_without_changing_its_bytes() {
+    let mut db = TestDb::new();
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    db.close();
+
+    Connection::open(db.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE core_state SET rules_version = ? WHERE id = 1",
+            [RULES_VERSION + 1],
+        )
+        .unwrap();
+    let original = fs::read(db.db_path()).unwrap();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::NewerDatabase)
+    ));
+    assert_eq!(fs::read(db.db_path()).unwrap(), original);
+    assert_eq!(restore_leftovers(&db), 0);
 }
 
 #[test]

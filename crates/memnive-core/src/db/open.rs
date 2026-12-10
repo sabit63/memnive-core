@@ -121,6 +121,28 @@ pub(super) fn require_application_id(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a core database whose schema version is newer than this build's.
+///
+/// Reads only the file header, which SQLite reads without parsing the
+/// schema. Call it before anything that parses the schema: a newer core may
+/// write definitions this SQLite cannot parse. Any other file passes, so that
+/// an interrupted creation, empty again, starts over.
+pub(super) fn refuse_newer_schema(db: &Connection) -> Result<()> {
+    let application_id: i64 = db
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(|error| not_a_database(error.into()))?;
+    if application_id != APPLICATION_ID {
+        return Ok(());
+    }
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| not_a_database(error.into()))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::NewerDatabase);
+    }
+    Ok(())
+}
+
 /// Checks the schema version, stored definitions, lexical rules and FTS5 secure-delete.
 pub(super) fn require_schema(db: &Connection) -> Result<()> {
     let version: i64 = db
@@ -254,6 +276,12 @@ impl Core {
                 .create(true)
                 .truncate(false)
                 .open(path)?;
+        }
+        if !new {
+            // The writer's settings parse the schema; read the header first.
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|error| not_a_database(error.into()))?;
+            refuse_newer_schema(&db)?;
         }
         let writer = Conn::writer(path).map_err(not_a_database)?;
         if !new {
