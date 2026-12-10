@@ -1,12 +1,14 @@
-use super::open::{beside, require_schema, schema_rows};
+use super::open::{beside, new_database_sql, require_schema, schema_rows};
 use super::sweeper::sweep_batch;
 use super::*;
 use crate::delete::scopes::Batch;
-use crate::schema::APPLICATION_ID;
+use crate::schema::{APPLICATION_ID, SCHEMA_VERSION};
 use crate::testing::TestDb;
 use crate::text::index::RULES_VERSION;
 use crate::{FindInput, SaveInput, SearchInput};
+use rusqlite::config::DbConfig;
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Sender};
 
@@ -104,6 +106,18 @@ fn restore_leftovers(db: &TestDb) -> usize {
         .count()
 }
 
+fn make_newer_unparseable_database(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "PRAGMA user_version = {}; \
+             PRAGMA writable_schema = ON; \
+             UPDATE sqlite_schema SET sql = sql || ' FUTURE_SYNTAX' WHERE name = 'scope';",
+            SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+}
+
 fn restore_id(db: &TestDb) -> [u8; 16] {
     db.read(&Cancel::new(), |reader| Ok(core_state(reader)?.restore_id))
         .unwrap()
@@ -119,7 +133,11 @@ fn mode(path: &Path) -> u32 {
 fn a_new_database_has_the_schema_application_id_and_wal() {
     let db = TestDb::new();
     assert_eq!(db.query_i64("PRAGMA application_id"), APPLICATION_ID);
-    assert_eq!(db.query_i64("PRAGMA user_version"), RULES_VERSION);
+    assert_eq!(db.query_i64("PRAGMA user_version"), SCHEMA_VERSION);
+    assert_eq!(
+        db.query_i64("SELECT rules_version FROM core_state WHERE id = 1"),
+        RULES_VERSION
+    );
     assert_eq!(db.count("core_state"), 1);
     let mode_name = db
         .read(&Cancel::new(), |reader| {
@@ -132,6 +150,90 @@ fn a_new_database_has_the_schema_application_id_and_wal() {
         assert_eq!(mode(&db.db_path()), 0o600);
         assert_eq!(mode(&beside(&db.db_path(), ".lock")), 0o600);
     }
+}
+
+#[test]
+fn text_columns_reject_embedded_nul() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let memory = db.memory(scope, "memory");
+    let claim = db.claim(scope, "claim", &[memory]);
+    let _ = db.topic(scope, "topic", &[claim]);
+    let _ = db.entity(scope, "entity", Some("description"), &[(claim, true)]);
+
+    db.write(&Cancel::new(), |writer| {
+        writer.execute_batch(
+            "INSERT INTO scope_path SELECT environment_id, '/path', scope_id FROM memory_input;
+             INSERT INTO scope_alias SELECT scope_id, 'display_name', 'alias' FROM scope;
+             UPDATE claim_time SET kind = 'absolute', value = '2026-01-01', basis_position = 0;
+             INSERT INTO llm_usage (batch, call_id, scope_id, stage, target_key, provider_id,
+                                    model_id, started_at, duration_ms, result, failure_reason)
+             SELECT 0, randomblob(16), scope_id, 'plan', zeroblob(32), 'provider', 'model',
+                    0, 1, 'failed', 'failure' FROM scope;
+             INSERT INTO llm_batch (submission_id, provider_id, model_id, state, cancel_requested,
+                                    started_at, expires_at)
+             VALUES (randomblob(16), 'provider', 'model', 'unknown', 0, 0, 1);
+             INSERT INTO llm_retry_count
+             SELECT 'plan', scope_id, zeroblob(32), 0, zeroblob(32), zeroblob(32), 1 FROM scope;
+             INSERT INTO llm_retry_reference
+             SELECT stage, scope_id, target_key, chunk_index, 'claim', 1 FROM llm_retry_count;",
+        )?;
+        for (table, columns) in [
+            ("environment_info", &["name", "os", "os_version"][..]),
+            ("memory_input", &["saved_time_zone"]),
+            ("scope", &["name"]),
+            ("scope_path", &["path"]),
+            ("scope_alias", &["value"]),
+            ("llm_usage", &["provider_id", "model_id", "failure_reason"]),
+            ("claim", &["text"]),
+            ("claim_time", &["value"]),
+            ("topic", &["title"]),
+            ("entity", &["name", "name_key", "description"]),
+            ("entity_profile_name", &["name", "name_key"]),
+            ("llm_batch", &["provider_id", "model_id"]),
+            ("llm_retry_reference", &["stage"]),
+        ] {
+            for column in columns {
+                let sql = format!("UPDATE {table} SET {column} = {column} || ?1");
+                let error = writer.execute(&sql, ["\0suffix"]).expect_err(&sql);
+                assert_eq!(
+                    error.sqlite_extended_error_code(),
+                    Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+                    "{table}.{column}: {error}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn refusing_a_newer_database_preserves_the_wal() {
+    let mut db = TestDb::new();
+    let path = db.db_path();
+    db.close();
+
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    writer
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(writer);
+
+    let wal = beside(&path, "-wal");
+    let main_before = fs::read(&path).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+    assert!(
+        !wal_before.is_empty(),
+        "newer schema version remains in WAL"
+    );
+
+    assert!(matches!(Core::open(&path), Err(Error::NewerDatabase)));
+    assert_eq!(fs::read(&path).unwrap(), main_before);
+    assert_eq!(fs::read(&wal).unwrap(), wal_before);
 }
 
 #[test]
@@ -570,21 +672,6 @@ fn opening_refuses_a_database_with_another_schema() {
     Connection::open(db.db_path())
         .unwrap()
         .execute_batch("CREATE TABLE extra (x)")
-        .unwrap();
-
-    assert!(matches!(
-        Core::open(db.db_path()),
-        Err(Error::SchemaMismatch)
-    ));
-}
-
-#[test]
-fn opening_refuses_a_database_indexed_under_other_rules() {
-    let mut db = TestDb::new();
-    db.close();
-    Connection::open(db.db_path())
-        .unwrap()
-        .execute_batch(&format!("PRAGMA user_version = {}", RULES_VERSION - 1))
         .unwrap();
 
     assert!(matches!(
@@ -1101,26 +1188,118 @@ fn a_restore_refuses_a_copy_with_another_schema_and_keeps_the_old_one() {
 }
 
 #[test]
-fn a_restore_refuses_a_copy_indexed_under_other_rules_and_keeps_the_old_one() {
+fn open_and_restore_reject_incompatible_versions_and_missing_state() {
+    fn errors_after(change: &str) -> [Error; 2] {
+        let mut db = TestDb::new();
+        let scope = db.scope("project");
+        let copy = db.directory().join("copy.db");
+        db.backup(&copy, &Cancel::new()).unwrap();
+        let kept = db.memory(scope, "written after the backup");
+        db.close();
+
+        Connection::open(&copy)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let restored = Core::restore(db.db_path(), &copy).expect_err(change);
+        db.reopen();
+        assert!(db.memory_row(kept).is_some());
+        assert_eq!(restore_leftovers(&db), 0);
+        let opened = Core::open(&copy).expect_err(change);
+        [opened, restored]
+    }
+
+    for change in [
+        format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1),
+        format!(
+            "UPDATE core_state SET rules_version = {}",
+            RULES_VERSION + 1
+        ),
+    ] {
+        for error in errors_after(&change) {
+            assert!(matches!(error, Error::NewerDatabase), "{change}: {error:?}");
+        }
+    }
+    for change in [
+        format!("PRAGMA user_version = {}", SCHEMA_VERSION - 1),
+        format!(
+            "UPDATE core_state SET rules_version = {}",
+            RULES_VERSION - 1
+        ),
+    ] {
+        for error in errors_after(&change) {
+            assert!(
+                matches!(error, Error::SchemaMismatch),
+                "{change}: {error:?}"
+            );
+        }
+    }
+    for error in errors_after("DELETE FROM core_state") {
+        assert!(matches!(error, Error::Corrupt(_)), "{error:?}");
+    }
+}
+
+#[test]
+fn open_and_restore_refuse_a_newer_unparseable_copy_and_keep_the_old_database() {
     let mut db = TestDb::new();
-    let scope = db.scope("p");
+    let scope = db.scope("project");
+    let kept = db.memory(scope, "still here");
     let copy = db.directory().join("copy.db");
     db.backup(&copy, &Cancel::new()).unwrap();
-    let kept = db.memory(scope, "written after the backup");
     db.close();
 
-    Connection::open(&copy)
-        .unwrap()
-        .execute_batch(&format!("PRAGMA user_version = {}", RULES_VERSION + 1))
-        .unwrap();
-    let result = Core::restore(db.db_path(), &copy);
-    assert!(
-        matches!(result, Err(Error::SchemaMismatch)),
-        "got {result:?}"
-    );
+    make_newer_unparseable_database(&copy);
+    assert!(matches!(Core::open(&copy), Err(Error::NewerDatabase)));
+
+    let original = fs::read(db.db_path()).unwrap();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::NewerDatabase)
+    ));
+    assert_eq!(fs::read(db.db_path()).unwrap(), original);
+    assert_eq!(restore_leftovers(&db), 0);
 
     db.reopen();
     assert!(db.memory_row(kept).is_some());
+}
+
+#[test]
+fn restore_refuses_a_newer_unparseable_destination_without_changing_its_bytes() {
+    let mut db = TestDb::new();
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    db.close();
+
+    make_newer_unparseable_database(&db.db_path());
+    let original = fs::read(db.db_path()).unwrap();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::NewerDatabase)
+    ));
+    assert_eq!(fs::read(db.db_path()).unwrap(), original);
+    assert_eq!(restore_leftovers(&db), 0);
+}
+
+#[test]
+fn restore_refuses_a_destination_with_newer_rules_without_changing_its_bytes() {
+    let mut db = TestDb::new();
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &Cancel::new()).unwrap();
+    db.close();
+
+    Connection::open(db.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE core_state SET rules_version = ? WHERE id = 1",
+            [RULES_VERSION + 1],
+        )
+        .unwrap();
+    let original = fs::read(db.db_path()).unwrap();
+    assert!(matches!(
+        Core::restore(db.db_path(), &copy),
+        Err(Error::NewerDatabase)
+    ));
+    assert_eq!(fs::read(db.db_path()).unwrap(), original);
     assert_eq!(restore_leftovers(&db), 0);
 }
 
@@ -1161,15 +1340,40 @@ fn a_restore_refuses_a_copy_with_a_missing_or_reshaped_fts_shadow_table() {
 #[test]
 fn the_secure_delete_check_reads_keys_of_a_utf16_database() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(&format!(
-        "PRAGMA encoding = 'UTF-16le'; {} PRAGMA user_version = {RULES_VERSION};",
-        crate::schema::SCHEMA
-    ))
-    .unwrap();
+    db.execute_batch("PRAGMA encoding = 'UTF-16le'").unwrap();
+    db.execute_batch(&new_database_sql()).unwrap();
     require_schema(&db).unwrap();
     db.execute_batch("INSERT INTO memory_fts_config(k, v) VALUES ('Secure-Delete', 0)")
         .unwrap();
     assert!(matches!(require_schema(&db), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn text_check_rejects_nul_but_allows_text_in_a_utf16_database() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA encoding = 'UTF-16le'").unwrap();
+    db.execute_batch(&new_database_sql()).unwrap();
+    db.execute_batch("INSERT INTO environment VALUES (zeroblob(16), 0)")
+        .unwrap();
+
+    db.execute(
+        "INSERT INTO environment_info (environment_id, name, os, os_version, known_from)
+         VALUES (zeroblob(16), 'default', 'os', 'version', 0)",
+        [],
+    )
+    .unwrap();
+    let error = db
+        .execute(
+            "INSERT INTO environment_info (environment_id, name, os, os_version, known_from)
+             VALUES (zeroblob(16), ?1, 'os', 'version', 1)",
+            ["with\0nul"],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_extended_error_code(),
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+        "environment_info.name: {error}"
+    );
 }
 
 #[test]

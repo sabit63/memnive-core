@@ -52,7 +52,7 @@ impl KnowledgeText {
 /// The version of the rules for turning text into index terms with Unicode
 /// word boundaries, NFKC_Casefold, IPADIC analysis, joined word parts, stop
 /// words and token encoding. A database keeps the version it was indexed under
-/// in `PRAGMA user_version` and is refused under another, since its stored
+/// in `core_state.rules_version` and is refused under another, since its stored
 /// terms would no longer meet the terms of a query. Raise it whenever
 /// [`index_terms`] can give another result for some text.
 pub(crate) const RULES_VERSION: i64 = 2;

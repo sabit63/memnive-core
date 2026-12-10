@@ -658,4 +658,6 @@ fn cancelled_or(error: Error, cancel: &Cancel) -> Error {
 }
 
 #[cfg(test)]
+mod fixture_tests;
+#[cfg(test)]
 mod tests;
