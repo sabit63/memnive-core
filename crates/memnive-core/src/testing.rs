@@ -228,7 +228,7 @@ impl TestDb {
         Self::with_clock(system_now_ms)
     }
 
-    fn with_clock(record_clock: fn() -> i64) -> Self {
+    pub(crate) fn with_clock(record_clock: fn() -> i64) -> Self {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-db")
             .join(uuid::Uuid::new_v4().to_string());
@@ -344,7 +344,10 @@ impl TestDb {
     }
 
     fn scope_of_kind(&self, kind: &str, name: &str) -> ScopeId {
-        let scope_id = ScopeId::random();
+        self.scope_with_id(ScopeId::random(), kind, name)
+    }
+
+    pub(crate) fn scope_with_id(&self, scope_id: ScopeId, kind: &str, name: &str) -> ScopeId {
         self.put(|w| {
             w.execute(
                 "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, ?, ?)",
@@ -363,7 +366,10 @@ impl TestDb {
     /// Saves a Memory and indexes its body.
     #[must_use]
     pub fn memory_with(&self, memory: &TestMemory<'_>) -> InputId {
-        let input_id = InputId::random();
+        self.memory_with_id(InputId::random(), memory)
+    }
+
+    pub(crate) fn memory_with_id(&self, input_id: InputId, memory: &TestMemory<'_>) -> InputId {
         self.put(|w| {
             w.execute(
                 "INSERT INTO memory_input(input_id, scope_id, owner, body, occurred_at, \
@@ -432,7 +438,10 @@ impl TestDb {
     /// Panics if the Claim has no evidence.
     #[must_use]
     pub fn claim_with(&self, claim: &TestClaim<'_>) -> ClaimId {
-        let claim_id = ClaimId::random();
+        self.claim_with_id(ClaimId::random(), claim)
+    }
+
+    pub(crate) fn claim_with_id(&self, claim_id: ClaimId, claim: &TestClaim<'_>) -> ClaimId {
         let first = *claim.evidence.first().expect("a Claim cites evidence");
         let group_id = self.group_of(first);
         self.put(|w| {
