@@ -106,9 +106,7 @@ pub enum Error {
     Cancelled,
     /// A Scope ID that the database does not know.
     UnknownScope,
-    /// The Global Scope cannot be deleted; clear it instead.
-    GlobalScopeUndeletable,
-    /// A second Global Scope, a duplicate name or alias, or a project path already in use.
+    /// A duplicate name or alias, or a project path already in use.
     ScopeConflict,
     /// A field of the input is out of range.
     Invalid(Invalid),
@@ -150,7 +148,6 @@ impl fmt::Display for Error {
             Self::SqliteUnsupported(what) => write!(f, "SQLite lacks {what}"),
             Self::Cancelled => f.write_str("the operation was cancelled"),
             Self::UnknownScope => f.write_str("unknown Scope"),
-            Self::GlobalScopeUndeletable => f.write_str("the Global Scope cannot be deleted"),
             Self::ScopeConflict => f.write_str("the Scope conflicts with an existing Scope"),
             Self::Invalid(invalid) => invalid.fmt(f),
             Self::Conflict => f.write_str("the dedupe key was reused with different content"),

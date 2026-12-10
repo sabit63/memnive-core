@@ -360,7 +360,7 @@ fn regenerate_v1_fixture() {
     .unwrap();
     let global = db.global_scope();
     let survey = db.scope("survey");
-    let lab = db.scope_with_id(ScopeId::from_bytes([11; 16]), "project", "lab");
+    let lab = db.scope_with_id(ScopeId::from_bytes([11; 16]), "lab");
     for (scope, name) in [(global, "global"), (survey, "survey"), (lab, "lab")] {
         db.update_scope(
             scope,

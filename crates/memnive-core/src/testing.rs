@@ -331,27 +331,23 @@ impl TestDb {
         self.query_i64("SELECT last_write_at FROM core_state WHERE id = 1")
     }
 
-    /// Creates a Project Scope.
+    /// Creates a Scope.
     #[must_use]
     pub fn scope(&self, name: &str) -> ScopeId {
-        self.scope_of_kind("project", name)
+        self.scope_with_id(ScopeId::random(), name)
     }
 
     /// Creates the Global Scope.
     #[must_use]
     pub fn global_scope(&self) -> ScopeId {
-        self.scope_of_kind("global", "global")
+        self.scope("global")
     }
 
-    fn scope_of_kind(&self, kind: &str, name: &str) -> ScopeId {
-        self.scope_with_id(ScopeId::random(), kind, name)
-    }
-
-    pub(crate) fn scope_with_id(&self, scope_id: ScopeId, kind: &str, name: &str) -> ScopeId {
+    pub(crate) fn scope_with_id(&self, scope_id: ScopeId, name: &str) -> ScopeId {
         self.put(|w| {
             w.execute(
-                "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, ?, ?)",
-                params![scope_id, kind, name, w.now()],
+                "INSERT INTO scope(scope_id, name, created_at) VALUES (?, ?, ?)",
+                params![scope_id, name, w.now()],
             )
         });
         scope_id

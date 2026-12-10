@@ -5,8 +5,8 @@ mod common;
 use common::FixedEmbedder;
 use memnive_core::{
     CallId, Cancel, Core, Error, FindInput, GeneratorId, LlmCallResult, LlmUsageRecord,
-    LlmWorkQuery, Period, SaveInput, SaveManyOutcome, ScopeId, ScopeKind, Stage, TargetId,
-    TargetKey, VectorPolicy, VectorStep, VectorStepOutcome, VectorSubject, VectorTarget,
+    LlmWorkQuery, Period, SaveInput, SaveManyOutcome, ScopeId, Stage, TargetId, TargetKey,
+    VectorPolicy, VectorStep, VectorStepOutcome, VectorSubject, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -122,9 +122,7 @@ fn a_forgotten_memory_leaves_no_trace_and_its_key_can_be_used_again() {
     let mut db = Fixture::new("forget");
     let cancel = Cancel::new();
     let core = db.core();
-    let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
-        .unwrap();
+    let scope = core.create_scope("harbor", &[], &[], &cancel).unwrap();
 
     let secret = SaveInput {
         dedupe_key: Some(b"request-1".to_vec()),
@@ -186,12 +184,9 @@ fn scopes_keep_their_records_apart_until_they_are_deleted() {
     let db = Fixture::new("scopes");
     let cancel = Cancel::new();
     let core = db.core();
-    let global = core
-        .create_scope(ScopeKind::Global, "global", &[], &[], &cancel)
-        .unwrap();
+    let global = core.create_scope("global", &[], &[], &cancel).unwrap();
     let project = core
         .create_scope(
-            ScopeKind::Project,
             "harbor",
             &[],
             &[memnive_core::ScopePath {
@@ -236,25 +231,21 @@ fn scopes_keep_their_records_apart_until_they_are_deleted() {
     };
     assert!(core.get(global, in_project, &cancel).unwrap().is_none());
 
+    assert_eq!(core.delete_scope(global, &cancel).unwrap(), 1);
+    db.wait_for_scope_deletions(&cancel);
     assert!(matches!(
-        core.delete_scope(global, &cancel),
-        Err(Error::GlobalScopeUndeletable)
+        core.get(global, in_global, &cancel),
+        Err(Error::UnknownScope)
     ));
     assert_eq!(core.delete_scope(project, &cancel).unwrap(), 1);
     assert!(matches!(
         core.get(project, in_project, &cancel),
         Err(Error::UnknownScope)
     ));
-    assert!(core.get(global, in_global, &cancel).unwrap().is_some());
-    assert!(db.files_contain(b"kelpforest"), "the Global copy stays");
-
-    db.wait_for_scope_deletions(&cancel);
-    assert_eq!(core.clear_scope(global, &cancel).unwrap(), 1);
     db.wait_for_scope_deletions(&cancel);
     assert!(!db.files_contain(b"kelpforest"));
     let scopes = core.list_scopes(&cancel).unwrap();
-    assert_eq!(scopes.len(), 1);
-    assert_eq!(scopes[0].id, global);
+    assert!(scopes.is_empty());
 }
 
 #[test]
@@ -267,7 +258,7 @@ fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
         path: "/work/cormorant".into(),
     }];
     let scope = core
-        .create_scope(ScopeKind::Project, "cormorant", &[], &paths, &cancel)
+        .create_scope("cormorant", &[], &paths, &cancel)
         .unwrap();
     let old = core
         .save(&input(scope, "driftwoodarchive"), &cancel)
@@ -327,9 +318,7 @@ fn a_cleared_scope_accepts_saves_while_its_old_records_are_discarded() {
         core.get(scope, new, &cancel).unwrap().unwrap().body,
         "sanderlings"
     );
-    let empty = core
-        .create_scope(ScopeKind::Project, "empty", &[], &[], &cancel)
-        .unwrap();
+    let empty = core.create_scope("empty", &[], &[], &cancel).unwrap();
     assert_eq!(core.clear_scope(empty, &cancel).unwrap(), 0);
     assert_eq!(core.pending_scope_deletions(&cancel).unwrap(), 0);
 }
@@ -339,12 +328,8 @@ fn scope_deletion_finishes_after_the_database_is_reopened() {
     let mut db = Fixture::new("resume-scope-deletion");
     let cancel = Cancel::new();
     let core = db.core();
-    let scope = core
-        .create_scope(ScopeKind::Project, "remove", &[], &[], &cancel)
-        .unwrap();
-    let keep = core
-        .create_scope(ScopeKind::Project, "keep", &[], &[], &cancel)
-        .unwrap();
+    let scope = core.create_scope("remove", &[], &[], &cancel).unwrap();
+    let keep = core.create_scope("keep", &[], &[], &cancel).unwrap();
     let old = vec![input(scope, "wigeonarchive"); 501];
     let count = core.save_many(&old, &cancel).unwrap().len();
     assert!(db.files_contain(b"wigeonarchive"));
@@ -368,9 +353,7 @@ fn a_response_prepared_before_a_rebuild_is_refused_after_it() {
     let db = Fixture::new("rebuild");
     let cancel = Cancel::new();
     let core = db.core();
-    let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
-        .unwrap();
+    let scope = core.create_scope("harbor", &[], &[], &cancel).unwrap();
     let conversation = ConversationId::from_bytes([7; 16]);
     core.save(
         &SaveInput {
@@ -443,9 +426,7 @@ fn a_reset_extraction_never_accepts_a_ticket_from_before_it() {
     let db = Fixture::new("reset");
     let cancel = Cancel::new();
     let core = db.core();
-    let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
-        .unwrap();
+    let scope = core.create_scope("harbor", &[], &[], &cancel).unwrap();
     let conversation = ConversationId::from_bytes([8; 16]);
     let in_conversation = |text: &str| SaveInput {
         conversation_id: Some(conversation),

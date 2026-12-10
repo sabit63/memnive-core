@@ -3,32 +3,24 @@
 use super::{delete_rows, records, row_ids};
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer, require_scope};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::ids::ScopeId;
-use crate::scope::ScopeKind;
 use rusqlite::{OptionalExtension, params};
 
 pub(super) const BATCH_SIZE: i64 = 100;
 const FTS_MERGE_PAGES: i64 = 1;
 
 impl Core {
-    /// Hides a project Scope and schedules removal of its records and LLM usage.
+    /// Hides a Scope and schedules removal of its records and LLM usage.
     /// Returns the number of Memories in the Scope when it was hidden.
     ///
     /// Once the write commits, drops every cached query Vector.
     ///
     /// # Errors
     /// - [`Error::UnknownScope`] for an unknown Scope.
-    /// - [`Error::GlobalScopeUndeletable`] for the Global Scope.
     pub fn delete_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
         let count = self.write(cancel, |w| {
             require_scope(w, scope_id)?;
-            let is_global: bool = w
-                .prepare_cached("SELECT kind = ? FROM scope WHERE scope_id = ?")?
-                .query_row(params![ScopeKind::Global.as_str(), scope_id], |r| r.get(0))?;
-            if is_global {
-                return Err(Error::GlobalScopeUndeletable);
-            }
             let count = memory_count(w, scope_id)?;
             crate::llm::request::invalidate_scope(w, scope_id)?;
             w.prepare_cached("UPDATE scope SET name = NULL WHERE scope_id = ?")?
@@ -59,10 +51,8 @@ impl Core {
             let count = memory_count(w, scope_id)?;
             crate::llm::request::invalidate_scope(w, scope_id)?;
             let hidden = ScopeId::random();
-            w.prepare_cached(
-                "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, NULL, 0)",
-            )?
-            .execute(params![hidden, ScopeKind::Project.as_str()])?;
+            w.prepare_cached("INSERT INTO scope(scope_id, name, created_at) VALUES (?, NULL, 0)")?
+                .execute([hidden])?;
 
             delete_extraction_state(w, scope_id)?;
             let mut moved = 0;

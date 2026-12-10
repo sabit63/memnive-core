@@ -3005,10 +3005,6 @@ mod query_cache {
                 ));
             }
             assert!(matches!(
-                db.delete_scope(global, cancel),
-                Err(Error::GlobalScopeUndeletable)
-            ));
-            assert!(matches!(
                 db.delete_vectors(target().id, &cancelled),
                 Err(Error::Cancelled)
             ));

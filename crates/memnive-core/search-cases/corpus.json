@@ -4,12 +4,10 @@
   "scopes": [
     {
       "id": "project",
-      "kind": "project",
       "name": "eval-project"
     },
     {
       "id": "other",
-      "kind": "project",
       "name": "eval-other"
     }
   ],

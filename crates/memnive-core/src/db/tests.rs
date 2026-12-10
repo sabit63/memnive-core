@@ -734,7 +734,7 @@ fn a_failed_or_cancelled_write_leaves_nothing() {
     let before = db.last_write_at();
     let insert = |w: &Writer<'_>| -> Result<()> {
         w.execute(
-            "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, 'project', 'p', ?)",
+            "INSERT INTO scope(scope_id, name, created_at) VALUES (?, 'p', ?)",
             rusqlite::params![ScopeId::random(), w.now()],
         )?;
         Ok(())

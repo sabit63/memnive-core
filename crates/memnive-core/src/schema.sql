@@ -79,13 +79,11 @@ CREATE INDEX vector_failure_by_input ON vector_failure(input_row_id);
 
 CREATE TABLE scope (
     scope_id BLOB PRIMARY KEY CHECK (length(scope_id) = 16),
-    kind TEXT NOT NULL CHECK (kind IN ('global', 'project')),
     name TEXT UNIQUE CHECK (name IS NULL OR (length(name) BETWEEN 1 AND 64
         AND instr(name, char(0)) = 0)),
     created_at INTEGER NOT NULL CHECK (created_at >= 0)
 ) STRICT, WITHOUT ROWID;
 
-CREATE UNIQUE INDEX scope_single_global ON scope(kind) WHERE kind = 'global';
 
 CREATE TABLE scope_path (
     environment_id BLOB NOT NULL REFERENCES environment(environment_id),

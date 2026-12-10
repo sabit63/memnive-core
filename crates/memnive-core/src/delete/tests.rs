@@ -8,8 +8,8 @@ use crate::vector::VectorSubjectId;
 use crate::{
     AcceptedGenerators, AliasKind, ChunkVector, FindInput, KnowledgeRef, LlmCallResult,
     LlmInputRequest, LlmUsageRecord, LlmWorkQuery, Period, SaveInput, SaveLlmOutcome,
-    SaveVectorsOutcome, ScopeAlias, ScopeKind, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis,
-    TimeBound, TopicCategory, VectorRejection, VectorSubject, VectorTarget,
+    SaveVectorsOutcome, ScopeAlias, ScopeUpdate, SearchInput, SubjectVectors, TimeAxis, TimeBound,
+    TopicCategory, VectorRejection, VectorSubject, VectorTarget,
 };
 use rusqlite::types::Value;
 use std::cell::Cell;
@@ -582,12 +582,6 @@ fn check_scope_erasure(clear: bool) {
     let own_before = snapshot(&db, Some(scope));
     assert_eq!(scope_count(&own_before, "llm_judgment_round"), 1);
     if clear {
-        let before = snapshot(&db, None);
-        assert!(matches!(
-            db.delete_scope(scope, &cancel),
-            Err(Error::GlobalScopeUndeletable)
-        ));
-        assert_eq!(snapshot(&db, None), before);
         assert_eq!(db.clear_scope(scope, &cancel).unwrap(), 4);
         assert_eq!(db.clear_scope(scope, &cancel).unwrap(), 0);
     } else {
@@ -624,7 +618,7 @@ fn check_scope_erasure(clear: bool) {
 }
 
 #[test]
-fn clear_scope_erases_a_global_scopes_contents_and_keeps_its_metadata() {
+fn clear_scope_erases_contents_and_keeps_metadata() {
     check_scope_erasure(true);
 }
 
@@ -660,14 +654,8 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
         value: "Harbor alias".into(),
     };
     let create = || {
-        db.create_scope(
-            ScopeKind::Project,
-            "harbor",
-            std::slice::from_ref(&alias),
-            &[],
-            &cancel,
-        )
-        .unwrap()
+        db.create_scope("harbor", std::slice::from_ref(&alias), &[], &cancel)
+            .unwrap()
     };
     let scope = create();
     let input = SaveInput {

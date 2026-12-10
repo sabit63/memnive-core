@@ -17,7 +17,7 @@
 use memnive_core::{
     ApiErrorKind, ApiKey, Cancel, CompleteLlmOutcome, ConversationId, Core, Embedder,
     GenerationModel, Generator, HttpEmbedder, HttpEndpoint, HttpGenerator, LeaseLlmRequests,
-    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, RecordKind, SaveInput, ScopeId, ScopeKind,
+    LlmCallResult, LlmUsageRecord, LlmWorkQuery, Period, RecordKind, SaveInput, ScopeId,
     SearchInput, SearchRecord, SearchScope, Stage, VectorPolicy, VectorStep, VectorStepOutcome,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -116,9 +116,7 @@ fn main() {
         &cancel,
     )
     .expect("register the example Environment");
-    let scope = core
-        .create_scope(ScopeKind::Project, "live", &[], &[], &cancel)
-        .unwrap();
+    let scope = core.create_scope("live", &[], &[], &cancel).unwrap();
     let first = ConversationId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
     let second = ConversationId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
     let day = 86_400_000;

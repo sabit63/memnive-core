@@ -5,8 +5,8 @@ mod common;
 
 use common::FixedEmbedder;
 use memnive_core::{
-    Cancel, Core, FindInput, InputId, SaveInput, ScopeId, ScopeKind, SearchInput, TargetId,
-    VectorPolicy, VectorStep, VectorStepOutcome, VectorTarget,
+    Cancel, Core, FindInput, InputId, SaveInput, ScopeId, SearchInput, TargetId, VectorPolicy,
+    VectorStep, VectorStepOutcome, VectorTarget,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -65,9 +65,7 @@ fn operations_from_many_threads_leave_a_sound_database() {
     let core = Core::open(directory.join("core.db")).unwrap();
     common::register_environment(&core);
     let cancel = Cancel::new();
-    let scope = core
-        .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
-        .unwrap();
+    let scope = core.create_scope("harbor", &[], &[], &cancel).unwrap();
     let target = VectorTarget {
         id: TargetId::from_bytes([9; 32]),
         dimensions: 2,
@@ -245,12 +243,8 @@ fn another_scope_accepts_writes_between_deletion_batches() {
     let core = Core::open(directory.join("core.db")).unwrap();
     common::register_environment(&core);
     let cancel = Cancel::new();
-    let old = core
-        .create_scope(ScopeKind::Project, "remove", &[], &[], &cancel)
-        .unwrap();
-    let keep = core
-        .create_scope(ScopeKind::Project, "keep", &[], &[], &cancel)
-        .unwrap();
+    let old = core.create_scope("remove", &[], &[], &cancel).unwrap();
+    let keep = core.create_scope("keep", &[], &[], &cancel).unwrap();
     let inputs: Vec<_> = (0..700)
         .map(|entry| SaveInput {
             environment_id: common::ENVIRONMENT,
@@ -315,7 +309,7 @@ mod llm {
     use memnive_core::{
         ApiError, ApiErrorKind, Cancel, ConversationId, Core, Error, FindInput, FindTargets,
         Generator, GeneratorId, LlmPolicy, LlmRequest, LlmStep, LlmStepOutcome, LlmWorkQuery,
-        Period, Reply, SaveInput, ScopeId, ScopeKind, Stage, TokenUsage,
+        Period, Reply, SaveInput, ScopeId, Stage, TokenUsage,
     };
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -331,9 +325,7 @@ mod llm {
         let core = Core::open(path).unwrap();
         common::register_environment(&core);
         let cancel = Cancel::new();
-        let scope = core
-            .create_scope(ScopeKind::Project, "harbor", &[], &[], &cancel)
-            .unwrap();
+        let scope = core.create_scope("harbor", &[], &[], &cancel).unwrap();
         for group in 0..CONVERSATIONS {
             for turn in 0..2 {
                 core.save(

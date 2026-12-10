@@ -88,7 +88,7 @@ flowchart TB
 
 | 要素 | 保存する内容 | 役割 |
 | --- | --- | --- |
-| Scope | ID・種類（`global` か `project`）・名前・別名・Environment ごとのプロジェクトパス | 保存・読取りの単位。知識は Scope の中で完結します |
+| Scope | ID・名前・別名・Environment ごとのプロジェクトパス | 保存・読取りの単位。知識は Scope の中で完結します |
 | Environment | ID・登録時刻・端末情報（端末名・OS・OS の版）の履歴 | Memory を保存した端末の OS 環境。読取りの絞り込みと表示に使います |
 | Memory | 原文・話者・発言日時・保存時刻とタイムゾーン・Source タグ・会話 ID・重複判定キー・Environment | 1 件の保存の入力。分割せず 1 行で持ちます |
 | 抽出のまとまり | 表は持たず、会話 ID（なければ入力 ID）で表します | Claim 抽出で一緒に読む Memory の集まり |
@@ -193,9 +193,7 @@ Entity が同じ対象であることは共通プロフィールへの所属（`
 
 ### Scope
 
-Scope は ID・種類（`global` か `project`）・名前・別名（git remote・表示名・取込みラベル）・プロジェクトパスを持ち、`create_scope`・`update_scope`・`list_scopes` で管理します（[scope.rs](../../crates/memnive-core/src/scope.rs)）。
-
-- `global` Scope は 1 つだけです。
+Scope は ID・名前・別名（git remote・表示名・取込みラベル）・プロジェクトパスを持ち、`create_scope`・`update_scope`・`list_scopes` で管理します（[scope.rs](../../crates/memnive-core/src/scope.rs)）。
 - 別名は「種類と値の組」で一意です（同じ文字列でも別種類なら併用できます）。
 - プロジェクトパス（1〜4,096 字）は Environment ごとに持ち、「Environment とパスの組」で一意です。同じパスが別の端末では別のプロジェクトを指しうるためです。`update_scope` は指定した Environment の分だけを入れ替え、ほかの Environment のパスは残します。使用中の組は `ScopeConflict`、知らない Environment は `Invalid` で拒みます。パスから Scope を探す操作は持たず、呼び出し側が `list_scopes` の結果から探します。
 - 知らない Scope ID や削除中（名前が `NULL`）の Scope ID は `UnknownScope` で拒みます（`save_many` はその入力だけを不正として飛ばします。読取り続き要求での例外は [検索・読取り設計](search.md#読取りの操作) を参照）。
@@ -309,7 +307,7 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 
 | 操作 | 動き |
 | --- | --- |
-| `delete_scope` | Scope 名を `NULL` にして別名とプロジェクトパスを消し、当時の Memory 件数を返して戻ります。以降すべての操作で `UnknownScope` として拒まれます。`global` は `GlobalScopeUndeletable` で拒みます |
+| `delete_scope` | Scope 名を `NULL` にして別名とプロジェクトパスを消し、当時の Memory 件数を返して戻ります。以降すべての操作で `UnknownScope` として拒まれます |
 | `clear_scope` | 名前のない隠し Scope を作って原文と知識の持ち主を付け替え、途中状態・失敗印・抽出記録を最初の書込みで消し、当時の Memory 件数を返して戻ります。元の Scope は空のまま即座に使え、名前・別名・プロジェクトパス・LLM 使用量記録は残ります |
 
 - どちらも最初の書込み確定後に検索語 Vector キャッシュを全消去し、中身を消す専用スレッドの完了は待ちません。

@@ -7,30 +7,6 @@ use crate::ids::{EnvironmentId, ScopeId};
 use crate::text::validate_text;
 use rusqlite::{ffi, params};
 
-/// The kind of a Scope. A database has at most one Global Scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ScopeKind {
-    /// The single Scope shared by every project.
-    Global,
-    /// One project.
-    Project,
-}
-
-impl ScopeKind {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Project => "project",
-        }
-    }
-
-    fn from_stored(kind: &str) -> Option<Self> {
-        [Self::Global, Self::Project]
-            .into_iter()
-            .find(|value| value.as_str() == kind)
-    }
-}
-
 /// What an alias of a Scope names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AliasKind {
@@ -90,8 +66,6 @@ pub struct ScopePathsUpdate {
 pub struct Scope {
     /// The Scope ID.
     pub id: ScopeId,
-    /// Global or Project.
-    pub kind: ScopeKind,
     /// The unique name (1 to 64 scalars).
     pub name: String,
     /// The aliases.
@@ -116,11 +90,9 @@ impl Core {
     ///
     /// # Errors
     /// - [`crate::Error::Invalid`] for invalid text or an unknown Environment.
-    /// - [`crate::Error::ScopeConflict`] for a second Global Scope, a name in
-    ///   use, or an alias or path in use.
+    /// - [`crate::Error::ScopeConflict`] for a name, alias, or path in use.
     pub fn create_scope(
         &self,
-        kind: ScopeKind,
         name: &str,
         aliases: &[ScopeAlias],
         paths: &[ScopePath],
@@ -136,11 +108,9 @@ impl Core {
         self.write(cancel, |writer| {
             let id = ScopeId::random();
             writer
-                .prepare_cached(
-                    "INSERT INTO scope(scope_id, kind, name, created_at) VALUES (?, ?, ?, ?)",
-                )?
-                .execute(params![id, kind.as_str(), name, writer.now()])
-                .map_err(scope_name_or_kind_conflict)?;
+                .prepare_cached("INSERT INTO scope(scope_id, name, created_at) VALUES (?, ?, ?)")?
+                .execute(params![id, name, writer.now()])
+                .map_err(scope_name_conflict)?;
             insert_aliases(writer, id, aliases)?;
             for path in paths {
                 require_environment(writer, path.environment_id)?;
@@ -181,7 +151,7 @@ impl Core {
                 writer
                     .prepare_cached("UPDATE scope SET name = ? WHERE scope_id = ?")?
                     .execute(params![name, scope_id])
-                    .map_err(scope_name_or_kind_conflict)?;
+                    .map_err(scope_name_conflict)?;
             }
             if let Some(aliases) = &update.aliases {
                 writer
@@ -211,7 +181,7 @@ impl Core {
     pub fn list_scopes(&self, cancel: &Cancel) -> Result<Vec<Scope>> {
         self.read(cancel, |reader| {
             let mut statement = reader.prepare_cached(
-                "SELECT s.scope_id, s.kind, s.name, a.kind, a.value FROM scope AS s \
+                "SELECT s.scope_id, s.name, a.kind, a.value FROM scope AS s \
                  LEFT JOIN scope_alias AS a ON a.scope_id = s.scope_id \
                  WHERE s.name IS NOT NULL \
                  ORDER BY s.name, a.kind, a.value",
@@ -222,23 +192,20 @@ impl Core {
                 reader.check()?;
                 let id = row.get(0)?;
                 if scopes.last().is_none_or(|scope| scope.id != id) {
-                    let kind: String = row.get(1)?;
                     scopes.push(Scope {
                         id,
-                        kind: ScopeKind::from_stored(&kind)
-                            .ok_or(Error::Corrupt("unknown Scope kind"))?,
-                        name: row.get(2)?,
+                        name: row.get(1)?,
                         aliases: Vec::new(),
                         paths: Vec::new(),
                     });
                 }
                 if let (Some(scope), Some(kind)) =
-                    (scopes.last_mut(), row.get::<_, Option<String>>(3)?)
+                    (scopes.last_mut(), row.get::<_, Option<String>>(2)?)
                 {
                     scope.aliases.push(ScopeAlias {
                         kind: AliasKind::from_stored(&kind)
                             .ok_or(Error::Corrupt("unknown Scope alias kind"))?,
-                        value: row.get(4)?,
+                        value: row.get(3)?,
                     });
                 }
             }
@@ -315,7 +282,7 @@ fn insert_aliases(writer: &Writer<'_>, scope_id: ScopeId, aliases: &[ScopeAlias]
     Ok(())
 }
 
-fn scope_name_or_kind_conflict(error: rusqlite::Error) -> Error {
+fn scope_name_conflict(error: rusqlite::Error) -> Error {
     if error
         .sqlite_error()
         .is_some_and(|error| error.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE)

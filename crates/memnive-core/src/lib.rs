@@ -91,9 +91,7 @@ pub use profile_history::{
 };
 pub use profiles::{ProfileHit, ProfilesInput, ProfilesOutput};
 pub use related::{RelatedInput, RelatedOutput};
-pub use scope::{
-    AliasKind, Scope, ScopeAlias, ScopeKind, ScopePath, ScopePathsUpdate, ScopeUpdate,
-};
+pub use scope::{AliasKind, Scope, ScopeAlias, ScopePath, ScopePathsUpdate, ScopeUpdate};
 #[cfg(any(test, feature = "testing"))]
 pub use search::{
     ChannelContribution, ExplainChannel, RerankParams, SearchEvalOptions, SearchExplainHit,

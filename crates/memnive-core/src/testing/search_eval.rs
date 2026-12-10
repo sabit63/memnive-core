@@ -53,9 +53,7 @@ pub struct CorpusFile {
 pub struct ScopeSpec {
     /// Symbolic Scope ID used by events and queries.
     pub id: String,
-    /// `"global"` or `"project"`.
-    pub kind: String,
-    /// Display name for Project Scopes.
+    /// Display name for the Scope.
     pub name: String,
 }
 
@@ -590,9 +588,6 @@ pub fn validate_specs(corpus: &CorpusFile, queries: &QueriesFile) -> Result<(), 
 
     let mut scope_ids = BTreeSet::new();
     for scope in &corpus.scopes {
-        if !matches!(scope.kind.as_str(), "global" | "project") {
-            return Err(format!("unknown scope kind {:?}", scope.kind));
-        }
         if !scope_ids.insert(scope.id.clone()) {
             return Err(format!("duplicate scope id {:?}", scope.id));
         }
@@ -1071,11 +1066,7 @@ impl EvalWorkspace {
         let db = TestDb::with_clock(|| 1_795_564_800_000 - 1);
         let mut scopes = HashMap::new();
         for spec in &corpus.scopes {
-            let scope_id = match spec.kind.as_str() {
-                "global" => db.global_scope(),
-                "project" => db.scope(&spec.name),
-                other => return Err(format!("unknown scope kind {other:?}")),
-            };
+            let scope_id = db.scope(&spec.name);
             scopes.insert(spec.id.clone(), scope_id);
         }
 
@@ -2010,7 +2001,7 @@ mod tests {
         let corpus = serde_json::from_value(serde_json::json!({
             "version": 1,
             "description": "",
-            "scopes": [{"id": "p", "name": "p", "kind": "project"}],
+            "scopes": [{"id": "p", "name": "p"}],
             "events": [
                 {"type": "checkpoint", "name": "after_scope"},
                 {"type": "memory", "id": "m", "scope": "p", "body": "memory"},
