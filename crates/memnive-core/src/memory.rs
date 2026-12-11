@@ -118,14 +118,37 @@ impl Core {
     /// - [`crate::Error::Invalid`] for invalid fields, an unknown Environment, or a reserved conversation ID.
     /// - [`crate::Error::Conflict`] if the dedupe key exists with other content.
     pub fn save(&self, input: &SaveInput, cancel: &Cancel) -> Result<InputId> {
+        self.save_single(input, Observed::AsGiven, cancel)
+    }
+
+    /// Saves one input as [`Self::save`] does, taking the saved time as its
+    /// `occurred_at` when the input gives none.
+    ///
+    /// The content compared for a dedupe key leaves that time out, so a resend
+    /// returns the first input ID.
+    ///
+    /// # Errors
+    /// As [`Self::save`].
+    pub fn save_observed_now(&self, input: &SaveInput, cancel: &Cancel) -> Result<InputId> {
+        self.save_single(input, Observed::WhenSaved, cancel)
+    }
+
+    fn save_single(
+        &self,
+        input: &SaveInput,
+        observed: Observed,
+        cancel: &Cancel,
+    ) -> Result<InputId> {
         let zone = OnceCell::new();
-        self.write(cancel, |writer| match save_one(writer, input, &zone)? {
-            SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(id),
-            SaveManyOutcome::Conflict => Err(Error::Conflict),
-            SaveManyOutcome::Invalid(invalid) if invalid == UNKNOWN_SCOPE => {
-                Err(Error::UnknownScope)
+        self.write(cancel, |writer| {
+            match save_one(writer, input, observed, &zone)? {
+                SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(id),
+                SaveManyOutcome::Conflict => Err(Error::Conflict),
+                SaveManyOutcome::Invalid(invalid) if invalid == UNKNOWN_SCOPE => {
+                    Err(Error::UnknownScope)
+                }
+                SaveManyOutcome::Invalid(invalid) => Err(invalid.into()),
             }
-            SaveManyOutcome::Invalid(invalid) => Err(invalid.into()),
         })
     }
 
@@ -144,7 +167,7 @@ impl Core {
             let mut outcomes = Vec::with_capacity(inputs.len());
             for input in inputs {
                 writer.check()?;
-                outcomes.push(save_one(writer, input, &zone)?);
+                outcomes.push(save_one(writer, input, Observed::AsGiven, &zone)?);
             }
             Ok(outcomes)
         })
@@ -319,9 +342,19 @@ fn content_hash(input: &SaveInput) -> [u8; 32] {
         .finish()
 }
 
+/// Where a saved input takes its `occurred_at` from.
+#[derive(Clone, Copy)]
+enum Observed {
+    /// The input's own `occurred_at`, which may be absent.
+    AsGiven,
+    /// The input's own `occurred_at`, or the moment of saving when it is absent.
+    WhenSaved,
+}
+
 fn save_one(
     writer: &Writer<'_>,
     input: &SaveInput,
+    observed: Observed,
     system_zone: &OnceCell<String>,
 ) -> Result<SaveManyOutcome> {
     if !scope_exists(writer, input.scope_id)? {
@@ -403,6 +436,11 @@ fn save_one(
 
     writer.check()?;
     let id = InputId::random();
+    let saved_at = writer.now();
+    let occurred_at = match observed {
+        Observed::AsGiven => input.occurred_at,
+        Observed::WhenSaved => input.occurred_at.or(Some(saved_at)),
+    };
     writer
         .prepare_cached(
             "INSERT INTO memory_input(input_id, scope_id, owner, body, occurred_at, \
@@ -414,8 +452,8 @@ fn save_one(
             input.scope_id,
             input.speaker,
             input.body,
-            input.occurred_at,
-            writer.now(),
+            occurred_at,
+            saved_at,
             zone,
             input.source_tag,
             input.conversation_id,

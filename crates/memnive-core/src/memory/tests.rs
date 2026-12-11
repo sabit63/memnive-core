@@ -289,6 +289,41 @@ fn save_dedupes_by_scope_and_hashes_every_content_field() {
 }
 
 #[test]
+fn save_observed_now_takes_the_saved_time_and_a_resend_returns_the_first_id() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let times = |id: InputId| -> (Option<i64>, i64) {
+        db.read(&cancel, |reader| {
+            Ok(reader.query_row(
+                "SELECT occurred_at, saved_at FROM memory_input WHERE input_id = ?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap()
+    };
+    let unstated = SaveInput {
+        dedupe_key: Some(b"request-A".to_vec()),
+        ..input(scope, "note")
+    };
+    let id = db.save_observed_now(&unstated, &cancel).unwrap();
+    let (occurred, saved) = times(id);
+    assert_eq!(occurred, Some(saved));
+    // The saved time is not content: a resend finds the first input.
+    assert_eq!(db.save_observed_now(&unstated, &cancel).unwrap(), id);
+    assert_eq!(times(id), (occurred, saved));
+
+    let stated = SaveInput {
+        occurred_at: Some(7),
+        dedupe_key: Some(b"request-B".to_vec()),
+        ..input(scope, "note")
+    };
+    let id = db.save_observed_now(&stated, &cancel).unwrap();
+    assert_eq!(times(id).0, Some(7));
+}
+
+#[test]
 fn dedupe_scopes_returns_live_scopes_in_order_for_each_input_key() {
     let mut db = TestDb::new();
     db.stop_scope_sweeper();
