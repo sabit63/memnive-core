@@ -5,7 +5,7 @@ use super::outdated::OutdatedOrigins;
 use crate::db::{Core, Reader, require_scope};
 use crate::types::checked_limit;
 use crate::{Cancel, EnvironmentId, GroupId, InputId, Result, ScopeId, Stage, TargetKey};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 // A conversation ID can equal the input ID of a standalone Memory.
 macro_rules! first_memories_sql {
@@ -52,6 +52,18 @@ pub(super) const GROUP_STATS_SQL: &str =
          FROM memory_input INDEXED BY sqlite_autoindex_memory_input_1
          WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2
      ) g LEFT JOIN extraction_done d ON d.input_row_id = g.row_id";
+
+// The earliest Memory of one group, by the same order as the pages.
+const FIRST_MEMORY_OF_GROUP_SQL: &str = "SELECT g.input_id, g.at, g.environment_id
+     FROM (
+         SELECT row_id, input_id, coalesce(occurred_at, saved_at) AS at, environment_id
+         FROM memory_input INDEXED BY memory_input_by_conversation
+         WHERE scope_id = ?1 AND conversation_id = ?2
+         UNION ALL
+         SELECT row_id, input_id, coalesce(occurred_at, saved_at) AS at, environment_id
+         FROM memory_input INDEXED BY sqlite_autoindex_memory_input_1
+         WHERE scope_id = ?1 AND conversation_id IS NULL AND input_id = ?2
+     ) g ORDER BY g.at, g.row_id LIMIT 1";
 
 /// The current extraction state of the Memories in a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -160,27 +172,18 @@ impl Core {
                             next: last,
                         });
                     }
-                    let group_id = row.get(2)?;
                     let first_at = row.get(3)?;
-                    let (memories, last_at, pending) = reader
-                        .prepare_cached(GROUP_STATS_SQL)?
-                        .query_row(params![scope_id, group_id], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?.unsigned_abs(),
-                                row.get(1)?,
-                                row.get(2)?,
-                            ))
-                        })?;
-                    conversations.push(ConversationSummary {
-                        group_id,
-                        environment_id: row.get(4)?,
-                        first_input_id: row.get(1)?,
-                        first_at,
-                        last_at,
-                        memories,
-                        extraction: extraction_state(reader, scope_id, group_id, pending)?,
-                        outdated: outdated.group_is_outdated(reader, scope_id, group_id)?,
-                    });
+                    conversations.push(summary(
+                        reader,
+                        scope_id,
+                        &outdated,
+                        FirstMemory {
+                            group_id: row.get(2)?,
+                            input_id: row.get(1)?,
+                            at: first_at,
+                            environment_id: row.get(4)?,
+                        },
+                    )?);
                     last = Some(ConversationPosition::from_parts(first_at, row.get(0)?));
                 }
             }
@@ -190,6 +193,82 @@ impl Core {
             })
         })
     }
+
+    /// Reads the given conversations as [`Self::list_conversations`] reports them, in the order
+    /// given. A group with no Memory in the Scope is left out.
+    ///
+    /// # Errors
+    /// - [`crate::Error::Invalid`] if an accepted list is empty.
+    /// - [`crate::Error::UnknownScope`] for an unknown Scope.
+    pub fn conversation_summaries(
+        &self,
+        scope_id: ScopeId,
+        accepted: &AcceptedGenerators<'_>,
+        groups: &[GroupId],
+        cancel: &Cancel,
+    ) -> Result<Vec<ConversationSummary>> {
+        let outdated = OutdatedOrigins::new(*accepted)?;
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            let mut conversations = Vec::with_capacity(groups.len());
+            for &group_id in groups {
+                reader.check()?;
+                let first = reader
+                    .prepare_cached(FIRST_MEMORY_OF_GROUP_SQL)?
+                    .query_row(params![scope_id, group_id], |row| {
+                        Ok(FirstMemory {
+                            group_id,
+                            input_id: row.get(0)?,
+                            at: row.get(1)?,
+                            environment_id: row.get(2)?,
+                        })
+                    })
+                    .optional()?;
+                if let Some(first) = first {
+                    conversations.push(summary(reader, scope_id, &outdated, first)?);
+                }
+            }
+            Ok(conversations)
+        })
+    }
+}
+
+/// The earliest Memory of a group in the requested Scope.
+#[derive(Clone, Copy)]
+struct FirstMemory {
+    group_id: GroupId,
+    input_id: InputId,
+    at: i64,
+    environment_id: EnvironmentId,
+}
+
+fn summary(
+    reader: &Reader<'_>,
+    scope: ScopeId,
+    outdated: &OutdatedOrigins<'_>,
+    first: FirstMemory,
+) -> Result<ConversationSummary> {
+    let group_id = first.group_id;
+    let (memories, last_at, pending) =
+        reader
+            .prepare_cached(GROUP_STATS_SQL)?
+            .query_row(params![scope, group_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.unsigned_abs(),
+                    row.get(1)?,
+                    row.get(2)?,
+                ))
+            })?;
+    Ok(ConversationSummary {
+        group_id,
+        environment_id: first.environment_id,
+        first_input_id: first.input_id,
+        first_at: first.at,
+        last_at,
+        memories,
+        extraction: extraction_state(reader, scope, group_id, pending)?,
+        outdated: outdated.group_is_outdated(reader, scope, group_id)?,
+    })
 }
 
 fn extraction_state(

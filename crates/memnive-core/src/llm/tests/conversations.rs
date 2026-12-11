@@ -89,6 +89,39 @@ fn pages_follow_first_occurrence_then_row_even_across_interleaved_groups() {
 }
 
 #[test]
+fn summaries_of_given_groups_match_the_pages_and_leave_out_other_scopes() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("selection");
+    let foreign = db.scope("other");
+    let conversation = ConversationId::random();
+    memory(&db, scope, conversation, "later", Some(20));
+    memory(&db, scope, conversation, "first", Some(10));
+    let _standalone = db.memory_with(&TestMemory {
+        occurred_at: Some(5),
+        ..TestMemory::new(scope, "standalone")
+    });
+    let elsewhere = ConversationId::random();
+    memory(&db, foreign, elsewhere, "another scope", Some(1));
+    let accepted = AcceptedGenerators::default();
+    let page = db
+        .list_conversations(scope, &accepted, 100, None, &cancel)
+        .unwrap();
+    assert_eq!(page.conversations.len(), 2);
+    let reversed: Vec<_> = page.conversations.iter().rev().cloned().collect();
+    let groups = [
+        reversed[0].group_id,
+        GroupId::from(elsewhere),
+        reversed[1].group_id,
+    ];
+    assert_eq!(
+        db.conversation_summaries(scope, &accepted, &groups, &cancel)
+            .unwrap(),
+        reversed
+    );
+}
+
+#[test]
 fn pages_resume_inside_a_tie_at_time_zero() {
     let db = TestDb::new();
     let scope = db.scope("tied conversations");

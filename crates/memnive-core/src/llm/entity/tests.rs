@@ -85,6 +85,24 @@ fn listing_reconsiders_stale_marks_on_both_sides_of_the_current_mark() {
 }
 
 #[test]
+fn entities_are_counted_within_their_scope() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let scope = db.scope("project");
+    let other = db.scope("other");
+    assert_eq!(db.count_entities(scope, &cancel).unwrap(), 0);
+    let _ = entity(&db, scope, "First", None);
+    let _ = entity(&db, scope, "Second", None);
+    let _ = entity(&db, other, "Elsewhere", None);
+    assert_eq!(db.count_entities(scope, &cancel).unwrap(), 2);
+    assert_eq!(db.count_entities(other, &cancel).unwrap(), 1);
+    assert!(matches!(
+        db.count_entities(ScopeId::random(), &cancel),
+        Err(crate::Error::UnknownScope)
+    ));
+}
+
+#[test]
 fn reopening_prioritizes_uncompared_entities_and_stales_even_unchanged_inputs() {
     let db = TestDb::new();
     let cancel = Cancel::new();

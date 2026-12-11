@@ -276,6 +276,24 @@ impl Core {
         })
     }
 
+    /// Counts the published Entities in a Scope: the ones
+    /// [`Self::reopen_entity_judgments`] has compared again.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
+    pub fn count_entities(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            let count: i64 = reader
+                .prepare_cached(
+                    "SELECT count(*) FROM entity INDEXED BY entity_by_scope
+                     WHERE scope_id = ? AND known_from IS NOT NULL",
+                )?
+                .query_row([scope_id], |row| row.get(0))?;
+            Ok(count.unsigned_abs())
+        })
+    }
+
     /// Makes the Entity identity judgments in a Scope pending again.
     /// Current judgments stay in effect until the pairs are judged again.
     /// `failed` says whether the Entities whose judgment failed are judged
