@@ -309,10 +309,13 @@ impl TemporaryDatabase {
         let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let directory =
             std::env::temp_dir().join(format!("memnive-search-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&directory)?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&directory)?;
         let copy = Self {
             path: directory.join("core.db"),
             directory,

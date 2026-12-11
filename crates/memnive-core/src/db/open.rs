@@ -55,13 +55,15 @@ pub(super) fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 /// Options that create a file readable and writable by its owner only.
 pub(super) fn private_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
         options.mode(0o600);
+        options
     }
-    options
+    #[cfg(not(unix))]
+    OpenOptions::new()
 }
 
 /// Refuses a path that is a symbolic link.

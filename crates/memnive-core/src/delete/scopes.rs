@@ -17,7 +17,7 @@ impl Core {
     /// Once the write commits, drops every cached query Vector.
     ///
     /// # Errors
-    /// - [`Error::UnknownScope`] for an unknown Scope.
+    /// - [`crate::Error::UnknownScope`] for an unknown Scope.
     pub fn delete_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
         let count = self.write(cancel, |w| {
             require_scope(w, scope_id)?;
@@ -44,7 +44,7 @@ impl Core {
     /// Once the write commits, drops every cached query Vector.
     ///
     /// # Errors
-    /// Returns [`Error::UnknownScope`] for an unknown Scope.
+    /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
     pub fn clear_scope(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<u64> {
         let count = self.write(cancel, |w| {
             require_scope(w, scope_id)?;
