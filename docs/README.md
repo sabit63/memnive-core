@@ -36,7 +36,7 @@ flowchart LR
 - **検索・取得・記録時点を変更する**: [検索・読取り設計](design/search.md) → [DBの設計](design/database.md) → [検索・Embedding 評価ガイド](evaluation/search-and-embedding.md)
 - **知識グラフ構築の LLM 呼出し・プロンプト・Vector を変更する**: [知識グラフ構築パイプラインとAPI部品](design/knowledge-pipeline.md) → [LLM 評価とモデル設定](evaluation/llm-evaluation.md) → [プロンプトのテスト項目一覧](evaluation/prompt-tests.md)
 - **SQLite スキーマ・索引・物理削除・バックアップを変更する**: [DBの設計](design/database.md) → [過剰実装と判断した指摘一覧](decisions/over-engineering.md)
-- **今後の拡張案・レビュー時の前提を確認する**: [設計案](#設計案proposals) / [判断記録](#判断記録decisions)
+- **今後の拡張案・レビュー時の前提を確認する**: [判断記録](#判断記録decisions)
 
 ---
 
@@ -60,15 +60,6 @@ flowchart LR
 | [LLM 評価とモデル設定](evaluation/llm-evaluation.md) | プロンプト・モデル設定を見直す開発者 | `gpt-6-luna`・`claude-haiku-5-5` の effort・入出力上限を決めた評価経緯、判定の決まり、`prompt_eval` の実行手順と記録形式、未決事項 |
 | [プロンプトのテスト項目一覧](evaluation/prompt-tests.md) | プロンプトの仕様・ケースを編集する開発者 | 3 段階・76 項目（101 入力）の評価仕様表、指示文の行との対応、入れなかった候補（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
 | [検索・Embedding 評価ガイド](evaluation/search-and-embedding.md) | 検索順位・Embedding 接続先を調整する開発者 | 32 問の検索評価（`search_eval`・`search-cases/`）、手元 DB 評価（`search_db`）、Embedding 3 モデル比較の要点と閾値選定（検索 `min_similarity`・Entity 候補 `entity_min_similarity`） |
-
-## 設計案（`proposals/`）
-
-未実装の設計案や検討中の拡張方針です。実装された内容は `design/` の該当文書へ反映します。
-
-| ドキュメント | ステータス | 扱う内容 |
-| --- | --- | --- |
-| [複数の環境での記憶の参照（Environment）と PostgreSQL の保存先の設計](proposals/environment-and-postgresql-backend.md) | Environment は実装済み。PostgreSQL は将来の拡張 | Memory に付ける Environment のスキーマと操作、読取りでの絞り込み、1 台の Worker の保存先としての PostgreSQL の方針、採らなかった案 |
-| [Claim 抽出の粒度調整と Entity ノイズ抑止の修正・検証方針](proposals/claim-granularity-and-entity-noise.md) | 路線 1 で方針合意済み（未実装・プロンプト評価前） | 全 23 件の実測分布と費用対効果比較に基づく路線 1 の採用判断、`plan.txt`（純増 ≤200 B 制約）の改訂方針、実測ゲート（案 A・`contents.txt`）と `prompt_eval` 検証手順 |
 
 ## 判断記録（`decisions/`）
 

@@ -42,12 +42,11 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 | [検索・読取り設計](docs/design/search.md) | `find`・`search`・`related`・`profiles`・`profile_history`・会話・取得の仕組みと記録時点の扱い |
 | [DBの設計](docs/design/database.md) | SQLite のファイル・接続・スキーマ・実行計画・字句索引・物理削除・バックアップ設計 |
 
-### 評価・設計案・判断記録
+### 評価・判断記録
 
 | ドキュメント | 概要 |
 | --- | --- |
 | [LLM 評価とモデル設定](docs/evaluation/llm-evaluation.md) | `prompt_eval` の判定基準・実行手順、モデル固定設定（effort・上限）の評価根拠と未決事項 |
 | [プロンプトのテスト項目一覧](docs/evaluation/prompt-tests.md) | 3 段階・76 項目（101 入力）のプロンプト評価仕様と指示文対応表 |
 | [検索・Embedding 評価ガイド](docs/evaluation/search-and-embedding.md) | 32 問の検索評価（`search_eval`）、実 DB 評価（`search_db`）、Embedding モデル別閾値選定 |
-| [設計案（`docs/proposals/`）](docs/README.md#設計案proposals) | 未実装設計案 |
-| [判断記録（`docs/decisions/`）](docs/decisions/over-engineering.md) | 過剰実装と判断したレビュー指摘の一覧 |
+| [判断記録](docs/decisions/over-engineering.md) | 過剰実装と判断したレビュー指摘の一覧 |
