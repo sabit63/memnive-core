@@ -1,6 +1,6 @@
 //! Public identifiers: 16-byte UUIDs for records, 32-byte digests for keys.
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use std::fmt;
 use std::str::FromStr;
 
@@ -53,8 +53,8 @@ macro_rules! uuid_id {
         }
 
         impl ToSql for $name {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(ToSqlOutput::Borrowed(ValueRef::Blob(&self.0)))
+            fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+                self.0.to_sql(a)
             }
         }
 
@@ -104,8 +104,8 @@ macro_rules! digest_id {
         }
 
         impl ToSql for $name {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(ToSqlOutput::Borrowed(ValueRef::Blob(&self.0)))
+            fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+                self.0.to_sql(a)
             }
         }
 

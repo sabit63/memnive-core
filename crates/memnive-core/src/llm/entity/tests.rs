@@ -890,7 +890,7 @@ fn entity_listing_streams_sources_and_dependency_checks_by_index() {
             "SEARCH c USING INDEX entity_candidate_by_right (right_entity_row_id=?)",
             "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
             "SEARCH m USING INDEX entity_profile_member_current (entity_row_id=?)",
-            "SEARCH n USING INDEX entity_profile_name_current (profile_row_id=?)",
+            "SEARCH n USING COVERING INDEX entity_profile_name_current (profile_row_id=?)",
             "CORRELATED SCALAR SUBQUERY 1",
             "SEARCH c2 USING INDEX entity_candidate_by_right (right_entity_row_id=?)",
             "SEARCH e2 USING INTEGER PRIMARY KEY (rowid=?)",

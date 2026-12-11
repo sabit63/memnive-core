@@ -283,10 +283,7 @@ fn insert_aliases(writer: &Writer<'_>, scope_id: ScopeId, aliases: &[ScopeAlias]
 }
 
 fn scope_name_conflict(error: rusqlite::Error) -> Error {
-    if error
-        .sqlite_error()
-        .is_some_and(|error| error.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE)
-    {
+    if error.sqlite_extended_error_code() == Some(ffi::SQLITE_CONSTRAINT_UNIQUE) {
         Error::ScopeConflict
     } else {
         error.into()
