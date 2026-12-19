@@ -73,6 +73,34 @@ fn registration_records_only_changes_and_keeps_history_after_erasure() {
 }
 
 #[test]
+fn unchanged_registration_completes_while_the_writer_is_busy() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let id = EnvironmentId::random();
+    let info = EnvironmentInfo {
+        name: "desktop".into(),
+        os: "Linux".into(),
+        os_version: "6".into(),
+    };
+    db.register_environment(id, &info, &cancel).unwrap();
+
+    let (send, receive) = mpsc::channel();
+    thread::scope(|threads| {
+        let result = db
+            .write(&cancel, |_| {
+                threads.spawn(|| {
+                    let _ = send.send(db.register_environment(id, &info, &cancel));
+                });
+                Ok(receive.recv_timeout(Duration::from_secs(5)))
+            })
+            .unwrap();
+        result.expect("registration waited for the writer").unwrap();
+    });
+}
+
+#[test]
 fn registration_validates_all_three_fields_before_writing() {
     let db = TestDb::new();
     let cancel = Cancel::new();

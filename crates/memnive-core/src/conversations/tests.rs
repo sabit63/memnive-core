@@ -269,6 +269,67 @@ fn conversation_context_bounds_visible_neighbours_and_returns_full_bodies() {
 }
 
 #[test]
+fn conversation_contexts_matches_single_reads_in_input_order() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let other = db.scope("other");
+    let cancel = Cancel::new();
+    let group = Some(ConversationId::random());
+    let first = utterance(&db, scope, group, None, "first");
+    let earlier = db.last_write_at();
+    let last = utterance(&db, scope, group, None, "last");
+    let separate = utterance(&db, other, None, None, "separate");
+    let input = ConversationContextInput {
+        scope_id: scope,
+        input_id: last,
+        before: 50,
+        after: 50,
+        known_at: None,
+    };
+    let inputs = [
+        input.clone(),
+        ConversationContextInput {
+            input_id: InputId::random(),
+            ..input
+        },
+        ConversationContextInput {
+            scope_id: other,
+            input_id: separate,
+            ..input
+        },
+        ConversationContextInput {
+            known_at: Some(earlier),
+            ..input
+        },
+        ConversationContextInput {
+            input_id: first,
+            known_at: Some(earlier),
+            ..input
+        },
+        input,
+    ];
+    let expected = inputs
+        .each_ref()
+        .map(|item| db.conversation_context(item, &cancel).unwrap());
+    assert_eq!(
+        db.conversation_contexts(&inputs, &cancel).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn conversation_contexts_checks_cancellation_even_when_empty() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    assert!(db.conversation_contexts(&[], &cancel).unwrap().is_empty());
+    cancel.cancel();
+    assert!(matches!(
+        db.conversation_contexts(&[], &cancel),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
 fn conversation_reads_validate_limits_scopes_and_record_time() {
     let db = TestDb::new();
     let scope = db.global_scope();
@@ -328,11 +389,21 @@ fn conversation_reads_validate_limits_scopes_and_record_time() {
         after: 0,
         known_at: None,
     };
+    let unknown = ConversationContextInput {
+        scope_id: ScopeId::random(),
+        ..context
+    };
     for (before, after, field) in [(51, 0, "before"), (0, 51, "after")] {
         context.before = before;
         context.after = after;
         assert_range(
             db.conversation_context(&context, &cancel).unwrap_err(),
+            field,
+        );
+        // Validate every window before looking up even the first Scope.
+        assert_range(
+            db.conversation_contexts(&[unknown.clone(), context.clone()], &cancel)
+                .unwrap_err(),
             field,
         );
     }
@@ -342,8 +413,16 @@ fn conversation_reads_validate_limits_scopes_and_record_time() {
         db.conversation_context(&context, &cancel).unwrap_err(),
         "known_at",
     );
-    context.known_at = None;
-    context.scope_id = ScopeId::random();
+    assert_range(
+        db.conversation_contexts(std::slice::from_ref(&context), &cancel)
+            .unwrap_err(),
+        "known_at",
+    );
+    context = unknown;
+    assert!(matches!(
+        db.conversation_contexts(std::slice::from_ref(&context), &cancel),
+        Err(Error::UnknownScope)
+    ));
     assert!(matches!(
         db.conversation_context(&context, &cancel).unwrap_err(),
         Error::UnknownScope

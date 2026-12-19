@@ -2,7 +2,9 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::db::{known_at, require_scope};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+
+use crate::db::{Reader, known_at, require_scope};
 use crate::memory::{MEMORY_COLUMNS, memory_by_row, read_memory};
 use crate::text::lexical::{RECENT_EXCERPT_LIMIT, excerpt};
 use crate::types::checked_limit;
@@ -236,69 +238,111 @@ impl Core {
         cancel: &Cancel,
     ) -> Result<Option<ConversationContext>> {
         cancel.check()?;
-        for (field, count) in [("before", input.before), ("after", input.after)] {
-            if count > 50 {
-                return Err(Invalid::new(field, InvalidReason::OutOfRange).into());
-            }
-        }
+        validate_window(input)?;
         self.read(cancel, |reader| {
             require_scope(reader, input.scope_id)?;
-            let known_at = known_at(reader, input.known_at)?;
-            let anchor = reader
-                .prepare_cached(&format!(
-                    "SELECT {MEMORY_COLUMNS}, row_id FROM memory_input
-                 WHERE scope_id = ? AND input_id = ? AND saved_at <= ?"
-                ))?
-                .query_row(params![input.scope_id, input.input_id, known_at], |row| {
-                    Ok((read_memory(row, input.scope_id)?, row.get::<_, i64>(9)?))
-                })
-                .optional()?;
-            let Some((memory, row_id)) = anchor else {
-                return Ok(None);
-            };
-            let conversation_id = memory.attributes.conversation_id;
-            let at = memory
-                .attributes
-                .occurred_at
-                .unwrap_or(memory.attributes.saved_at);
-            let neighbours = |side: Side, limit: u32| -> Result<(Vec<Memory>, bool)> {
-                let mut memories = Vec::new();
-                if let Some(id) = conversation_id {
-                    let mut statement = reader.prepare_cached(&side.sql())?;
-                    let mut rows = statement.query(params![
-                        input.scope_id,
-                        id,
-                        known_at,
-                        at,
-                        row_id,
-                        limit + 1
-                    ])?;
-                    while let Some(row) = rows.next()? {
-                        reader.check()?;
-                        if memories.len() == limit as usize {
-                            return Ok((memories, true));
-                        }
-                        memories.push(read_memory(row, input.scope_id)?);
-                    }
-                }
-                Ok((memories, false))
-            };
-            let (mut memories, more_before) = neighbours(Side::Before, input.before)?;
-            memories.reverse();
-            let anchor = memories.len();
-            memories.push(memory);
-            let (after, more_after) = neighbours(Side::After, input.after)?;
-            memories.extend(after);
-            Ok(Some(ConversationContext {
-                conversation_id,
-                memories,
-                anchor,
-                more_before,
-                more_after,
-                known_at,
-            }))
+            read_context(reader, input, known_at(reader, input.known_at)?)
         })
     }
+
+    /// Reads conversation windows in input order from one snapshot.
+    /// Each missing or invisible anchor gives `None` at its input position.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown Scope, invalid input, cancellation or a database failure.
+    pub fn conversation_contexts(
+        &self,
+        inputs: &[ConversationContextInput],
+        cancel: &Cancel,
+    ) -> Result<Vec<Option<ConversationContext>>> {
+        cancel.check()?;
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for input in inputs {
+            validate_window(input)?;
+        }
+        self.read(cancel, |reader| {
+            let mut scopes = HashSet::new();
+            let mut times = HashMap::new();
+            let mut contexts = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                reader.check()?;
+                if scopes.insert(input.scope_id) {
+                    require_scope(reader, input.scope_id)?;
+                }
+                let time = match times.entry(input.known_at) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(known_at(reader, input.known_at)?),
+                };
+                contexts.push(read_context(reader, input, time)?);
+            }
+            Ok(contexts)
+        })
+    }
+}
+
+fn validate_window(input: &ConversationContextInput) -> Result<()> {
+    for (field, count) in [("before", input.before), ("after", input.after)] {
+        if count > 50 {
+            return Err(Invalid::new(field, InvalidReason::OutOfRange).into());
+        }
+    }
+    Ok(())
+}
+
+fn read_context(
+    reader: &Reader<'_>,
+    input: &ConversationContextInput,
+    known_at: i64,
+) -> Result<Option<ConversationContext>> {
+    let anchor = reader
+        .prepare_cached(&format!(
+            "SELECT {MEMORY_COLUMNS}, row_id FROM memory_input
+         WHERE scope_id = ? AND input_id = ? AND saved_at <= ?"
+        ))?
+        .query_row(params![input.scope_id, input.input_id, known_at], |row| {
+            Ok((read_memory(row, input.scope_id)?, row.get::<_, i64>(9)?))
+        })
+        .optional()?;
+    let Some((memory, row_id)) = anchor else {
+        return Ok(None);
+    };
+    let conversation_id = memory.attributes.conversation_id;
+    let at = memory
+        .attributes
+        .occurred_at
+        .unwrap_or(memory.attributes.saved_at);
+    let neighbours = |side: Side, limit: u32| -> Result<(Vec<Memory>, bool)> {
+        let mut memories = Vec::new();
+        if let Some(id) = conversation_id {
+            let mut statement = reader.prepare_cached(&side.sql())?;
+            let mut rows =
+                statement.query(params![input.scope_id, id, known_at, at, row_id, limit + 1])?;
+            while let Some(row) = rows.next()? {
+                reader.check()?;
+                if memories.len() == limit as usize {
+                    return Ok((memories, true));
+                }
+                memories.push(read_memory(row, input.scope_id)?);
+            }
+        }
+        Ok((memories, false))
+    };
+    let (mut memories, more_before) = neighbours(Side::Before, input.before)?;
+    memories.reverse();
+    let anchor = memories.len();
+    memories.push(memory);
+    let (after, more_after) = neighbours(Side::After, input.after)?;
+    memories.extend(after);
+    Ok(Some(ConversationContext {
+        conversation_id,
+        memories,
+        anchor,
+        more_before,
+        more_after,
+        known_at,
+    }))
 }
 
 #[cfg(test)]

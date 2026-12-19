@@ -9,7 +9,7 @@ use crate::model::MemoryAttributes;
 use crate::text::{index::index_memory, validate_text};
 use crate::time::zone::system_time_zone;
 use crate::types::checked_limit;
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 use std::cell::OnceCell;
 
 /// Walks the row IDs from the position and stops at the page's last row, so
@@ -236,6 +236,49 @@ impl Core {
                     read_memory(row, scope_id)
                 })
                 .optional()?)
+        })
+    }
+
+    /// Reads each requested Memory once in one snapshot, in unspecified order.
+    /// Missing IDs and Memories in other Scopes are omitted.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnknownScope`] even for an empty list if the Scope is
+    /// unknown, or an error on cancellation or database failure.
+    pub fn get_many(
+        &self,
+        scope_id: ScopeId,
+        input_ids: &[InputId],
+        cancel: &Cancel,
+    ) -> Result<Vec<Memory>> {
+        // Leave room for the Scope binding even with SQLite's older 999-variable limit.
+        const CHUNK_SIZE: usize = 500;
+
+        self.read(cancel, |reader| {
+            require_scope(reader, scope_id)?;
+            if input_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut ids = input_ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut memories = Vec::new();
+            for chunk in ids.chunks(CHUNK_SIZE) {
+                reader.check()?;
+                let placeholders = "?,".repeat(chunk.len() - 1);
+                let mut statement = reader.prepare_cached(&format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memory_input
+                     WHERE scope_id = ? AND input_id IN ({placeholders}?)"
+                ))?;
+                let bindings =
+                    std::iter::once(scope_id.as_bytes()).chain(chunk.iter().map(InputId::as_bytes));
+                let mut rows = statement.query(params_from_iter(bindings))?;
+                while let Some(row) = rows.next()? {
+                    reader.check()?;
+                    memories.push(read_memory(row, scope_id)?);
+                }
+            }
+            Ok(memories)
         })
     }
 

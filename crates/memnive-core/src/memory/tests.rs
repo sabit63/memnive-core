@@ -103,6 +103,71 @@ fn save_commits_the_verbatim_body_attributes_and_fts_row() {
 }
 
 #[test]
+fn get_many_checks_the_scope_even_for_an_empty_batch() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    assert!(
+        db.get_many(db.global_scope(), &[], &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    let id = InputId::random();
+    for ids in [&[][..], &[id]] {
+        assert!(matches!(
+            db.get_many(ScopeId::random(), ids, &cancel),
+            Err(Error::UnknownScope)
+        ));
+    }
+}
+
+#[test]
+fn get_many_returns_only_requested_memories_in_scope_once() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let cancel = Cancel::new();
+    let first = db.memory(scope, "first");
+    let second = db.memory(scope, "second");
+    let _ = db.memory(scope, "unrequested");
+    let other = db.memory(db.scope("other"), "other");
+    let ids = [second, other, InputId::random(), first, second];
+    let memories = db.get_many(scope, &ids, &cancel).unwrap();
+    assert_eq!(memories.len(), 2);
+    for id in [first, second] {
+        assert!(memories.contains(&db.get(scope, id, &cancel).unwrap().unwrap()));
+    }
+}
+
+#[test]
+fn get_many_deduplicates_across_chunks() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let cancel = Cancel::new();
+    let inputs = vec![input(scope, "memory"); 501];
+    let mut ids: Vec<_> = db
+        .save_many(&inputs, &cancel)
+        .unwrap()
+        .into_iter()
+        .map(|outcome| {
+            let SaveManyOutcome::Saved(id) = outcome else {
+                panic!("unexpected save outcome {outcome:?}");
+            };
+            id
+        })
+        .collect();
+    ids.sort_unstable();
+    let mut requested = ids.clone();
+    requested.push(ids[499]);
+    let mut found: Vec<_> = db
+        .get_many(scope, &requested, &cancel)
+        .unwrap()
+        .into_iter()
+        .map(|memory| memory.attributes.input_id)
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, ids);
+}
+
+#[test]
 fn save_accepts_scalar_limits_whitespace_and_reads_the_whole_body() {
     let db = TestDb::new();
     let scope = db.scope("project");

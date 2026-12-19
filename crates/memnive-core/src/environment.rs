@@ -78,7 +78,7 @@ impl Core {
     /// Registers an Environment, appending a history record only when the information changes.
     ///
     /// # Errors
-    /// Returns an error for invalid text, cancellation or a failed write.
+    /// Returns an error for invalid text, cancellation or a database failure.
     pub fn register_environment(
         &self,
         id: EnvironmentId,
@@ -93,8 +93,8 @@ impl Core {
         ] {
             validate_text(field, value, 64)?;
         }
-        self.write(cancel, |writer| {
-            let unchanged: Option<bool> = writer
+        let matches_latest = |db: &Connection| -> Result<Option<bool>> {
+            Ok(db
                 .prepare_cached(
                     "SELECT name = ?2 AND os = ?3 AND os_version = ?4 FROM environment_info
                      WHERE environment_id = ?1 ORDER BY known_from DESC LIMIT 1",
@@ -102,7 +102,14 @@ impl Core {
                 .query_row(params![id, info.name, info.os, info.os_version], |row| {
                     row.get(0)
                 })
-                .optional()?;
+                .optional()?)
+        };
+        if self.read(cancel, |reader| matches_latest(reader))? == Some(true) {
+            return Ok(());
+        }
+        self.write(cancel, |writer| {
+            // Another registration may have committed since the read.
+            let unchanged = matches_latest(writer)?;
             if unchanged == Some(true) {
                 return Ok(());
             }
