@@ -166,6 +166,18 @@ pub(crate) fn judgment_vectors_ready(
 }
 
 impl Core {
+    /// Checks a target before embedding without registering it. A valid target
+    /// passes if its ID is new or its parameters match the registration.
+    ///
+    /// # Errors
+    /// - [`crate::Error::Invalid`] if dimensions or max_chars is zero.
+    /// - [`crate::Error::VectorTargetMismatch`] if the registered dimensions
+    ///   or chunk size differ.
+    pub fn check_vector_target(&self, target: &VectorTarget, cancel: &Cancel) -> Result<()> {
+        self.read(cancel, |reader| target_registered(reader, target))?;
+        Ok(())
+    }
+
     /// Counts subjects that have no Vectors for the target and no failure
     /// mark, up to `limit`. Reads only: it never marks or registers anything.
     ///

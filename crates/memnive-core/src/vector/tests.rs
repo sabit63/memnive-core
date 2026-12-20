@@ -555,6 +555,58 @@ fn saving_vectors_clears_the_failure_mark_of_that_subject_only() {
 }
 
 #[test]
+fn check_vector_target_validates_without_registering() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let valid = target(1);
+    db.check_vector_target(&valid, &cancel).unwrap();
+    for invalid in [
+        VectorTarget {
+            dimensions: 0,
+            ..valid
+        },
+        VectorTarget {
+            max_chars: 0,
+            ..valid
+        },
+    ] {
+        assert!(matches!(
+            db.check_vector_target(&invalid, &cancel),
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert_eq!(db.count("vector_target"), 0);
+}
+
+#[test]
+fn check_vector_target_preserves_registered_parameters() {
+    let db = TestDb::new();
+    let cancel = Cancel::new();
+    let subject = VectorSubjectId::Memory(db.memory(db.scope("p"), "text"));
+    let original = target(1);
+    db.mark_vector_failed(&original, subject, &cancel).unwrap();
+    db.check_vector_target(&original, &cancel).unwrap();
+    db.check_vector_target(&target(2), &cancel).unwrap();
+    for changed in [
+        VectorTarget {
+            dimensions: 3,
+            ..original
+        },
+        VectorTarget {
+            max_chars: 5,
+            ..original
+        },
+    ] {
+        assert!(matches!(
+            db.check_vector_target(&changed, &cancel),
+            Err(Error::VectorTargetMismatch)
+        ));
+        assert_eq!(db.count("vector_target"), 1);
+        db.check_vector_target(&original, &cancel).unwrap();
+    }
+}
+
+#[test]
 fn first_failure_registers_target_and_all_uses_detect_parameter_mismatches() {
     let db = TestDb::new();
     let scope = db.scope("p");
