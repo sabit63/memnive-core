@@ -6,7 +6,10 @@ pub(crate) mod math;
 mod step;
 mod storage;
 
-pub use step::{VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport};
+pub use step::{
+    CompletedVectorStep, PreparedVectorStep, VectorMark, VectorPolicy, VectorStep,
+    VectorStepOutcome, VectorStepReport,
+};
 
 #[cfg(test)]
 mod tests;
@@ -293,7 +296,7 @@ impl Core {
         target: &VectorTarget,
         subjects: &[SubjectVectors],
         entity_min_similarity: f64,
-        selected_at: Option<i64>,
+        selected_at: Option<VectorSnapshot>,
         cancel: &Cancel,
         finish: impl Fn(&Writer<'_>, Vec<SaveVectorsOutcome>) -> Result<T>,
     ) -> Result<Option<T>> {
@@ -302,7 +305,7 @@ impl Core {
             let prepared = self.read(cancel, |reader| {
                 // The ID may already have been registered with different dimensions.
                 if let Some(before) = selected_at
-                    && before != vector_deletions(reader)?
+                    && before != vector_snapshot(reader)?
                 {
                     return Ok(None);
                 }
@@ -316,7 +319,7 @@ impl Core {
 
             if let ControlFlow::Break(result) = self.write(cancel, |writer| {
                 if let Some(before) = selected_at
-                    && before != vector_deletions(writer)?
+                    && before != vector_snapshot(writer)?
                 {
                     return Ok(ControlFlow::Break(None));
                 }
@@ -533,11 +536,23 @@ fn entity_similarity(value: Option<f64>) -> Result<f64> {
     Ok(floor)
 }
 
-fn vector_deletions(db: &rusqlite::Connection) -> Result<i64> {
+// Deletion counts are comparable only within the same database and restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VectorSnapshot {
+    restore_id: [u8; 16],
+    deletions: i64,
+}
+
+fn vector_snapshot(db: &rusqlite::Connection) -> Result<VectorSnapshot> {
     Ok(db.query_row(
-        "SELECT vector_deletions FROM core_state WHERE id = 1",
+        "SELECT restore_id, vector_deletions FROM core_state WHERE id = 1",
         [],
-        |row| row.get(0),
+        |row| {
+            Ok(VectorSnapshot {
+                restore_id: row.get(0)?,
+                deletions: row.get(1)?,
+            })
+        },
     )?)
 }
 

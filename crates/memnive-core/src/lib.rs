@@ -110,6 +110,7 @@ pub(crate) use vector::{
     ChunkVector, SaveVectorsOptions, SaveVectorsOutcome, SubjectVectors, VectorRejection,
 };
 pub use vector::{
-    VectorMark, VectorPolicy, VectorStep, VectorStepOutcome, VectorStepReport, VectorSubjectId,
+    CompletedVectorStep, PreparedVectorStep, VectorMark, VectorPolicy, VectorStep,
+    VectorStepOutcome, VectorStepReport, VectorSubjectId,
 };
 pub use work_failures::WorkFailureSummary;

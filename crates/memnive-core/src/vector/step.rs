@@ -1,7 +1,7 @@
 use super::{
     ChunkVector, MAX_TEXTS_PER_CALL, MissingVectors, SaveVectorsOutcome, SubjectStorage,
-    SubjectVectors, VectorChunk, VectorRejection, VectorSubjectId, entity_similarity, math,
-    missing_chunks, target_registered, vector_deletions,
+    SubjectVectors, VectorChunk, VectorRejection, VectorSnapshot, VectorSubjectId,
+    entity_similarity, math, missing_chunks, target_registered, vector_snapshot,
 };
 use crate::api::PROBE_TEXT;
 use crate::db::{Reader, Writer, require_scope};
@@ -61,7 +61,7 @@ pub enum VectorStepOutcome {
         /// Records marked failed for this target and the reason for each mark.
         marked: Vec<(VectorSubjectId, VectorMark)>,
     },
-    /// A Vector deletion invalidated the selection.
+    /// A Vector deletion, restore or change of database invalidated the selection.
     Stale,
     /// Admission was denied before a call. Nothing was saved.
     NotAdmitted,
@@ -92,11 +92,69 @@ impl VectorMark {
     }
 }
 
-struct Selection {
+/// A batch of texts that can be embedded after dropping the selecting [`Core`].
+#[derive(Debug)]
+pub struct PreparedVectorStep {
+    context: StepContext,
+    records: Vec<MissingVectors>,
+    limit: usize,
+}
+
+/// The result of embedding, ready for [`Core::commit_vector_step`].
+#[derive(Debug)]
+#[must_use = "read the finished report or commit the step to store its results"]
+pub struct CompletedVectorStep {
+    context: StepContext,
+    calls: u32,
+    result: EmbeddingResult,
+}
+
+impl CompletedVectorStep {
+    /// Returns the report without reopening the database when admission was
+    /// denied or the API failed. Otherwise call [`Core::commit_vector_step`].
+    #[must_use]
+    pub fn finished_report(&self) -> Option<VectorStepReport> {
+        self.report_or_batch().ok()
+    }
+
+    /// Embedding calls attempted, including retries and provider checks.
+    #[must_use]
+    pub const fn calls(&self) -> u32 {
+        self.calls
+    }
+
+    fn report_or_batch(&self) -> std::result::Result<VectorStepReport, &EmbeddedRecords> {
+        Ok(self.report(match &self.result {
+            EmbeddingResult::NotAdmitted => VectorStepOutcome::NotAdmitted,
+            EmbeddingResult::ApiFailed(error) => VectorStepOutcome::ApiFailed(*error),
+            EmbeddingResult::Batch(batch) => return Err(batch),
+        }))
+    }
+
+    fn report(&self, outcome: VectorStepOutcome) -> VectorStepReport {
+        VectorStepReport {
+            scope_id: self.context.scope_id,
+            subject: self.context.subject,
+            calls: self.calls,
+            outcome,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum EmbeddingResult {
+    Batch(EmbeddedRecords),
+    NotAdmitted,
+    ApiFailed(ApiError),
+}
+
+#[derive(Debug)]
+struct StepContext {
     scope_id: ScopeId,
     subject: VectorSubject,
-    records: Vec<MissingVectors>,
-    deletions: i64,
+    target: VectorTarget,
+    floor: f64,
+    snapshot: VectorSnapshot,
 }
 
 fn select(
@@ -104,7 +162,8 @@ fn select(
     scope_ids: &[ScopeId],
     target: &VectorTarget,
     limit: u32,
-) -> Result<Option<Selection>> {
+    floor: f64,
+) -> Result<Option<PreparedVectorStep>> {
     target_registered(reader, target)?;
     for &scope in scope_ids {
         reader.check()?;
@@ -121,11 +180,16 @@ fn select(
             let scopes = serde_json::json!([scope_id.to_string()]).to_string();
             let records = missing_chunks(reader, target, subject, &scopes, limit, limit as usize)?;
             if !records.is_empty() {
-                return Ok(Some(Selection {
-                    scope_id,
-                    subject,
+                return Ok(Some(PreparedVectorStep {
+                    context: StepContext {
+                        scope_id,
+                        subject,
+                        target: *target,
+                        floor,
+                        snapshot: vector_snapshot(reader)?,
+                    },
                     records,
-                    deletions: vector_deletions(reader)?,
+                    limit: limit as usize,
                 }));
             }
         }
@@ -136,7 +200,8 @@ fn select(
 impl Core {
     /// Embeds a prefix of whole records of one kind in one Scope. Each call
     /// requires fresh admission for the selected Scope and kind. After the last
-    /// response, saving runs to completion.
+    /// response, saving runs to completion. To release the database lock during
+    /// Embedding calls, start with [`Self::prepare_vector_step`] instead.
     ///
     /// # Errors
     /// Returns an error for invalid policy or target parameters, unknown Scopes,
@@ -149,58 +214,130 @@ impl Core {
         policy: &VectorPolicy,
         cancel: &Cancel,
     ) -> Result<VectorStep> {
+        let Some(prepared) =
+            self.prepare_vector_step(scope_ids, &embedder.target(), policy, cancel)?
+        else {
+            return Ok(VectorStep::Idle);
+        };
+        let completed = prepared.embed(embedder, admit, cancel)?;
+        self.commit_vector_step(&completed).map(VectorStep::Ran)
+    }
+
+    /// Selects one batch of whole records, or returns `None` when there is no work.
+    ///
+    /// The batch owns its texts. You can drop this [`Core`] to release the database
+    /// lock, call [`PreparedVectorStep::embed`], then reopen the same database for
+    /// [`Self::commit_vector_step`]. Selection does not reserve the records.
+    ///
+    /// # Errors
+    /// Returns an error for invalid policy or target parameters, unknown Scopes,
+    /// cancellation or a database failure.
+    pub fn prepare_vector_step(
+        &self,
+        scope_ids: &[ScopeId],
+        target: &VectorTarget,
+        policy: &VectorPolicy,
+        cancel: &Cancel,
+    ) -> Result<Option<PreparedVectorStep>> {
         if !(1..=MAX_TEXTS_PER_CALL).contains(&policy.texts_per_call) {
             return Err(Invalid::new("texts_per_call", InvalidReason::OutOfRange).into());
         }
         let floor = entity_similarity(policy.entity_min_similarity)?;
-        let target = embedder.target();
-        let Some(selection) = self.read(cancel, |reader| {
-            select(reader, scope_ids, &target, policy.texts_per_call)
-        })?
-        else {
-            return Ok(VectorStep::Idle);
+        self.read(cancel, |reader| {
+            select(reader, scope_ids, target, policy.texts_per_call, floor)
+        })
+    }
+
+    /// Finishes a step on the same database that selected it.
+    ///
+    /// Saving runs to completion even if cancellation was requested after the
+    /// last response. A Vector deletion or database restore since selection yields
+    /// [`VectorStepOutcome::Stale`].
+    /// Denied admission and API failures return a report without writing anything.
+    /// After a transient database error, retry with the same completed step.
+    ///
+    /// # Errors
+    /// Returns an error for a conflicting target registration or a database failure.
+    pub fn commit_vector_step(&self, completed: &CompletedVectorStep) -> Result<VectorStepReport> {
+        let batch = match completed.report_or_batch() {
+            Ok(report) => return Ok(report),
+            Err(batch) => batch,
         };
-        let report = |calls, outcome| {
-            Ok(VectorStep::Ran(VectorStepReport {
-                scope_id: selection.scope_id,
-                subject: selection.subject,
-                calls,
-                outcome,
-            }))
-        };
-        let mut calls = EmbeddingCalls {
-            embedder,
-            admit,
-            scope: selection.scope_id,
-            subject: selection.subject,
-            cancel,
-            dimensions: target.dimensions as usize,
-            limit: policy.texts_per_call as usize,
-            count: 0,
-        };
-        let batch = match calls.send_selection(&selection.records) {
-            Ok(batch) => batch,
-            Err(CallFailure::NotAdmitted) => {
-                return report(calls.count, VectorStepOutcome::NotAdmitted);
-            }
-            Err(CallFailure::Cancelled) => return Err(Error::Cancelled),
-            Err(CallFailure::Api(error)) => {
-                return report(calls.count, VectorStepOutcome::ApiFailed(error));
-            }
-        };
+        let context = &completed.context;
         let outcome = self.save_vector_batch(
-            &target,
+            &context.target,
             &batch.vectors,
-            floor,
-            Some(selection.deletions),
+            context.floor,
+            Some(context.snapshot),
             &Cancel::new(),
-            |writer, outcomes| finish_step(writer, &target, &batch, outcomes),
+            |writer, outcomes| finish_step(writer, &context.target, batch, outcomes),
         )?;
-        report(calls.count, outcome.unwrap_or(VectorStepOutcome::Stale))
+        Ok(completed.report(outcome.unwrap_or(VectorStepOutcome::Stale)))
     }
 }
 
-#[derive(Default)]
+impl PreparedVectorStep {
+    /// The Scope of all selected records.
+    #[must_use]
+    pub const fn scope_id(&self) -> ScopeId {
+        self.context.scope_id
+    }
+
+    /// The kind of all selected records.
+    #[must_use]
+    pub const fn subject(&self) -> VectorSubject {
+        self.context.subject
+    }
+
+    /// The target used to split the selected texts.
+    #[must_use]
+    pub const fn target(&self) -> VectorTarget {
+        self.context.target
+    }
+
+    /// Embeds this batch without accessing the database.
+    ///
+    /// Each call, including retries and provider checks, requires fresh admission.
+    /// Check [`CompletedVectorStep::finished_report`] before reopening the database.
+    /// If it returns `None`, pass the result to [`Core::commit_vector_step`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] if the embedder has a different target, or
+    /// [`Error::Cancelled`] for cancellation before or during a call.
+    pub fn embed(
+        self,
+        embedder: &dyn Embedder,
+        admit: &dyn Fn(ScopeId, VectorSubject) -> bool,
+        cancel: &Cancel,
+    ) -> Result<CompletedVectorStep> {
+        if embedder.target() != self.target() {
+            return Err(Invalid::new("embedder.target", InvalidReason::Malformed).into());
+        }
+        let mut calls = EmbeddingCalls {
+            embedder,
+            admit,
+            scope: self.scope_id(),
+            subject: self.subject(),
+            cancel,
+            dimensions: self.target().dimensions as usize,
+            limit: self.limit,
+            count: 0,
+        };
+        let result = match calls.send_selection(&self.records) {
+            Ok(batch) => EmbeddingResult::Batch(batch),
+            Err(CallFailure::NotAdmitted) => EmbeddingResult::NotAdmitted,
+            Err(CallFailure::Cancelled) => return Err(Error::Cancelled),
+            Err(CallFailure::Api(error)) => EmbeddingResult::ApiFailed(error),
+        };
+        Ok(CompletedVectorStep {
+            context: self.context,
+            calls: calls.count,
+            result,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
 struct EmbeddedRecords {
     vectors: Vec<SubjectVectors>,
     rejected: Vec<(VectorSubjectId, VectorMark)>,

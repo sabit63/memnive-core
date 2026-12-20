@@ -3,27 +3,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::testing::TestDb;
-use crate::vector::tests::{subjects, target};
-
-type Reply = std::result::Result<Vec<Vec<f32>>, ApiError>;
-
-fn embedder(reply: impl Fn(&[&str], &Cancel) -> Reply + Send + Sync) -> impl Embedder {
-    struct Fake<F>(F);
-    impl<F: Fn(&[&str], &Cancel) -> Reply + Send + Sync> Embedder for Fake<F> {
-        fn target(&self) -> VectorTarget {
-            target(1)
-        }
-
-        fn embed(&self, texts: &[&str], cancel: &Cancel) -> Reply {
-            (self.0)(texts, cancel)
-        }
-    }
-    Fake(reply)
-}
-
-fn good(texts: &[&str], _: &Cancel) -> Reply {
-    Ok(vec![vec![1.0, 0.0]; texts.len()])
-}
+use crate::vector::tests::{Reply, embedder, good, subjects, target};
 
 fn reject_text(texts: &[&str], cancel: &Cancel, rejected: &str, status: u16) -> Reply {
     if texts.contains(&rejected) {

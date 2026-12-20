@@ -2,7 +2,10 @@ use rusqlite::params;
 use std::sync::Barrier;
 
 use crate::testing::{TestClaim, TestDb, entity_peers};
-use crate::{LlmWorkQuery, SaveInput};
+use crate::{
+    ApiError, ApiErrorKind, Core, Embedder, LlmWorkQuery, SaveInput, VectorMark, VectorPolicy,
+    VectorStep, VectorStepOutcome, VectorStepReport,
+};
 
 use super::math::encode;
 use super::{
@@ -17,6 +20,26 @@ pub(super) fn target(value: u8) -> VectorTarget {
         dimensions: 2,
         max_chars: 4,
     }
+}
+
+pub(super) type Reply = std::result::Result<Vec<Vec<f32>>, ApiError>;
+
+pub(super) fn embedder(reply: impl Fn(&[&str], &Cancel) -> Reply + Send + Sync) -> impl Embedder {
+    struct Fake<F>(F);
+    impl<F: Fn(&[&str], &Cancel) -> Reply + Send + Sync> Embedder for Fake<F> {
+        fn target(&self) -> VectorTarget {
+            target(1)
+        }
+
+        fn embed(&self, texts: &[&str], cancel: &Cancel) -> Reply {
+            (self.0)(texts, cancel)
+        }
+    }
+    Fake(reply)
+}
+
+pub(super) fn good(texts: &[&str], _: &Cancel) -> Reply {
+    Ok(vec![vec![1.0, 0.0]; texts.len()])
 }
 
 pub(super) fn subjects(
@@ -1410,4 +1433,324 @@ fn entity_vectors_apply_cosine_floor_and_use_one_best_member_per_other_profile()
         db.vector(&target, field(query), &[1.0, 0.0]);
         assert_eq!(entity_peers(&db, query), expected);
     }
+}
+
+#[test]
+fn split_step_releases_the_database_during_embedding_and_matches_run() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let _ = db.memory(scope, "abcdefgh");
+    let target = target(1);
+    let policy = VectorPolicy {
+        texts_per_call: 1,
+        ..Default::default()
+    };
+    let cancel = Cancel::new();
+    let prepared = db
+        .prepare_vector_step(&[scope], &target, &policy, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.scope_id(), scope);
+    assert_eq!(prepared.subject(), VectorSubject::Memory);
+    assert_eq!(prepared.target(), target);
+    let path = db.db_path();
+    db.close();
+
+    let fake = embedder(|texts, cancel| {
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let other = Core::open(&path).unwrap();
+                assert!(
+                    other
+                        .prepare_vector_step(&[scope], &target, &policy, cancel)
+                        .unwrap()
+                        .is_some()
+                );
+            });
+        });
+        good(texts, cancel)
+    });
+    let completed = prepared.embed(&fake, &|_, _| true, &cancel).unwrap();
+    assert_eq!(completed.calls(), 2);
+    assert_eq!(completed.finished_report(), None);
+    cancel.cancel();
+    db.reopen();
+    let report = db.commit_vector_step(&completed).unwrap();
+    assert_eq!(report.calls, 2);
+    assert_eq!(
+        report.outcome,
+        VectorStepOutcome::Saved {
+            saved: 1,
+            marked: vec![]
+        }
+    );
+    let chunks = stored_chunks(&db, target.id, VectorSubject::Memory);
+    let cancel = Cancel::new();
+    assert!(
+        db.prepare_vector_step(&[scope], &target, &policy, &cancel)
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(db.delete_vectors(target.id, &cancel).unwrap(), 2);
+    let step = db
+        .run_vector_step(&[scope], &embedder(good), &|_, _| true, &policy, &cancel)
+        .unwrap();
+    assert_eq!(step, VectorStep::Ran(report));
+    assert_eq!(stored_chunks(&db, target.id, VectorSubject::Memory), chunks);
+}
+
+#[test]
+fn split_step_discarded_after_deletion_while_closed() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let target = target(1);
+    let old = db.memory(scope, "old");
+    db.vector(&target, VectorSubjectId::Memory(old), &[1.0, 0.0]);
+    let _ = db.memory(scope, "new");
+    let cancel = Cancel::new();
+    let prepared = db
+        .prepare_vector_step(&[scope], &target, &VectorPolicy::default(), &cancel)
+        .unwrap()
+        .unwrap();
+    db.close();
+    let completed = prepared
+        .embed(&embedder(good), &|_, _| true, &cancel)
+        .unwrap();
+    {
+        let other = Core::open(db.db_path()).unwrap();
+        assert_eq!(other.delete_vectors(target.id, &cancel).unwrap(), 1);
+    }
+    db.reopen();
+    let report = db.commit_vector_step(&completed).unwrap();
+    assert_eq!(report.outcome, VectorStepOutcome::Stale);
+    assert_eq!(db.count("memory_vector"), 0);
+    assert_eq!(db.count("vector_target"), 0);
+}
+
+#[test]
+fn split_step_checks_database_identity_and_target_registration_at_commit() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let id = db.memory(scope, "work");
+    let cancel = Cancel::new();
+    let complete = || {
+        db.prepare_vector_step(&[scope], &target(1), &VectorPolicy::default(), &cancel)
+            .unwrap()
+            .unwrap()
+            .embed(&embedder(good), &|_, _| true, &cancel)
+            .unwrap()
+    };
+    let other = TestDb::new();
+    assert_eq!(
+        other.commit_vector_step(&complete()).unwrap().outcome,
+        VectorStepOutcome::Stale
+    );
+
+    let completed = complete();
+    let conflicting = VectorTarget {
+        max_chars: 8,
+        ..target(1)
+    };
+    db.mark_vector_failed(&conflicting, VectorSubjectId::Memory(id), &cancel)
+        .unwrap();
+    assert!(matches!(
+        db.commit_vector_step(&completed),
+        Err(Error::VectorTargetMismatch)
+    ));
+    assert_eq!(db.count("memory_vector"), 0);
+}
+
+#[test]
+fn split_step_reports_denial_and_provider_failure_without_writes() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let _ = db.memory(scope, "work");
+    let cancel = Cancel::new();
+    let before = db.last_write_at();
+    let fake = embedder(|_, _| Err(ApiErrorKind::Timeout.into()));
+    for (admit, calls, outcome) in [
+        (false, 0, VectorStepOutcome::NotAdmitted),
+        (
+            true,
+            1,
+            VectorStepOutcome::ApiFailed(ApiErrorKind::Timeout.into()),
+        ),
+    ] {
+        let prepared = db
+            .prepare_vector_step(&[scope], &target(1), &VectorPolicy::default(), &cancel)
+            .unwrap()
+            .unwrap();
+        db.close();
+        let completed = prepared.embed(&fake, &|_, _| admit, &cancel).unwrap();
+        assert_eq!(completed.calls(), calls);
+        let report = completed.finished_report().unwrap();
+        assert_eq!(
+            report,
+            VectorStepReport {
+                scope_id: scope,
+                subject: VectorSubject::Memory,
+                calls,
+                outcome,
+            }
+        );
+        db.reopen();
+        assert_eq!(db.commit_vector_step(&completed).unwrap(), report);
+        assert_eq!(db.last_write_at(), before);
+        assert_eq!(db.count("vector_target"), 0);
+        assert_eq!(db.count("memory_vector"), 0);
+        assert_eq!(db.count("vector_failure"), 0);
+    }
+}
+
+#[test]
+fn split_step_retries_and_probes_before_marking_failed_inputs() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let rejected = db.memory(scope, "bad");
+    let zero = db.memory(scope, "zero");
+    let cancel = Cancel::new();
+    let fake = embedder(|texts, cancel| {
+        if texts.contains(&"bad") {
+            return Err(ApiErrorKind::HttpStatus(422).into());
+        }
+        if texts == ["zero"] {
+            return Ok(vec![vec![0.0; 2]]);
+        }
+        assert_eq!(texts, [crate::api::PROBE_TEXT]);
+        good(texts, cancel)
+    });
+    let prepared = db
+        .prepare_vector_step(&[scope], &target(1), &VectorPolicy::default(), &cancel)
+        .unwrap()
+        .unwrap();
+    let completed = prepared.embed(&fake, &|_, _| true, &cancel).unwrap();
+    assert_eq!(db.count("vector_failure"), 0);
+    let report = db.commit_vector_step(&completed).unwrap();
+    assert_eq!(report.calls, 4);
+    assert_eq!(
+        report.outcome,
+        VectorStepOutcome::Saved {
+            saved: 0,
+            marked: vec![
+                (VectorSubjectId::Memory(zero), VectorMark::NotComparable),
+                (
+                    VectorSubjectId::Memory(rejected),
+                    VectorMark::InputRejected(422)
+                ),
+            ],
+        }
+    );
+    assert_eq!(db.count("vector_failure"), 2);
+    assert_eq!(db.count("memory_vector"), 0);
+}
+
+#[test]
+fn split_step_rejects_a_different_embedder_target_before_admission() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let _ = db.memory(scope, "work");
+    let cancel = Cancel::new();
+    let fake = embedder(|_, _| panic!("unexpected Embedding call"));
+    for target in [
+        target(2),
+        VectorTarget {
+            dimensions: 3,
+            ..target(1)
+        },
+        VectorTarget {
+            max_chars: 8,
+            ..target(1)
+        },
+    ] {
+        let prepared = db
+            .prepare_vector_step(&[scope], &target, &VectorPolicy::default(), &cancel)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prepared.embed(&fake, &|_, _| panic!("unexpected admission"), &cancel),
+            Err(Error::Invalid(Invalid {
+                field: "embedder.target",
+                ..
+            }))
+        ));
+    }
+}
+
+#[test]
+fn split_step_is_stale_after_restoring_the_same_records() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let _ = db.memory(scope, "good");
+    let _ = db.memory(scope, "zero");
+    let cancel = Cancel::new();
+    let copy = db.directory().join("copy.db");
+    db.backup(&copy, &cancel).unwrap();
+    let prepared = db
+        .prepare_vector_step(&[scope], &target(1), &VectorPolicy::default(), &cancel)
+        .unwrap()
+        .unwrap();
+    db.close();
+    let fake = embedder(|texts, _| {
+        Ok(texts
+            .iter()
+            .map(|&text| {
+                if text == "zero" {
+                    vec![0.0; 2]
+                } else {
+                    vec![1.0; 2]
+                }
+            })
+            .collect())
+    });
+    let completed = prepared.embed(&fake, &|_, _| true, &cancel).unwrap();
+    Core::restore(db.db_path(), &copy).unwrap();
+    db.reopen();
+    assert_eq!(
+        db.commit_vector_step(&completed).unwrap().outcome,
+        VectorStepOutcome::Stale
+    );
+    assert_eq!(db.count("memory_vector"), 0);
+    assert_eq!(db.count("vector_target"), 0);
+    assert_eq!(db.count("vector_failure"), 0);
+}
+
+#[test]
+fn split_step_retries_a_failed_write_without_embedding_again() {
+    let mut db = TestDb::new();
+    let scope = db.scope("project");
+    let _ = db.memory(scope, "work");
+    let cancel = Cancel::new();
+    let completed = db
+        .prepare_vector_step(&[scope], &target(1), &VectorPolicy::default(), &cancel)
+        .unwrap()
+        .unwrap()
+        .embed(&embedder(good), &|_, _| true, &cancel)
+        .unwrap();
+    db.write(&cancel, |writer| {
+        writer.execute_batch(
+            "CREATE TEMP TRIGGER fail_save BEFORE INSERT ON memory_vector
+             BEGIN SELECT raise(ABORT, 'failed save'); END",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        db.commit_vector_step(&completed),
+        Err(Error::Sqlite(_))
+    ));
+    assert_eq!(db.count("memory_vector"), 0);
+    assert_eq!(db.count("vector_target"), 0);
+    // Reopening drops the temporary trigger.
+    db.reopen();
+    let report = db.commit_vector_step(&completed).unwrap();
+    assert_eq!(report.calls, 1);
+    assert_eq!(
+        report.outcome,
+        VectorStepOutcome::Saved {
+            saved: 1,
+            marked: vec![]
+        }
+    );
+    assert_eq!(db.count("memory_vector"), 1);
 }
