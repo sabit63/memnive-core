@@ -10,11 +10,7 @@ use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
 use crate::ids::{ClaimId, GeneratorId, GroupId, InputId, ScopeId};
 use crate::model::{Position, TimeAxis, TimeBound};
-use crate::text::{
-    scalar_len, scalar_range,
-    split::{SplitError, split},
-    validate_text,
-};
+use crate::text::{first_piece, scalar_len, scalar_range, validate_text};
 use crate::time::bounds::{local_time, resolve_absolute, resolve_relative};
 use chrono::NaiveDate;
 use rusqlite::{Row, params};
@@ -367,20 +363,17 @@ fn read_chunk(
             return Ok(false);
         }
 
-        let pieces = split(remaining, |text| {
-            // Only the first piece is sent now. Let the splitter leave the suffix intact.
-            !std::ptr::eq(text.as_ptr(), remaining.as_ptr())
-                || (db.check().is_ok()
-                    && text.len() <= available
-                    && entry.view(text).markdown_bytes() <= available)
+        let piece = first_piece(remaining, |text| {
+            db.check().is_ok()
+                && text.len() <= available
+                && entry.view(text).markdown_bytes() <= available
         });
         db.check()?;
-        let piece = match pieces {
-            Ok(pieces) => pieces
-                .into_iter()
-                .next()
-                .ok_or(Error::Corrupt("empty Memory split"))?,
-            Err(SplitError::DoesNotFit) => return Ok(false),
+        let Some(piece) = piece else {
+            if remaining.is_empty() {
+                return Err(Error::Corrupt("empty Memory split"));
+            }
+            return Ok(false);
         };
         chunk.push(entry, piece);
         return Ok(false);

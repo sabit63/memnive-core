@@ -11,13 +11,54 @@ pub(crate) enum SplitError {
     DoesNotFit,
 }
 
+/// Returns the first piece of `text` that fits the caller's budget.
+///
+/// Returns the whole text when it fits, and `None` when `text` is empty or not
+/// even its first Unicode scalar fits. Once `fits` rejects a prefix, it must
+/// also reject every longer prefix of the same text.
+///
+/// When the whole text does not fit, boundaries are tried in this order:
+/// blank lines, sentences, words, graphemes, then Unicode scalars. A boundary
+/// is chosen only when it ends within the longest fitting prefix. Scalars are
+/// used only when the grapheme at the start of a piece does not fit by itself,
+/// so only that grapheme is broken.
+pub fn first_piece(text: &str, fits: impl Fn(&str) -> bool) -> Option<&str> {
+    if text.is_empty() {
+        return None;
+    }
+    let limit = fitting_prefix(text, &fits);
+    if limit == 0 {
+        return None;
+    }
+    if limit == text.len() {
+        return Some(text);
+    }
+    let mut end = text[..limit]
+        .match_indices("\n\n")
+        .map(|(i, _)| i + 2)
+        .last();
+    if end.is_none() {
+        // Give the boundary rules some right context. The window ends past
+        // limit, so last_end excludes any boundary created at the truncated end.
+        let window_end = text.ceil_char_boundary(limit.saturating_add(SEGMENTATION_LOOKAHEAD));
+        let window = &text[..window_end];
+        end = last_end(unicode::sentence_segments(window), limit);
+        if end.is_none() {
+            end = last_end(unicode::word_boundaries(window), limit);
+        }
+        if end.is_none() {
+            end = last_end(unicode::graphemes(window), limit);
+        }
+    }
+    // A grapheme longer than the budget is cut at the longest fitting
+    // scalar prefix; `limit` is a nonzero character boundary.
+    let end = end.filter(|end| *end > 0).unwrap_or(limit);
+    Some(&text[..end])
+}
+
 /// Splits text to fit the caller's budget, preferring larger linguistic boundaries.
 /// Concatenating the returned slices reproduces the original text.
 /// Once `fits` rejects a prefix, it must also reject every longer prefix of the same text.
-///
-/// Boundaries are tried in order: blank lines, sentences, words, graphemes and
-/// last Unicode scalars. Scalars are used only when the grapheme at the start
-/// of a piece does not fit by itself, so only that grapheme is broken.
 ///
 /// # Errors
 /// Returns [`SplitError::DoesNotFit`] if not even one scalar fits the budget.
@@ -25,37 +66,9 @@ pub(crate) fn split(text: &str, fits: impl Fn(&str) -> bool) -> Result<Vec<&str>
     let mut remaining = text;
     let mut result = Vec::new();
     while !remaining.is_empty() {
-        let limit = fitting_prefix(remaining, &fits);
-        if limit == 0 {
-            return Err(SplitError::DoesNotFit);
-        }
-        if limit == remaining.len() {
-            result.push(remaining);
-            break;
-        }
-        let mut end = remaining[..limit]
-            .match_indices("\n\n")
-            .map(|(i, _)| i + 2)
-            .last();
-        if end.is_none() {
-            // Give the boundary rules some right context. The window ends past
-            // limit, so last_end excludes any boundary created at the truncated end.
-            let window_end =
-                remaining.ceil_char_boundary(limit.saturating_add(SEGMENTATION_LOOKAHEAD));
-            let window = &remaining[..window_end];
-            end = last_end(unicode::sentence_segments(window), limit);
-            if end.is_none() {
-                end = last_end(unicode::word_boundaries(window), limit);
-            }
-            if end.is_none() {
-                end = last_end(unicode::graphemes(window), limit);
-            }
-        }
-        // A grapheme longer than the budget is cut at the longest fitting
-        // scalar prefix; `limit` is a nonzero character boundary.
-        let end = end.filter(|end| *end > 0).unwrap_or(limit);
-        result.push(&remaining[..end]);
-        remaining = &remaining[end..];
+        let piece = first_piece(remaining, &fits).ok_or(SplitError::DoesNotFit)?;
+        result.push(piece);
+        remaining = &remaining[piece.len()..];
     }
     Ok(result)
 }
@@ -121,6 +134,40 @@ mod tests {
         ] {
             assert_eq!(split(text, |s| s.len() <= limit).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn first_piece_matches_split_and_returns_none_when_nothing_fits() {
+        for (limit, text) in [
+            (13, "日本語。次の文。\n\nAlpha. Next. 1.3 ok."),
+            (10, "🇯🇵a\u{301}b\n\n\nlongword final!"),
+            (4, "👩‍👩‍👧‍👦"),
+        ] {
+            let fits = |s: &str| s.len() <= limit;
+            assert_eq!(
+                first_piece(text, fits),
+                split(text, fits).unwrap().first().copied()
+            );
+        }
+
+        assert_eq!(first_piece("abc", |s| s.len() <= 3), Some("abc"));
+        assert_eq!(first_piece("", |_| true), None);
+        assert_eq!(first_piece("a", |_| false), None);
+    }
+
+    #[test]
+    fn repeated_first_pieces_reconstruct_the_text() {
+        let text = "日本語。👩‍👩‍👧‍👦 words and more.\n\n最後";
+        let fits = |s: &str| s.len() <= 12;
+        let mut remaining = text;
+        let mut pieces = Vec::new();
+        while let Some(piece) = first_piece(remaining, fits) {
+            pieces.push(piece);
+            remaining = &remaining[piece.len()..];
+        }
+
+        assert_eq!(pieces.concat(), text);
+        assert!(pieces.iter().all(|piece| fits(piece)));
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod unicode;
 pub(crate) mod words;
 
 pub use lexical::Excerpt;
+pub use split::first_piece;
 
 use crate::error::{Invalid, InvalidReason};
 

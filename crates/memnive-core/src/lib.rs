@@ -57,7 +57,7 @@ pub use ids::{
 #[cfg(any(test, feature = "testing"))]
 pub use model::TimeAxis;
 pub use model::{EvidenceSpan, MemoryAttributes, Position, TimeBound, TopicCategory};
-pub use text::Excerpt;
+pub use text::{Excerpt, first_piece};
 pub use types::{
     DEFAULT_LIMIT, LIMIT_RANGE, Period, RecordKind, Stage, VectorSubject, VectorTarget,
 };
