@@ -186,7 +186,7 @@ Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含ま
 
 ### 並べ方
 
-確かな候補と未確認の候補（`include_unknown: false` で除外）を別グループに分け（確かな候補の後へ未確認を配置）、各グループ内で最大 6 チャネルの RRF（`k = 60`、寄与降順加算）により並べます（[search/rank.rs](../../crates/memnive-core/src/search/rank.rs)）。値のないチャネルは加算しません。
+確かな候補と未確認の候補（`include_unknown: false` で除外）を別グループに分け（確かな候補の後へ未確認を配置）、各グループ内で新しさ以外の有効チャネルの寄与 `重み / (60 + 順位)` を大きい順に加算し、基礎点 `base_rrf` を求めます（[search/rank.rs](../../crates/memnive-core/src/search/rank.rs)）。値のないチャネルは加算しません。
 
 | # | チャネル | 重み | 順位付け規則 |
 | --- | --- | ---: | --- |
@@ -194,16 +194,32 @@ Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含ま
 | 2 | 意味で直接 | 1.0 | 類似度（下限以上のみ）の降順（競技順位） |
 | 3 | 関係をたどって | 1.0 | 入口 Topic・Entity をチャネル 1・2 の RRF で並べ、各 Claim へ最良入口順位を割当て後、グループごとに 1 から振り直し（原文は対象外） |
 | 4 | 期間の重なり | 1.0 | `validity: Period` 指定時、適用期間が決まる Claim に対し `Overlap` は `(重なり長, 密着度 |Q∩C|/|C|)`、`Covers` は密着度で降順（無期限は密着度 0、不明・逆順や Claim 以外は対象外） |
-| 5 | 新しさ（`SearchRanking::recency`・任意） | 0.5 | `RecencyAxis`（`At`/`Recorded`/`ValidFrom`/`Expiry`）で基準時刻以前からの経過昇順。基準時刻は `Recorded`=`known_at`、`At`=`validity: At(t)` なら `t` 他は `known_at`、`ValidFrom`/`Expiry`=`At(t)` は `t`・`Period` は `to - 1`・なしは `known_at`。`ValidFrom`/`Expiry` は Claim 専用で開始が基準より後・逆順は除外（`Expiry` は未終了・無期限を経過 0、終了不明は除外） |
+| 5 | [新しさ](#新しさ)（`SearchRanking::recency`・任意） | 3.0（係数） | 経過時間に応じて基礎点に加点 |
 | 6 | 時間近接（`SearchRanking::near_time`・任意） | 0.5 | 指定 UTC Unix ミリ秒への距離昇順（絞り込みなし）。原文は `|at - target|`、Claim は適用期間と発生期間の半開区間 `[start, end)`（包含 0、`target < start` は `start - target`、`target >= end` は `target - end + 1`、片側 `Unknown` でも外側確定なら計算）の小さい方を主キー、距離 0 時の発生期間距離を副キー（Topic・Entity・境界不明は対象外） |
 
 同点時は **時刻降順 → 種類順（原文・Claim・Topic・Entity）→ `row_id` 降順** で決めます。
+
+#### 新しさ
+
+`recency` を指定したときだけ、選んだ軸の経過時間（ミリ秒）から半減期 24 時間の双曲線減衰を計算します。
+
+```text
+decay = 1 / (1 + elapsed_ms / 86_400_000)
+contribution = base_rrf × 3.0 × decay
+fused = base_rrf + contribution
+```
+
+経過 0 時間で基礎点の 4 倍、24 時間で 2.5 倍、30 日で約 1.10 倍になります。指定なし・軸の対象外・未来時刻の候補は加点 0 です。適用期間が不明という理由で Claim を減点することはありません。説明出力の `Recency` は経過時間の昇順で同値を同順位とする密順位を `rank` に、減衰係数を `raw_score` に、実際の加点を `contribution` に示します。密順位は得点に使いません。
+
+- `At` は `validity: At(t)` のときは `t`、それ以外は `known_at` を基準に `at` からの経過を測ります。
+- `Recorded` は `known_at` を基準に保存・公開からの経過を測ります。
+- `ValidFrom` と `Expiry` は Claim 専用です。基準は `At(t)` では `t`、`Period` では `to - 1`、指定なしでは `known_at` です。開始が基準より後の期間や逆順・空の期間は対象外です。`ValidFrom` は確定した開始からの経過を測ります。`Expiry` は未終了・無期限を 0、終了済みを `基準時刻 - 終了時刻 + 1` ミリ秒とし、終了不明は対象外です。
 
 ### 原文の並べ替え
 
 長い会話原文で一部だけが一致する場合の精度を高めるため、確かな候補・未確認の候補のグループごとに原文（Memory）同士の順だけを決め直します（Claim・Topic・Entity の位置と順は変えません。[search/rerank.rs](../../crates/memnive-core/src/search/rerank.rs)）。
 
-1. **一段目**: 上の RRF で全候補を並べ、原文が占めたスロット位置を記憶します。
+1. **一段目**: 上の計算で全候補を並べ、原文が占めたスロット位置を記憶します。
 2. **プール**: 一段目の上位 60 件の原文を採点対象にします。
 3. **片の採点**: 各原文を保存済み `memory_vector` の片（`start_char`〜`end_char`）へ分け（検索語 Vector なしまたは同接続先 Vector なし時は本文全体を 1 片）、各片で以下を計算し最大片の値を原文スコアにします。
    - **意味**: 片と検索語の類似度（下限未満も使用、Vector なしは 0）。
@@ -211,7 +227,7 @@ Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含ま
    - **近接**: 片内の全検索語を含む最短語窓（ストップワード除外位置）で `(窓内語 idf 和 / 全検索語 idf 和) × (出現語種数 / 窓語数)`。重複除去前の検索語に隣接する異なる語組があれば片内隣接割合との平均。
    - **標準化と合成**: 意味と BM25 を全プール片の平均 `μ`・標準偏差 `s` で `clamp(0.5 + (x - μ) / (6s), 0, 1)` へ揃えます（分散 0 または 1 片時は 0.5。検索語 0 件の片の BM25 と Vector なしの片の意味は 0 を維持）。片スコアは **`意味 + BM25 + 0.5 × 近接 + 0.5 × 意味 × BM25`** です。
 4. **会話の次発言への伝播**: プールの各原文から、同 Scope・同会話で次の可視・条件合致原文 1 件へ `0.5 × 値 × min(1, 字数 / 80)` を加算します（値が 0 なら探索せず、未採点なら採点してから加算。質問直後の回答を拾うため）。
-5. **原文同士の順**: スコア降順の `Rerank`（重み 2）と指定された時間チャネル（重み 0.5、原文内再順位）の RRF で並べ（未採点原文は一段目順で後方）、同点は RRF と同じ規則で決めます。
+5. **原文同士の順**: スコア降順の `Rerank`（重み 2）と指定時の時間近接（重み 0.5）を原文内で順位付けし、RRF で基礎点を求めます。未採点の原文には採点済みの後に一段目の順で `Rerank` 順位を付けます。新しさを指定した場合は同じ減衰式で加点し、同点は一段目と同じ規則で決めます。
 6. **スロット戻し**: 1 で原文が占めた位置へ 5 の順で戻し、4 で増えた超過分はグループ末尾へ追加します（追加原文は `lexical = 0`、`similarity = None`）。
 
 パラメータは `RerankParams::DEFAULT` で、`SearchEvalOptions::rerank` で変更／無効化、`search_explain` でチャネル寄与を確認できます（[手元の DB で Memory の順位を測る](../evaluation/search-and-embedding.md#2-手元の-db-で-memory-の順位を測るsearch_db)）。

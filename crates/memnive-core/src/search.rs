@@ -480,11 +480,12 @@ pub struct ChannelContribution {
     pub channel: ExplainChannel,
     /// The 1-based rank within the verification group (Memory-only for reranked hits).
     pub rank: usize,
-    /// The channel weight in weighted RRF.
+    /// The RRF weight or the boost coefficient for `Recency`.
     pub weight: f64,
-    /// The RRF term `weight / (60 + rank)`.
+    /// The RRF term `weight / (60 + rank)`, or for `Recency`, the sum of the
+    /// other terms multiplied by `weight * raw_score`.
     pub contribution: f64,
-    /// The primary raw score on this channel, if scalar (coverage/tightness/similarity).
+    /// The primary raw score on this channel, if scalar (decay for `Recency`).
     pub raw_score: Option<f64>,
     /// Secondary raw score (tightness for `Overlap` mode).
     pub secondary_score: Option<f64>,

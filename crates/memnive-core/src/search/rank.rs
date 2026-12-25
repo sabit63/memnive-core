@@ -9,6 +9,12 @@ use crate::types::RecordKind;
 
 // The smoothing constant used by search's reciprocal rank fusion.
 pub(super) const RRF_K: f64 = 60.0;
+const HALF_LIFE_MS: f64 = 86_400_000.0;
+const RECENCY_BOOST: f64 = 3.0;
+
+pub(super) fn recency_decay(elapsed_ms: u128) -> f64 {
+    1.0 / (1.0 + elapsed_ms as f64 / HALF_LIFE_MS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(usize)]
@@ -41,7 +47,8 @@ impl Channel {
     pub(super) const fn weight(self, rerank_weight: f64) -> f64 {
         match self {
             Self::Lexical | Self::Semantic | Self::Relation | Self::Overlap => 1.0,
-            Self::Recency | Self::Proximity => 0.5,
+            Self::Recency => RECENCY_BOOST,
+            Self::Proximity => 0.5,
             Self::Rerank => rerank_weight,
         }
     }
@@ -410,12 +417,18 @@ impl Candidate {
     }
 
     pub(super) fn fuse_with(&mut self, weights: [f64; Channel::COUNT]) {
+        let (base, boost) = self.fusion_terms(weights);
+        self.fused = base + boost;
+    }
+
+    pub(super) fn fusion_terms(&self, weights: [f64; Channel::COUNT]) -> (f64, f64) {
         let mut contributions = [0.0_f64; Channel::COUNT];
         let mut len = 0;
         for channel in Channel::ALL {
             let idx = channel.index();
             let weight = weights[idx];
-            if weight > 0.0
+            if channel != Channel::Recency
+                && weight > 0.0
                 && let Some(rank) = self.ranks[idx]
             {
                 contributions[len] = weight / (RRF_K + rank as f64);
@@ -425,7 +438,12 @@ impl Candidate {
         // Sum largest contributions first so equal contribution multisets
         // produce the same floating-point sum.
         contributions[..len].sort_unstable_by(|a, b| b.total_cmp(a));
-        self.fused = contributions[..len].iter().sum();
+        let base: f64 = contributions[..len].iter().sum();
+        // Dense rank is diagnostic only. Scale the evidence by actual elapsed time.
+        let boost = self.recency.map_or(0.0, |elapsed| {
+            base * weights[Channel::Recency.index()] * recency_decay(elapsed)
+        });
+        (base, boost)
     }
 
     pub(super) fn tie_key(&self) -> (Reverse<i64>, crate::types::RecordKind, Reverse<i64>) {

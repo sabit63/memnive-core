@@ -2027,6 +2027,142 @@ fn idf_ties_and_scores_survive_reordering_query_terms() {
     }
 }
 
+const DAY_MS: i64 = 86_400_000;
+
+#[test]
+fn recency_at_overcomes_a_day_old_relation_only_when_requested() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let now = last_write(&db);
+    let save = |at, text| {
+        db.memory_with(&TestMemory {
+            occurred_at: Some(at),
+            ..TestMemory::new(scope, text)
+        })
+    };
+    // Test claims have unknown validity by default.
+    let claim = db.claim(scope, "beacon", &[save(now - DAY_MS, "evidence")]);
+    let _topic = db.topic(scope, "beacon", &[claim]);
+    let memory = save(now, "beacon");
+    let target = target();
+    db.vector(&target, VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    db.vector(&target, VectorSubjectId::Memory(memory), &[1.0, 0.0]);
+    let embedder = fixed(target);
+    let mut req = input(scope, "beacon");
+    assert_eq!(
+        records(&run_with(&db, &req, &embedder)),
+        [SearchRef::Claim(claim), SearchRef::Memory(memory)]
+    );
+    req.ranking.recency = Some(RecencyAxis::At);
+    assert_eq!(
+        records(&run_with(&db, &req, &embedder)),
+        [SearchRef::Memory(memory), SearchRef::Claim(claim)]
+    );
+
+    let out = db
+        .search_explain(
+            &req,
+            Some(&embedder),
+            SearchEvalOptions {
+                rerank: None,
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    assert_eq!(out.hits.len(), 2);
+    assert_eq!(rank::recency_decay(DAY_MS as u128), 0.5);
+    for (i, hit) in out.hits.iter().enumerate() {
+        let (time, base) = hit.channels.split_last().unwrap();
+        assert_eq!(base.len(), 2 + i);
+        assert_eq!(base[0].channel, ExplainChannel::Lexical);
+        assert_eq!(base[1].channel, ExplainChannel::Semantic);
+        if i == 1 {
+            assert_eq!(base[2].channel, ExplainChannel::Relation);
+        }
+        assert_eq!(time.channel, ExplainChannel::Recency);
+        assert_eq!(time.rank, i + 1);
+        let elapsed = out.known_at - hit.hit.at;
+        let decay = 1.0 / (1.0 + elapsed as f64 / DAY_MS as f64);
+        assert_eq!(time.raw_score, Some(decay));
+        assert_eq!(time.weight, 3.0);
+        let rrf = base.iter().map(|c| c.contribution).sum::<f64>();
+        assert_eq!(time.contribution, rrf * 3.0 * decay);
+        assert_eq!(hit.fused, rrf + time.contribution);
+    }
+}
+
+#[test]
+fn recency_keeps_a_strong_month_old_claim_above_a_weak_recent_match() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory_with(&TestMemory {
+        occurred_at: Some(last_write(&db) - 30 * DAY_MS),
+        ..TestMemory::new(scope, "evidence")
+    });
+    let claim = db.claim(scope, "alpha beacon", &[evidence]);
+    let _topic = db.topic(scope, "alpha beacon", &[claim]);
+    db.vector(&target(), VectorSubjectId::Claim(claim), &[1.0, 0.0]);
+    for _ in 0..48 {
+        let _ = db.memory(scope, "alpha beacon");
+    }
+    let weak = db.memory(scope, "beacon");
+    let mut req = input(scope, "alpha beacon");
+    req.limit = Some(50);
+    req.ranking.recency = Some(RecencyAxis::At);
+    let out = db
+        .search_explain(
+            &req,
+            Some(&fixed(target())),
+            SearchEvalOptions {
+                rerank: None,
+                ..SearchEvalOptions::default()
+            },
+            &Cancel::new(),
+        )
+        .unwrap();
+    let hit = |id| out.hits.iter().find(|h| record(&h.hit) == id).unwrap();
+    let strong = hit(SearchRef::Claim(claim));
+    let recent = hit(SearchRef::Memory(weak));
+    assert_eq!(recent.channels[0].rank, 50);
+    assert!(strong.fused > recent.fused);
+    assert_eq!(record(&out.hits[49].hit), SearchRef::Memory(weak));
+}
+
+#[test]
+fn recency_keeps_years_old_valid_from_above_unknown_and_future() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory(scope, "evidence");
+    let claim = || db.claim(scope, "beacon", &[evidence]);
+    let old = claim();
+    let unknown = claim();
+    let future = claim();
+    let now = last_write(&db);
+    db.claim_time(old, TimeAxis::ValidFrom, &resolved(now - 3650 * DAY_MS));
+    db.claim_time(future, TimeAxis::ValidFrom, &resolved(now + DAY_MS));
+    let mut req = input(scope, "beacon");
+    req.ranking.recency = Some(RecencyAxis::ValidFrom);
+    let out = explain(&db, &req);
+    assert_eq!(
+        out.hits.iter().map(|h| record(&h.hit)).collect::<Vec<_>>(),
+        [
+            SearchRef::Claim(old),
+            SearchRef::Claim(future),
+            SearchRef::Claim(unknown)
+        ]
+    );
+    for neutral in &out.hits[1..] {
+        assert!(out.hits[0].fused > neutral.fused);
+        assert!(
+            neutral
+                .channels
+                .iter()
+                .all(|c| c.channel != ExplainChannel::Recency)
+        );
+    }
+}
+
 #[test]
 fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutral() {
     let channel_rank = |entry: &SearchExplainHit, target: ExplainChannel| {
@@ -2133,11 +2269,11 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
         );
         assert_eq!(
             channel_rank(&out.hits[0], ExplainChannel::Recency),
-            Some((1, Some(50.0)))
+            Some((1, Some(rank::recency_decay(50))))
         );
         assert_eq!(
             channel_rank(&out.hits[1], ExplainChannel::Recency),
-            Some((2, Some(150.0)))
+            Some((2, Some(rank::recency_decay(150))))
         );
         assert_eq!(channel_rank(&out.hits[2], ExplainChannel::Recency), None);
     }
@@ -2263,7 +2399,7 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
         }
 
         // Period validity sets reference instant to range.to - 1 (inclusive end of half-open Period),
-        // while weight 1.0 Overlap keeps c_older_vf (Ovl#1) ahead of narrower Claims (Rec weighted 0.5).
+        // and the wider overlap outweighs a 200 ms difference in freshness.
         let c_at_300 = make_claim(ev_old, Some(resolved(300)), Some(resolved(400)));
         let mut period_req = input(scope, "vftoken");
         period_req.conditions.validity = Some(SearchValidity::Period {
@@ -2284,21 +2420,21 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
         );
         assert_eq!(
             channel_rank(by_id[&SearchRef::Claim(c_at_300)], ExplainChannel::Recency),
-            Some((1, Some(0.0)))
+            Some((1, Some(rank::recency_decay(0))))
         );
         assert_eq!(
             channel_rank(
                 by_id[&SearchRef::Claim(c_newer_vf)],
                 ExplainChannel::Recency
             ),
-            Some((2, Some(100.0)))
+            Some((2, Some(rank::recency_decay(100))))
         );
         assert_eq!(
             channel_rank(
                 by_id[&SearchRef::Claim(c_older_vf)],
                 ExplainChannel::Recency
             ),
-            Some((3, Some(200.0)))
+            Some((3, Some(rank::recency_decay(200))))
         );
         assert_eq!(
             channel_rank(
@@ -2361,11 +2497,11 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
         );
         assert_eq!(
             channel_rank(&out.hits[0], ExplainChannel::Recency),
-            Some((1, Some(0.0)))
+            Some((1, Some(rank::recency_decay(0))))
         );
         assert_eq!(
             channel_rank(&out.hits[1], ExplainChannel::Recency),
-            Some((1, Some(0.0)))
+            Some((1, Some(rank::recency_decay(0))))
         );
         assert_eq!(
             channel_rank(&out.hits[2], ExplainChannel::Recency)
@@ -2417,11 +2553,11 @@ fn recency_axes_rank_within_reference_time_preserve_ties_and_keep_axisless_neutr
             .expect("c_still_valid_1001 present");
         assert_eq!(
             channel_rank(c_1001_hit, ExplainChannel::Recency),
-            Some((1, Some(0.0)))
+            Some((1, Some(rank::recency_decay(0))))
         );
         assert_eq!(
             channel_rank(c_1000_hit, ExplainChannel::Recency),
-            Some((2, Some(1.0)))
+            Some((2, Some(rank::recency_decay(1))))
         );
     }
 }
@@ -3617,13 +3753,18 @@ fn rerank_pool_uses_first_stage_time_and_recency_competes_with_rerank_inside_mem
     assert!(score(&pool_one[0]).is_some() && score(&pool_one[1]).is_none());
     let normal = ranked(RerankParams::DEFAULT);
     assert_eq!(record(&normal[0].hit), SearchRef::Memory(close));
-    assert_eq!(normal[0].fused, 2.0 / 61.0 + 0.5 / 62.0);
-    let time_first = ranked(RerankParams {
+    // Scaling the sole base channel scales both scores equally for nearby saves.
+    let low_weight = ranked(RerankParams {
         channel_weight: 0.1,
         ..RerankParams::DEFAULT
     });
-    assert_eq!(record(&time_first[0].hit), SearchRef::Memory(recent));
-    assert_eq!(time_first[0].fused, 0.5 / 61.0 + 0.1 / 62.0);
+    assert_eq!(record(&low_weight[0].hit), SearchRef::Memory(close));
+    for hit in normal.iter().chain(&low_weight) {
+        assert_eq!(
+            hit.fused,
+            hit.channels.iter().map(|c| c.contribution).sum::<f64>()
+        );
+    }
 }
 
 #[test]

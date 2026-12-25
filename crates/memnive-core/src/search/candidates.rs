@@ -761,7 +761,7 @@ fn explain_channels(
                 },
                 None => (None, None),
             },
-            Channel::Recency => (candidate.recency.map(|elapsed| elapsed as f64), None),
+            Channel::Recency => (candidate.recency.map(rank::recency_decay), None),
             Channel::Proximity => match candidate.proximity {
                 Some(proximity) => (
                     Some(proximity.distance as f64),
@@ -774,7 +774,11 @@ fn explain_channels(
             channel: channel.to_explain(),
             rank,
             weight,
-            contribution: weight / (rank::RRF_K + rank as f64),
+            contribution: if channel == Channel::Recency {
+                candidate.fusion_terms(weights).1
+            } else {
+                weight / (rank::RRF_K + rank as f64)
+            },
             raw_score,
             secondary_score,
         });
