@@ -480,7 +480,7 @@ pub struct ChannelContribution {
     pub channel: ExplainChannel,
     /// The 1-based rank within the verification group (Memory-only for reranked hits).
     pub rank: usize,
-    /// The RRF weight or the boost coefficient for `Recency`.
+    /// The effective RRF weight or effective boost coefficient for `Recency`.
     pub weight: f64,
     /// The RRF term `weight / (60 + rank)`, or for `Recency`, the sum of the
     /// other terms multiplied by `weight * raw_score`.

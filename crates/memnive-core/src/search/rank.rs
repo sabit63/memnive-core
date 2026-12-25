@@ -357,7 +357,7 @@ pub(super) fn relation_ranks(reader: &Reader<'_>, candidates: &mut [Candidate]) 
         reader,
         candidates,
         Channel::Relation,
-        |candidate| candidate.ranks[Channel::Relation.index()],
+        |candidate| candidate.relation.map(|entry| entry.rank),
         Ord::cmp,
     )
 }
@@ -410,6 +410,36 @@ pub(super) fn fuse_and_sort(
 }
 
 impl Candidate {
+    fn lacks_subject_evidence(&self) -> bool {
+        match self.relation {
+            Some(entry) => {
+                entry.weak_weight.is_some()
+                    && (self.weak_lexical
+                        || (self.lexical.is_none()
+                            && self.ranks[Channel::Semantic.index()].is_none()))
+            }
+            None => self.weak_lexical,
+        }
+    }
+
+    pub(super) fn effective_weights(
+        &self,
+        mut weights: [f64; Channel::COUNT],
+    ) -> [f64; Channel::COUNT] {
+        if self.weak_lexical
+            && let Some(hit) = &self.lexical
+        {
+            weights[Channel::Lexical.index()] *= hit.score;
+        }
+        if let Some(weight) = self.relation.and_then(|entry| entry.weak_weight) {
+            weights[Channel::Relation.index()] *= weight;
+        }
+        if self.lacks_subject_evidence() {
+            weights[Channel::Recency.index()] = 0.0;
+        }
+        weights
+    }
+
     pub(super) fn fuse(&mut self) {
         self.fuse_with(
             Channel::ALL.map(|channel| channel.weight(super::RerankParams::DEFAULT.channel_weight)),
@@ -421,7 +451,8 @@ impl Candidate {
         self.fused = base + boost;
     }
 
-    pub(super) fn fusion_terms(&self, weights: [f64; Channel::COUNT]) -> (f64, f64) {
+    pub(super) fn fusion_terms(&self, base_weights: [f64; Channel::COUNT]) -> (f64, f64) {
+        let weights = self.effective_weights(base_weights);
         let mut contributions = [0.0_f64; Channel::COUNT];
         let mut len = 0;
         for channel in Channel::ALL {

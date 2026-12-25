@@ -323,9 +323,11 @@ impl Snapshot<'_> {
             memory.rerank = Some(best);
             let bonus = best.score * params.propagation;
             if bonus > 0.0
-                && let Some(next) = self.successor(memory, filters)?
+                && let Some(mut next) = self.successor(memory, filters)?
             {
-                successors.push((next, bonus));
+                let source_weak = memory.weak_lexical;
+                next.weak_lexical = source_weak;
+                successors.push((next, bonus, source_weak));
             }
         }
         let mut indices: HashMap<_, _> = memories
@@ -333,12 +335,13 @@ impl Snapshot<'_> {
             .enumerate()
             .map(|(i, m)| (m.key.row, i))
             .collect();
-        for (next, bonus) in successors {
+        for (next, bonus, source_weak) in successors {
             let index = *indices.entry(next.key.row).or_insert_with(|| {
                 memories.push(next);
                 memories.len() - 1
             });
             let memory = &mut memories[index];
+            memory.weak_lexical &= source_weak;
             let len = if let Some(doc) = docs.get(index) {
                 doc.len
             } else {

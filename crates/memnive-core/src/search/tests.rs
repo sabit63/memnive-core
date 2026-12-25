@@ -1300,8 +1300,9 @@ fn unknown_semantic_matches_do_not_change_verified_rank_or_top_hit() {
             ..TestClaim::new(scope, text, &[db.memory(scope, "evidence")])
         })
     };
+    // Equal document frequencies isolate the effect of the unknown semantic match.
     let semantic_first = approved("aurora");
-    let middle = approved("aurora comet");
+    let middle = approved("comet harbor");
     let lexical_first = approved("aurora comet harbor");
     let unknown = db.claim(scope, "statement", &[db.memory(scope, "evidence")]);
     let target = target();
@@ -1554,26 +1555,32 @@ fn explain(db: &TestDb, input: &SearchInput) -> SearchExplainOutput {
         .expect("search_explain succeeds")
 }
 
-#[test]
-fn weighted_rrf_sums_largest_contributions_first_and_skips_zero_weights() {
-    use super::candidates::{Candidate, Key};
-    use super::rank::Channel;
-
-    let make = |ranks: [Option<usize>; Channel::COUNT]| Candidate {
-        key: Key::new(RecordKind::Memory, 1),
+fn test_candidate(key: candidates::Key) -> candidates::Candidate {
+    candidates::Candidate {
+        key,
         scope: ScopeId::from_bytes([1; 16]),
         at: 0,
         known_from: 0,
         lexical: None,
+        weak_lexical: false,
+        relation: None,
         semantic: None,
         claim_times: None,
         overlap: None,
         recency: None,
         proximity: None,
-        ranks,
+        ranks: [None; rank::Channel::COUNT],
         rerank: None,
         fused: 0.0,
         unverified: false,
+    }
+}
+
+#[test]
+fn weighted_rrf_sums_largest_contributions_first_and_skips_zero_weights() {
+    let make = |ranks| candidates::Candidate {
+        ranks,
+        ..test_candidate(candidates::Key::new(RecordKind::Memory, 1))
     };
 
     let mut a = make([Some(3), Some(30), Some(30), None, None, None, None]);
@@ -2028,6 +2035,376 @@ fn idf_ties_and_scores_survive_reordering_query_terms() {
 }
 
 const DAY_MS: i64 = 86_400_000;
+
+fn explained_hit(out: &SearchExplainOutput, id: SearchRef) -> &SearchExplainHit {
+    out.hits.iter().find(|h| record(&h.hit) == id).unwrap()
+}
+
+fn channel(hit: &SearchExplainHit, channel: ExplainChannel) -> Option<&ChannelContribution> {
+    hit.channels.iter().find(|c| c.channel == channel)
+}
+
+#[test]
+fn weak_lexical_second_place_gets_no_recency_boost() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let old = db.memory_with(&TestMemory {
+        occurred_at: Some(last_write(&db) - 30 * DAY_MS),
+        ..TestMemory::new(scope, "evidence")
+    });
+    let subject = db.claim(scope, "aurora policy", &[old]);
+    let generic = db.claim(scope, "policy", &[db.memory(scope, "recent")]);
+    let mut req = input(scope, "aurora policy");
+    for recency in [None, Some(RecencyAxis::At)] {
+        req.ranking.recency = recency;
+        let out = explain(&db, &req);
+        assert_eq!(
+            records(&run(&db, &req)),
+            [SearchRef::Claim(subject), SearchRef::Claim(generic)]
+        );
+        assert_eq!(record(&out.hits[0].hit), SearchRef::Claim(subject));
+        let weak = explained_hit(&out, SearchRef::Claim(generic));
+        let lexical = channel(weak, ExplainChannel::Lexical).unwrap();
+        assert_eq!(lexical.rank, 2);
+        assert_eq!(lexical.weight, weak.hit.lexical);
+        assert_eq!(weak.fused, lexical.weight / 62.0);
+        assert!(channel(weak, ExplainChannel::Recency).is_none());
+    }
+}
+
+#[test]
+fn weak_lexical_uses_whole_document_coverage_and_protects_the_rarest_term() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let claim = |text| db.claim(scope, text, &[db.memory(scope, "evidence")]);
+    let both = claim("aurora harbor");
+    let rare = claim("aurora");
+    let split = claim("harbor.\npolicy");
+    let _ = claim("harbor policy");
+    let generic = claim("policy");
+    let _ = claim("policy");
+    let mut req = input(scope, "aurora harbor policy");
+    req.ranking.recency = Some(RecencyAxis::At);
+    let out = explain(&db, &req);
+    for id in [both, rare, split] {
+        let hit = explained_hit(&out, SearchRef::Claim(id));
+        assert_eq!(channel(hit, ExplainChannel::Lexical).unwrap().weight, 1.0);
+        assert!(channel(hit, ExplainChannel::Recency).is_some());
+    }
+    for id in [rare, split] {
+        assert!(explained_hit(&out, SearchRef::Claim(id)).hit.lexical < 0.5);
+    }
+    let weak = explained_hit(&out, SearchRef::Claim(generic));
+    assert_eq!(
+        channel(weak, ExplainChannel::Lexical).unwrap().weight,
+        weak.hit.lexical
+    );
+    assert!(channel(weak, ExplainChannel::Recency).is_none());
+    req.query = "policy harbor aurora".into();
+    assert_eq!(explain(&db, &req), out);
+}
+
+#[test]
+fn weak_lexical_protects_terms_close_to_the_highest_idf() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let claim = |text| db.claim(scope, text, &[db.memory(scope, "evidence")]);
+    let _ = claim("aurora");
+    let subject = claim("harbor");
+    let _ = claim("harbor");
+    for _ in 0..12 {
+        let _ = claim("policy");
+    }
+    let check = |query| {
+        let mut req = input(scope, query);
+        req.ranking.recency = Some(RecencyAxis::At);
+        let out = explain(&db, &req);
+        let hit = explained_hit(&out, SearchRef::Claim(subject));
+        assert!(hit.hit.lexical < 0.5);
+        assert_eq!(channel(hit, ExplainChannel::Lexical).unwrap().weight, 1.0);
+        assert!(channel(hit, ExplainChannel::Recency).is_some());
+    };
+    // Document frequencies 1, 2 and 12.
+    check("aurora harbor policy");
+    for _ in 0..3 {
+        let _ = claim("aurora");
+        let _ = claim("harbor");
+    }
+    // Document frequencies 4 and 5.
+    check("aurora harbor");
+}
+
+#[test]
+fn weak_lexical_requires_distinct_observed_idfs() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let _ = db.claim(scope, "aurora", &[db.memory(scope, "first")]);
+    let _ = db.claim(scope, "policy", &[db.memory(scope, "second")]);
+    let mut req = input(scope, "policy");
+    req.ranking.recency = Some(RecencyAxis::At);
+    let check = |req: &SearchInput, idf| {
+        let out = db
+            .search_explain(
+                req,
+                None,
+                SearchEvalOptions {
+                    idf,
+                    ..SearchEvalOptions::default()
+                },
+                &Cancel::new(),
+            )
+            .unwrap();
+        assert!(!out.hits.is_empty());
+        for hit in out.hits {
+            assert_eq!(channel(&hit, ExplainChannel::Lexical).unwrap().weight, 1.0);
+            assert!(channel(&hit, ExplainChannel::Recency).is_some());
+        }
+    };
+    for query in [
+        "policy",
+        "policy absent",
+        "aurora policy",
+        "policy aurora absent",
+    ] {
+        req.query = query.into();
+        check(&req, true);
+    }
+    let _ = db.claim(scope, "policy", &[db.memory(scope, "third")]);
+    check(&req, false);
+    let out = explain(&db, &req);
+    assert!(channel(&out.hits[0], ExplainChannel::Recency).is_some());
+    assert!(channel(&out.hits[1], ExplainChannel::Recency).is_none());
+}
+
+#[test]
+fn weak_topic_entries_discount_relations_but_strong_evidence_preserves_recency() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let old = db.memory_with(&TestMemory {
+        occurred_at: Some(last_write(&db) - 30 * DAY_MS),
+        ..TestMemory::new(scope, "old")
+    });
+    let subject = db.claim(scope, "aurora", &[old]);
+    let generic = db.claim(scope, "policy", &[db.memory(scope, "recent")]);
+    let indirect = db.claim(scope, "other", &[db.memory(scope, "recent")]);
+    let _ = db.topic(scope, "policy", &[generic, indirect]);
+    let mut req = input(scope, "aurora policy");
+    for recency in [None, Some(RecencyAxis::At)] {
+        req.ranking.recency = recency;
+        let out = explain(&db, &req);
+        assert_eq!(record(&out.hits[0].hit), SearchRef::Claim(subject));
+        let weak = explained_hit(&out, SearchRef::Claim(generic));
+        for id in [generic, indirect] {
+            let hit = explained_hit(&out, SearchRef::Claim(id));
+            assert_eq!(
+                channel(hit, ExplainChannel::Relation).unwrap().weight,
+                weak.hit.lexical
+            );
+            assert!(channel(hit, ExplainChannel::Recency).is_none());
+            assert_eq!(
+                hit.fused,
+                hit.channels.iter().map(|c| c.contribution).sum::<f64>()
+            );
+        }
+    }
+
+    let _ = db.topic(scope, "aurora", &[generic]);
+    let _ = db.topic(scope, "policy", &[subject]);
+    let out = explain(&db, &req);
+    let via_topic = explained_hit(&out, SearchRef::Claim(generic));
+    assert_eq!(
+        channel(via_topic, ExplainChannel::Relation).unwrap().weight,
+        1.0
+    );
+    assert_eq!(
+        channel(via_topic, ExplainChannel::Lexical).unwrap().weight,
+        via_topic.hit.lexical
+    );
+    assert!(channel(via_topic, ExplainChannel::Recency).is_some());
+    let direct = explained_hit(&out, SearchRef::Claim(subject));
+    assert!(channel(direct, ExplainChannel::Relation).unwrap().weight < 0.5);
+    assert!(channel(direct, ExplainChannel::Recency).is_some());
+}
+
+#[test]
+fn weak_entries_rank_below_a_rare_entity_and_its_whole_profile_is_protected() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let claim = |text| db.claim(scope, text, &[db.memory(scope, "evidence")]);
+    let profile_hit = claim("policy");
+    let other = claim("details");
+    let strong = db.entity(scope, "alias", Some("aurora"), &[(profile_hit, true)]);
+    let weak = db.entity(scope, "harbor policy", None, &[(profile_hit, false)]);
+    db.join_profile(weak, strong);
+    let _ = db.topic(scope, "harbor policy", &[other]);
+    for _ in 0..2 {
+        let _ = claim("launch budget");
+    }
+    // Two common terms give a higher passage score than the rare term alone.
+    let mut req = input(scope, "aurora harbor policy launch budget");
+    req.ranking.recency = Some(RecencyAxis::At);
+    let out = explain(&db, &req);
+    let protected = explained_hit(&out, SearchRef::Claim(profile_hit));
+    let relation = channel(protected, ExplainChannel::Relation).unwrap();
+    assert_eq!((relation.rank, relation.weight), (1, 1.0));
+    assert!(channel(protected, ExplainChannel::Recency).is_some());
+    let unrelated = explained_hit(&out, SearchRef::Claim(other));
+    assert_eq!(
+        channel(unrelated, ExplainChannel::Relation).unwrap().rank,
+        2
+    );
+    assert!(channel(unrelated, ExplainChannel::Recency).is_none());
+
+    // Force the weak entry to arrive first to exercise profile aggregation independently
+    // of the entry sort. A later member can improve the weight while retaining rank 1.
+    let cancel = Cancel::new();
+    let prepared = db.prepare_search(&req, None, &cancel).unwrap();
+    db.read(&cancel, |reader| {
+        let snapshot = prepared.snapshot(reader, &req, RankOptions::default())?;
+        let key = snapshot.resolve(SearchRef::Claim(profile_hit))?.unwrap();
+        let mut first = test_candidate(snapshot.resolve(SearchRef::Entity(weak))?.unwrap());
+        let mut second = test_candidate(snapshot.resolve(SearchRef::Entity(strong))?.unwrap());
+        for (entry, score) in [(&mut first, 0.2), (&mut second, 0.4)] {
+            entry.weak_lexical = true;
+            entry.lexical = Some(crate::text::lexical::LexicalMatch {
+                score,
+                start: 0,
+                end: 1,
+            });
+        }
+        let mut entries = [first, second];
+        for (weak, expected) in [(true, Some(0.4)), (false, None)] {
+            entries[1].weak_lexical = weak;
+            let best = snapshot.related_claim_entry_ranks(&entries)?[&key];
+            assert_eq!((best.rank, best.weak_weight), (1, expected));
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn weak_lexical_with_semantic_rank_differs_from_paraphrases_and_semantic_entries() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let claim = |text| db.claim(scope, text, &[db.memory(scope, "evidence")]);
+    let _ = claim("aurora policy");
+    let generic = claim("policy");
+    let paraphrase = claim("northern lights");
+    let _ = db.topic(scope, "policy", &[paraphrase]);
+    let related = claim("details");
+    let entity = db.entity(scope, "policy", None, &[(related, true)]);
+    for id in [
+        VectorSubjectId::Claim(generic),
+        VectorSubjectId::Claim(paraphrase),
+        VectorSubjectId::EntityName(entity),
+    ] {
+        db.vector(&target(), id, &[3.0, 4.0]);
+    }
+    let mut req = input(scope, "aurora policy");
+    req.min_similarity = Some(0.8);
+    req.ranking.recency = Some(RecencyAxis::At);
+    let out = db
+        .search_explain(
+            &req,
+            Some(&fixed(target())),
+            SearchEvalOptions::default(),
+            &Cancel::new(),
+        )
+        .unwrap();
+    let weak = explained_hit(&out, SearchRef::Claim(generic));
+    assert_eq!(
+        channel(weak, ExplainChannel::Semantic).unwrap().raw_score,
+        Some(0.8)
+    );
+    assert!(channel(weak, ExplainChannel::Recency).is_none());
+    let semantic = explained_hit(&out, SearchRef::Claim(paraphrase));
+    assert!(channel(semantic, ExplainChannel::Lexical).is_none());
+    assert!(channel(semantic, ExplainChannel::Relation).unwrap().weight < 0.5);
+    for (id, evidence) in [
+        (paraphrase, ExplainChannel::Semantic),
+        (related, ExplainChannel::Relation),
+    ] {
+        let hit = explained_hit(&out, SearchRef::Claim(id));
+        assert_eq!(channel(hit, evidence).unwrap().weight, 1.0);
+        assert!(channel(hit, ExplainChannel::Recency).is_some());
+        assert!(hit.fused > weak.fused);
+    }
+}
+
+#[test]
+fn recency_promotes_a_newer_claim_matching_the_same_rare_subject() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let old = db.memory_with(&TestMemory {
+        occurred_at: Some(last_write(&db) - 30 * DAY_MS),
+        ..TestMemory::new(scope, "old")
+    });
+    let older = db.claim(scope, "aurora policy", &[old]);
+    let newer = db.claim(scope, "aurora", &[db.memory(scope, "recent")]);
+    for _ in 0..2 {
+        let _ = db.claim(scope, "policy", &[db.memory(scope, "evidence")]);
+    }
+    let mut req = input(scope, "aurora policy");
+    assert_eq!(records(&run(&db, &req))[0], SearchRef::Claim(older));
+    req.ranking.recency = Some(RecencyAxis::At);
+    assert_eq!(records(&run(&db, &req))[0], SearchRef::Claim(newer));
+}
+
+#[test]
+fn weak_lexical_successor_cannot_overtake_an_old_subject_match() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let subject = db.memory_with(&TestMemory {
+        occurred_at: Some(last_write(&db) - 30 * DAY_MS),
+        ..TestMemory::new(scope, "aurora policy")
+    });
+    let save = |body| {
+        db.memory_with(&TestMemory {
+            conversation_id: Some(ConversationId::from_bytes([1; 16])),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let _ = save("policy");
+    let answer = save("details");
+    let mut req = input(scope, "aurora policy");
+    req.ranking.recency = Some(RecencyAxis::At);
+    let out = explain(&db, &req);
+    let hit = explained_hit(&out, SearchRef::Memory(answer));
+    assert_eq!(record(&out.hits[0].hit), SearchRef::Memory(subject));
+    assert!(channel(hit, ExplainChannel::Recency).is_none());
+}
+
+#[test]
+fn weak_lexical_survives_memory_reranking_and_strong_successors_keep_recency() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let save = |body| {
+        db.memory_with(&TestMemory {
+            conversation_id: Some(ConversationId::from_bytes([1; 16])),
+            ..TestMemory::new(scope, body)
+        })
+    };
+    let _ = save("aurora policy");
+    let answer = save("details");
+    let _ = db.memory_with(&TestMemory {
+        conversation_id: Some(ConversationId::from_bytes([2; 16])),
+        ..TestMemory::new(scope, "aurora policy")
+    });
+    let generic_answer = db.memory_with(&TestMemory {
+        conversation_id: Some(ConversationId::from_bytes([2; 16])),
+        ..TestMemory::new(scope, "policy details")
+    });
+    let generic = db.memory(scope, "policy");
+    let mut req = input(scope, "aurora policy");
+    req.ranking.recency = Some(RecencyAxis::At);
+    let out = explain(&db, &req);
+    for (id, boosted) in [(generic, false), (answer, true), (generic_answer, true)] {
+        let hit = explained_hit(&out, SearchRef::Memory(id));
+        assert!(channel(hit, ExplainChannel::Rerank).is_some());
+        assert_eq!(channel(hit, ExplainChannel::Recency).is_some(), boosted);
+    }
+}
 
 #[test]
 fn recency_at_overcomes_a_day_old_relation_only_when_requested() {

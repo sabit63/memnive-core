@@ -4,9 +4,38 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 
 use super::SearchRef;
 use super::candidates::{Candidate, Key, Snapshot, readable, table, visible};
+use super::rank::Channel;
 use crate::error::{Error, Result};
 use crate::knowledge::visibility::{open_at, published_at};
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
+
+#[derive(Clone, Copy)]
+pub(super) struct RelationEntry {
+    pub(super) rank: usize,
+    // None if any entry provides strong lexical or semantic evidence.
+    pub(super) weak_weight: Option<f64>,
+}
+
+impl RelationEntry {
+    fn new(entry: &Candidate, rank: usize) -> Self {
+        let weak_weight = if entry.weak_lexical && entry.ranks[Channel::Semantic.index()].is_none()
+        {
+            entry.lexical.as_ref().map(|hit| hit.score)
+        } else {
+            None
+        };
+        Self { rank, weak_weight }
+    }
+
+    fn merge(&mut self, other: Self) {
+        // The best rank and strongest weight can come from different entries.
+        self.rank = self.rank.min(other.rank);
+        self.weak_weight = self
+            .weak_weight
+            .zip(other.weak_weight)
+            .map(|(a, b)| a.max(b));
+    }
+}
 
 impl Snapshot<'_> {
     pub(super) fn resolve(&self, record: SearchRef) -> Result<Option<Key>> {
@@ -56,20 +85,26 @@ impl Snapshot<'_> {
     pub(super) fn related_claim_entry_ranks(
         &self,
         entries: &[Candidate],
-    ) -> Result<HashMap<Key, usize>> {
-        let mut ranks = HashMap::new();
-        let mut visited = HashSet::new();
+    ) -> Result<HashMap<Key, RelationEntry>> {
+        let mut ranks = HashMap::<Key, RelationEntry>::new();
+        let mut pending = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
             self.reader.check()?;
-            let rank = index + 1;
+            pending.insert(entry.key, RelationEntry::new(entry, index + 1));
+        }
+        for entry in entries {
+            self.reader.check()?;
+            let Some(mut best) = pending.remove(&entry.key) else {
+                continue;
+            };
             let members = if entry.key.kind == Entity {
-                // The earliest matching entry gives every Claim in its
-                // profile the best rank this profile can contribute.
-                if visited.contains(&entry.key.row) {
-                    continue;
-                }
+                // Aggregate every matching member before traversing the profile's links once.
                 let members = self.profile_members(entry.key.row)?;
-                visited.extend(members.iter().copied());
+                for &member in &members {
+                    if let Some(other) = pending.remove(&Key::new(Entity, member)) {
+                        best.merge(other);
+                    }
+                }
                 members
             } else {
                 vec![entry.key.row]
@@ -78,7 +113,10 @@ impl Snapshot<'_> {
                 self.reader.check()?;
                 for claim in self.links(Key::new(entry.key.kind, member), Claim)? {
                     self.reader.check()?;
-                    ranks.entry(Key::new(Claim, claim)).or_insert(rank);
+                    ranks
+                        .entry(Key::new(Claim, claim))
+                        .and_modify(|current| current.merge(best))
+                        .or_insert(best);
                 }
             }
         }

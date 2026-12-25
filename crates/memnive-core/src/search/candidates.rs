@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, Params, Row, named_params};
 use super::conditions::Filters;
 use super::hits::ClaimTimes;
 use super::rank::{self, Channel, OverlapScore, ProximityScore, SemanticMatch};
+use super::relations::RelationEntry;
 use super::{
     DEFAULT_SIMILARITY, QueryVector, RankOptions, RecencyAxis, SearchInput, SearchOutput,
     SearchValidity, SemanticSearch,
@@ -39,9 +40,10 @@ impl Key {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Matches {
     lexical: Option<LexicalMatch>,
+    weak_lexical: bool,
     semantic: Option<SemanticMatch>,
 }
 
@@ -51,12 +53,43 @@ struct DocLexical {
     passages: Vec<PassageMatch>,
 }
 
+const HIGH_IDF_RATIO: f64 = 0.85;
+
+struct ObservedIdf {
+    total: f64,
+    max: f64,
+}
+
+impl ObservedIdf {
+    fn new(weights: &[f64], df: &[usize]) -> Option<Self> {
+        // Unseen terms still affect passage scores, but cannot distinguish documents.
+        let mut observed: Vec<_> = weights
+            .iter()
+            .zip(df)
+            .filter_map(|(&weight, &count)| (count > 0).then_some(weight))
+            .collect();
+        let total = sum_idf_weights(&mut observed);
+        let max = *observed.last()?;
+        (observed.len() >= 2).then_some(Self { total, max })
+    }
+
+    fn is_weak(&self, matched_weights: &mut [f64]) -> bool {
+        let matched_weight = sum_idf_weights(matched_weights);
+        let has_high_idf = matched_weights
+            .last()
+            .is_some_and(|&w| w >= self.max * HIGH_IDF_RATIO);
+        matched_weight < self.total * 0.5 && !has_high_idf
+    }
+}
+
 pub(super) struct Candidate {
     pub(super) key: Key,
     pub(super) scope: ScopeId,
     pub(super) at: i64,
     pub(super) known_from: i64,
     pub(super) lexical: Option<LexicalMatch>,
+    pub(super) weak_lexical: bool,
+    pub(super) relation: Option<RelationEntry>,
     pub(super) semantic: Option<SemanticMatch>,
     pub(super) rerank: Option<super::rerank::BestChunk>,
     pub(super) claim_times: Option<ClaimTimes>,
@@ -244,8 +277,8 @@ impl Snapshot<'_> {
         }
 
         let n_matched = lexical_docs.len();
-        let term_weights = if !self.options.idf || terms.len() <= 1 || n_matched == 0 {
-            vec![1.0; terms.len()]
+        let (term_weights, observed) = if !self.options.idf || terms.len() <= 1 || n_matched == 0 {
+            (vec![1.0; terms.len()], None)
         } else {
             let mut df = vec![0usize; terms.len()];
             for doc in lexical_docs.values() {
@@ -254,9 +287,12 @@ impl Snapshot<'_> {
                     df[idx] += 1;
                 }
             }
-            df.into_iter()
-                .map(|count| ((n_matched + 1) as f64 / (count + 1) as f64).ln() + 1.0)
-                .collect()
+            let weights: Vec<_> = df
+                .iter()
+                .map(|&count| ((n_matched + 1) as f64 / (count + 1) as f64).ln() + 1.0)
+                .collect();
+            let observed = ObservedIdf::new(&weights, &df);
+            (weights, observed)
         };
         let mut weights_to_sum = term_weights.clone();
         let total_weight = sum_idf_weights(&mut weights_to_sum);
@@ -283,7 +319,14 @@ impl Snapshot<'_> {
                 }
             }
             if let Some(hit) = best {
-                matches.entry(key).or_default().lexical = Some(hit);
+                let scores = matches.entry(key).or_default();
+                scores.lexical = Some(hit);
+                if let Some(observed) = &observed {
+                    // Every term in the document contributed to df, across all passages.
+                    weights_to_sum.clear();
+                    weights_to_sum.extend(doc.matched_terms.iter().map(|&idx| term_weights[idx]));
+                    scores.weak_lexical = observed.is_weak(&mut weights_to_sum);
+                }
             }
         }
 
@@ -294,7 +337,7 @@ impl Snapshot<'_> {
         &self,
         matches: &HashMap<Key, Matches>,
         minimum: f64,
-    ) -> Result<HashMap<Key, usize>> {
+    ) -> Result<HashMap<Key, RelationEntry>> {
         if !self.input.scope.kinds.contains(&Claim) {
             return Ok(HashMap::new());
         }
@@ -302,8 +345,7 @@ impl Snapshot<'_> {
         for (&key, scores) in matches {
             self.reader.check()?;
             if matches!(key.kind, Topic | Entity)
-                && let Some(entry) =
-                    self.candidate(key, scores.lexical.clone(), scores.semantic, None)?
+                && let Some(entry) = self.candidate(key, scores.clone(), None)?
             {
                 topic_entity_entries.push(entry);
             }
@@ -322,7 +364,7 @@ impl Snapshot<'_> {
     fn rank_candidates(
         &self,
         mut matches: HashMap<Key, Matches>,
-        related: &HashMap<Key, usize>,
+        related: &HashMap<Key, RelationEntry>,
         minimum: f64,
         query: Option<&QueryVector>,
     ) -> Result<Vec<Candidate>> {
@@ -359,7 +401,7 @@ impl Snapshot<'_> {
             if key.kind == Claim && needs_claim_times && candidate.claim_times.is_none() {
                 candidate.claim_times = Some(self.claim_times(key.row, candidate.scope)?);
             }
-            candidate.ranks[Channel::Relation.index()] = related.get(&key).copied();
+            candidate.relation = related.get(&key).copied();
             if let Some((range, mode)) = overlap_spec
                 && let Some(times) = &candidate.claim_times
             {
@@ -478,9 +520,7 @@ impl Snapshot<'_> {
                 return Ok(None);
             }
         }
-        let Some(mut candidate) =
-            self.candidate(key, scores.lexical, scores.semantic, self.environments)?
-        else {
+        let Some(mut candidate) = self.candidate(key, scores, self.environments)? else {
             return Ok(None);
         };
         if self
@@ -501,8 +541,7 @@ impl Snapshot<'_> {
     fn candidate(
         &self,
         key: Key,
-        lexical: Option<LexicalMatch>,
-        semantic: Option<SemanticMatch>,
+        scores: Matches,
         environments: Option<&str>,
     ) -> Result<Option<Candidate>> {
         let at = match key.kind {
@@ -543,8 +582,10 @@ impl Snapshot<'_> {
             scope,
             at,
             known_from,
-            lexical,
-            semantic,
+            lexical: scores.lexical,
+            weak_lexical: scores.weak_lexical,
+            relation: None,
+            semantic: scores.semantic,
             rerank: None,
             claim_times: None,
             overlap: None,
@@ -735,8 +776,9 @@ fn sum_idf_weights(weights: &mut [f64]) -> f64 {
 #[cfg(any(test, feature = "testing"))]
 fn explain_channels(
     candidate: &Candidate,
-    weights: [f64; Channel::COUNT],
+    base_weights: [f64; Channel::COUNT],
 ) -> Vec<super::ChannelContribution> {
+    let weights = candidate.effective_weights(base_weights);
     let mut contributions = Vec::new();
     for channel in Channel::ALL {
         let idx = channel.index();
@@ -775,7 +817,7 @@ fn explain_channels(
             rank,
             weight,
             contribution: if channel == Channel::Recency {
-                candidate.fusion_terms(weights).1
+                candidate.fusion_terms(base_weights).1
             } else {
                 weight / (rank::RRF_K + rank as f64)
             },
