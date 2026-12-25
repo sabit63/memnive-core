@@ -49,3 +49,7 @@ required-features = ["testing"]
 [[example]]
 name = "search_db"
 required-features = ["testing"]
+
+[[example]]
+name = "longmemeval"
+required-features = ["testing"]

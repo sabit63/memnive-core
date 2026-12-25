@@ -14,6 +14,7 @@
   - [現行 32 問のベースライン比較結果](#現行-32-問のベースライン比較結果)
   - [評価データの設計と更新手順](#評価データの設計と更新手順)
 - [2. 手元の DB で Memory の順位を測る（`search_db`）](#2-手元の-db-で-memory-の順位を測るsearch_db)
+  - [LongMemEval-S で根拠の会話を検索する](#longmemeval-s-で根拠の会話を検索する)
 - [3. Embedding モデル比較と類似度下限の選定](#3-embedding-モデル比較と類似度下限の選定)
   - [2 つの独立した類似度下限](#2-つの独立した類似度下限)
   - [ローカル 3 モデルの比較要点（検索）](#ローカル-3-モデルの比較要点検索)
@@ -29,6 +30,7 @@
 | --- | --- | --- | --- |
 | [`examples/search_eval.rs`](../../crates/memnive-core/examples/search_eval.rs) / `testing::search_eval` | 同梱コーパス＋32 問（`search-cases/`） | 既定オフライン（`--embed`・`--verify-vectors` 時のみローカル Embedding API） | ランキング変更前後の定量比較、回帰テスト、事前計算 Vector キャッシュの更新・再現性検証 |
 | [`examples/search_db.rs`](../../crates/memnive-core/examples/search_db.rs) | 手元の DB の写し＋任意の問い JSON | ローカル Embedding API | 実データ規模での Memory 検索順位と片単位 Rerank パラメータ調整 |
+| [`examples/longmemeval`](../../crates/memnive-core/examples/longmemeval/main.rs) | LongMemEval-S | `--cache` 指定時のみ Embedding API | 質問ごとの根拠セッションの検索順位 |
 | [`measure_entity_candidate_thresholds`](../../crates/memnive-core/src/llm/tests/entity_threshold.rs) | 同梱 Entity 20 ケース（`prompt-cases/entity.json`） | ローカル Embedding API | Embedding モデル・次元ごとの `VectorPolicy::entity_min_similarity` 選定 |
 
 ---
@@ -222,6 +224,52 @@ CARGO_BUILD_JOBS=4 cargo run --locked -p memnive-core --example search_db --feat
   - `--ignore <path>`: Memory の `input_id` の JSON 配列（ハイフンあり・なし可）を渡すと、`--db` を読取り専用で開いて `VACUUM INTO` で一時ディレクトリへコピーし、該当 Memory を Scope ごとに `Core::forget` してから検索・正解集合からも除外します（一時コピーは終了時に削除）。`--verbose` では評価前に `ignored` と `missing` を表示し、`missing >= 1` なら通常出力にも表示します。
   - Rerank パラメータ（`--pool`・`--k1`・`--b`・`--sigma`・`--w-sem`・`--w-bm25`・`--w-prox`・`--w-syn`・`--propagation`・`--full-length`・`--channel-weight`）は `--help` で確認できます。
 - **出力指標**: 各問の先頭正解順位（未取得は `-`）、`Hit@1`、`Hit@5`、上位 `--limit` 件の `MRR`、二値関連度の `NDCG@5` と各平均を表示します。`--compare` の差分は Rerank ありから、ほかの設定をそろえた Rerank なしを引いた値です。正解集合が空の問いは「採点なし」とし、平均は採点できた問いだけで計算します（全問が採点なしなら平均は非表示）。
+
+### LongMemEval-S で根拠の会話を検索する
+
+[longmemeval_s_cleaned.json](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json)（MIT、277,383,467 bytes）を Git の対象外の場所（`reports/` など）に保存します。SHA-256 は `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442` です。実行後の表示と照合してください。
+
+```sh
+data="$HOME/longmemeval_s_cleaned.json"
+# 字句のみで全問
+cargo run --release --locked -p memnive-core --features testing --example longmemeval -- "$data"
+# 意味検索を併用し、種別の比率に合わせた固定標本を評価
+MEMNIVE_EMBEDDING_MODEL=text-embedding-bge-m3 MEMNIVE_EMBEDDING_MIN_SIMILARITY=0.73 \
+  cargo run --release --locked -p memnive-core --features testing --example longmemeval -- \
+  "$data" --cache "$HOME/longmemeval.sqlite" --sample 50 --jobs 4 --jsonl /tmp/ranks.jsonl
+```
+
+`--cache` で Embedding を有効にし、再実行時も同じファイルから本文と質問の Vector を再利用します。モデルの重みを同じ名前のまま更新したときは区別できないため、キャッシュのファイルを分けてください。上記のモデルと下限が既定です。接続先は `MEMNIVE_EMBEDDING_URL`（既定 `http://127.0.0.1:5455/v1`）、認証には `MEMNIVE_EMBEDDING_API_KEY` を使います。`--jobs` は質問の並列数（既定 4）です。`--jsonl` は入力順に最初の正解順位（圏外は `null`）と上位 10 セッションまでを出力し、既存のファイルは上書きしません。
+
+質問ごとに一時 DB を作り、話者・セッション日時（UTC）・会話 ID を付けて 1 発言ずつ `save` します。中身が空の発言（全体で 12 件）は保存できないため読み飛ばします。Vector 使用時は `run_vector_step` を完了させ、質問文だけで `search` します。上限 100 件の Memory を会話の初出順にまとめ、答えのない `_abs` を除いて全体と種別ごとに平均します。Hit@k は上位 k 件に根拠が 1 つ以上入る割合、RecallAll@k はすべて入る割合です。MRR は最初の根拠の逆順位（圏外は 0）の平均、NDCG@10 は根拠を 1、それ以外を 0 として順位で割り引いた利得を理想順位の利得で割った値です。
+
+英語の日常会話が中心で、検索対象は 1 問約 50 セッションです。回答生成や LLM 採点は行いません。質問種別で検索方法を切り替える他製品などの公表値とは条件が異なります。質問の日時では絞らず、付属の会話をすべて検索します。同じ日の質問より後の時刻の会話が 69 問にあり、うち 41 問では根拠に含まれるため、質問した時点での検索性能を表すものではありません。
+
+2026-12-25 に、検索の実装がコミット `ef778ac` の時点で測った結果です。Embedding は `text-embedding-bge-m3`、下限は `0.73` です。
+
+| 条件 | 問数 | Hit@1 | Hit@5 | Hit@10 | RecallAll@5 | RecallAll@10 | MRR | NDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 字句のみ | 470 | 0.851 | 0.957 | 0.985 | 0.815 | 0.891 | 0.897 | 0.881 |
+| 意味検索あり | 470 | 0.902 | 0.994 | 0.994 | 0.896 | 0.957 | 0.940 | 0.939 |
+
+根拠がすべて上位に入った割合を、質問の種別ごとに示します。
+
+| 種別 | 問数 | 字句のみ RecallAll@5 | 意味検索あり RecallAll@5 | 意味検索あり RecallAll@10 |
+| --- | ---: | ---: | ---: | ---: |
+| `knowledge-update` | 72 | 0.958 | 0.986 | 1.000 |
+| `multi-session` | 121 | 0.628 | 0.793 | 0.926 |
+| `single-session-assistant` | 56 | 1.000 | 1.000 | 1.000 |
+| `single-session-preference` | 30 | 0.733 | 0.967 | 0.967 |
+| `single-session-user` | 64 | 1.000 | 1.000 | 1.000 |
+| `temporal-reasoning` | 127 | 0.756 | 0.827 | 0.921 |
+
+字句のみの値は、言い換えられた根拠を引けない条件での基準値です。意味検索を加えると、根拠がすべて 5 位以内に入る質問は 41 問増え、3 問減りました。5 位以内にそろわなかった 49 問のうち、25 問は `multi-session`、22 問は `temporal-reasoning` です。
+
+採点・標本・キャッシュのテストは、通常の `cargo test` では走りません。次で実行します。
+
+```sh
+cargo test --locked -p memnive-core --features testing --example longmemeval
+```
 
 ---
 
