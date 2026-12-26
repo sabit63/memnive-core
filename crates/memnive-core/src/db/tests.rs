@@ -512,7 +512,6 @@ fn reopening_resumes_a_scope_with_a_partially_merged_index() {
     assert_eq!(db.get(keep, kept, &cancel).unwrap(), get_before);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_full_disk_during_scope_merges_truncates_the_wal_before_the_retry() {
     let mut db = TestDb::new();
@@ -612,7 +611,7 @@ fn a_foreground_write_after_a_scope_sweep_commits_with_a_full_sync() {
         .db
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(after_sweep, if cfg!(target_os = "linux") { 1 } else { 2 });
+    assert_eq!(after_sweep, 1);
     let foreground: i64 = db
         .write(&cancel, |w| {
             Ok(w.query_row("PRAGMA synchronous", [], |row| row.get(0))?)

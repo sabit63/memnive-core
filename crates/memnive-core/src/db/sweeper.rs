@@ -114,10 +114,9 @@ pub(super) fn sweep_batch(db: &Database, cancel: &Cancel, scope: Option<ScopeId>
         set_fts_secure_delete(w, 1)?;
         Ok(batch)
     });
-    // On Linux the index merges do not truncate the WAL, so it grows until
-    // SQLite's auto-checkpoint, which runs only after a commit. On a full disk
-    // no batch commits, so free the WAL before the retry.
-    #[cfg(target_os = "linux")]
+    // Index merges leave WAL reuse to SQLite's auto-checkpoint, which runs
+    // only after a commit. If the disk fills before then, try to reclaim
+    // space by truncating the WAL before retrying the batch.
     if batch.as_ref().is_err_and(crate::error::Error::is_disk_full) {
         db.truncate(&writer);
     }

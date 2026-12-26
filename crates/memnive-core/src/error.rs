@@ -204,7 +204,6 @@ impl Error {
     }
 
     /// Whether SQLite could not write because the disk or the page limit is full.
-    #[cfg(target_os = "linux")]
     pub(crate) fn is_disk_full(&self) -> bool {
         matches!(
             self,

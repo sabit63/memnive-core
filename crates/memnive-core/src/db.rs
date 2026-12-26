@@ -422,17 +422,13 @@ enum WriteSource {
 }
 
 impl WriteSource {
-    /// On Linux `fsync` waits for the drive, and a Scope deletion commits once
-    /// per one-page index merge. A sweep commit lost to a power failure is
-    /// redone from the last durable batch, so the sweep skips the sync. The
-    /// Scope was hidden by a FULL commit.
+    /// A sweep commits once per one-page index merge. NORMAL avoids syncing
+    /// each commit. The foreground FULL commit already hid the Scope, so after
+    /// a power failure the sweeper can resume from the last durable batch.
     fn synchronous(self) -> &'static str {
         match self {
             Self::Foreground => "FULL",
-            #[cfg(target_os = "linux")]
             Self::ScopeSweep => "NORMAL",
-            #[cfg(not(target_os = "linux"))]
-            Self::ScopeSweep => "FULL",
         }
     }
 }
