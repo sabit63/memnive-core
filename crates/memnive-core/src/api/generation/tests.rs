@@ -128,6 +128,17 @@ fn generate_returns_the_generator_id_for_the_request_stage() {
 }
 
 #[test]
+fn supported_models_expose_base_endpoints_and_request_timeouts() {
+    for (model, endpoint) in [
+        (GenerationModel::Gpt6Luna, "https://api.openai.com/v1"),
+        (GenerationModel::ClaudeHaiku55, "https://api.anthropic.com"),
+    ] {
+        assert_eq!(model.endpoint(), endpoint);
+        assert_eq!(model.timeout(), Duration::from_secs(600));
+    }
+}
+
+#[test]
 fn supported_models_use_the_fixed_urls_and_usage_ids() {
     for (model, url, provider_id, model_id, api_key_env, plan_limit, other_limit, efforts) in [
         (
@@ -254,6 +265,26 @@ fn reads_provider_stop_reasons_verbatim() {
         (CLAUDE_HAIKU_55.format, ANTHROPIC_REPLY, "end_turn"),
     ] {
         let reply = read_reply(format, response.as_bytes(), TEST_GENERATOR).unwrap();
+        assert_eq!(reply.stop_reason.as_deref(), Some(reason));
+    }
+}
+
+#[test]
+fn empty_text_and_stop_reasons_pass_through_unchanged() {
+    for (format, response, reason) in [
+        (
+            GPT_6_LUNA.format,
+            r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#,
+            "stop",
+        ),
+        (
+            CLAUDE_HAIKU_55.format,
+            r#"{"content":[{"type":"text","text":""}],"stop_reason":"refusal"}"#,
+            "refusal",
+        ),
+    ] {
+        let reply = read_reply(format, response.as_bytes(), TEST_GENERATOR).unwrap();
+        assert_eq!(reply.text, "");
         assert_eq!(reply.stop_reason.as_deref(), Some(reason));
     }
 }
@@ -697,6 +728,33 @@ fn token_counts_require_nonnegative_i64_integers() {
     ] {
         let value = serde_json::from_str(text).unwrap();
         assert_eq!(token_count(&value), None, "accepted {text}");
+    }
+}
+
+#[test]
+fn successful_http_replies_reject_non_null_errors_and_keep_usage() {
+    for (model, response, output_tokens) in [
+        (GenerationModel::Gpt6Luna, OPENAI_REPLY, 7),
+        (GenerationModel::ClaudeHaiku55, ANTHROPIC_REPLY, 10),
+    ] {
+        let parse = |bytes: &[u8]| read_reply(model.spec().format, bytes, TEST_GENERATOR);
+        let reply = parse(response.as_bytes()).unwrap();
+        assert_eq!(reply.usage.output_tokens, Some(output_tokens));
+        let mut body: Value = serde_json::from_str(response).unwrap();
+        body["error"] = Value::Null;
+        assert_eq!(parse(body.to_string().as_bytes()).unwrap(), reply);
+
+        for error in [json!({"message": "failed"}), json!(false)] {
+            body["error"] = error;
+            assert_eq!(
+                parse(body.to_string().as_bytes()),
+                Err(ApiError {
+                    kind: ApiErrorKind::InvalidResponse,
+                    usage: reply.usage,
+                }),
+                "{model:?} {body}"
+            );
+        }
     }
 }
 

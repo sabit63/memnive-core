@@ -38,7 +38,12 @@ undocumented_unsafe_blocks = "warn"
 used_underscore_binding = "warn"
 
 [profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.test]
 debug = 0
+incremental = true
 
 [profile.dev.package.sha2]
 opt-level = 3

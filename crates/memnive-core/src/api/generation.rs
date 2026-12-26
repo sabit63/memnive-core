@@ -44,6 +44,26 @@ impl GenerationModel {
         self.spec().model_id
     }
 
+    /// The provider-specific base URL before the generation request path is
+    /// appended (for example, `OpenAI` includes `/v1` while Anthropic does not).
+    ///
+    /// Intended for display and destination checks rather than uniform path
+    /// concatenation; parse as a URL when comparing origins.
+    #[must_use]
+    pub const fn endpoint(self) -> &'static str {
+        self.spec().endpoint
+    }
+
+    /// The per-request timeout for a single synchronous HTTP generation call,
+    /// from sending the request through reading the response body.
+    ///
+    /// This does not apply to batch requests or to an entire [`crate::Core::run_llm_step`]
+    /// invocation, which may issue a second confirmation call.
+    #[must_use]
+    pub const fn timeout(self) -> Duration {
+        self.spec().timeout
+    }
+
     /// The environment variable that usually holds the Provider's API key,
     /// such as `OPENAI_API_KEY`, for a caller whose settings name none.
     ///
@@ -513,14 +533,18 @@ fn read_reply_value(format: RequestFormat, envelope: &Value) -> Result<BatchRepl
     }
 
     let usage = reply_usage(format, envelope);
+    let invalid = ApiError {
+        kind: ApiErrorKind::InvalidResponse,
+        usage,
+    };
+    if !envelope["error"].is_null() {
+        return Err(invalid);
+    }
     if matches!(format, RequestFormat::AnthropicMessages { .. }) {
         return read_anthropic_reply(envelope, usage);
     }
     let choice = &envelope["choices"][0];
-    let text = choice["message"]["content"].as_str().ok_or(ApiError {
-        kind: ApiErrorKind::InvalidResponse,
-        usage,
-    })?;
+    let text = choice["message"]["content"].as_str().ok_or(invalid)?;
     Ok(BatchReply {
         text: text.to_owned(),
         usage,

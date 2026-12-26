@@ -607,23 +607,29 @@ fn batch_item_openai_unknown_error_with_success_status_keeps_usage() {
 #[test]
 fn batch_item_anthropic_success_uses_its_own_result_fields() {
     let http = HttpGenerator::new(GenerationModel::ClaudeHaiku55, ApiKey::new("test").unwrap());
-    let row = json!({
+    let mut row = json!({
         "response": {"status_code": 429},
         "result": {"type": "succeeded", "message": {
             "content": [{"type": "text", "text": "ok"}],
-            "stop_reason": "end_turn", "usage": {"output_tokens": 3}
+            "stop_reason": "end_turn", "usage": {"output_tokens": 3}, "error": null
         }}
     });
+    let usage = TokenUsage {
+        output_tokens: Some(3),
+        ..TokenUsage::default()
+    };
     assert_eq!(
         http.parse_item(&row),
         Ok(BatchReply {
             text: "ok".into(),
             stop_reason: Some("end_turn".into()),
-            usage: TokenUsage {
-                output_tokens: Some(3),
-                ..TokenUsage::default()
-            }
+            usage,
         })
+    );
+    row["result"]["message"]["error"] = json!({"message": "failed"});
+    assert_eq!(
+        http.parse_item(&row),
+        Err(BatchItemError::InvalidResponse { usage })
     );
 }
 

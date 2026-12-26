@@ -696,6 +696,7 @@ effort と入力・出力上限は `GenerationModel` ごとに固定です（評
 #### 応答と生成の識別子（`GeneratorId`）
 
 - **`stop_reason`**: OpenAI の `finish_reason` または Anthropic の `stop_reason` 文字列（なければ `None`）。
+- **2xx 応答の `error` 併存拒否**: HTTP 2xx でも最上位 JSON オブジェクトに非 `null` の `error` フィールドが含まれる場合は、使用量を保持したまま `InvalidResponse` として拒否します（`error: null` や欠落は受理）。
 - **Token 数統一**: 入力 Token 数はキャッシュ読取り分込みの合計に統一します（Anthropic はキャッシュ書込み＋読取り分を入力へ加算）。
 - **`GeneratorId`（32 バイト）**: `Reply::generator_id` はその段階の `Generator::generator_id` と一致する必要があります。`core` はリース時の識別子を抽出元として記録し、`run_llm_step` で応答の識別子が異なれば使用量を記録しリースを解放して `ApiFailed(InvalidResponse)` を返します。
   - `HttpGenerator` が識別子に含める値: Provider・モデル・段階の effort・`max_tokens`（Anthropic のみ）・段階の入力上限・`REQUEST_REVISION`（要求本文・ヘッダ・Schema 変換を変えたときに上げ、固定テストで検知）。
