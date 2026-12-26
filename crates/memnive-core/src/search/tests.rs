@@ -942,6 +942,105 @@ fn follows_topic_and_profile_entries_and_attaches_claim_attributes() {
     );
 }
 
+// Three members of one profile, each with its own Claim: `[named, described, silent]`.
+fn profile_of_three(db: &TestDb, scope: ScopeId) -> ([EntityId; 3], [ClaimId; 3]) {
+    let claim = |text| db.claim(scope, text, &[db.memory(scope, "evidence")]);
+    let claims = [claim("first"), claim("second"), claim("third")];
+    let named = db.entity(scope, "aurora", None, &[(claims[0], true)]);
+    let described = db.entity(
+        scope,
+        "speaker",
+        Some("resonance forecast"),
+        &[(claims[1], true)],
+    );
+    let silent = db.entity(scope, "bystander", None, &[(claims[2], false)]);
+    db.rename_profile(named, "nebula");
+    db.join_profile(described, named);
+    db.join_profile(silent, named);
+    ([named, described, silent], claims)
+}
+
+fn claim_hits(output: &SearchOutput) -> Vec<SearchRef> {
+    let mut hits = records(output);
+    hits.retain(|hit| matches!(hit, SearchRef::Claim(_)));
+    hits.sort_by_key(|hit| format!("{hit:?}"));
+    hits
+}
+
+fn sorted(claims: &[ClaimId]) -> Vec<SearchRef> {
+    let mut hits: Vec<_> = claims.iter().copied().map(SearchRef::Claim).collect();
+    hits.sort_by_key(|hit| format!("{hit:?}"));
+    hits
+}
+
+#[test]
+fn entity_description_entry_reaches_only_its_own_claims() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let (_, claims) = profile_of_three(&db, scope);
+
+    // Description only: the other members of the profile stay out.
+    let described = run(&db, &input(scope, "resonance"));
+    assert_eq!(claim_hits(&described), sorted(&claims[1..2]));
+
+    // The member's own name, or the profile's name, still reaches every member.
+    for name in ["aurora", "nebula"] {
+        assert_eq!(claim_hits(&run(&db, &input(scope, name))), sorted(&claims));
+    }
+
+    // A member matched by description next to one matched by name: the name decides.
+    let mixed = run(&db, &input(scope, "resonance aurora"));
+    assert_eq!(claim_hits(&mixed), sorted(&claims));
+}
+
+#[test]
+fn description_entry_keeps_its_rank_to_its_own_claims_beside_a_named_member() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let ([named, described, _], claims) = profile_of_three(&db, scope);
+    let req = input(scope, "resonance aurora");
+    let cancel = Cancel::new();
+    let prepared = db.prepare_search(&req, None, &cancel).unwrap();
+    db.read(&cancel, |reader| {
+        let snapshot = prepared.snapshot(reader, &req, RankOptions::default())?;
+        let best = test_candidate(snapshot.resolve(SearchRef::Entity(described))?.unwrap());
+        let mut next = test_candidate(snapshot.resolve(SearchRef::Entity(named))?.unwrap());
+        next.profile_wide_entry = true;
+        let ranks = snapshot.related_claim_entry_ranks(&[best, next])?;
+        let mut by_claim = Vec::new();
+        for claim in claims {
+            let key = snapshot.resolve(SearchRef::Claim(claim))?.unwrap();
+            by_claim.push(ranks[&key].rank);
+        }
+        // Only the described member's own Claim takes its better rank.
+        assert_eq!(by_claim, [2, 1, 2]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn entity_vector_entry_reaches_the_profile_only_through_the_name() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let ([named, described, _], claims) = profile_of_three(&db, scope);
+    let target = target();
+    let request = input(scope, "unrelated");
+
+    db.vector(&target, VectorSubjectId::EntityName(described), &[0.0, 1.0]);
+    db.vector(
+        &target,
+        VectorSubjectId::EntityDescription(described),
+        &[1.0, 0.0],
+    );
+    let output = run_with(&db, &request, &fixed(target));
+    assert_eq!(claim_hits(&output), sorted(&claims[1..2]));
+
+    db.vector(&target, VectorSubjectId::EntityName(named), &[1.0, 0.0]);
+    let output = run_with(&db, &request, &fixed(target));
+    assert_eq!(claim_hits(&output), sorted(&claims));
+}
+
 #[test]
 fn topic_hit_lists_visible_claim_ids_in_claim_row_order() {
     let db = TestDb::new();
@@ -1563,6 +1662,7 @@ fn test_candidate(key: candidates::Key) -> candidates::Candidate {
         known_from: 0,
         lexical: None,
         weak_lexical: false,
+        profile_wide_entry: false,
         relation: None,
         semantic: None,
         claim_times: None,
@@ -2265,6 +2365,7 @@ fn weak_entries_rank_below_a_rare_entity_and_its_whole_profile_is_protected() {
         let mut first = test_candidate(snapshot.resolve(SearchRef::Entity(weak))?.unwrap());
         let mut second = test_candidate(snapshot.resolve(SearchRef::Entity(strong))?.unwrap());
         for (entry, score) in [(&mut first, 0.2), (&mut second, 0.4)] {
+            entry.profile_wide_entry = true;
             entry.weak_lexical = true;
             entry.lexical = Some(crate::text::lexical::LexicalMatch {
                 score,

@@ -173,7 +173,7 @@ cursor は DB 非保存の文字列です（[find/cursor.rs](../../crates/memniv
 | --- | --- |
 | 字句で直接 | 検索語のいずれかを含む記録（OR）。原文は `memory_fts`、Claim 本文・Topic 見出し・Entity 呼称/説明は `knowledge_fts`。開いている共通プロフィール名に一致すると記録時点で所属する Entity が候補 |
 | 意味で直接 | 検索語 Embedding 成功時、同接続先 Vector を持つ原文・Claim・Entity。片ごとの `(cos + 1) / 2` の最大値が下限（既定 `0.78`）以上 |
-| 関係をたどって | `SearchScope::kinds` に Claim を含むとき、直接ヒットした Topic・Entity を入口に関連 Claim を追加（Entity 入口は記録時点で同じ共通プロフィールに所属する Entity の Claim まで展開） |
+| 関係をたどって | `SearchScope::kinds` に Claim を含むとき、直接ヒットした Topic・Entity を入口に関連 Claim を追加。Entity は呼称または共通プロフィール名に一致した入口なら記録時点で同じプロフィールの全メンバーの Claim まで展開し、説明文だけに一致した入口ならその Entity の Claim のみ追加 |
 
 Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含まれれば入口として探索します（既定の出力種類は原文と Claim）。候補から除外されるのは次の 6 つです。
 

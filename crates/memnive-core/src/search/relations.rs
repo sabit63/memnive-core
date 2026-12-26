@@ -87,27 +87,33 @@ impl Snapshot<'_> {
         entries: &[Candidate],
     ) -> Result<HashMap<Key, RelationEntry>> {
         let mut ranks = HashMap::<Key, RelationEntry>::new();
+        // A name stands for the whole profile. A description says what one member did,
+        // so it leads only to that member's own Claims.
+        let spans_profile =
+            |entry: &Candidate| entry.key.kind == Entity && entry.profile_wide_entry;
         let mut pending = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
             self.reader.check()?;
-            pending.insert(entry.key, RelationEntry::new(entry, index + 1));
+            if spans_profile(entry) {
+                pending.insert(entry.key, RelationEntry::new(entry, index + 1));
+            }
         }
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             self.reader.check()?;
-            let Some(mut best) = pending.remove(&entry.key) else {
-                continue;
-            };
-            let members = if entry.key.kind == Entity {
-                // Aggregate every matching member before traversing the profile's links once.
+            let (best, members) = if spans_profile(entry) {
+                let Some(mut best) = pending.remove(&entry.key) else {
+                    continue;
+                };
+                // Aggregate every member matched by name before traversing the profile's links once.
                 let members = self.profile_members(entry.key.row)?;
                 for &member in &members {
                     if let Some(other) = pending.remove(&Key::new(Entity, member)) {
                         best.merge(other);
                     }
                 }
-                members
+                (best, members)
             } else {
-                vec![entry.key.row]
+                (RelationEntry::new(entry, index + 1), vec![entry.key.row])
             };
             for member in members {
                 self.reader.check()?;

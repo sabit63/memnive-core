@@ -45,6 +45,8 @@ struct Matches {
     lexical: Option<LexicalMatch>,
     weak_lexical: bool,
     semantic: Option<SemanticMatch>,
+    // An Entity matched by its own name or its profile's name, not only by its description.
+    profile_wide_entry: bool,
 }
 
 #[derive(Default)]
@@ -89,6 +91,7 @@ pub(super) struct Candidate {
     pub(super) known_from: i64,
     pub(super) lexical: Option<LexicalMatch>,
     pub(super) weak_lexical: bool,
+    pub(super) profile_wide_entry: bool,
     pub(super) relation: Option<RelationEntry>,
     pub(super) semantic: Option<SemanticMatch>,
     pub(super) rerank: Option<super::rerank::BestChunk>,
@@ -231,12 +234,15 @@ impl Snapshot<'_> {
                 continue;
             }
             if let Some(expression) = expression {
-                self.lexical(kind, expression, &mut |key, text| {
+                self.lexical(kind, expression, &mut |key, text, profile_wide| {
                     let passages = scan_lexical_passages(text, &term_index)?;
                     if passages.is_empty() {
                         return Ok(());
                     }
                     let doc = lexical_docs.entry(key).or_default();
+                    if profile_wide {
+                        matches.entry(key).or_default().profile_wide_entry = true;
+                    }
                     for passage in passages {
                         for &idx in &passage.term_indices {
                             if !doc.matched_terms.contains(&idx) {
@@ -255,7 +261,7 @@ impl Snapshot<'_> {
                 })?;
             }
             if let Some(query) = query {
-                self.semantic(kind, query, &mut |key, embedding, start| {
+                self.semantic(kind, query, &mut |key, embedding, start, name_field| {
                     let score = math::similarity(&query.vector, embedding)
                         .ok_or(Error::Corrupt("incomparable stored Vector"))?;
                     // A lexical hit can still report its measured similarity
@@ -264,6 +270,9 @@ impl Snapshot<'_> {
                         || lexical_docs.contains_key(&key)
                         || matches.contains_key(&key)
                     {
+                        if name_field && score >= minimum {
+                            matches.entry(key).or_default().profile_wide_entry = true;
+                        }
                         let current = &mut matches.entry(key).or_default().semantic;
                         if current.is_none_or(|old| {
                             score > old.score || (score == old.score && start < old.start)
@@ -584,6 +593,7 @@ impl Snapshot<'_> {
             known_from,
             lexical: scores.lexical,
             weak_lexical: scores.weak_lexical,
+            profile_wide_entry: scores.profile_wide_entry,
             relation: None,
             semantic: scores.semantic,
             rerank: None,
@@ -634,26 +644,31 @@ impl Snapshot<'_> {
         &self,
         kind: RecordKind,
         expression: &str,
-        accept: &mut impl FnMut(Key, &str) -> Result<()>,
+        accept: &mut impl FnMut(Key, &str, bool) -> Result<()>,
     ) -> Result<()> {
         let conditions = self.conditions_sql(kind);
         let index = "knowledge_fts JOIN knowledge_text AS k ON k.row_id = knowledge_fts.rowid";
-        let by_index = |text: &str, fields: &str| {
-            format!("SELECT r.row_id, {text} FROM {index}
+        let by_index = |text: &str, fields: &str, wide: &str| {
+            format!("SELECT r.row_id, {text}, {wide} FROM {index}
                      JOIN {} AS r ON r.row_id = k.record_row_id
                      WHERE knowledge_fts MATCH :expression AND k.kind IN ({fields}) AND {conditions}",
                     table(kind))
         };
         let sql = match kind {
             Memory => format!(
-                "SELECT r.row_id, r.body FROM memory_fts
+                "SELECT r.row_id, r.body, 0 FROM memory_fts
                  JOIN memory_input AS r ON r.row_id = memory_fts.rowid
                  WHERE memory_fts MATCH :expression AND {conditions}"
             ),
-            Claim => by_index("r.text", &format!("'{}'", KnowledgeText::Claim.as_str())),
+            Claim => by_index(
+                "r.text",
+                &format!("'{}'", KnowledgeText::Claim.as_str()),
+                "0",
+            ),
             Topic => by_index(
                 "r.title",
                 &format!("'{}'", KnowledgeText::TopicTitle.as_str()),
+                "0",
             ),
             Entity => {
                 let [name, desc, profile_name] = [
@@ -665,11 +680,12 @@ impl Snapshot<'_> {
                 let entities = by_index(
                     &format!("CASE k.kind WHEN '{name}' THEN r.name ELSE r.description END"),
                     &format!("'{name}', '{desc}'"),
+                    &format!("k.kind = '{name}'"),
                 );
                 format!(
                     "{entities}
                      UNION ALL
-                     SELECT r.row_id, n.name
+                     SELECT r.row_id, n.name, 1
                      FROM {index}
                      CROSS JOIN entity_profile_name AS n ON n.row_id = k.record_row_id
                      CROSS JOIN entity_profile AS p ON p.row_id = n.profile_row_id
@@ -689,7 +705,7 @@ impl Snapshot<'_> {
         while let Some(row) = rows.next()? {
             self.reader.check()?;
             let text: String = row.get(1)?;
-            accept(Key::new(kind, row.get(0)?), &text)?;
+            accept(Key::new(kind, row.get(0)?), &text, row.get(2)?)?;
         }
         Ok(())
     }
@@ -698,7 +714,7 @@ impl Snapshot<'_> {
         &self,
         kind: RecordKind,
         query: &QueryVector,
-        accept: &mut impl FnMut(Key, &[u8], usize) -> Result<()>,
+        accept: &mut impl FnMut(Key, &[u8], usize, bool) -> Result<()>,
     ) -> Result<()> {
         let (vector_table, foreign_key) = match kind {
             Memory => ("memory_vector", "input_row_id"),
@@ -706,8 +722,13 @@ impl Snapshot<'_> {
             Entity => ("entity_vector", "entity_row_id"),
             Topic => return Ok(()),
         };
+        let named = if kind == Entity {
+            "v.field = 'name'"
+        } else {
+            "0"
+        };
         let sql = format!(
-            "SELECT r.row_id, v.start_char, v.embedding
+            "SELECT r.row_id, v.start_char, v.embedding, {named}
              FROM {vector_table} AS v JOIN {} AS r ON r.row_id = v.{foreign_key}
              WHERE v.target_id = :target AND {}",
             table(kind),
@@ -725,6 +746,7 @@ impl Snapshot<'_> {
                 Key::new(kind, row.get(0)?),
                 embedding,
                 row.get::<_, u32>(1)? as usize,
+                row.get(3)?,
             )?;
         }
         Ok(())
