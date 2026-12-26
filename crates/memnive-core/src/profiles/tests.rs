@@ -199,7 +199,11 @@ fn cursor_errors_restore_and_deleted_scopes_for_both_reads() {
         ),
         Err(Error::Invalid(invalid)) if invalid.field == "words"
     ));
-    for cursor in [hist.cursor.clone(), Some("bad".into())] {
+    for cursor in [
+        hist.cursor.clone(),
+        Some("bad".into()),
+        Some(format!("{:1025}", list.cursor.as_deref().unwrap())),
+    ] {
         assert!(matches!(
             db.profiles(
                 &ProfilesInput {

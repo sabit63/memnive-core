@@ -144,7 +144,7 @@ pub struct MemoryAttributes {
     pub occurred_at: Option<i64>,
     /// When the core saved it, in UTC Unix milliseconds.
     pub saved_at: i64,
-    /// The system time zone at the save.
+    /// The caller-provided IANA time zone or, if omitted, the system time zone at save time.
     pub saved_time_zone: String,
     /// Where the record came from, if given.
     pub source_tag: Option<String>,

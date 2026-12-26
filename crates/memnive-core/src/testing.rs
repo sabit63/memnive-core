@@ -31,11 +31,13 @@ pub mod search_eval;
 pub struct TestMissingVectors(Vec<crate::vector::MissingVectors>);
 
 impl TestMissingVectors {
+    /// Whether the selection contains no records.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Total number of chunks across the selected records.
     #[must_use]
     pub fn chunk_count(&self) -> usize {
         self.0.iter().map(|record| record.chunks.len()).sum()
@@ -405,6 +407,9 @@ impl TestDb {
     }
 
     /// The extraction group of a Memory: its conversation, or itself.
+    ///
+    /// # Panics
+    /// Panics if the Memory does not exist or the database read fails.
     #[must_use]
     pub fn group_of(&self, input_id: InputId) -> GroupId {
         self.read(&Cancel::new(), |reader| {
@@ -666,6 +671,9 @@ impl TestDb {
     }
 
     /// Moves an Entity to the profile of another published Entity.
+    ///
+    /// # Panics
+    /// Panics if either Entity lacks a current membership or the move fails.
     pub fn join_profile(&self, entity: EntityId, existing: EntityId) {
         self.write(&Cancel::new(), |w| {
             let source = row_id(w, "entity", "entity_id", entity.as_bytes());
@@ -693,6 +701,9 @@ impl TestDb {
     }
 
     /// Adds a candidate pair without a name or Vector match.
+    ///
+    /// # Panics
+    /// Panics if either Entity is missing or the candidate cannot be written.
     pub fn entity_pair(&self, scope: ScopeId, a: EntityId, b: EntityId) {
         self.write(&Cancel::new(), |w| {
             let a = row_id(w, "entity", "entity_id", a.as_bytes());
@@ -703,6 +714,9 @@ impl TestDb {
     }
 
     /// Gives the profile of a singleton creator a new name.
+    ///
+    /// # Panics
+    /// Panics if the Entity cannot rename its singleton profile or the write fails.
     pub fn rename_profile(&self, entity: EntityId, name: &str) {
         self.write(&Cancel::new(), |w| {
             let entity = row_id(w, "entity", "entity_id", entity.as_bytes());
@@ -721,6 +735,9 @@ impl TestDb {
     }
 
     /// Lists whole records for a storage benchmark.
+    ///
+    /// # Errors
+    /// Returns an error for invalid selection parameters, cancellation or a database failure.
     pub fn list_test_vectors(
         &self,
         target: &VectorTarget,
@@ -733,7 +750,13 @@ impl TestDb {
             .map(TestMissingVectors)
     }
 
-    /// Stores the benchmark inputs. Panics if any record was skipped.
+    /// Stores the benchmark inputs.
+    ///
+    /// # Errors
+    /// Returns an error if the vector save fails or is cancelled.
+    ///
+    /// # Panics
+    /// Panics if any record was skipped or rejected.
     pub fn save_test_vectors(
         &self,
         target: &VectorTarget,
@@ -798,6 +821,9 @@ impl TestDb {
     }
 
     /// The `row_id` of a Memory, for assertions on tables keyed by it.
+    ///
+    /// # Panics
+    /// Panics if the database read fails.
     #[must_use]
     pub fn memory_row(&self, input_id: InputId) -> Option<i64> {
         self.read(&Cancel::new(), |reader| {

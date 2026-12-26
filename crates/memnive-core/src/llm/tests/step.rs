@@ -1318,3 +1318,55 @@ fn mismatched_generator_keeps_usage_and_releases_work_without_saving() {
         ran(scope, key, 1, &[], LlmStepOutcome::Published)
     );
 }
+
+#[test]
+fn cancellation_during_admission_releases_oversized_work_without_marking_it() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let _memory = db.memory(scope, "pending");
+    let generator = Fake {
+        limit: 1,
+        ..Fake::new(unexpected_call)
+    };
+    let cancel = Cancel::new();
+    let result = db.run_llm_step(
+        LlmWorkQuery::Plan,
+        &[scope],
+        &generator,
+        &|_| {
+            cancel.cancel();
+            true
+        },
+        &LlmPolicy::default(),
+        &cancel,
+    );
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(db.count("llm_request"), 0);
+    assert_eq!(db.count("llm_failure"), 0);
+    assert_eq!(db.count("llm_usage"), 0);
+}
+
+#[test]
+fn clearing_zero_failure_marks_resets_below_threshold_retries() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let _memory = db.memory(scope, "pending");
+    let generator = Fake::new(|_, _| Ok(reply("{}")));
+    let admissions = AtomicU32::new(0);
+    let cancel = Cancel::new();
+    db.run_llm_step(
+        LlmWorkQuery::Plan,
+        &[scope],
+        &generator,
+        &|_| admissions.fetch_add(1, Relaxed) == 0,
+        &LlmPolicy::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(db.query_i64("SELECT failures FROM llm_retry_count"), 1);
+    assert_eq!(
+        db.clear_llm_failures(Stage::Plan, scope, &cancel).unwrap(),
+        0
+    );
+    assert_eq!(db.count("llm_retry_count"), 0);
+}

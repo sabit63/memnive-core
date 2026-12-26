@@ -1,7 +1,7 @@
 //! The two profile reads page by (membership start, Entity row) at a fixed snapshot.
 
+use crate::cursor::{deserialize_restore_id, serialize_restore_id};
 use crate::db::{self, Reader};
-use crate::find::{deserialize_restore_id, serialize_restore_id};
 use crate::{Error, Result, ScopeId};
 use serde::{Deserialize, Serialize};
 
@@ -42,8 +42,7 @@ impl Page {
         encoded: Option<&str>,
     ) -> Result<Self> {
         let cursor = if let Some(encoded) = encoded {
-            let json = encoded.strip_prefix(prefix).ok_or(Error::InvalidCursor)?;
-            let cursor: Cursor = serde_json::from_str(json).map_err(|_| Error::InvalidCursor)?;
+            let cursor: Cursor = crate::cursor::decode(prefix, encoded)?;
             if cursor.last.row <= 0
                 || cursor.last.at < 0
                 || cursor.last.at > cursor.known_at
@@ -76,12 +75,7 @@ impl Page {
     pub fn snapshot(&self, reader: &Reader<'_>, scopes: &[ScopeId]) -> Result<(i64, [u8; 16])> {
         let state = db::core_state(reader)?;
         let at = if let Some(cursor) = &self.cursor {
-            if cursor.restore_id != state.restore_id {
-                return Err(Error::CursorExpired);
-            }
-            if cursor.known_at > state.last_write_at {
-                return Err(Error::InvalidCursor);
-            }
+            crate::cursor::validate_snapshot(&state, cursor.restore_id, cursor.known_at)?;
             cursor.known_at
         } else {
             for &scope in scopes {
@@ -94,14 +88,15 @@ impl Page {
     }
 
     pub fn next(&self, last: Key, known_at: i64, restore_id: [u8; 16]) -> Result<String> {
-        let json = serde_json::to_string(&Cursor {
-            requested_at: self.requested_at,
-            known_at,
-            last,
-            restore_id,
-            fingerprint: self.fingerprint,
-        })
-        .map_err(|_| Error::Corrupt("failed to encode profile cursor"))?;
-        Ok(format!("{}{json}", self.prefix))
+        crate::cursor::encode(
+            self.prefix,
+            &Cursor {
+                requested_at: self.requested_at,
+                known_at,
+                last,
+                restore_id,
+                fingerprint: self.fingerprint,
+            },
+        )
     }
 }

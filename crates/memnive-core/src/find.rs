@@ -13,8 +13,7 @@ use crate::types::{DEFAULT_LIMIT, Period, RecordKind, checked_limit};
 mod cursor;
 mod query;
 
-pub(crate) use cursor::{PageKey, deserialize_restore_id, serialize_restore_id};
-pub(crate) use query::{entity_terms_json, matching_entities_sql, ordered_by, source_tag_sql};
+pub(crate) use query::source_tag_sql;
 
 #[cfg(test)]
 mod tests;
@@ -204,12 +203,7 @@ impl Core {
         self.read(cancel, |reader| {
             let state = db::core_state(reader)?;
             let (known_at, memory_max) = if let Some(cursor) = &cursor {
-                if cursor.restore_id != state.restore_id {
-                    return Err(Error::CursorExpired);
-                }
-                if cursor.known_at > state.last_write_at {
-                    return Err(Error::InvalidCursor);
-                }
+                crate::cursor::validate_snapshot(&state, cursor.restore_id, cursor.known_at)?;
                 (cursor.known_at, cursor.memory_max)
             } else {
                 for &scope in &input.scope_ids {

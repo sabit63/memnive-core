@@ -18,6 +18,7 @@
   - [記録時点の履歴と単調性](#記録時点の履歴と単調性)
 - [Memoryの保存](#memoryの保存)
   - [Scope](#scope)
+  - [Environment](#environment)
   - [保存の入力](#保存の入力)
   - [長い本文の区切り](#長い本文の区切り)
 - [ライフサイクル概観](#ライフサイクル概観)
@@ -57,24 +58,25 @@ flowchart TB
 - **`core` は DB の唯一の持ち主です。** 呼び出し側は SQLite に直接触れず、`core` の操作だけを使います。会話記録・字句索引・Vector・Claim・Topic・Entity を 1 つの DB に同居させ、原文と派生知識の消去を同一トランザクションで行います。
 - **未処理は元データから判定します。** `core` は未処理対象を元データから選び、DB には進行中の LLM リース・バッチ控え・連続失敗回数・失敗の印だけを保存します。実行時機・並列度・再試行間隔・Provider 設定は呼び出し側が決めます。
 - **伏字化は `core` に入れません。** API キーなどの秘密は呼び出し側が保存前に伏字化してから渡し、`core` は渡された本文をそのまま保存します。そのため、呼び出し側の規則が見つけた本文と Source の秘密は DB・索引・Vector・LLM・バックアップのどこにも出ません。話者は表示名なので伏字化せずに渡します。
-- **操作はすべて同期で、`Cancel` を受け取ります。** tokio 上で動く呼び出し側は、SQLite 操作も HTTP 部品も `spawn_blocking` で実行スレッドの外から呼びます（HTTP 部品は tokio 実行スレッドから直接呼ぶと panic します）。接続切断や停止要求では取消しの旗を立てます。
+- **操作は同期で、多くは `Cancel` を受け取ります。** tokio 上で動く呼び出し側は、SQLite 操作も HTTP 部品も `spawn_blocking` で実行スレッドの外から呼びます（HTTP 部品は tokio 実行スレッドから直接呼ぶと panic します）。接続切断や停止要求では取消しの旗を立てます。
+- **取消しの単位はトランザクションです。** 1 トランザクションの操作で `Cancelled` が返れば部分書込みは残りません。複数段階の操作では確定済みの書込みが残ります。`run_llm_step` は `Generator::generate` が応答を返した後に取消しを受けても使用量記録と完了処理を続けます。`commit_vector_step` は `Cancel` を受け取らず、取得済みの応答の保存を最後まで行います。
 
 ### `core`と呼び出し側（Worker）の責務分担
 
 | 領域 | `core` が受け持つこと | 呼び出し側（Worker・組み込み）が受け持つこと |
 | --- | --- | --- |
 | DB と実行制御 | `Core::open` での排他ロック・ファイル権限（Unix `0600`）・symlink 拒否・スキーマ検証・同期 API と取消し確認（[DBの設計](database.md#dbを開く)） | DB パス解決、本人権限のフォルダ準備、`spawn_blocking`、要求の実行順と取消しの調整 |
-| 認可と Scope | 渡された Scope ID の範囲内でのみ読み書きする（範囲を広げも狭めもしない）。Scope の CRUD と別名の一意性管理 | 接続の認可、接続ごとの許可・既定 Scope の保持（DB に保存せず MCP 起動設定等で管理）、git remote の正規化と URL 認証情報の除去 |
+| 認可と Scope | 指定 Scope 内で読み書きする（`dedupe_scopes` は生の重複判定キーで全有効 Scope を照合するため、呼び出し側で認可を確認）。Scope の CRUD と別名の一意性管理 | 接続の認可、接続ごとの許可・既定 Scope の保持（DB に保存せず呼び出し側の設定等で管理）、git remote の正規化と URL 認証情報の除去 |
 | Environment | 登録と端末情報の履歴、保存時の検査、公開時の Claim・Topic・Entity への転記、読取りの絞り込み | ID の計算（端末の Fingerprint）、保存のたびの Environment とタイムゾーンの指定、自分の環境かどうかの印、使われなくなった Environment の表示の判断 |
-| 保存の前処理 | 入力検証、重複判定キー照合、原文・字句索引の同一トランザクション保存 | Source タグの決定（例: 明示記憶の `explicit`）、本文と Source の伏字化、重複判定キー（通常保存は `requestId`、JSONL 取込みは行から別接頭辞で生成）と会話 ID の付与、Hook の受付・待機・再送と取込み記録 |
-| 読取りの入口 | `find`・`search`・`has_knowledge`・`related`・`profiles`・`profile_history`・会話読取り（`recent_conversations`・`conversation_context`・`list_conversations`）・`get`・`get_knowledge`・`export_memories` とステートレスな cursor（[検索・読取り設計](search.md)） | MCP／Dashboard／CLI 向けの形式変換と文字予算、参照札（`ref`：保存せず使用時に Scope 確認）、cursor の持ち回し、`get` の 256KiB 超過時の分割読直し、検索時の Embedding 許可・接続先ごとの `min_similarity` と `query_vector_cache` 設定、結果を持ち越さない制御 |
+| 保存の前処理 | 入力検証、重複判定キー照合、原文・字句索引の同一トランザクション保存 | Source タグの決定、本文と Source の伏字化、重複判定キー（通常保存と一括取込みで別接頭辞にするなど）と会話 ID の付与、外部イベントからの取込み受付・待機・再送制御 |
+| 読取りの入口 | `find`・`search`・`has_knowledge`・`related`・`profiles`・`profile_history`・会話読取り（`recent_conversations`・`conversation_context`・`list_conversations`）・`get`・`get_knowledge`・`export_memories` とステートレスな cursor（[検索・読取り設計](search.md)） | 利用側インターフェース向けの形式変換と文字予算、参照札の Scope 確認、cursor の持ち回し、長文 `get` 結果の分割返却、検索時の Embedding 許可・接続先ごとの `min_similarity` と `query_vector_cache` 設定、結果を持ち越さない制御 |
 | 忘却と作り直し | 1 トランザクションでの忘却・作り直し・`section_rebuild` の付与 | preview の読取りと execute の実行（計画・要求記録は DB に保存しない）、`rebuild_*` の実行 |
 | LLM・Vector・API 接続先 | 未処理判定、入力構築、検証・保存・公開、リース・バッチ永続状態、失敗の印と使用量記録、検証済み HTTP 部品（[知識グラフ構築パイプラインとAPI部品](knowledge-pipeline.md)） | 実行時機・並列度・待機間隔（`plan_quiet_ms`）・再試行間隔・`max_invalid`・`texts_per_call` の決定、Provider 選択・承認・環境変数からの API キー取得、`probe`・ローカル探索、CLI／独自 `Generator` 実装、バッチ送受信・再開、モデル／プロンプト変更時の段階移行、下限再決定 |
 | 書き出しと取込み | `export_memories` のページ返却、`backup`・`Core::restore` | JSONL の行・ヘッダ・フッタ Hash 生成と検証、取込み時の形式検証・Scope 対応付け・伏字化・重複判定キー付与・`save_many` 呼出し、バックアップと復元の運用 |
 
 呼び出し側の運用上の注意点は次のとおりです。
 
-- **接続と Scope の運用**: 読める・書ける Scope の許可や既定値、自動保存の有無は接続ごとの状態として DB に保存せず、MCP サーバーの起動設定などで決めます。各操作では許可範囲内から Scope と会話 ID を指定でき、省略時は既定 Scope と MCP プロセス ID などを使います。別プロジェクトの接続は別設定の MCP サーバーが受け持ち、同じ Worker と同じ DB を共有できます。
+- **接続と Scope の運用**: 読める・書ける Scope の許可や既定値、自動保存の有無は接続ごとの状態として DB に保存せず、呼び出し側の設定で決めます。各操作では許可範囲内から Scope と会話 ID を指定でき、複数のクライアント設定が同じ Worker と同じ DB を共有できます。
 - **保存の省略値**: 話者や Source タグが省かれた保存は値を補わず省略のまま渡します。空文字列の Source タグも省略として扱います。
 - **読取りの入口と結果の非保持**:
   - `profiles` で一覧を開くときは読取りを許した Scope ID の集合を渡し、`profile_history` を開くときも対象 Scope の権限を確認してから Scope ID・ヒットの Entity ID・一覧が返した `known_at` を渡します。`conversation_context` も同様に許可 Scope・起点入力 ID・記録時点を渡します。
@@ -212,6 +214,8 @@ Environment は Memory を保存した端末の OS 環境です（[environment.r
 
 `save` の入力（`SaveInput`）は Scope ID・Environment ID・タイムゾーン・話者・本文・発言日時・Source タグ・会話 ID・重複判定キーの 9 項目で、Scope ID・Environment ID・本文以外は省略可能です（[memory.rs](../../crates/memnive-core/src/memory.rs)）。`core` が入力 ID・保存時刻（`saved_at`）を付与し、本文と字句索引を同一トランザクションで保存してコミット後に入力 ID を返します。
 
+`save_observed_now` は `occurred_at` 省略時に保存時刻を補い、補った値を重複判定から除きます。`get_many` は指定 Scope 内の Memory を 1 回のスナップショットで重複なく返します（順不同、不在の ID は省略）。`conversation_summaries` は指定順に `list_conversations` と同じ会話概要を返し、Scope 内に Memory がない会話を省きます。
+
 | 項目 | 制約 |
 | --- | --- |
 | 本文 | 1〜1,048,576 字（空白のみ可、分割しない） |
@@ -230,7 +234,7 @@ Environment は Memory を保存した端末の OS 環境です（[environment.r
 ### 長い本文の区切り
 
 保存・字句検索・`get` は 1 件を分割せず 1 行で扱います。長さ上限がある用途（Vector と Claim 抽出）はその場で上限に合わせて区切ります（[text/split.rs](../../crates/memnive-core/src/text/split.rs)）。
-公開 API の `first_piece` を使うと、上限に収まる先頭の 1 片を取得できます。
+公開 API の `first_piece` を使うと、上限に収まる先頭の 1 片を取得できます。`fits` は一度ある接頭辞を拒んだら、それより長い接頭辞もすべて拒む単調な判定にします。空文字列や先頭の 1 文字（Unicode スカラー値）も収まらない場合は `None` を返します。
 
 - 境目は **空行（段落）→ 文 → 語 → 書記素 → 文字（Unicode スカラー）** の優先順で選び、片をつなぐと元の本文に戻ります。
 - 文字で割るのは先頭の書記素 1 つだけで上限を超える場合に限り、分割されるのもその書記素のみです（1 文字も入らない上限でなければ任意の本文を区切れます）。
@@ -308,7 +312,7 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 
 | 操作 | 動き |
 | --- | --- |
-| `delete_scope` | Scope 名を `NULL` にして別名とプロジェクトパスを消し、当時の Memory 件数を返して戻ります。以降すべての操作で `UnknownScope` として拒まれます |
+| `delete_scope` | Scope 名を `NULL` にして別名とプロジェクトパスを消し、当時の Memory 件数を返して戻ります。以降は原則 `UnknownScope` です。続きの要求では `find`・`related`・`profiles` は削除した Scope を空として扱い、`profile_history` は `None` を返します。`recent_conversations` は毎ページ確認し、`UnknownScope` を返します |
 | `clear_scope` | 名前のない隠し Scope を作って原文と知識の持ち主を付け替え、途中状態・失敗印・抽出記録を最初の書込みで消し、当時の Memory 件数を返して戻ります。元の Scope は空のまま即座に使え、名前・別名・プロジェクトパス・LLM 使用量記録は残ります |
 
 - どちらも最初の書込み確定後に検索語 Vector キャッシュを全消去し、中身を消す専用スレッドの完了は待ちません。

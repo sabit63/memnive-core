@@ -704,6 +704,11 @@ fn cursor_rejects_known_at_outside_the_database_range() {
     let first = db.find(&input, &cancel).unwrap();
     assert_eq!(memory_ids(&first), [newer]);
     let original = first.next_cursor.unwrap();
+    input.cursor = Some(format!("{original:1025}"));
+    assert!(matches!(
+        db.find(&input, &cancel),
+        Err(Error::InvalidCursor)
+    ));
     let mut cursor = super::cursor::Cursor::decode(&original).unwrap();
     for known_at in [-1, i64::MAX] {
         cursor.known_at = known_at;
@@ -723,7 +728,8 @@ fn cursor_rejects_known_at_outside_the_database_range() {
 
 #[test]
 fn cursor_restore_id_requires_32_lowercase_hex_digits() {
-    use super::cursor::{Cursor, PageKey};
+    use super::cursor::Cursor;
+    use crate::cursor::PageKey;
 
     let cursor = Cursor {
         requested_at: None,

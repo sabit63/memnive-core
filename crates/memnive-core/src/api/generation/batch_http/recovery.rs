@@ -1,5 +1,7 @@
 //! Bounded newest-first scans after ambiguous submission.
-use super::{HEADER_TIMEOUT, HttpGenerator, INVALID, anthropic_results_url, ids, optional_file_id};
+use super::{
+    HEADER_TIMEOUT, HttpGenerator, INVALID, LineEnd, anthropic_results_url, ids, optional_file_id,
+};
 use crate::{ApiError, ApiErrorKind, BatchReceipt, BatchState, Cancel, Recovery, RecoveryQuery};
 use chrono::DateTime;
 use reqwest::Method;
@@ -77,13 +79,14 @@ impl HttpGenerator {
     ) -> Result<Recovery, ApiError> {
         let mut found = None;
         let mut running = false;
+        let mut undetermined = false;
         let submission = query.submission.to_string();
-        self.scan_window(self.batch_path(), query, cancel, |v| {
+        let mut inspect = |v: &Value| -> Result<bool, ApiError> {
             let batch = v["id"].as_str().ok_or(INVALID)?;
             if query
                 .exclude
                 .iter()
-                .any(|r| r.provider == self.model.provider_id() && r.batch_id == batch)
+                .any(|r| r.provider == self.provider_id() && r.batch_id == batch)
             {
                 return Ok(false);
             }
@@ -97,33 +100,47 @@ impl HttpGenerator {
                 let Some(url) = anthropic_results_url(v)? else {
                     return Ok(false);
                 };
-                let mut matches = false;
+                // The first result identifies the submission for the entire batch.
+                let mut matched = false;
                 match self.stream(&url, cancel, |line| {
-                    matches = serde_json::from_slice::<Value>(line)
-                        .ok()
-                        .and_then(|v| ids(&v["custom_id"]))
-                        .is_some_and(|(s, _)| s == query.submission);
+                    let v: Value = serde_json::from_slice(line).map_err(|_| INVALID)?;
+                    v["custom_id"].as_str().ok_or(INVALID)?;
+                    matched = ids(&v["custom_id"]).is_some_and(|(sub, _)| sub == query.submission);
                     Ok(ControlFlow::Break(()))
                 }) {
-                    Ok(_)
+                    Ok(LineEnd::Eof | LineEnd::TooLong) => return Err(INVALID.into()),
+                    Ok(LineEnd::Stopped)
                     | Err(ApiError {
                         kind: ApiErrorKind::HttpStatus(404 | 410),
                         ..
                     }) => {}
                     Err(e) => return Err(e),
                 }
-                matches
+                matched
             };
             if matched {
                 found = Some(BatchReceipt::new(
-                    self.model.provider_id(),
-                    self.model.model_id(),
+                    self.provider_id(),
+                    self.model_id(),
                     query.submission,
                     batch,
                     optional_file_id(v, "input_file_id")?,
                 )?);
             }
             Ok(matched)
+        };
+        self.scan_window(self.batch_path(), query, cancel, |v| {
+            match inspect(v) {
+                // An unreadable candidate must not hide a later match or prove absence.
+                Err(ApiError {
+                    kind: ApiErrorKind::InvalidResponse,
+                    ..
+                }) if !self.openai() => {
+                    undetermined = true;
+                    Ok(false)
+                }
+                result => result,
+            }
         })?;
         if let Some(receipt) = found {
             return Ok(Recovery::Found(receipt));
@@ -134,6 +151,9 @@ impl HttpGenerator {
                 < query.ended_at.saturating_add(LISTING_GRACE_MS)
         {
             return Ok(Recovery::NotYetKnown);
+        }
+        if undetermined {
+            return Err(INVALID.into());
         }
         if self.openai() {
             let filename = format!("{submission}.jsonl");

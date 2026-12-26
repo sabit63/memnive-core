@@ -2,11 +2,11 @@ use icu_casemap::CaseMapper;
 use icu_normalizer::ComposingNormalizer;
 use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
 
-/// Returns the NFKC_Casefold form of `text` (Unicode's toNFKC_Casefold).
+/// Returns the `NFKC_Casefold` form of `text` (Unicode's `toNFKC_Casefold`).
 ///
-/// ICU4X exposes the constituent operations but no NFKC_Casefold mapping.
+/// ICU4X exposes the constituent operations but no `NFKC_Casefold` mapping.
 /// The form is defined one character at a time: each character is replaced
-/// by its NFKC_CF mapping and the result is put in NFC. Mapping the whole
+/// by its `NFKC_CF` mapping and the result is put in NFC. Mapping the whole
 /// text at once would reorder combining marks before a mapping turns one of
 /// them into a letter (U+0345 becomes `ι`).
 pub(super) fn nfkc_casefold(text: &str) -> String {
@@ -27,7 +27,7 @@ pub(super) fn nfkc_casefold(text: &str) -> String {
         .into_owned()
 }
 
-/// The NFKC_CF mapping of one character: compatibility normalization and case
+/// The `NFKC_CF` mapping of one character: compatibility normalization and case
 /// folding without default ignorable code points, repeated until nothing
 /// changes, since each step can expose work for the other.
 fn nfkc_cf(character: &str) -> String {

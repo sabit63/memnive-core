@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::RelatedInput;
-use crate::error::{Error, Result};
-use crate::find::PageKey;
+use crate::cursor::PageKey;
+use crate::error::Result;
 use crate::hash::FieldHasher;
 
 const PREFIX: &str = "related:";
@@ -15,8 +15,8 @@ pub(super) struct Cursor {
     pub(super) known_at: i64,
     pub(super) last: PageKey,
     #[serde(
-        serialize_with = "crate::find::serialize_restore_id",
-        deserialize_with = "crate::find::deserialize_restore_id"
+        serialize_with = "crate::cursor::serialize_restore_id",
+        deserialize_with = "crate::cursor::deserialize_restore_id"
     )]
     pub(super) restore_id: [u8; 16],
     pub(super) fingerprint: [u8; 32],
@@ -24,8 +24,7 @@ pub(super) struct Cursor {
 
 impl Cursor {
     pub(super) fn decode(encoded: &str) -> Result<Self> {
-        let json = encoded.strip_prefix(PREFIX).ok_or(Error::InvalidCursor)?;
-        let cursor: Self = serde_json::from_str(json).map_err(|_| Error::InvalidCursor)?;
+        let cursor: Self = crate::cursor::decode(PREFIX, encoded)?;
         cursor
             .last
             .validate_for_cursor(cursor.known_at, cursor.requested_at)?;
@@ -33,9 +32,7 @@ impl Cursor {
     }
 
     pub(super) fn encode(&self) -> Result<String> {
-        let json = serde_json::to_string(self)
-            .map_err(|_| Error::Corrupt("failed to encode related cursor"))?;
-        Ok(format!("{PREFIX}{json}"))
+        crate::cursor::encode(PREFIX, self)
     }
 }
 

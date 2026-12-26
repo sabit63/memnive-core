@@ -1,4 +1,4 @@
-//! UAX #29 word, sentence and grapheme boundaries, and NFKC_Casefold.
+//! UAX #29 word, sentence and grapheme boundaries, and `NFKC_Casefold`.
 //!
 //! Word boundaries use no dictionary. Kanji and hiragana split one character
 //! at a time, and scripts such as Thai split into fragments close to grapheme

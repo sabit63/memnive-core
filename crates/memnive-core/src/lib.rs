@@ -1,13 +1,65 @@
-//! The Memnive core: the sole owner of the SQLite database.
+//! `memnive-core`: the sole owner of the SQLite database.
 //!
 //! Stores conversation records and the knowledge built from them, and serves
 //! lexical search (FTS5), vector search and retrieval over them. The Worker
 //! and embedders never touch SQLite; they call the operations of this crate.
 //!
 //! Open a database with [`Core::open`] and restore a backup with [`Core::restore`].
-//! Operations on an open [`Core`] take a [`Cancel`] flag.
+//! Most operations on an open [`Core`] take a [`Cancel`] flag.
+//!
+//! # Quick Start
+//!
+//! Save a Memory and find it by word, entirely offline.
+//!
+//! ```
+//! use memnive_core::{Cancel, Core, EnvironmentId, EnvironmentInfo, FindInput, SaveInput};
+//! use std::time::{SystemTime, UNIX_EPOCH};
+//!
+//! # fn main() -> memnive_core::Result<()> {
+//! let cancel = Cancel::new();
+//! let environment_id = EnvironmentId::from_bytes([1; 16]);
+//! let stamp = SystemTime::now()
+//!     .duration_since(UNIX_EPOCH)
+//!     .map_or(0, |duration| duration.as_nanos());
+//! let dir = std::env::temp_dir().join(format!(
+//!     "memnive-core-quickstart-{}-{stamp}",
+//!     std::process::id()
+//! ));
+//! std::fs::create_dir(&dir)?;
+//! let core = Core::open(dir.join("core.db"))?;
+//! core.register_environment(environment_id, &EnvironmentInfo {
+//!     name: "Laptop".into(),
+//!     os: "Linux".into(),
+//!     os_version: "6.8".into(),
+//! }, &cancel)?;
+//! let scope_id = core.create_scope("Notes", &[], &[], &cancel)?;
+//! core.save(&SaveInput {
+//!     scope_id,
+//!     environment_id,
+//!     body: "Meet at the lighthouse.".into(),
+//!     time_zone: Some("UTC".into()),
+//!     speaker: None,
+//!     occurred_at: None,
+//!     source_tag: None,
+//!     conversation_id: None,
+//!     dedupe_key: None,
+//! }, &cancel)?;
+//!
+//! let page = core.find(&FindInput {
+//!     scope_ids: vec![scope_id],
+//!     words: Some("lighthouse".into()),
+//!     ..Default::default()
+//! }, &cancel)?;
+//! assert_eq!(page.hits.len(), 1);
+//!
+//! drop(core);
+//! std::fs::remove_dir_all(dir)?;
+//! # Ok(())
+//! # }
+//! ```
 
 mod cancel;
+mod cursor;
 mod db;
 mod error;
 mod hash;

@@ -1,6 +1,6 @@
 //! Japanese morphological analysis with an embedded IPADIC.
 //!
-//! The dictionary is Lindera's build of IPADIC reduced to what memnive reads
+//! The dictionary is Lindera's build of IPADIC reduced to what `memnive-core` reads
 //! (`examples/reduce_dictionary.rs`): each word keeps its part of speech,
 //! whether it is non-independent (非自立) and, where it differs from the
 //! surface, its base form. Everything segmentation

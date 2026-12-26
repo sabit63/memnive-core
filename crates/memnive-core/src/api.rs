@@ -55,6 +55,8 @@ pub trait Generator: Send + Sync {
     /// Implementors must refuse a request whose [`LlmRequest::input_limit_bytes`] differs from
     /// [`Self::input_limit_bytes`] for its stage. This ensures [`Reply::generator_id`] describes
     /// the settings that shaped the input.
+    /// [`crate::Core::run_llm_step`] leases work for 30 minutes, so synchronous
+    /// calls should finish within that window.
     ///
     /// # Errors
     /// Returns an [`ApiError`]. Returns [`ApiErrorKind::InputLimitMismatch`] for a different
@@ -124,6 +126,7 @@ pub struct TokenUsage {
 
 /// Why an API call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApiErrorKind {
     /// The Provider refused the credentials (HTTP 401 or 403).
     Authentication,

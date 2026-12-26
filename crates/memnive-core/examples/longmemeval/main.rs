@@ -1,4 +1,4 @@
-//! Session retrieval only. See docs/evaluation/search-and-embedding.md.
+//! Session retrieval evaluation over LongMemEval-S.
 mod cache;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

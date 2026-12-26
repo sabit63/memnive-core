@@ -3,7 +3,7 @@
 `core` が持つ 3 つの指示文（プロンプト）を実 LLM で検証するための全 76 項目・101 入力の仕様一覧です。指示文と応答 Schema は [`crates/memnive-core/src/llm/prompts/`](../../crates/memnive-core/src/llm/prompts)、各入力の全文は [`crates/memnive-core/prompt-cases/`](../../crates/memnive-core/prompt-cases) にあります。
 
 > [!IMPORTANT]
-> 単体テスト [`prompt_cases.rs`](../../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこのファイルを `include_str!` で読み込み、下表の先頭列にある項目 ID と `prompt-cases/*.json` の 1 対 1 一致を自動検証しています。ファイルパスと表の先頭列形式（`| <id> [◇] |`）を維持してください。
+> 単体テスト [`prompt_cases.rs`](../../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこのファイルを `include_str!` で読み込み、下表の先頭列にある項目 ID と `prompt-cases/*.json` の項目 ID を `BTreeSet` に集め、集合の一致を検証します。同じ ID の表の行数は検証しません。ファイルパスと表の先頭列形式（`| <id> [◇] |`）を維持してください。
 
 - **関連文書**: 評価の範囲・判定の決まり・`prompt_eval` の実行手順・モデル固定設定の経緯と未決事項は [LLM 評価とモデル設定](llm-evaluation.md)、3 段階の入出力と検証の仕様は [知識グラフ構築パイプラインとAPI部品](../design/knowledge-pipeline.md) を参照してください。
 
@@ -15,6 +15,9 @@
   - [`contents` · 17 項目・19 入力](#contents--17-項目19-入力)
   - [`entity` · 19 項目・20 入力](#entity--19-項目20-入力)
 - [指示文の規則と項目の対応](#指示文の規則と項目の対応)
+  - [`plan`](#plan)
+  - [`contents`](#contents)
+  - [`entity`](#entity)
 - [入れなかった候補](#入れなかった候補)
 
 ---

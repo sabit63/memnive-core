@@ -155,6 +155,11 @@ fn recent_pages_keep_the_last_visible_row_across_scopes_and_timestamp_ties() {
     assert_eq!(page.conversations.len(), 2);
     assert_eq!(page.conversations[0].last.attributes.input_id, latest);
     assert_eq!(page.conversations[1].last.attributes.input_id, tied);
+    input.cursor = Some(format!("{:1025}", page.next_cursor.as_deref().unwrap()));
+    assert!(matches!(
+        db.recent_conversations(&input, &cancel),
+        Err(Error::InvalidCursor)
+    ));
     input.cursor = page.next_cursor;
 
     // Neither a newer endpoint nor a backdated save may change the remaining page.

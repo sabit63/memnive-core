@@ -50,9 +50,14 @@ pub trait BatchGenerator: Send + Sync {
     ///
     /// # Errors
     /// Returns a cancellation, transport or provider error if the search cannot finish.
+    /// After the listing grace period, a scan with no match also returns
+    /// [`crate::ApiErrorKind::InvalidResponse`] if a candidate could not be inspected
+    /// and no candidate is still running.
     fn recover(&self, query: &RecoveryQuery<'_>, cancel: &Cancel) -> Result<Recovery, ApiError>;
 
     /// Whether the batch has ended, and how.
+    /// Anthropic HTTP 404 and 410 map to [`BatchEnd::Expired`]. After rotating or
+    /// switching API keys, verify that the key still has access to the original workspace.
     ///
     /// # Errors
     /// Returns an error for cancellation, a mismatched receipt, or a failed or malformed provider response.
@@ -60,6 +65,7 @@ pub trait BatchGenerator: Send + Sync {
 
     /// Streams results of an ended batch to `sink`, in no particular order.
     /// Runs `sink` outside the HTTP runtime so `sink` may perform blocking DB writes.
+    /// Items delivered to `sink` before an `Err` are valid and may be delivered again on retry.
     ///
     /// # Errors
     /// Returns an error if collection is cancelled, the batch is still running, the receipt
@@ -89,6 +95,7 @@ pub trait BatchGenerator: Send + Sync {
 pub struct BatchItem<'a> {
     /// The `RequestId` issued by `core`, unique in the batch.
     pub request_id: RequestId,
+    /// Prepared input to send with this identifier.
     pub request: &'a LlmRequest,
 }
 
@@ -103,16 +110,25 @@ pub struct BatchReceipt {
     pub(super) input_file_id: Option<String>,
 }
 
+/// Why a batch was rejected locally before submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatchRefusal {
+    /// The batch contains no items.
     Empty,
+    /// The request count exceeds [`BatchGenerator::max_items`].
     TooManyItems,
+    /// The serialized batch exceeds [`BatchGenerator::max_bytes`].
     TooLarge,
+    /// Two items have the same request identifier.
     DuplicateKey,
+    /// An item was prepared with a different input budget.
     InputLimitMismatch,
+    /// An item's response schema could not be decoded.
     InvalidSchema,
 }
 
+/// Submission failure and whether recovery is required.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError {
     /// Cancelled before sending, or the Provider refused the batch (4xx). Nothing is left there.
@@ -126,6 +142,7 @@ pub enum SubmitError {
 /// Search window and exclusions for [`BatchGenerator::recover`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryQuery<'a> {
+    /// Local identifier of the submission to recover.
     pub submission: SubmissionId,
     /// When `submit` started, in UTC Unix milliseconds.
     pub started_at: i64,
@@ -136,29 +153,43 @@ pub struct RecoveryQuery<'a> {
     pub exclude: &'a [&'a BatchReceipt],
 }
 
+/// Outcome of looking up an ambiguous submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovery {
+    /// The Provider accepted the submission and its receipt was recovered.
     Found(BatchReceipt),
-    /// No batch of this submission exists.
+    /// No recoverable batch of this submission was found. This includes expired
+    /// batches whose results are no longer available.
     NotFound,
     /// A batch that is still running (or not yet listed) may be this submission's. Ask again later.
     NotYetKnown,
 }
 
+/// Processing state reported when polling a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchState {
+    /// Processing has not yet ended, including while cancellation is pending.
     Running,
+    /// Processing has ended and available results can be collected.
     Ended(BatchEnd),
 }
 
+/// How the batch ended. Individual items may have different outcomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchEnd {
+    /// The Provider finished processing the batch.
     Completed,
+    /// The Provider reported a batch failure.
     Failed,
+    /// The batch or its results expired.
+    /// Anthropic also maps HTTP 404 and 410 to this outcome. Check workspace
+    /// access before assuming expiry after rotating or switching API keys.
     Expired,
+    /// Processing ended after cancellation.
     Cancelled,
 }
 
+/// How collection of an ended batch stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchResults {
     /// Reached the end of the Provider's results. Any missing item had no result.
@@ -169,40 +200,59 @@ pub enum BatchResults {
     Expired,
 }
 
+/// The result of one request delivered to the caller's sink.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchResult {
+    /// Identifier originally sent with the item.
     pub request_id: RequestId,
+    /// The generated reply or the failure for this item.
     pub outcome: Result<BatchReply, BatchItemError>,
 }
 
 /// A reply without the generator ID; the caller keeps the ID recorded on `llm_request`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchReply {
+    /// Response text to pass unchanged to [`crate::Core::complete_llm_request`].
     pub text: String,
+    /// Token counts reported by the Provider for this item.
     pub usage: TokenUsage,
+    /// Provider stop reason verbatim, if reported as a string.
     pub stop_reason: Option<String>,
 }
 
+/// Why one batch item did not produce a usable reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatchItemError {
-    /// The Provider refused this request as invalid (e.g. 400/422, invalid_request_error).
+    /// The Provider refused this request as invalid (e.g. 400/422, `invalid_request_error`).
     Refused {
+        /// HTTP status for the individual request, when available.
         status: Option<u16>,
+        /// Token counts reported by the Provider for this item.
         usage: TokenUsage,
     },
     /// The Provider failed on its side (429/408/5xx), or the item expired or was cancelled.
     Retryable {
+        /// Reason processing stopped for this item.
         end: BatchItemEnd,
+        /// Token counts reported by the Provider for this item.
         usage: TokenUsage,
     },
     /// The reply was not what the API defines.
-    InvalidResponse { usage: TokenUsage },
+    InvalidResponse {
+        /// Token counts reported by the Provider for this item.
+        usage: TokenUsage,
+    },
 }
 
+/// Reason a batch item can be retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchItemEnd {
+    /// The Provider encountered a transient error.
     ProviderError,
+    /// The item expired before completion.
     Expired,
+    /// Processing ended after cancellation.
     Cancelled,
 }
 impl std::fmt::Display for BatchRefusal {

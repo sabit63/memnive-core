@@ -1,3 +1,5 @@
+//! Verifies the vendored dictionary and unpacks it for embedding.
+
 use sha2::{Digest, Sha256};
 use std::{env, fmt::Write, fs, path::PathBuf};
 

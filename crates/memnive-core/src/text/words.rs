@@ -33,7 +33,7 @@ const STOP: &[&str] = &[
     "that", "する", "こと", "たい", "その", "これ", "それ", "どう", "よう", "えて",
 ];
 
-/// The characters, after NFKC_Casefold, at which an indexed word is also cut
+/// The characters, after `NFKC_Casefold`, at which an indexed word is also cut
 /// into parts.
 const JOINERS: [char; 3] = ['.', '_', ':'];
 
@@ -144,7 +144,7 @@ fn tokens_with_parts(text: &str, include_parts: bool) -> Result<Vec<Token<'_>>> 
 
 /// Appends tokens from the slices separated by runs of joining graphemes.
 ///
-/// Graphemes that NFKC_Casefold removes, such as U+2060 WORD JOINER, are
+/// Graphemes that `NFKC_Casefold` removes, such as U+2060 WORD JOINER, are
 /// passed over as UAX #29 passes over them, so `3\u{2060}.14` stays one
 /// decimal as it does in the query.
 fn append_parts<'a>(segment: &'a str, output: &mut Vec<Token<'a>>) -> Result<()> {
@@ -185,7 +185,7 @@ fn append_parts<'a>(segment: &'a str, output: &mut Vec<Token<'a>>) -> Result<()>
     Ok(())
 }
 
-/// Whether a character is one of [`JOINERS`] after NFKC_Casefold.
+/// Whether a character is one of [`JOINERS`] after `NFKC_Casefold`.
 fn is_joiner(character: char) -> bool {
     if character.is_ascii() {
         return JOINERS.contains(&character);
@@ -201,7 +201,7 @@ fn is_joiner(character: char) -> bool {
     JOINERS.contains(&char::from(*byte))
 }
 
-/// Whether NFKC_Casefold removes a grapheme that starts with `first`.
+/// Whether `NFKC_Casefold` removes a grapheme that starts with `first`.
 fn is_ignorable(first: char, grapheme: &str) -> bool {
     !first.is_ascii()
         && !unicode::is_letter(first)
@@ -234,7 +234,7 @@ fn japanese_tokens<'a>(run: &'a str, tokens: &mut Vec<Token<'a>>) -> Result<()> 
     Ok(())
 }
 
-/// A run in NFKC_Casefold form, so that IPADIC also knows half-width kana
+/// A run in `NFKC_Casefold` form, so that IPADIC also knows half-width kana
 /// (`ﾃﾞｰﾀ` as `データ`), with the way back to the original offsets.
 struct NormalizedRun {
     text: String,
@@ -312,7 +312,7 @@ fn offset(text: &str, part: &str) -> usize {
 
 /// Normalizes a word so that the forms a reader takes as the same compare equal.
 ///
-/// The word is put in NFKC_Casefold form: full-width and half-width forms
+/// The word is put in `NFKC_Casefold` form: full-width and half-width forms
 /// become their ordinary forms (`ＡＢＣ` and `ﾃﾞｰﾀ` to `abc` and `データ`),
 /// case is folded, and `Σ`, `σ` and `ς` all become `σ`. Tokens keep their
 /// slices of the original text alongside the normalized keys.

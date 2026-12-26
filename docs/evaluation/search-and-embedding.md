@@ -98,7 +98,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 # 別モデルで再生成
 MEMNIVE_EMBEDDING_URL=http://127.0.0.1:5455/v1 \
 MEMNIVE_EMBEDDING_MODEL=text-embedding-granite-embedding-107m-multilingual \
-MEMNIVE_EMBEDDING_REVISION=<任意のモデルリビジョンやタグ> \
+MEMNIVE_EMBEDDING_REVISION='local-v1' \
 cargo run --offline -p memnive-core --example search_eval --features testing -- --embed
 
 # チェックイン済みの vectors.json とローカルモデル出力の一致度を実測検証
@@ -199,7 +199,7 @@ cargo run --offline -p memnive-core --example search_eval --features testing -- 
 
 ## 2. 手元の DB で Memory の順位を測る（`search_db`）
 
-`search_db` は実データ規模の DB で Memory 検索順位や片単位の並べ替え（[原文の並べ替え](../design/search.md#原文の並べ替え)）を評価する CLI です。
+`search_db` は実データ規模の DB で Memory 検索順位や片単位の並べ替え（[原文の並べ替え](../design/search.md#原文の並べ替え)）を評価する CLI です。写しには Vector 接続先が少なくとも 1 件登録されている必要があります。複数ある場合は `--target` で対象の ID（16 進数）を指定します。
 
 > [!WARNING]
 > `--db` にはバックアップなどで作った一貫した **DB の写し**を渡してください。`Core::open` は書込み接続も開きます。実データ・問い・出力はリポジトリの外に置きます。
@@ -334,4 +334,4 @@ let policy = VectorPolicy { entity_min_similarity: Some(0.85), ..VectorPolicy::d
 let step = core.run_vector_step(&scope_ids, &embedder, &admit, &policy, &cancel)?;
 ```
 
-`entity_min_similarity` を省略したときは `0.80` を使います。変更した値は、その呼出しで新しく保存する Entity の名前・説明に適用され、既存の候補の組は保持されます。Worker 本体の接続先設定への組み込みは別リポジトリでの作業です。
+`entity_min_similarity` を省略したときは `0.80` を使います。変更した値は、その呼出しで新しく保存する Entity の名前・説明に適用され、既存の候補の組は保持されます。

@@ -3,7 +3,7 @@
 > SQLite-backed memory and knowledge graph core library in Rust.
 
 記憶・知識基盤を担う Rust コアライブラリです。  
-SQLite データベースを単独で所有し、会話記録とそこから構築した知識グラフの保存・検索・忘却を提供します。Memnive 本体および [`psynive-core`](https://github.com/sabit63/psynive-core) の記憶基盤として使われます。
+SQLite データベースを単独で所有し、会話記録とそこから構築した知識グラフの保存・検索・忘却を提供します。
 
 ## 特徴
 
@@ -18,18 +18,91 @@ SQLite データベースを単独で所有し、会話記録とそこから構�
 | [`crates/memnive-core`](crates/memnive-core) | コア本体（DB 管理・検索・知識グラフ・API クライアント） |
 | [`crates/memnive-ipadic`](crates/memnive-ipadic) | 日本語の形態素解析を行う IPADIC（Lindera）クレート |
 
-## 開発
+## 導入（Git 依存）
 
-Rust ツールチェーンは [`rust-toolchain.toml`](rust-toolchain.toml) で固定しています。
+GitHub で OSS として配布しています。`publish = false` で crates.io には公開していません。利用側の `Cargo.toml` に Git 依存を追加します。
+
+```toml
+[dependencies]
+memnive-core = { git = "https://github.com/sabit63/memnive-core.git", rev = "<コミットハッシュ>" }
+```
+
+開発用の Rust ツールチェーンは [`rust-toolchain.toml`](rust-toolchain.toml) で固定しています。
+
+## Quick Start
+
+一時 DB に端末を登録し、Scope を作って Memory を保存・単語検索します。実行時に通信や API キーは不要です。
+
+```rust
+use memnive_core::{Cancel, Core, EnvironmentId, EnvironmentInfo, FindInput, SaveInput};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() -> memnive_core::Result<()> {
+    let cancel = Cancel::new();
+    let environment_id = EnvironmentId::from_bytes([1; 16]);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "memnive-core-quickstart-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir)?;
+    let core = Core::open(dir.join("core.db"))?;
+    core.register_environment(environment_id, &EnvironmentInfo {
+        name: "Laptop".into(),
+        os: "Linux".into(),
+        os_version: "6.8".into(),
+    }, &cancel)?;
+    let scope_id = core.create_scope("Notes", &[], &[], &cancel)?;
+    core.save(&SaveInput {
+        scope_id,
+        environment_id,
+        body: "Meet at the lighthouse.".into(),
+        time_zone: Some("UTC".into()),
+        speaker: None,
+        occurred_at: None,
+        source_tag: None,
+        conversation_id: None,
+        dedupe_key: None,
+    }, &cancel)?;
+
+    let page = core.find(&FindInput {
+        scope_ids: vec![scope_id],
+        words: Some("lighthouse".into()),
+        ..Default::default()
+    }, &cancel)?;
+    assert_eq!(page.hits.len(), 1);
+
+    drop(core);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+```
+
+## 開発
 
 ```sh
 cargo build
-cargo test -p memnive-core
+cargo test --locked --workspace
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
-動作確認・性能計測用のサンプルは [`crates/memnive-core/examples/`](crates/memnive-core/examples) にあります。
+### 実行例
+
+[`examples/`](crates/memnive-core/examples) の各例は `cargo run --locked -p memnive-core --example 名前` に表のオプションを追加して実行します。引数は `--` の後に渡します。
+
+| 名前 | `--features testing` | 用途・前提 |
+| --- | --- | --- |
+| `live` | 不要 | 実際の有料 API で知識構築を確認。既定では `OPENAI_API_KEY` とローカルの Embedding API が必要 |
+| `perf` | 必要 | 合成 DB で各操作の性能を計測 |
+| `hot_entity` | 必要 | 全会話に同名の Entity が現れる場合の同一性判断を計測 |
+| `search_eval` | 必要 | 同梱の計算済み Vector で検索順位をオフライン評価 |
+| `search_db` | 必要 | Vector 接続先を登録済みの DB の写しと Embedding API で検索順位を評価 |
+| `longmemeval` | 必要 | 外部の LongMemEval データセット（JSON）でセッション検索を評価 |
+
+検索評価の引数と準備は [検索・Embedding 評価ガイド](docs/evaluation/search-and-embedding.md) を参照してください。
 
 ## ドキュメント
 

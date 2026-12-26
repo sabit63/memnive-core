@@ -86,7 +86,7 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 
 - **貸出しと並列性**: `core` は 1 回に 1 件を借り、貸出中の仕事やチャンクを他呼出しへ重複貸出ししません。`plan` の各チャンクと通常 `contents` の各チャンクは他チャンクの完了を待たず並列に進められます。貸出し・保存の書込みは 1 件ずつ行い、LLM 呼出しは DB の外で行います。
 - **待機と許可**:
-  - `plan` では会話の未処理 Memory の最終保存時刻からの待ち時間を `LlmPolicy::plan_quiet_ms`（Worker 既定 1 時間）で渡します。`NotYet` が返ったら `ready_at` まで待ちます。
+  - `plan` では会話の未処理 Memory の最終保存時刻からの待ち時間を `LlmPolicy::plan_quiet_ms`（core の既定は 0。Worker 側で例えば 1 時間に設定）で渡します。`NotYet` が返ったら `ready_at` まで待ちます。
   - 呼ぶたびに `&dyn Generator` と `admit` を渡します。`core` は再試行や入力拒否の確認を含め生成を呼ぶ直前と失敗の印を付ける前に `admit` を呼び、`false` なら `NotAdmitted` を返します（Provider 状態・設定・Scope 許可を確認）。
 - **戻り値と再試行方針**:
   - `Saved`・`Published`: 進行分として計上。
@@ -102,24 +102,25 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 
 | 操作 | 役割 |
 | --- | --- |
-| `lease_llm_requests` | 指定 Scope から 1〜100 件を 1 書込みで予約（`request_id`・`call_id`・チャンク番号・期限 `ttl_ms`・要求、`plan` の次回準備時刻 `next_ready_at`）。`contents` は `ContentsWorkKind` で通常ドラフトか組作り直しを指定。`batch = true` は `Stage::Entity` と `ContentsWorkKind::SectionRebuildOnly` を `Invalid` で拒否（`contents` は通常ドラフトのみ）。最小入力が上限を超える項目は `request: None` |
+| `lease_llm_requests` | 有効期間 `ttl_ms`（正のミリ秒）と任意の `plan_ready_before` を渡し、指定 Scope から 1 回の書込みで予約（上限 `limit` は 1〜100 件）。各予約に `request_id`・`call_id`・チャンク番号・期限 `expires_at`・要求を返し、一覧に `next_ready_at` と `waiting_for_vectors` を付けます。`contents` は `ContentsWorkKind` で通常ドラフトか組作り直しを指定。`batch = true` は `Stage::Entity` と `ContentsWorkKind::SectionRebuildOnly` を `Invalid` で拒否（`contents` は通常ドラフトのみ）。最小入力が上限を超える項目は `request: None` |
 | `begin_llm_batch` | `llm_batch` を `unknown` で登録し、有効（`active`）なバッチリースだけを紐付けて `RequestId` を返す（0 件ならバッチ行を削除） |
 | `record_llm_batch_submitted` | `unknown` → `submitted` へ遷移し Provider 控え（`receipt`）を保存 |
 | `record_llm_batch_unknown_ended` | 送信結果不明の終了時刻（`ended_at`）を 1 回だけ記録 |
 | `mark_llm_batch_cancel_requested` | 取消し要求を DB に記録し、紐付く `active` リースを失効させる |
 | `mark_llm_batch_deleting` | `submitted` → `deleting` へ遷移し、未回収の `active` リースを解放する |
 | `finish_llm_batch` | `unknown` または `deleting` のバッチ行と残存項目を削除 |
-| `release_unbatched_llm_requests` | 起動時・復元時に未送信のバッチリースを解放 |
+| `release_unbatched_llm_requests` | `submission_id IS NULL` の全行を削除。送信前のバッチ用予約に加え、逐次実行中の `run_llm_step` の予約も対象 |
 | `list_active_llm_requests` / `list_llm_batches` | 有効なリース一覧と、進行中バッチ（`Unknown`/`Submitted`/`Deleting`）および項目状態（`Active`/`Abandoned`/`Processed`）を取得 |
 | `record_llm_usage` | 借出し時の `call_id` と経路（`batch = true`）で使用量を記録（同一 `call_id` 重複は無視、取消しは記録しない） |
 | `complete_llm_request` / `fail_llm_request` | 入力を再検証し応答を検証・保存（`Saved`/`Published`/`Stale`/`AlreadyProcessed`/`Invalid`/`MarkedFailed`）または失敗記録 |
 
 #### 進行状況の確認（`llm_work_status`）
 
-`llm_work_status` は未貸出数・貸出中数・Vector 待ちの Scope（`waiting_for_vectors`）を返します。
+`llm_work_status` は未貸出数（`pending_unleased`）、貸出中数（`active_requests`）、Vector 待ちの Scope（`waiting_for_vectors`）、未貸出の `plan` の最も早い基準時刻（`earliest_last_saved_at`）を返します。
 
 - 未貸出数は呼び出し側が渡す上限（1〜100）で頭打ちになり、上限到達で走査を止めます。貸出中数と `waiting_for_vectors` は上限に関係なく全件返します。
-- `plan` の基準時刻は未処理 Memory の最終保存時刻（チャンク処理中は初回貸出しで固定した範囲内）です。`earliest_last_saved_at` は基準時刻の早い順で走査するため上限で止めても変わりません。`plan_ready_before` を指定すると基準時刻がその値以下のまとまりだけを貸し出します。
+- `plan` の基準時刻は未処理 Memory の最終保存時刻（チャンク処理中は初回貸出しで固定した範囲内）です。`earliest_last_saved_at` は基準時刻の早い順で走査するため上限で止めても変わりません。
+- `lease_llm_requests` の入力 `plan_ready_before` は貸出対象の基準時刻の上限（その時刻を含む）です。戻り値の `next_ready_at` は未貸出の仕事が残る `plan` のまとまりのうち最も早い基準時刻（UTC Unix ミリ秒）です。待ち時間は含みません。`run_llm_step` はこれに `plan_quiet_ms` を足して `NotYet` の `ready_at` を返します。
 - `entity` は `LlmWorkQuery::Entity(target)` で Vector 接続先を指定します。未処理対象があり公開済み Entity の Vector または失敗印が揃っていない Scope が `waiting_for_vectors` に入ります（判定対象のない Scope は入らないため、Vector 保存残数は `count_missing_vectors` で取得します）。`run_llm_step` は仕事がないときの `Idle` にしか待ちを入れないため、状態表示には `llm_work_status` を使います。
 
 ### 途中の状態と印
@@ -173,6 +174,7 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 | Vector | `vector_failure` 等（接続先・記録ごと） | Vector 保存・`clear_vector_failures`・`delete_vectors` で解除 |
 
 - 印の付いた対象は一覧から外れ、`clear_llm_failures`／`clear_vector_failures` で戻ります。プロンプト変更や判断の回進行（`Keep`）では外れません。あるチャンクの失敗印は同じ会話の別チャンク成功後も残ります。
+- `clear_llm_failures` は指定した Scope・段階の失敗印（`llm_failure`）と再試行回数（`llm_retry_count`）をまとめて消します。
 
 #### 応答を断った理由（`LlmRejection`）
 
@@ -429,7 +431,7 @@ Topic 応答の `claimIds` 順（`c2`, `c1`）は使わず、読取り時は常�
 1. **検証**（[contents.rs](../../crates/memnive-core/src/llm/contents.rs) `Accepted::validate`）:
    - [断った理由](#失敗の印と断った理由) の表に従い検証します（説明は `null` または非空・NUL なし・16KiB 以内）。
    - `targetClaimIds` にあり `claimIds` にない `cN` は断らず `claimIds` 末尾へ自動追加し、`targetClaimIds` 内の重複は 1 つに統合します（スキーマで部分集合制約を表せず、Claim 数が多い入力でモデルが外しやすいため）。
-   - 空白のみの Entity 呼称、および `char::is_alphanumeric` 文字を含むのに追加後 `claimIds` の Claim 本文と 1 文字も共有しない呼称（英数字の大小・全半角差は無視、記号のみ呼称は許容）は `NameNotGrounded` です（`claude-haiku-5-5` が稀に返す呼称「x」の 1 行応答を抑止するため）。
+   - 空白のみの Entity 呼称は `TextInvalid` です。`char::is_alphanumeric` 文字を含むのに追加後 `claimIds` の Claim 本文と 1 文字も共有しない呼称（英数字の大小・全半角差は無視、記号のみ呼称は許容）は `NameNotGrounded` です（`claude-haiku-5-5` が稀に返す呼称「x」の 1 行応答を抑止するため）。
    - 無所属 Claim、複数 Topic 所属 Claim、Entity 非参照 Claim、Topic 0 件・Entity 0 件の応答はすべて許容します。
 2. **非公開保存**: 送った Claim を新しい組に入れ、Topic・Entity を新永続 ID で非公開保存します。
 3. **一括公開**: 途中チャンクは `Saved`、最終チャンクは `Published` を返し、会話の Claim・Topic・Entity を一括公開して `knowledge_fts` と `extraction_done` を更新し途中状態を消します。公開時 Entity の行番号は `contents` チャンク番号順→応答 `entities` 配列順に揃うため、応答到着順が変わっても比較元・候補組は決定的です。
@@ -645,10 +647,10 @@ Entity の名前・説明の Vector を保存する際、同 Scope・同接続�
 
 ### 役割の分け方と差し替え
 
-HTTP API 部品（[api.rs](../../crates/memnive-core/src/api.rs)）は通信だけを担当し、DB に触れません。認証情報も保持せず、呼び出し側が環境変数などから取り出して部品構築時に渡します（DB・エラー・使用量記録のどこにも API キーを出しません）。
+HTTP API 部品（[api.rs](../../crates/memnive-core/src/api.rs)）は通信だけを担当し、DB に触れません。呼び出し側が構築時に渡した認証情報は、`HttpGenerator` が `ApiKey`、`HttpEndpoint` が `Option<ApiKey>` としてメモリに保持します。`Debug` ではキーを伏せ、DB・エラー・使用量記録にキーを残しません。
 
-- **trait による差し替え**: `Generator`・`BatchGenerator`・`Embedder` を独自実装して差し替えられます。Codex サブスク（`codex_cli`）・任意 CLI 子プロセス経路（`agent_cli`）・`core` の表にないローカル LLM やゲートウェイは Worker が `Generator` として実装し、`core` は CLI 子プロセスを持ちません。
-- **Worker 側の接続先管理**: Provider の選択・承認・設定（本人権限ファイル）、API キー取得、`probe` による接続確認、Provider 状態の観測、Dashboard 向けローカル API 探索、Codex モデル一覧は Worker が持ちます。独自 `Generator` は接続先が入力を切り詰めないことを自分で確認する責任があります。
+- **trait による差し替え**: `Generator`・`BatchGenerator`・`Embedder` を独自実装して差し替えられます。CLI 子プロセス経路や `core` の表にないローカル LLM・ゲートウェイは呼び出し側が `Generator` として実装し、`core` は CLI 子プロセスを持ちません。
+- **呼び出し側の接続先管理**: Provider の選択・承認・設定（本人権限ファイル）、API キー取得、`probe` による接続確認、Provider 状態の観測、ローカル API の探索やモデル一覧取得は呼び出し側が持ちます。独自 `Generator` は接続先が入力を切り詰めないことを自分で確認する責任があります。
 
 ### 生成の接続先は表の組だけ
 
@@ -705,8 +707,9 @@ effort と入力・出力上限は `GenerationModel` ごとに固定です（評
 `HttpGenerator` は `BatchGenerator`（[api/batch.rs](../../crates/memnive-core/src/api/batch.rs)、[api/generation/batch_http.rs](../../crates/memnive-core/src/api/generation/batch_http.rs)）も実装し、要求本文と応答検証は逐次経路と共通です。
 
 - **送信方式**: Anthropic は Messages Batches へ直接送信。OpenAI は期限 25 時間の JSONL 入力をアップロードし、処理枠 24 時間・結果期限 72 時間でバッチ作成。
-- **送信不明時の照合（`recover`）**: OpenAI は作成時刻と metadata、Anthropic は終了済み結果の先頭 `custom_id` で照合します。送信終了から 5 分間は一覧未掲載でも `Recovery::NotYetKnown` を返し、Anthropic では照合結果のない実行中候補がある限り 5 分超も待ちます。探索は 100 件×最大 10 ページで、下限時刻に届かなければエラーです。控えは Provider・モデル・送信／外部リソース識別子を持ち、同 Provider ならモデル設定変更後も利用できます。
-- **結果回収と上限**: JSONL を順次読み項目ごとに呼出し元スレッドへ渡します。上限は 1 行 16 MiB・ストリーム全体 1 GiB・本文受信待ち 60 秒・通信全体 10 分、応答ヘッダ待ち 60 秒（入力ファイルアップロードと Anthropic バッチ送信は 10 分）。JSON 応答と各 JSONL 先頭で UTF-8 BOM を 1 回スキップし、認証付き結果 URL はベース URL と同一オリジンに限定します。
+- **送信不明時の照合（`recover`）**: OpenAI は作成時刻と metadata、Anthropic は終了済み結果の先頭 `custom_id` で照合します。送信終了から 5 分間は一覧未掲載でも `Recovery::NotYetKnown` を返し、Anthropic では照合結果のない実行中候補がある限り 5 分超も待ちます。探索は送信時刻の前後 10 分の窓で 100 件×最大 10 ページを走査し、下限時刻に届かなければエラーです。控えは Provider・モデル・送信／外部リソース識別子を持ち、同 Provider ならモデル設定変更後も利用できます。Anthropic では結果が空、先頭行が不正な JSON・`custom_id` 欠落／非文字列・サイズ超過、または候補単位の `InvalidResponse` で判定できない候補があっても後続を調べ、一致が見つからず待機条件も外れた時点で不在を確定できなければ `Recovery::NotFound` を返さず `InvalidResponse` で終了します（`results_url` なしや 404／410 は結果回収不可のため不在扱いとします）。
+- **状態確認（`poll`）**: バッチ詳細が HTTP 404／410 のとき、Anthropic は `BatchState::Ended(BatchEnd::Expired)` を返し、OpenAI はエラーを返します（別 Workspace の API キーへ切り替えた直後など認証先変更時は誤認に注意してください）。
+- **結果回収と上限**: `results` は両 Provider で `custom_id` の欠落・形式不正を検知します。不正行があっても残りの正常項目（OpenAI のエラーファイルを含む）を最後まで `sink` へ届けた上で `InvalidResponse` を返します（エラー前に届けた項目は有効で、再実行時は再配送され得ます）。JSONL を順次読み項目ごとに呼出し元スレッドへ渡します。上限は 1 行 16 MiB・ストリーム全体 1 GiB・本文受信待ち 60 秒・通信全体 10 分、応答ヘッダ待ち 60 秒（入力ファイルアップロードと Anthropic バッチ送信は 10 分）。JSON 応答と各 JSONL 先頭で UTF-8 BOM を 1 回スキップし、認証付き結果 URL はベース URL と同一オリジンに限定します。
 - **結果ファイル期限切れ時の挙動（`BatchResults::Expired`）**:
   - **OpenAI**: バッチ詳細取得自体が 404／410 の場合は `Expired` ではなくエラーを返します。出力ファイルまたはエラーファイル単位の取得が 404／410 を返した場合は、利用可能な残りのファイルの項目を最後まで回収して渡し、最終的に `BatchResults::Expired` を返します。
   - **Anthropic**: バッチ詳細取得が 404／410 の場合、または結果 URL がない場合は、1 件も渡さずに即座に `BatchResults::Expired` を返します（結果ストリーム取得時の 404／410 も `Expired`）。
@@ -730,9 +733,9 @@ effort と入力・出力上限は `GenerationModel` ごとに固定です（評
 
 ### バッチの送信と再開
 
-1. **起動・復元時の再開**: `release_unbatched_llm_requests` で未送信リースを解放し、`list_llm_batches` の状態から再開します。OpenAI のバッチリース期限は処理 24 時間＋結果保持 72 時間に合わせて最低 96 時間に設定します。
+1. **起動・復元時の再開**: 処理中の Worker がいない起動・復元時に限り、`release_unbatched_llm_requests` でバッチに紐付いていない全リースを解放し、`list_llm_batches` の状態から再開します。OpenAI のバッチリース期限は処理 24 時間＋結果保持 72 時間に合わせて最低 96 時間に設定します。
 2. **組立と登録**: `plan` と通常 `contents` をバッチ用に借り、`batch_overhead_bytes()` ＋各項目の `item_wire_bytes` が `max_bytes()` と Worker ソフト上限の両方に収まるよう詰めます。`begin_llm_batch` が返した有効項目のみ送信し、未使用項目は解放します。
-3. **送信・回復**: 成功時は控えを `record_llm_batch_submitted` で保存します。送信結果不明時は終了時刻を `record_llm_batch_unknown_ended` で記録（送信中クラッシュで空なら再起動時刻を記録）し、既知の控えを除外して `recover` を繰り返します。未送信確定時は `finish_llm_batch` で解放します。
+3. **送信・回復**: 成功時は控えを `record_llm_batch_submitted` で保存します。送信結果不明時は終了時刻を `record_llm_batch_unknown_ended` で記録（送信中クラッシュで空なら再起動時刻を記録）し、既知の控えを除外して `recover` を繰り返します。未送信確定（`NotFound`）時は `finish_llm_batch` で解放します。判定不能による `InvalidResponse` が `LlmBatchView::expires_at` を過ぎても解消しない場合は、二重送信の可能性をログに記録して `finish_llm_batch` で閉じます。
 4. **回収**: `poll` で終了（取消し・失敗含む）を確認したら `results` を読み、項目ごとに使用量記録（`abandoned` 項目も対象）と結果処理を行います（Scope 削除後の `UnknownScope` はスキップ、途中停止 `Stopped` は次回先頭から再開）。応答ありは `complete_llm_request` で保存し、`BatchItemError` の場合は `Retryable`（`ProviderError`/`Expired`/`Cancelled`）なら `fail_llm_request(..., None)` で解放、`Refused`・`InvalidResponse` は許可確認の上で `fail_llm_request(..., Some(max_invalid))` で回数計上します。`BatchResults::Expired` が返った場合も回収済み項目はそのまま処理し、次の削除手順へ進みます（未回収リースは `mark_llm_batch_deleting` で解放され次回以降に再処理されます）。
 5. **削除と全体取消し**: 回収完了または結果期限切れでは `mark_llm_batch_deleting` → Provider の `delete` → `finish_llm_batch` の順に進めます。全体を取り消す場合は先に `mark_llm_batch_cancel_requested` を DB に記録してから `cancel_batch` を呼びます。
 
@@ -766,7 +769,7 @@ effort と入力・出力上限は `GenerationModel` ごとに固定です（評
 | 中断・異常のケース | 会話の状態 | 再開のしかた |
 | --- | --- | --- |
 | 作り直し直後に Worker 停止 | 旧知識は消え、残存 Memory は `plan` 貸出し可能 | 通常の LLM 実行を続行。`rebuild_conversation`／`rebuild_conversations` は再送しない（途中知識を再消去するため）。`rebuild_outdated_conversation` は古い記録がないため再送しても無操作 |
-| 作り直し後の `plan`・`contents` に失敗印 | 知識なしのまま一覧・古い会話一覧から外れる | 理由をログ・通知し、`clear_llm_failures` で解除するか入力上限を上げて再試行 |
+| 作り直し後の `plan`・`contents` に失敗印 | 知識なしのまま一覧・古い会話一覧から外れる | 理由をログ・通知し、必要なら入力上限を調整してから `clear_llm_failures` で解除して再試行。上限変更だけでは `llm_failure` が残り、貸出対象に戻らない |
 | 予備生成で作り直した | 予備生成の記録を保持 | `AcceptedGenerators` に予備生成を含めていれば古い一覧に戻らない |
 
 ### Vector接続先の変更と運用

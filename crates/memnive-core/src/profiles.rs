@@ -2,14 +2,13 @@
 
 pub(crate) mod cursor;
 
-use crate::find::{entity_terms_json, matching_entities_sql};
 use crate::hash::FieldHasher;
 use crate::knowledge::{
     collect,
     visibility::{open_at, published_at},
 };
 use crate::text::{
-    index::{Combine, KnowledgeText, match_expression},
+    index::{Combine, KnowledgeText, entity_terms_json, match_expression, matching_entities_sql},
     validate_text,
     words::words,
 };

@@ -13,17 +13,23 @@ publish = false
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 
+[workspace.lints.rust]
+missing_docs = "warn"
+
 # Behavior-neutral idioms adopted from clippy::pedantic, plus restriction
 # lints that keep every unsafe block and lint suppression explained.
 [workspace.lints.clippy]
 allow_attributes_without_reason = "warn"
 bool_to_int_with_if = "warn"
 cast_lossless = "warn"
+doc_markdown = "warn"
 format_collect = "warn"
 format_push_string = "warn"
 manual_let_else = "warn"
 map_unwrap_or = "warn"
 match_wildcard_for_single_variants = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
 needless_pass_by_value = "warn"
 redundant_closure_for_method_calls = "warn"
 semicolon_if_nothing_returned = "warn"

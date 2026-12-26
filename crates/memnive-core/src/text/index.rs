@@ -12,12 +12,13 @@
 //! punctuation (`can't` into `can` and `t`) and drop diacritics (`café` to
 //! `cafe`), and a match would no longer be a whole extracted word.
 //! With the encoding a query word from [`super::words::words`] matches an
-//! exact indexed term after NFKC_Casefold ([`super::words::normalize`]), so
+//! exact indexed term after `NFKC_Casefold` ([`super::words::normalize`]), so
 //! case and full-width or half-width forms do not matter.
 
 use super::words::index_words;
 use crate::error::Result;
 use crate::hash::sha256;
+use crate::{Error, RecordKind};
 use rusqlite::{Connection, params};
 use std::fmt::Write;
 
@@ -50,7 +51,7 @@ impl KnowledgeText {
 }
 
 /// The version of the rules for turning text into index terms with Unicode
-/// word boundaries, NFKC_Casefold, IPADIC analysis, joined word parts, stop
+/// word boundaries, `NFKC_Casefold`, IPADIC analysis, joined word parts, stop
 /// words and token encoding. A database keeps the version it was indexed under
 /// in `core_state.rules_version` and is refused under another, since its stored
 /// terms would no longer meet the terms of a query. Raise it whenever
@@ -195,6 +196,44 @@ pub(crate) fn match_expression(terms: &[String], combine: Combine) -> Option<Str
             .map(|term| format!("\"{}\"", token(term)))
             .collect::<Vec<_>>()
             .join(joiner),
+    )
+}
+
+pub(crate) fn knowledge_index_fields(kind: RecordKind) -> String {
+    match kind {
+        RecordKind::Memory => String::new(),
+        RecordKind::Claim => format!("'{}'", KnowledgeText::Claim.as_str()),
+        RecordKind::Topic => format!("'{}'", KnowledgeText::TopicTitle.as_str()),
+        RecordKind::Entity => format!(
+            "'{}', '{}'",
+            KnowledgeText::EntityName.as_str(),
+            KnowledgeText::EntityDescription.as_str(),
+        ),
+    }
+}
+
+pub(crate) fn entity_terms_json(
+    terms: &[String],
+    check: impl Fn() -> Result<()>,
+) -> Result<String> {
+    let mut expressions = Vec::with_capacity(terms.len());
+    for term in terms {
+        check()?;
+        expressions.push(match_expression(std::slice::from_ref(term), Combine::All));
+    }
+    serde_json::to_string(&expressions)
+        .map_err(|_| Error::Corrupt("failed to encode Entity search terms"))
+}
+
+pub(crate) fn matching_entities_sql() -> String {
+    format!(
+        "SELECT k.record_row_id FROM json_each(:matching) AS term
+             CROSS JOIN knowledge_fts ON knowledge_fts MATCH term.value
+             JOIN knowledge_text AS k ON k.row_id = knowledge_fts.rowid
+             WHERE k.kind IN ({})
+             GROUP BY k.record_row_id
+             HAVING count(DISTINCT term.key) = json_array_length(:matching)",
+        knowledge_index_fields(RecordKind::Entity)
     )
 }
 

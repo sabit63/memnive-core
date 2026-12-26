@@ -251,8 +251,9 @@ impl Core {
         })
     }
 
-    /// Removes every failure mark of a stage in a Scope. Returns how many it
-    /// removed.
+    /// Removes all failure marks for this stage and Scope and returns their count.
+    /// Also clears below-threshold consecutive failures in `llm_retry_count`,
+    /// even when the returned count is zero.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.

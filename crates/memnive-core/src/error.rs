@@ -57,6 +57,8 @@ impl fmt::Display for Invalid {
     }
 }
 
+impl std::error::Error for Invalid {}
+
 /// A failure reported by the SQLite database.
 #[derive(Debug)]
 pub struct SqliteError(rusqlite::Error);
@@ -116,7 +118,8 @@ pub enum Error {
     InvalidCursor,
     /// The database was restored after the cursor was issued; start over.
     CursorExpired,
-    /// A continuation passed a `known_at` that differs from its first page.
+    /// A continuation supplied an incompatible `known_at`. Repeat the first page's
+    /// request. For `recent_conversations`, the resolved `known_at` also works.
     KnownAtMismatch,
     /// The vector target was registered with other dimensions or chunk size.
     VectorTargetMismatch,
@@ -217,7 +220,16 @@ mod tests {
     use std::error::Error as _;
     use std::io;
 
-    use super::Error;
+    use super::{Error, Invalid, InvalidReason};
+
+    #[test]
+    fn invalid_is_an_error_without_a_duplicate_source() {
+        let invalid = Invalid::new("body", InvalidReason::Empty);
+        let _: &dyn std::error::Error = &invalid;
+        let error = Error::from(invalid);
+        assert_eq!(error.to_string(), invalid.to_string());
+        assert!(error.source().is_none());
+    }
 
     #[test]
     fn sqlite_error_exposes_the_conversion_cause() {

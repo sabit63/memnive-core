@@ -4,10 +4,11 @@ use std::cmp::Reverse;
 
 use rusqlite::{OptionalExtension, named_params};
 
+use crate::FindHit;
 use crate::cancel::Cancel;
+use crate::cursor::{PageKey, ordered_by};
 use crate::db::{self, Core, Reader};
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::find::{FindHit, PageKey, ordered_by};
 use crate::ids::ScopeId;
 use crate::search::{SearchRef, neighbors_sql, record_table, require_membership, visible_at};
 use crate::types::{DEFAULT_LIMIT, RecordKind, checked_limit};
@@ -108,12 +109,7 @@ impl Core {
         self.read(cancel, |reader| {
             let state = db::core_state(reader)?;
             let known_at = if let Some(cursor) = &cursor {
-                if cursor.restore_id != state.restore_id {
-                    return Err(Error::CursorExpired);
-                }
-                if cursor.known_at > state.last_write_at {
-                    return Err(Error::InvalidCursor);
-                }
+                crate::cursor::validate_snapshot(&state, cursor.restore_id, cursor.known_at)?;
                 cursor.known_at
             } else {
                 db::require_scope(reader, input.scope_id)?;

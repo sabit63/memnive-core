@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use rusqlite::named_params;
 
 use super::*;
-use crate::find::FindRecord;
+use crate::FindRecord;
 use crate::ids::{ClaimId, EntityId, InputId};
 use crate::model::TopicCategory;
 use crate::search::{SearchConditions, SearchInput, SearchScope};
@@ -698,6 +698,10 @@ fn cursor_requires_the_same_input_and_the_database_it_came_from() {
         },
         RelatedInput {
             kinds: Some(vec![RecordKind::Claim]),
+            ..input.clone()
+        },
+        RelatedInput {
+            cursor: Some(format!("{:1025}", input.cursor.as_deref().unwrap())),
             ..input.clone()
         },
         RelatedInput {

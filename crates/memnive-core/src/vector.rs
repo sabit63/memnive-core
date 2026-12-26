@@ -170,7 +170,7 @@ impl Core {
     /// passes if its ID is new or its parameters match the registration.
     ///
     /// # Errors
-    /// - [`crate::Error::Invalid`] if dimensions or max_chars is zero.
+    /// - [`crate::Error::Invalid`] if `dimensions` or `max_chars` is zero.
     /// - [`crate::Error::VectorTargetMismatch`] if the registered dimensions
     ///   or chunk size differ.
     pub fn check_vector_target(&self, target: &VectorTarget, cancel: &Cancel) -> Result<()> {

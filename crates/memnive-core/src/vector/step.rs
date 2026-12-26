@@ -71,6 +71,7 @@ pub enum VectorStepOutcome {
 
 /// Why a Vector step marked a record failed for the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VectorMark {
     /// A returned Vector contained a non-finite value or had a zero norm.
     NotComparable,

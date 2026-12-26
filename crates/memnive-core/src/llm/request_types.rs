@@ -18,11 +18,15 @@ pub enum ContentsWorkKind {
 /// Selection, input budget and delivery lifetime for an atomic reservation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseLlmRequests<'a> {
+    /// Stage and selection criteria for the work.
     pub query: LlmWorkQuery,
+    /// Scopes eligible for this reservation.
     pub scope_ids: &'a [ScopeId],
     /// `false` for sequential execution, `true` for batch delivery.
     pub batch: bool,
+    /// Generator's byte budget for instructions, input and response schema together.
     pub input_limit_bytes: u32,
+    /// Identifier of the generation settings for this stage.
     pub generator_id: GeneratorId,
     /// Maximum number of requests to lease (1..=100).
     pub limit: u32,
@@ -39,7 +43,9 @@ pub struct LeaseLlmRequests<'a> {
 /// Reserved work plus information needed to schedule the next attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeasedLlmRequests {
+    /// Newly reserved requests, including any whose minimum input did not fit.
     pub requests: Vec<LeasedLlmRequest>,
+    /// Scopes with work waiting for Vectors.
     pub waiting_for_vectors: Vec<ScopeId>,
     /// Earliest last save time among plan groups with unleased work, in UTC Unix
     /// milliseconds, using each draft's fixed range. Add the quiet period to schedule a retry.
@@ -49,16 +55,25 @@ pub struct LeasedLlmRequests {
 /// One durable reservation and its optional model-facing input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeasedLlmRequest {
+    /// Lease identifier used to correlate and settle the request.
     pub request_id: RequestId,
     /// Caller-agnostic ID assigned at lease time for idempotent `record_llm_usage`.
     pub call_id: CallId,
+    /// Scope that owns the work.
     pub scope_id: ScopeId,
+    /// Stage that prepared the request.
     pub stage: Stage,
+    /// Work target within the Scope and stage.
     pub target_key: TargetKey,
+    /// Zero-based index of this chunk, or zero for unsplit work.
     pub chunk_index: u32,
+    /// Total chunks for this target and stage, including already processed chunks.
     pub chunk_count: u32,
+    /// Whether this request was leased for batch delivery.
     pub batch: bool,
+    /// Fingerprint used to detect changed work between attempts.
     pub work_hash: [u8; 32],
+    /// Lease expiration in UTC Unix milliseconds.
     pub expires_at: i64,
     /// `None` when the minimum input exceeds `input_limit_bytes`.
     pub request: Option<LlmRequest>,
@@ -66,6 +81,7 @@ pub struct LeasedLlmRequest {
 
 /// The first validation failure that prevented a leased response from being saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LlmRejection {
     /// The lease has no input because it exceeded the request size limit.
     NoInput,
@@ -118,94 +134,144 @@ impl LlmRejection {
 /// Result of consuming a lease with a provider response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompleteLlmOutcome {
+    /// The response was stored and the work still needs more calls.
     Saved,
+    /// The response was stored and the completed work was published.
     Published,
+    /// The lease or its input is no longer current.
     Stale,
     /// Validation rejected this response and released the lease.
     Invalid(LlmRejection),
     /// This rejection brought consecutive invalid replies to `max_invalid` and marked the work failed.
     MarkedFailed(LlmRejection),
+    /// This batch item was already settled.
     AlreadyProcessed,
 }
 
 /// Result of releasing a failed attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailLlmOutcome {
+    /// The lease was released without marking the work failed.
     Released,
+    /// The work reached the failure limit and was marked failed.
     MarkedFailed,
+    /// The lease or its input is no longer current.
     Stale,
+    /// This batch item was already settled.
     AlreadyProcessed,
 }
 
 /// The next recovery operation is determined by this persisted state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LlmBatchState {
+    /// The submission was registered locally but acceptance is unconfirmed.
     Unknown,
+    /// A provider receipt is available for polling and collection.
     Submitted,
+    /// Remote cleanup is pending and active leases have been released.
     Deleting,
 }
 
 /// An attached item retains its accounting identity after cancellation or completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LlmRequestStatus {
+    /// The lease can still accept a result.
     Active,
+    /// The lease was released or expired without processing the item.
     Abandoned,
+    /// The result or failure has already been handled.
     Processed,
 }
 
 /// Binds surviving leases to a submission before its first network call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BeginLlmBatch<'a> {
+    /// Local identifier assigned before contacting the Provider.
     pub submission_id: SubmissionId,
+    /// Provider identifier for this submission.
     pub provider_id: &'a str,
+    /// Model identifier for this submission.
     pub model_id: &'a str,
+    /// Batch leases to attach, in submission order.
     pub request_ids: &'a [RequestId],
+    /// Start of the submission attempt in UTC Unix milliseconds.
     pub started_at: i64,
+    /// Submission expiration in UTC Unix milliseconds.
     pub expires_at: i64,
 }
 
 /// Metadata for one currently reserved input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveLlmRequest {
+    /// Lease identifier used to correlate and settle the request.
     pub request_id: RequestId,
+    /// Stable identifier for recording usage once, including during replay.
     pub call_id: CallId,
+    /// Scope that owns the work.
     pub scope_id: ScopeId,
+    /// Stage that prepared the request.
     pub stage: Stage,
+    /// Work target within the Scope and stage.
     pub target_key: TargetKey,
+    /// Zero-based index of this chunk, or zero for unsplit work.
     pub chunk_index: u32,
+    /// Total chunks for this target and stage, including already processed chunks.
     pub chunk_count: u32,
+    /// Whether this request was leased for batch delivery.
     pub batch: bool,
+    /// Attached submission, if the batch has been registered.
     pub submission_id: Option<SubmissionId>,
+    /// Identifier of the generation settings for this stage.
     pub generator_id: GeneratorId,
+    /// Lease creation time in UTC Unix milliseconds.
     pub created_at: i64,
+    /// Lease expiration in UTC Unix milliseconds.
     pub expires_at: i64,
 }
 
 /// Metadata for accounting and replay of one provider result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmBatchItemView {
+    /// Lease identifier used to correlate and settle the request.
     pub request_id: RequestId,
+    /// Stable identifier for recording usage once, including during replay.
     pub call_id: CallId,
+    /// Scope that owns the work.
     pub scope_id: ScopeId,
+    /// Stage that prepared the request.
     pub stage: Stage,
+    /// Work target within the Scope and stage.
     pub target_key: TargetKey,
+    /// Zero-based index of this chunk, or zero for unsplit work.
     pub chunk_index: u32,
+    /// Identifier of the generation settings for this stage.
     pub generator_id: GeneratorId,
+    /// Whether this item can still accept a result.
     pub status: LlmRequestStatus,
 }
 
 /// A persisted submission with its receipt and members.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmBatchView {
+    /// Local identifier assigned before contacting the Provider.
     pub submission_id: SubmissionId,
+    /// Provider identifier for this submission.
     pub provider_id: String,
+    /// Model identifier for this submission.
     pub model_id: String,
+    /// Current recovery state of the submission.
     pub state: LlmBatchState,
+    /// Whether cancellation intent has been recorded locally.
     pub cancel_requested: bool,
+    /// Stored provider receipt, if submission was confirmed.
     pub receipt: Option<Vec<u8>>,
+    /// Start of the submission attempt in UTC Unix milliseconds.
     pub started_at: i64,
+    /// Recorded end of an ambiguous submission attempt in UTC Unix milliseconds, if known.
     pub ended_at: Option<i64>,
+    /// Submission expiration in UTC Unix milliseconds.
     pub expires_at: i64,
+    /// Attached requests, including abandoned and processed items.
     pub items: Vec<LlmBatchItemView>,
 }
 
@@ -214,7 +280,9 @@ pub struct LlmBatchView {
 pub struct LlmWorkStatus {
     /// Unleased work units, capped at the requested limit.
     pub pending_unleased: u64,
+    /// Number of active, unexpired leases for this selection.
     pub active_requests: u64,
+    /// Scopes with work waiting for Vectors.
     pub waiting_for_vectors: Vec<ScopeId>,
     /// Earliest last pending Memory save time among plan groups with unleased work,
     /// in UTC Unix milliseconds, using each draft's fixed range.

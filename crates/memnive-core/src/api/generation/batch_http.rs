@@ -9,9 +9,7 @@ use crate::api::{
     endpoint::api_url,
     transport::{self, Auth, Body, LineEnd},
 };
-use crate::{
-    ApiError, ApiErrorKind, Cancel, Generator, GeneratorId, RequestId, Stage, SubmissionId,
-};
+use crate::{ApiError, ApiErrorKind, Cancel, GeneratorId, RequestId, Stage, SubmissionId};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
@@ -83,7 +81,7 @@ impl HttpGenerator {
     }
     fn item(&self, submission: SubmissionId, item: &BatchItem<'_>) -> Result<String, BatchRefusal> {
         let r = item.request;
-        if r.input_limit_bytes != self.model.input_limit_bytes(r.stage) {
+        if r.input_limit_bytes != self.input_limit_bytes(r.stage) {
             return Err(BatchRefusal::InputLimitMismatch);
         }
         let schema =
@@ -188,7 +186,7 @@ impl HttpGenerator {
         )
     }
     fn receipt_path(&self, r: &BatchReceipt) -> Result<String, ApiError> {
-        if r.provider != self.model.provider_id() {
+        if r.provider != self.provider_id() {
             return Err(INVALID.into());
         }
         Ok(format!("{}/{}", self.batch_path(), r.batch_id))
@@ -356,17 +354,21 @@ fn classify(e: ApiError) -> SubmitError {
 
 impl BatchGenerator for HttpGenerator {
     fn provider_id(&self) -> &str {
-        self.model.provider_id()
+        self.provider_id()
     }
+
     fn model_id(&self) -> &str {
-        self.model.model_id()
+        self.model_id()
     }
+
     fn input_limit_bytes(&self, stage: Stage) -> u32 {
-        self.model.input_limit_bytes(stage)
+        self.input_limit_bytes(stage)
     }
+
     fn generator_id(&self, stage: Stage) -> GeneratorId {
-        Generator::generator_id(self, stage)
+        self.generator_id(stage)
     }
+
     fn max_items(&self) -> usize {
         if self.openai() { 50_000 } else { 100_000 }
     }
@@ -475,8 +477,8 @@ impl BatchGenerator for HttpGenerator {
             outcome
         })?;
         BatchReceipt::new(
-            self.model.provider_id(),
-            self.model.model_id(),
+            self.provider_id(),
+            self.model_id(),
             submission,
             batch["id"]
                 .as_str()
@@ -489,7 +491,13 @@ impl BatchGenerator for HttpGenerator {
         self.recover_submission(query, cancel)
     }
     fn poll(&self, r: &BatchReceipt, cancel: &Cancel) -> Result<BatchState, ApiError> {
-        self.state(&self.details(r, cancel)?)
+        match self.details(r, cancel) {
+            Err(ApiError {
+                kind: ApiErrorKind::HttpStatus(404 | 410),
+                ..
+            }) if !self.openai() => Ok(BatchState::Ended(BatchEnd::Expired)),
+            result => self.state(&result?),
+        }
     }
     fn results(
         &self,
@@ -521,19 +529,21 @@ impl BatchGenerator for HttpGenerator {
         }
         let mut seen = HashSet::new();
         let mut collected = BatchResults::Complete;
+        let mut malformed = false;
         for url in urls {
             match self.stream(&url, cancel, |line| {
                 let v: Value = serde_json::from_slice(line).map_err(|_| INVALID)?;
-                if let Some((sub, request_id)) = ids(&v["custom_id"])
-                    && sub == r.submission
-                    && seen.insert(request_id)
-                {
-                    return Ok(sink(BatchResult {
-                        request_id,
-                        outcome: self.parse_item(&v),
-                    }));
+                let Some((sub, request_id)) = ids(&v["custom_id"]) else {
+                    malformed = true;
+                    return Ok(ControlFlow::Continue(()));
+                };
+                if sub != r.submission || !seen.insert(request_id) {
+                    return Ok(ControlFlow::Continue(()));
                 }
-                Ok(ControlFlow::Continue(()))
+                Ok(sink(BatchResult {
+                    request_id,
+                    outcome: self.parse_item(&v),
+                }))
             }) {
                 Ok(LineEnd::Eof) => {}
                 Ok(LineEnd::Stopped) => return Ok(BatchResults::Stopped),
@@ -544,6 +554,9 @@ impl BatchGenerator for HttpGenerator {
                 }) => collected = BatchResults::Expired,
                 Err(e) => return Err(e),
             }
+        }
+        if malformed {
+            return Err(INVALID.into());
         }
         Ok(collected)
     }

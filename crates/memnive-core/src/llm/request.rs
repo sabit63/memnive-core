@@ -459,7 +459,9 @@ impl Core {
         })
     }
 
-    /// Releases all unattached leases after a restart or restore.
+    /// Deletes every `llm_request` row with `submission_id IS NULL`, including
+    /// leases held by sequential [`Core::run_llm_step`] calls.
+    /// Call only at startup or during restore, while no worker is active.
     ///
     /// # Errors
     /// Returns a cancellation or database error if the leases cannot be released.

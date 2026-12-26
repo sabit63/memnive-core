@@ -287,6 +287,7 @@ fn result_stream_distinguishes_stop_expiry_empty_and_truncation() {
     let line = json!({"custom_id":custom_id(r.submission,RequestId::random()),"error":{"code":"batch_expired"}});
     for (status, body, want) in [
         (200, format!("{line}\n"), Ok(BatchResults::Stopped)),
+        (200, format!("{{}}\n{line}"), Ok(BatchResults::Stopped)),
         (410, "".into(), Ok(BatchResults::Expired)),
         (200, String::new(), Ok(BatchResults::Complete)),
         (200, line.to_string(), Ok(BatchResults::Stopped)),
@@ -710,39 +711,63 @@ fn both_providers_cancel_with_an_empty_post() {
 }
 
 #[test]
-fn anthropic_recovery_preserves_endpoint_and_transport_errors() {
-    for endpoint in ["bad url", "https://other.test/results", "compressed"] {
-        let s = TestServer::with_responses(|base| {
-            let url = if endpoint == "compressed" {
-                format!("{base}/results")
+fn anthropic_recovery_checks_later_candidates_after_invalid_responses() {
+    let model = GenerationModel::ClaudeHaiku55;
+    let query = RecoveryQuery {
+        submission: SubmissionId::random(),
+        started_at: 0,
+        ended_at: 2000,
+        exclude: &[],
+    };
+    for (status, endpoint) in [
+        ("ended", Some("bad url")),
+        ("ended", Some("https://other.test/results")),
+        ("unknown", None),
+        ("ended", None),
+    ] {
+        let compressed = status == "ended" && endpoint.is_none();
+        for owned in [false, true] {
+            let server = TestServer::with_responses(|base| {
+                let row = |id: &str, status: &str, url: &str| {
+                    json!({
+                        "id":id, "created_at":"1970-01-01T00:00:01Z",
+                        "processing_status":status, "results_url":url
+                    })
+                };
+                let url = format!("{base}/results");
+                let mut rows = vec![row("batch", status, endpoint.unwrap_or(&url))];
+                if owned {
+                    rows.push(row("owned", "ended", &format!("{base}/owned")));
+                }
+                let page = json!({"has_more":false,"data":rows});
+                let mut responses = vec![Canned::json(200, &page.to_string())];
+                if compressed {
+                    let mut response = Canned::json(200, "{}");
+                    response.headers.push(("content-encoding", "gzip".into()));
+                    responses.push(response);
+                }
+                if owned {
+                    let id = custom_id(query.submission, RequestId::random());
+                    responses.push(Canned::json(200, &json!({"custom_id":id}).to_string()));
+                }
+                responses
+            });
+            let http =
+                HttpGenerator::new_for_test(model, ApiKey::new("test").unwrap(), server.url());
+            let result = http.recover(&query, &Cancel::new());
+            if owned {
+                assert!(
+                    matches!(&result, Ok(Recovery::Found(r)) if r.batch_id() == "owned"),
+                    "{status} {endpoint:?}: {result:?}"
+                );
             } else {
-                endpoint.to_owned()
-            };
-            let page = json!({"has_more":false,"data":[{"id":"batch","created_at":"1970-01-01T00:00:01Z","processing_status":"ended","results_url":url}]});
-            let mut response = Canned::json(200, "{}");
-            response.headers.push(("content-encoding", "gzip".into()));
-            vec![Canned::json(200, &page.to_string()), response]
-        });
-        let http = HttpGenerator::new_for_test(
-            GenerationModel::ClaudeHaiku55,
-            ApiKey::new("test").unwrap(),
-            s.url(),
-        );
-        let query = RecoveryQuery {
-            submission: SubmissionId::random(),
-            started_at: 0,
-            ended_at: 2000,
-            exclude: &[],
-        };
-        assert_eq!(
-            http.recover(&query, &Cancel::new()),
-            Err(INVALID.into()),
-            "{endpoint}"
-        );
-        assert_eq!(
-            s.requests().len(),
-            if endpoint == "compressed" { 2 } else { 1 }
-        );
+                assert_eq!(result, Err(INVALID.into()), "{status} {endpoint:?}");
+            }
+            assert_eq!(
+                server.requests().len(),
+                1 + usize::from(compressed) + usize::from(owned)
+            );
+        }
     }
 }
 
@@ -949,4 +974,105 @@ fn recovery_rejects_a_malformed_input_file_id() {
         exclude: &[],
     };
     assert_eq!(http.recover(&query, &Cancel::new()), Err(INVALID.into()));
+}
+
+#[test]
+fn anthropic_recovery_requires_readable_evidence_after_grace() {
+    let query = RecoveryQuery {
+        submission: SubmissionId::random(),
+        started_at: 0,
+        ended_at: 1000,
+        exclude: &[],
+    };
+    let foreign = json!({"custom_id": custom_id(SubmissionId::random(), RequestId::random())});
+    for (body, expected) in [
+        ("bad json\n".into(), Err(INVALID.into())),
+        ("x".repeat(16 * 1024 * 1024 + 2), Err(INVALID.into())),
+        (String::new(), Err(INVALID.into())),
+        ("{}".into(), Err(INVALID.into())),
+        (r#"{"custom_id":null}"#.into(), Err(INVALID.into())),
+        (r#"{"custom_id":42}"#.into(), Err(INVALID.into())),
+        (foreign.to_string(), Ok(Recovery::NotFound)),
+        (
+            json!({"custom_id":"foreign"}).to_string(),
+            Ok(Recovery::NotFound),
+        ),
+    ] {
+        let server = TestServer::with_responses(|base| {
+            let page = json!({"data":[{
+                "id":"candidate", "created_at":"1970-01-01T00:00:01Z",
+                "processing_status":"ended", "results_url":format!("{base}/results")
+            }],"has_more":false});
+            vec![
+                Canned::json(200, &page.to_string()),
+                Canned::json(200, &body),
+            ]
+        });
+        let http = HttpGenerator::new_for_test(
+            GenerationModel::ClaudeHaiku55,
+            ApiKey::new("test").unwrap(),
+            server.url(),
+        );
+        assert_eq!(http.recover(&query, &Cancel::new()), expected);
+    }
+}
+
+#[test]
+fn results_deliver_valid_items_across_files_before_reporting_bad_ids() {
+    let model = GenerationModel::Gpt6Luna;
+    let receipt = receipt(model);
+    let requests = [1, 2, 3].map(|n| RequestId::from_bytes([n; 16]));
+    let [first, second, third] = requests.map(|id| custom_id(receipt.submission, id));
+    let success = |id: String| {
+        json!({
+            "custom_id":id,
+            "response":{"status_code":200,"body":{"choices":[{"message":{"content":"ok"}}]}}
+        })
+    };
+    let (first, second) = (success(first), success(second));
+    let error = json!({"custom_id":third,"error":{"code":"batch_expired"}});
+    for row in [json!({}), json!({"custom_id":"not-an-id"})] {
+        let output = format!("{first}\n{row}\n{second}");
+        let (_server, http) = server(
+            model,
+            vec![
+                Canned::json(
+                    200,
+                    r#"{"status":"completed","output_file_id":"out","error_file_id":"err"}"#,
+                ),
+                Canned::json(200, &output),
+                Canned::json(200, &error.to_string()),
+            ],
+        );
+        let mut delivered = Vec::new();
+        let result = http.results(
+            &receipt,
+            &mut |item| {
+                delivered.push(item.request_id);
+                ControlFlow::Continue(())
+            },
+            &Cancel::new(),
+        );
+        assert_eq!(delivered, requests);
+        assert_eq!(result, Err(INVALID.into()));
+    }
+}
+
+#[test]
+fn poll_treats_missing_batches_as_expired_only_for_anthropic() {
+    for status in [404, 410] {
+        for (model, expected) in [
+            (
+                GenerationModel::ClaudeHaiku55,
+                Ok(BatchState::Ended(BatchEnd::Expired)),
+            ),
+            (
+                GenerationModel::Gpt6Luna,
+                Err(ApiErrorKind::HttpStatus(status).into()),
+            ),
+        ] {
+            let (_server, http) = server(model, vec![Canned::json(status, "")]);
+            assert_eq!(http.poll(&receipt(model), &Cancel::new()), expected);
+        }
+    }
 }

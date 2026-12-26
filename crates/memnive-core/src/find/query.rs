@@ -2,13 +2,13 @@ use std::cmp::Reverse;
 
 use rusqlite::types::ToSql;
 
-use super::cursor::PageKey;
 use super::{FindHit, FindRecord, FindTargets};
+use crate::cursor::{PageKey, ordered_by};
 use crate::db::Reader;
 use crate::error::{Error, Result};
 use crate::knowledge::visibility::published_at;
 use crate::model::{Position, TopicCategory};
-use crate::text::index::{Combine, KnowledgeText, match_expression};
+use crate::text::index::{entity_terms_json, knowledge_index_fields, matching_entities_sql};
 use crate::text::lexical::{self, EXCERPT_LIMIT, best_lexical_match, excerpt};
 use crate::types::{Period, RecordKind};
 
@@ -133,25 +133,6 @@ impl Query<'_> {
     }
 }
 
-/// The table of `kind` and the SQL of the time its hits are ordered by, for
-/// its row `r`. The time is NULL for a Claim without evidence in its Scope.
-pub(crate) const fn ordered_by(kind: RecordKind) -> (&'static str, &'static str) {
-    match kind {
-        RecordKind::Memory => ("memory_input", "coalesce(r.occurred_at, r.saved_at)"),
-        // CROSS JOIN fixes the order: the evidence of the Claim first. Left
-        // to choose, SQLite walks every Memory of the Scope for each Claim.
-        RecordKind::Claim => (
-            "claim",
-            "(SELECT max(coalesce(m.occurred_at, m.saved_at))
-                FROM claim_evidence AS e CROSS JOIN memory_input AS m ON m.row_id = e.input_row_id
-                WHERE e.claim_row_id = r.row_id AND m.scope_id = r.scope_id
-                  AND m.saved_at <= :known_at)",
-        ),
-        RecordKind::Topic => ("topic", "r.known_from"),
-        RecordKind::Entity => ("entity", "r.known_from"),
-    }
-}
-
 /// Matches `:source_tag` on a Memory or on evidence for a Claim visible at `:known_at`.
 pub(crate) fn source_tag_sql(kind: RecordKind, alias: &str) -> String {
     let (relation, owner) = match kind {
@@ -177,19 +158,6 @@ pub(crate) fn source_tag_sql(kind: RecordKind, alias: &str) -> String {
     )
 }
 
-fn knowledge_index_fields(kind: RecordKind) -> String {
-    match kind {
-        RecordKind::Memory => String::new(),
-        RecordKind::Claim => format!("'{}'", KnowledgeText::Claim.as_str()),
-        RecordKind::Topic => format!("'{}'", KnowledgeText::TopicTitle.as_str()),
-        RecordKind::Entity => format!(
-            "'{}', '{}'",
-            KnowledgeText::EntityName.as_str(),
-            KnowledgeText::EntityDescription.as_str(),
-        ),
-    }
-}
-
 fn match_filter(kind: RecordKind) -> String {
     match kind {
         RecordKind::Memory => String::from(
@@ -205,31 +173,6 @@ fn match_filter(kind: RecordKind) -> String {
         ),
         RecordKind::Entity => format!("AND r.row_id IN ({})", matching_entities_sql()),
     }
-}
-
-pub(crate) fn entity_terms_json(
-    terms: &[String],
-    check: impl Fn() -> Result<()>,
-) -> Result<String> {
-    let mut expressions = Vec::with_capacity(terms.len());
-    for term in terms {
-        check()?;
-        expressions.push(match_expression(std::slice::from_ref(term), Combine::All));
-    }
-    serde_json::to_string(&expressions)
-        .map_err(|_| Error::Corrupt("failed to encode Entity search terms"))
-}
-
-pub(crate) fn matching_entities_sql() -> String {
-    format!(
-        "SELECT k.record_row_id FROM json_each(:matching) AS term
-             CROSS JOIN knowledge_fts ON knowledge_fts MATCH term.value
-             JOIN knowledge_text AS k ON k.row_id = knowledge_fts.rowid
-             WHERE k.kind IN ({})
-             GROUP BY k.record_row_id
-             HAVING count(DISTINCT term.key) = json_array_length(:matching)",
-        knowledge_index_fields(RecordKind::Entity)
-    )
 }
 
 impl PageKey {

@@ -1,7 +1,7 @@
 //! Continuation by last visible utterance at a fixed record time.
 
+use crate::cursor::{deserialize_restore_id, serialize_restore_id};
 use crate::db::{self, Reader};
-use crate::find::{deserialize_restore_id, serialize_restore_id};
 use crate::hash::FieldHasher;
 use crate::{Cancel, EnvironmentId, Error, Result, ScopeId};
 use serde::{Deserialize, Serialize};
@@ -61,11 +61,7 @@ impl Page {
         }
         let fingerprint = hash.finish();
         let cursor = if let Some(encoded) = encoded {
-            if encoded.len() > 1024 {
-                return Err(Error::InvalidCursor);
-            }
-            let json = encoded.strip_prefix(PREFIX).ok_or(Error::InvalidCursor)?;
-            let cursor: Cursor = serde_json::from_str(json).map_err(|_| Error::InvalidCursor)?;
+            let cursor: Cursor = crate::cursor::decode(PREFIX, encoded)?;
             // Occurrence time can be in the future, even at a past snapshot.
             if cursor.known_at < 0
                 || cursor.last.at < 0
@@ -98,12 +94,7 @@ impl Page {
     pub fn snapshot(&self, reader: &Reader<'_>) -> Result<(i64, [u8; 16])> {
         let state = db::core_state(reader)?;
         let known_at = if let Some(cursor) = &self.cursor {
-            if cursor.restore_id != state.restore_id {
-                return Err(Error::CursorExpired);
-            }
-            if cursor.known_at > state.last_write_at {
-                return Err(Error::InvalidCursor);
-            }
+            crate::cursor::validate_snapshot(&state, cursor.restore_id, cursor.known_at)?;
             cursor.known_at
         } else {
             self.requested_at
@@ -114,14 +105,15 @@ impl Page {
     }
 
     pub fn next(&self, last: Key, known_at: i64, restore_id: [u8; 16]) -> Result<String> {
-        let json = serde_json::to_string(&Cursor {
-            requested_at: self.requested_at,
-            known_at,
-            last,
-            restore_id,
-            fingerprint: self.fingerprint,
-        })
-        .map_err(|_| Error::Corrupt("failed to encode conversation cursor"))?;
-        Ok(format!("{PREFIX}{json}"))
+        crate::cursor::encode(
+            PREFIX,
+            &Cursor {
+                requested_at: self.requested_at,
+                known_at,
+                last,
+                restore_id,
+                fingerprint: self.fingerprint,
+            },
+        )
     }
 }
