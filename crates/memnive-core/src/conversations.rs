@@ -1,5 +1,8 @@
 //! Reading visible utterances in conversation order.
 
+mod cursor;
+
+use cursor::{Key, Page};
 use rusqlite::{OptionalExtension, params};
 
 use std::cmp::Reverse;
@@ -25,29 +28,8 @@ pub struct RecentConversationsInput {
     pub known_at: Option<i64>,
     /// The most conversations to return (1 to 100, defaulting to 10).
     pub limit: Option<u32>,
-    /// The previous page's [next position](RecentConversationsOutput::next), if any.
-    pub after: Option<RecentConversationPosition>,
-}
-
-/// The exclusive position of a conversation's last visible Memory, newest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecentConversationPosition {
-    last_at: i64,
-    row_id: i64,
-}
-
-impl RecentConversationPosition {
-    /// The occurrence time (or save time) and row ID to carry between calls.
-    #[must_use]
-    pub const fn to_parts(self) -> (i64, i64) {
-        (self.last_at, self.row_id)
-    }
-
-    /// Restores the time and row ID carried from an earlier call.
-    #[must_use]
-    pub const fn from_parts(last_at: i64, row_id: i64) -> Self {
-        Self { last_at, row_id }
-    }
+    /// The previous page's [cursor](RecentConversationsOutput::next_cursor), if any.
+    pub cursor: Option<String>,
 }
 
 /// An utterance shown at either end of a conversation.
@@ -110,9 +92,9 @@ pub struct RecentConversationsOutput {
     pub conversations: Vec<RecentConversation>,
     /// The clamped record time used for the read.
     pub known_at: i64,
-    /// Pass this position as [after](RecentConversationsInput::after) to read the next page.
+    /// Pass this as [cursor](RecentConversationsInput::cursor) to read the next page.
     /// Absent on the last page.
-    pub next: Option<RecentConversationPosition>,
+    pub next_cursor: Option<String>,
 }
 
 /// A Memory to read with its surrounding utterances.
@@ -146,6 +128,12 @@ pub struct ConversationContext {
     /// The clamped record time used for the read.
     pub known_at: i64,
 }
+
+// Only probe for existence. Applying visibility filters here could scan the whole Scope.
+const HAS_CONVERSATION_SQL: &str = "SELECT 1
+    FROM memory_input INDEXED BY memory_input_by_conversation
+    WHERE scope_id = ?1 AND conversation_id IS NOT NULL
+    LIMIT 1";
 
 // Seek by time within one Scope. Check the last visible row against the entire
 // conversation so a previous page's older utterances cannot reintroduce it.
@@ -199,13 +187,16 @@ fn recent_candidates(
     scope_id: ScopeId,
     known_at: i64,
     environments: Option<&str>,
-    after: Option<RecentConversationPosition>,
+    after: Option<Key>,
     take: u32,
-) -> Result<Vec<(RecentConversationPosition, ScopedConversation)>> {
+) -> Result<Vec<(Key, ScopedConversation)>> {
     let read = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
         crate::knowledge::collect(reader, sql, args, |row| {
             Ok((
-                RecentConversationPosition::from_parts(row.get(1)?, row.get(2)?),
+                Key {
+                    at: row.get(1)?,
+                    row: row.get(2)?,
+                },
                 ScopedConversation {
                     scope_id,
                     conversation_id: row.get(0)?,
@@ -213,16 +204,15 @@ fn recent_candidates(
             ))
         })
     };
-    let Some(after) = after else {
+    let Some(Key { at, row }) = after else {
         return read(
             LAST_MEMORIES_SQL,
             params![scope_id, known_at, environments, take],
         );
     };
-    let (at, row_id) = after.to_parts();
     let mut candidates = read(
         LAST_MEMORIES_AT_SQL,
-        params![scope_id, known_at, environments, take, at, row_id],
+        params![scope_id, known_at, environments, take, at, row],
     )?;
     let remaining = take - candidates.len() as u32;
     if remaining > 0 {
@@ -240,66 +230,104 @@ enum Side {
     After,
 }
 
+#[derive(Clone, Copy)]
+enum TimeRange {
+    Same,
+    Other,
+}
+
 impl Side {
-    fn sql(self) -> String {
+    fn sql(self, range: TimeRange) -> String {
         let (op, order) = match self {
             Self::Before => ("<", "DESC"),
             Self::After => (">", "ASC"),
         };
-        // The scalar bound lets SQLite seek on the expression index. The
-        // tuple bound then resolves equal timestamps on either side of the anchor.
+        // Ordering only by row_id within a tie avoids a temporary sort.
+        let bounds = match range {
+            TimeRange::Same => format!("= ?4 AND row_id {op} ?5 ORDER BY row_id {order} LIMIT ?6"),
+            TimeRange::Other => format!(
+                "{op} ?4 ORDER BY coalesce(occurred_at, saved_at) {order}, row_id {order} LIMIT ?5"
+            ),
+        };
         format!(
             "SELECT {MEMORY_COLUMNS} FROM memory_input INDEXED BY memory_input_by_conversation
                  WHERE scope_id = ?1 AND conversation_id = ?2 AND saved_at <= ?3
-                   AND coalesce(occurred_at, saved_at) {op}= ?4
-                   AND (coalesce(occurred_at, saved_at), row_id) {op} (?4, ?5)
-                 ORDER BY coalesce(occurred_at, saved_at) {order}, row_id {order} LIMIT ?6"
+                   AND coalesce(occurred_at, saved_at) {bounds}"
         )
     }
+}
+
+fn sorted_unique<T: Ord + Copy>(ids: &[T]) -> Vec<T> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 impl Core {
     /// Lists conversations by their last visible utterance, with excerpts from both ends.
     /// Occurrence time (falling back to save time) and row ID both sort descending.
-    /// To continue, keep the same Scopes and Environments and pass the returned
-    /// `known_at` and `next` as [`RecentConversationsInput::known_at`] and [`RecentConversationsInput::after`].
+    /// To continue, pass `next_cursor` as [`RecentConversationsInput::cursor`] with
+    /// the same Scopes and Environments. Repeat the original `known_at` (including
+    /// omission) or pass the returned record time. The page size may change.
+    /// If forgetting a last utterance makes its conversation appear again on a later
+    /// page, deduplicate by `(scope_id, conversation_id)`. If a Scope is deleted
+    /// during continuation, `UnknownScope` is returned; restart from the first page
+    /// with the remaining Scopes and the returned `known_at`.
     ///
     /// # Errors
     /// Returns an error for unknown Scopes, invalid input, cancellation or a database failure.
+    /// A continuation may fail with [`crate::Error::InvalidCursor`],
+    /// [`crate::Error::KnownAtMismatch`] or [`crate::Error::CursorExpired`].
     pub fn recent_conversations(
         &self,
         input: &RecentConversationsInput,
         cancel: &Cancel,
     ) -> Result<RecentConversationsOutput> {
         cancel.check()?;
+        if input.known_at.is_some_and(|at| at < 0) {
+            return Err(Invalid::new("known_at", InvalidReason::OutOfRange).into());
+        }
         let limit = checked_limit(input.limit.unwrap_or(10))?;
-        let environments =
-            crate::environment::encode_filter(input.environment_ids.as_deref(), cancel)?;
+        let scopes = sorted_unique(&input.scope_ids);
+        let ids = input.environment_ids.as_deref().map(sorted_unique);
+        let environments = crate::environment::encode_filter(ids.as_deref(), cancel)?;
+        let page = Page::new(
+            &scopes,
+            ids.as_deref(),
+            input.known_at,
+            input.cursor.as_deref(),
+            cancel,
+        )?;
         self.read(cancel, |reader| {
-            let mut scopes = HashSet::new();
-            for &scope in &input.scope_ids {
+            let (known_at, restore_id) = page.snapshot(reader)?;
+            // A deleted Scope can still have rows until the sweeper runs.
+            for &scope in &scopes {
                 reader.check()?;
-                if scopes.insert(scope) {
-                    require_scope(reader, scope)?;
-                }
+                require_scope(reader, scope)?;
             }
-            let known_at = known_at(reader, input.known_at)?;
             // No Scope can contribute more than one page and the lookahead row.
             let mut candidates = Vec::new();
-            for scope in scopes {
+            let mut probe = reader.prepare_cached(HAS_CONVERSATION_SQL)?;
+            for &scope in &scopes {
                 reader.check()?;
+                if !probe.exists([scope])? {
+                    continue;
+                }
                 candidates.extend(recent_candidates(
                     reader,
                     scope,
                     known_at,
                     environments.as_deref(),
-                    input.after,
+                    page.after(),
                     limit + 1,
                 )?);
             }
-            candidates.sort_unstable_by_key(|(position, _)| Reverse(position.to_parts()));
+            candidates.sort_unstable_by_key(|(position, _)| Reverse(*position));
             let limit = limit as usize;
-            let next = (candidates.len() > limit).then(|| candidates[limit - 1].0);
+            let next_cursor = (candidates.len() > limit)
+                .then(|| page.next(candidates[limit - 1].0, known_at, restore_id))
+                .transpose()?;
             candidates.truncate(limit);
 
             let mut stats = reader.prepare_cached(RECENT_STATS_SQL)?;
@@ -315,10 +343,10 @@ impl Core {
                     |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs())),
                 )?;
                 let first = ConversationMemory::from_memory(memory_by_row(reader, first_row)?);
-                let last = if position.row_id == first_row {
+                let last = if position.row == first_row {
                     first.clone()
                 } else {
-                    ConversationMemory::from_memory(memory_by_row(reader, position.row_id)?)
+                    ConversationMemory::from_memory(memory_by_row(reader, position.row)?)
                 };
                 conversations.push(RecentConversation {
                     scope_id,
@@ -331,7 +359,7 @@ impl Core {
             Ok(RecentConversationsOutput {
                 conversations,
                 known_at,
-                next,
+                next_cursor,
             })
         })
     }
@@ -425,15 +453,26 @@ fn read_context(
     let neighbours = |side: Side, limit: u32| -> Result<(Vec<Memory>, bool)> {
         let mut memories = Vec::new();
         if let Some(id) = conversation_id {
-            let mut statement = reader.prepare_cached(&side.sql())?;
-            let mut rows =
-                statement.query(params![input.scope_id, id, known_at, at, row_id, limit + 1])?;
-            while let Some(row) = rows.next()? {
+            for range in [TimeRange::Same, TimeRange::Other] {
                 reader.check()?;
-                if memories.len() == limit as usize {
-                    return Ok((memories, true));
+                // Even a full window needs one more probe to determine more_*.
+                let take = limit + 1 - memories.len() as u32;
+                let mut statement = reader.prepare_cached(&side.sql(range))?;
+                let mut rows = match range {
+                    TimeRange::Same => {
+                        statement.query(params![input.scope_id, id, known_at, at, row_id, take])?
+                    }
+                    TimeRange::Other => {
+                        statement.query(params![input.scope_id, id, known_at, at, take])?
+                    }
+                };
+                while let Some(row) = rows.next()? {
+                    reader.check()?;
+                    if memories.len() == limit as usize {
+                        return Ok((memories, true));
+                    }
+                    memories.push(read_memory(row, input.scope_id)?);
                 }
-                memories.push(read_memory(row, input.scope_id)?);
             }
         }
         Ok((memories, false))

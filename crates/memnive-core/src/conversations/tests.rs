@@ -52,7 +52,7 @@ fn recent_conversations_count_and_order_only_visible_utterances_in_scope() {
         environment_ids: None,
         known_at: Some(known_at),
         limit: None,
-        after: None,
+        cursor: None,
     };
     let output = db.recent_conversations(&input, &cancel).unwrap();
     assert_eq!(output.known_at, known_at);
@@ -155,10 +155,7 @@ fn recent_pages_keep_the_last_visible_row_across_scopes_and_timestamp_ties() {
     assert_eq!(page.conversations.len(), 2);
     assert_eq!(page.conversations[0].last.attributes.input_id, latest);
     assert_eq!(page.conversations[1].last.attributes.input_id, tied);
-    let (time, row_id) = page.next.unwrap().to_parts();
-    assert_eq!(time, at);
-    input.after = Some(RecentConversationPosition::from_parts(time, row_id));
-    input.known_at = Some(page.known_at);
+    input.cursor = page.next_cursor;
 
     // Neither a newer endpoint nor a backdated save may change the remaining page.
     utterance(&db, scope, Some(shared), Some(at + 1), "saved later");
@@ -172,12 +169,14 @@ fn recent_pages_keep_the_last_visible_row_across_scopes_and_timestamp_ties() {
     );
     let end = db.recent_conversations(&input, &cancel).unwrap();
     assert_eq!(end.known_at, page.known_at);
-    assert_eq!(end.next, None);
+    assert_eq!(end.next_cursor, None);
     assert_eq!(end.conversations.len(), 2);
     assert_eq!(end.conversations[0].last.attributes.input_id, saved);
     assert_eq!(end.conversations[1].first.attributes.input_id, first);
     assert_eq!(end.conversations[1].last.attributes.input_id, last);
     assert_eq!(end.conversations[1].memories, 2);
+    input.known_at = Some(page.known_at);
+    assert_eq!(db.recent_conversations(&input, &cancel).unwrap(), end);
 }
 
 #[test]
@@ -210,8 +209,8 @@ fn recent_pages_resume_within_a_scope_until_the_last_partial_page() {
             .map(|c| c.last.attributes.input_id)
             .collect();
         assert_eq!(ids, chunk);
-        assert_eq!(page.next.is_some(), chunk.len() == 2);
-        input.after = page.next;
+        assert_eq!(page.next_cursor.is_some(), chunk.len() == 2);
+        input.cursor = page.next_cursor;
     }
 }
 
@@ -366,6 +365,67 @@ fn conversation_context_bounds_visible_neighbours_and_returns_full_bodies() {
         input.input_id = input_id;
         assert!(db.conversation_context(&input, &cancel).unwrap().is_none());
     }
+}
+
+#[test]
+fn context_looks_past_a_full_tie_on_both_sides() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let group = Some(ConversationId::random());
+    let cancel = Cancel::new();
+    let ids = [0, 1, 1, 1, 2].map(|at| utterance(&db, scope, group, Some(at), "visible"));
+    let known_at = db.last_write_at();
+    utterance(&db, scope, group, Some(1), "invisible tie");
+
+    for (index, limit, expected, before, after) in [
+        (2, 1, &ids[1..4], true, true),
+        (2, 2, &ids[..], false, false),
+        (2, 0, &ids[2..3], true, true),
+        (0, 0, &ids[..1], false, true),
+        (4, 0, &ids[4..], true, false),
+    ] {
+        let input = ConversationContextInput {
+            scope_id: scope,
+            input_id: ids[index],
+            before: limit,
+            after: limit,
+            known_at: Some(known_at),
+        };
+        let context = db.conversation_context(&input, &cancel).unwrap().unwrap();
+        assert_eq!((context.more_before, context.more_after), (before, after));
+        let actual: Vec<_> = context
+            .memories
+            .iter()
+            .map(|m| m.attributes.input_id)
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[context.anchor], ids[index]);
+    }
+
+    let tied_group = Some(ConversationId::random());
+    let tied_ids = [0, 1, 2].map(|_| utterance(&db, scope, tied_group, Some(3), "tied"));
+    let tied = db
+        .conversation_context(
+            &ConversationContextInput {
+                scope_id: scope,
+                input_id: tied_ids[1],
+                before: 1,
+                after: 1,
+                known_at: Some(db.last_write_at()),
+            },
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((tied.more_before, tied.more_after), (false, false));
+    assert_eq!(tied.anchor, 1);
+    assert_eq!(
+        tied.memories
+            .iter()
+            .map(|memory| memory.attributes.input_id)
+            .collect::<Vec<_>>(),
+        tied_ids
+    );
 }
 
 #[test]
@@ -540,112 +600,5 @@ fn conversation_reads_validate_limits_scopes_and_record_time() {
     ));
 }
 
-#[test]
-fn recent_candidates_scan_a_future_tail_only_once() {
-    fn steps(n: i64, tied: bool) -> i32 {
-        let db = TestDb::new();
-        let scope = db.global_scope();
-        let group = ConversationId::random();
-        let cancel = Cancel::new();
-        db.write(&cancel, |writer| {
-            writer.execute(
-                "WITH RECURSIVE times(t) AS (
-                     VALUES (1) UNION ALL SELECT t + 1 FROM times WHERE t < 2 * ?1
-                 )
-                 INSERT INTO memory_input(input_id, scope_id, conversation_id, environment_id,
-                                          saved_at, occurred_at, saved_time_zone, body)
-                 SELECT randomblob(16), ?2, ?3, ?4, t, CASE WHEN ?5 AND t <= ?1 THEN 1 END,
-                        'UTC', 'utterance' FROM times",
-                params![n, scope, group, TestDb::DEFAULT_ENVIRONMENT, tied],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-        db.read(&cancel, |reader| {
-            let mut statement = reader.prepare(LAST_MEMORIES_SQL)?;
-            let mut rows = statement.query(params![scope, n, None::<String>, 2])?;
-            assert_eq!(rows.next()?.unwrap().get::<_, i64>(2)?, n);
-            assert!(rows.next()?.is_none());
-            drop(rows);
-            Ok(statement.get_status(rusqlite::StatementStatus::VmStep))
-        })
-        .unwrap()
-    }
-
-    // Doubling both halves takes about twice the work, or four times if
-    // each visible row scans the entire invisible tail.
-    for tied in [false, true] {
-        let small = steps(128, tied);
-        let large = steps(256, tied);
-        assert!(large < 3 * small, "tied={tied}: {small} -> {large}");
-    }
-}
-
-#[test]
-fn conversation_access_paths_seek_in_requested_scopes_and_conversations() {
-    let db = TestDb::new();
-    let scope = db.global_scope();
-    let environments = serde_json::json!([TestDb::DEFAULT_ENVIRONMENT.to_string()]).to_string();
-    let sql_before = Side::Before.sql();
-    let sql_after = Side::After.sql();
-    let neighbour_params = params![scope, ConversationId::random(), 100, 10, 1, 2];
-    for (sql, bindings, prefix) in [
-        (
-            LAST_MEMORIES_SQL,
-            params![scope, 100, environments, 10],
-            "scope_id=?",
-        ),
-        (
-            LAST_MEMORIES_AT_SQL,
-            params![scope, 100, environments, 10, 1, 2],
-            "scope_id=? AND <expr>=? AND row_id<?",
-        ),
-        (
-            LAST_MEMORIES_BEFORE_SQL,
-            params![scope, 100, environments, 10, 1],
-            "scope_id=? AND <expr><?",
-        ),
-        (
-            RECENT_STATS_SQL,
-            params![scope, ConversationId::random(), 100, environments],
-            "",
-        ),
-        (sql_before.as_str(), neighbour_params, ""),
-        (sql_after.as_str(), neighbour_params, ""),
-    ] {
-        let paths = db
-            .read(&Cancel::new(), |reader| {
-                let mut statement = reader.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                Ok(statement
-                    .query_map(bindings, |row| row.get::<_, String>(3))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .unwrap();
-        if !prefix.is_empty() {
-            assert!(
-                paths
-                    .iter()
-                    .any(|p| p.contains(&format!("memory_input_by_time ({prefix}"))),
-                "{paths:?}"
-            );
-        }
-        let range = if sql == sql_before || sql == sql_after {
-            " AND <expr>"
-        } else {
-            ""
-        };
-        assert!(
-            paths.iter().any(|p| p.contains(&format!(
-                "memory_input_by_conversation (scope_id=? AND conversation_id=?{range}"
-            ))),
-            "{paths:?}"
-        );
-        assert!(
-            !paths
-                .iter()
-                .any(|p| p.starts_with("SCAN memory_input") || p.contains("TEMP B-TREE")),
-            "{paths:?}"
-        );
-    }
-}
+mod cursor;
+mod performance;

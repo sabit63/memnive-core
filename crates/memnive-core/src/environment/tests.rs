@@ -331,6 +331,30 @@ fn conversations_filter_by_environment_and_id_reads_keep_each_records_environmen
             .len(),
         2
     );
+    input.limit = Some(1);
+    input.environment_ids = Some(vec![a, b, a]);
+    input.cursor = db
+        .recent_conversations(&input, &cancel)
+        .unwrap()
+        .next_cursor;
+    assert!(input.cursor.is_some());
+    input.environment_ids = Some(vec![b, a]);
+    assert_eq!(
+        db.recent_conversations(&input, &cancel)
+            .unwrap()
+            .conversations
+            .len(),
+        1
+    );
+    for changed in [None, Some(vec![b])] {
+        input.environment_ids = changed;
+        assert!(matches!(
+            db.recent_conversations(&input, &cancel),
+            Err(Error::InvalidCursor)
+        ));
+    }
+    input.cursor = None;
+    input.limit = None;
     input.environment_ids = Some(vec![b]);
     let conversations = db
         .recent_conversations(&input, &cancel)

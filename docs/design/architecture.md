@@ -337,7 +337,7 @@ Memory は書き換えないため、内容の変化や誤りは新しい Memory
 
 `backup` は開いたまま DB 全体の写しを 1 ファイルで作り、`Core::restore` は DB を閉じた状態で写しを戻します。
 
-- 復元のたびにランダムな復元 ID（`restore_id`）を採番するため、復元前に配った `find`・`related`・`profiles`・`profile_history` の cursor と `entity` 準備の札は `CursorExpired`／`Stale` で確実に失効します。
+- 復元のたびにランダムな復元 ID（`restore_id`）を採番するため、復元前に配った `find`・`related`・`profiles`・`profile_history`・`recent_conversations` の cursor と `entity` 準備の札は `CursorExpired`／`Stale` で確実に失効します。
 - 忘却記録を持たないため、復元するとバックアップ後に忘却した内容も戻ります。新しい版の `core` で作った写しは、古い `core` では復元できません（[DBの設計](database.md#スキーマ版と互換性)）。
 - ファイル権限・スナップショット固定・整合性検証・WAL 処理の物理詳細は [DBの設計](database.md#バックアップと復元) を参照してください。
 

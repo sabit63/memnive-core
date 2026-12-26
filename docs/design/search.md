@@ -46,7 +46,7 @@
 | `related` | この記録から関係を 1 歩たどると何があるか | 起点から 1 歩先の記録を新しい順に漏れなく（検索語なし、cursor 付き） |
 | `profiles` | どんな共通プロフィールがあるか | 所属 Entity 数・名前・履歴用 Entity を、語絞り込み・最終所属追加順で返す（cursor 付き） |
 | `profile_history` | このプロフィールのグラフはどう変わったか | 名前の版・所属 Entity・関連 Claim・Topic をグラフ出現期間付きで返す（cursor 付き） |
-| `recent_conversations` | 最近どんな会話があったか | 最終発言の新しい順に Scope ID・会話 ID・件数・最初と最後の発言の属性と抜粋を返す |
+| `recent_conversations` | 最近どんな会話があったか | 最終発言の新しい順に Scope ID・会話 ID・件数・最初と最後の発言の属性と抜粋を返す（cursor 付き） |
 | `conversation_context` | この原文の前後で何を話したか | 起点と同じ Scope・会話の前後の原文を発言順・全文で返す |
 | `list_conversations` | Scope にどの会話があり、抽出はどこまで済んだか | 最初の Memory 時刻順に会話 ID・初回入力 ID・最初と最後の時刻・件数・抽出状態・古い判定を返す（`ConversationPosition` 付き） |
 | `get` | この原文の全文は | 1 件の Memory の全文と属性 |
@@ -57,7 +57,7 @@
 - **検索時に生成 LLM は呼びません。** 生成 LLM は事前に知識を作って検索対象を増やすだけです。意味検索は `search` へ `Embedder` を渡し、入力・接続先検証後に検索語を分割せず 1 回送ります（通信中は読取り接続を占有しません）。
 - **Environment での絞り込み**: `find`・`search`・`recent_conversations` は任意の `environment_ids` を受け取り、その Environment の記録だけを返します。省くと全 Environment が対象です。空の一覧は `Invalid` で、知らない ID は何にも一致しません。`search` は入口の Topic・Entity には当てず、最終の候補（関係たどりで加える Claim を含む）に当てます。`related_to`・`applies_to` のように ID で指した記録と、`get`・`get_knowledge`・`related`・`profile_history`・`conversation_context` の起点は絞りません。`profiles` も絞りません（共通プロフィールは Environment をまたいでまとまるため）。
 - **Environment の返却**: 返す記録はすべて Environment ID を持ちます（Memory は属性、Claim・Topic・Entity は各記録、`profiles` は代表 Entity のもの）。自分の環境かどうかの印は呼び出し側が付けます。
-- **ステートレスなページング**: `core` は読取り結果を保存しません。続き位置は呼び出し側が持ち回ります（`find`・`related`・`profiles`・`profile_history` は文字列 cursor、`export_memories`・`list_conversations`・`recent_conversations` は位置構造体、`conversation_context` はなし）。
+- **ステートレスなページング**: `core` は読取り結果を保存しません。続き位置は呼び出し側が持ち回ります（`find`・`related`・`profiles`・`profile_history`・`recent_conversations` は文字列 cursor、`export_memories`・`list_conversations` は位置構造体、`conversation_context` はなし）。
 
 ---
 
@@ -408,8 +408,15 @@ if let Some(hit) = page.hits.first() {
 
 ## 会話・取得・書き出し
 
-- **`recent_conversations`**（[conversations.rs](../../crates/memnive-core/src/conversations.rs)）: 記録時点までに保存された会話 ID 付き原文を対象に、Scope と会話 ID の組ごとに、最終発言時刻（発言日時がなければ保存時刻）の降順（同時刻は `row_id` 降順）で 1〜100 件ずつ（既定 10）返します。最初・最後の発言の抜粋は先頭最大 **150 字** です。次ページでは同じ Scope と Environment の条件で、初回に返った `known_at` を固定し、前ページの `next`（`RecentConversationPosition`）を `after` に渡します。最終ページの `next` は `None` です。
-- **`conversation_context`**: 記録時点までに保存された同 Scope・同会話（発言日時または保存時刻昇順→`row_id` 昇順）から起点の前後各 0〜50 件を全文で返します（`anchor` 0 始まり、`more_before`/`more_after` 付き）。会話 ID なし原文は起点のみ、不可視起点は `None` です。
+- **`recent_conversations`**（[conversations.rs](../../crates/memnive-core/src/conversations.rs)）: 記録時点までに保存された会話 ID 付き原文を対象に、Scope と会話 ID の組ごとに、最終発言時刻（発言日時がなければ保存時刻）の降順（同時刻は `row_id` 降順）で 1〜100 件ずつ（既定 10）返します。最初・最後の発言の抜粋は先頭最大 **150 字** です。次ページでは `next_cursor` を `cursor` に渡します。最終ページの `next_cursor` は `None` です。
+  - ページ間に会話の最終発言が忘却されると、その会話の新しい最終発言が後続ページに再出現することがあります（欠落はしません）。呼び出し側で `(scope_id, conversation_id)` による重複排除を行います。
+  - [cursor](../../crates/memnive-core/src/conversations/cursor.rs) は `conversations:` に続く JSON で、初回の要求時点（`requested_at`、省略時は `null`）、確定した `known_at`、末尾の発言時刻と行 ID（`last.at`・`last.row`）、復元 ID（小文字 16 進 32 桁）、条件ハッシュを持ちます。保存時刻は書込みごとに進むため、`saved_at <= known_at` だけで後発の保存を除外できます。発言時刻は未来でも構いません。
+  - 続きでは初回の `known_at` 指定（省略を含む）を繰り返すか、返された確定値を渡します。`find`・`profiles` 等の cursor は確定値への置換を認めず初回と同一指定だけを許しますが、ここではどちらも使えます。未来の指定を切り詰めた場合も、途中で確定値を渡した後も、初回の要求値を保持します。負値は `Invalid`、初回明示後の省略や初回要求値・返却確定値以外の時点は `KnownAtMismatch` です。
+  - 条件ハッシュの対象は Scope と Environment の ID 集合だけです。順序・重複・`limit` の変更は許容し、Environment の省略と指定は区別します。条件の変更や不正な cursor は `InvalidCursor`、復元後は `CursorExpired` です。全ページで各 Scope の存在を確認し、削除済みなら物理削除待ちでも `UnknownScope` を返します。
+  - 各 Scope で `memory_input_by_conversation` 索引から会話 ID 付き原文の有無だけを確認し、なければ時刻順の走査を省きます。記録時点・Environment・ページ境界は候補の取得時に適用します。
+- **`conversation_context`** は記録時点までに保存された同 Scope・同会話（発言日時または保存時刻昇順→`row_id` 昇順）から起点の前後各 0〜50 件を全文で返します（`anchor` は 0 始まり）。会話 ID なし原文は起点のみ、不可視起点は `None` です。`conversation_contexts` は同じ読取りを一つのスナップショットで行い、入力順に返します。
+  - 前後それぞれで `memory_input_by_conversation` 索引を使い、まず同時刻の `row_id` 範囲を `row_id` 順だけで読み、残りを別時刻から時刻・`row_id` 順で読みます。同時刻に発言が集中しても、起点までの再走査と一時ソートを避けられます。前方（`before`）は降順で両範囲を連結してから反転します。
+  - `more_before`・`more_after` の判定には指定件数より 1 件多く探します。指定が 0 件でも 1 件、同時刻だけで指定件数に達した場合も別時刻であと 1 件確認します。
 - **`list_conversations`**（[llm/conversations.rs](../../crates/memnive-core/src/llm/conversations.rs)）: Scope に Memory が 1 件以上ある会話（会話 ID なしは入力 ID 単位）を初回 Memory の発言日時（なければ保存時刻）昇順→`row_id` 昇順で 1〜100 件ずつ返します（次ページは `ConversationPosition`、ページ間の忘却・追加で先頭が変わると重複・欠落あり）。各会話には初回入力 ID・Environment ID・最初と最後の時刻・件数・抽出状態（`plan`・`contents`・組 `contents` に失敗印があれば `Failed`〔両段階時は `plan`〕、未抽出・途中状態・`section_rebuild` があれば `Pending`、なければ 0 Claim 含め `Done`）・古いかどうか（`list_outdated_conversations` 同条件、記録なしは古くない）が付きます。
 
 | 操作 | 動き |

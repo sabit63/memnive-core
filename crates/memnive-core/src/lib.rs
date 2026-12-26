@@ -43,8 +43,7 @@ pub mod testing;
 pub use cancel::Cancel;
 pub use conversations::{
     ConversationContext, ConversationContextInput, ConversationMemory, RecentConversation,
-    RecentConversationPosition, RecentConversationsInput, RecentConversationsOutput,
-    ScopedConversation,
+    RecentConversationsInput, RecentConversationsOutput, ScopedConversation,
 };
 pub use db::Core;
 pub use delete::RebuiltConversations;
