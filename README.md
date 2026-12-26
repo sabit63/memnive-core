@@ -1,7 +1,9 @@
 # memnive-core
 
+> SQLite-backed memory and knowledge graph core library in Rust.
+
 記憶・知識基盤を担う Rust コアライブラリです。  
-SQLite データベースを単独で所有し、会話記録とそこから構築した知識グラフの保存・検索・忘却を提供します。
+SQLite データベースを単独で所有し、会話記録とそこから構築した知識グラフの保存・検索・忘却を提供します。Memnive 本体および [`psynive-core`](https://github.com/sabit63/psynive-core) の記憶基盤として使われます。
 
 ## 特徴
 
@@ -31,7 +33,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 ## ドキュメント
 
-詳細な設計・仕様・評価・設計案の全体一覧は [`docs/README.md`](docs/README.md) を参照してください。
+詳細な設計・仕様・評価・判断記録の全体一覧は [`docs/README.md`](docs/README.md) を参照してください。
 
 ### 現行設計（`docs/design/`）
 
@@ -50,3 +52,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 | [プロンプトのテスト項目一覧](docs/evaluation/prompt-tests.md) | 3 段階・76 項目（101 入力）のプロンプト評価仕様と指示文対応表 |
 | [検索・Embedding 評価ガイド](docs/evaluation/search-and-embedding.md) | 32 問の検索評価（`search_eval`）、実 DB 評価（`search_db`）、Embedding モデル別閾値選定 |
 | [判断記録](docs/decisions/over-engineering.md) | 過剰実装と判断したレビュー指摘の一覧 |
+
+## ライセンス
+
+[MIT License](LICENSE-MIT) または [Apache License, Version 2.0](LICENSE-APACHE) のいずれかを選択できます。`crates/memnive-ipadic` に同梱する辞書データの権利表示は [`crates/memnive-ipadic/vendor/NOTICE.txt`](crates/memnive-ipadic/vendor/NOTICE.txt) を参照してください。

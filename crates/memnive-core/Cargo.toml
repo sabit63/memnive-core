@@ -1,7 +1,10 @@
 [package]
 name = "memnive-core"
+description = "SQLite-backed memory and knowledge graph core library"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [features]

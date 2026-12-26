@@ -117,7 +117,7 @@
 
 - **`memory_input.body` は最後の列に置きます。** 最大 1,048,576 字（UTF-8 最大 4 MiB）の overflow ページを跨がずに時刻や会話 ID を読めるようにするためです（SQLite 単体計測で 500KB 本文 300 行の会話 ID 読取りが約 40ms → 約 0.09ms）。新規列も `body` の前に追加します。
 
-- **`memory_input` の時刻順索引と会話索引は、末尾に `environment_id` を持ちます。** 検索語のない `find` の Memory と `recent_conversations` が、Environment の条件を表の行を読まずに判定できます。保存時の「会話と Environment」の検査も索引だけで済みます。`list_environments` は、索引だけで Environment ごとの最後の Memory を選び、その 1 行から保存時刻を読みます。Environment 専用の索引は置きません（`find` には効くが会話一覧には効かず、保存のたびに書く索引が 1 つ増えるため。計測値は[設計案](../proposals/environment-and-postgresql-backend.md#32-スキーマ)）。
+- **`memory_input` の時刻順索引と会話索引は、末尾に `environment_id` を持ちます。** 検索語のない `find` の Memory と `recent_conversations` が、Environment の条件を表の行を読まずに判定できます。保存時の「会話と Environment」の検査も索引だけで済みます。`list_environments` は、索引だけで Environment ごとの最後の Memory を選び、その 1 行から保存時刻を読みます。Environment 専用の索引は置きません（`find` には効くが会話一覧には効かず、保存のたびに書く索引が 1 つ増えるため）。
 
 #### 外部キーと部分索引
 
