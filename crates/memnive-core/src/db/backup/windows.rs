@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
-/// TokenUser includes a pointer to a SID stored after its header.
+/// `TokenUser` includes a pointer to a SID stored after its header.
 #[repr(C)]
 #[derive(Default)]
 struct UserBuffer {
