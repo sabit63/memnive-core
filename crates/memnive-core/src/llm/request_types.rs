@@ -108,6 +108,8 @@ pub enum LlmRejection {
     UnrelatedReference,
     /// The referenced input text does not support the proposed name.
     NameNotGrounded,
+    /// Generated natural language contains an input-local handle absent from the full input text.
+    InputHandleInText,
 }
 
 impl LlmRejection {
@@ -127,6 +129,7 @@ impl LlmRejection {
             Self::DuplicateReference => "DUPLICATE_REFERENCE",
             Self::UnrelatedReference => "UNRELATED_REFERENCE",
             Self::NameNotGrounded => "NAME_NOT_GROUNDED",
+            Self::InputHandleInText => "INPUT_HANDLE_IN_TEXT",
         }
     }
 }

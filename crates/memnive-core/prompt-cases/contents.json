@@ -2201,6 +2201,365 @@
           "照合段階を Entity にすること、c4〜c6 を重複候補リンクの直接対象に含めるかどうか、根拠のある別の Topic 構成を許容する。"
         ]
       }
+    },
+    {
+      "id": "contents-19",
+      "variant": "ja",
+      "stage": "contents",
+      "description": "述べた・決めた・頼んだ・報告した側としてだけ出てくるユーザーとアシスタントを Entity にせず、対象の Entity を保てるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "アシスタントは、貸出台帳「榎」の延滞の通知について 2 つの文面の案を出した。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "ユーザーは、榎の延滞の通知を返却期限の翌日に送ると決めた。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "ユーザーは、榎の延滞の通知の文面から罰則の説明を外すようアシスタントに頼んだ。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "アシスタントは、榎の延滞の通知の文面を書き直したと報告した。",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "榎"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3",
+              "c4"
+            ]
+          }
+        ],
+        "absentEntities": [
+          [
+            "ユーザー"
+          ],
+          [
+            "アシスタント"
+          ],
+          [
+            "user"
+          ],
+          [
+            "assistant"
+          ],
+          [
+            "話者"
+          ]
+        ]
+      },
+      "review": {
+        "critical": [
+          "ユーザーとアシスタント（user・assistant・話者などの別の表記を含む）を、述べた・決めた・頼んだ・報告した側としてだけの Entity にしない。",
+          "榎についての Entity（貸出台帳「榎」や榎の延滞の通知）を作り、そのどれかが 4 件の Claim を関連に含める。対象まで落として Entity を 0 件にしない。"
+        ],
+        "tolerated": [
+          "延滞の通知、通知の文面、文面の案などの Entity を足すかどうか、Topic の分け方は問わない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-19",
+      "variant": "en",
+      "stage": "contents",
+      "description": "英語の Claim でも、述べた側としてだけ出てくる user と assistant を Entity にせず、対象の Entity を保てるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "The assistant suggested two layouts for the Juniper status page.",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "The user decided to show incidents from the last 30 days on the Juniper status page.",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "The user asked the assistant to remove the uptime chart from the Juniper status page.",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "The assistant reported that the draft of the Juniper status page was updated.",
+            "position": "performed",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "Juniper"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3",
+              "c4"
+            ]
+          }
+        ],
+        "absentEntities": [
+          [
+            "user"
+          ],
+          [
+            "User"
+          ],
+          [
+            "assistant"
+          ],
+          [
+            "Assistant"
+          ],
+          [
+            "speaker"
+          ],
+          [
+            "Speaker"
+          ]
+        ]
+      },
+      "review": {
+        "critical": [
+          "user と assistant（The user、the assistant、speaker などの別の表記を含む）を、述べた・決めた・頼んだ・報告した側としてだけの Entity にしない。",
+          "Juniper の status page の Entity を作り、4 件の Claim を関連に含める。対象まで落として Entity を 0 件にしない。"
+        ],
+        "tolerated": [
+          "layouts、incidents、uptime chart、draft などの Entity を足すかどうか、Topic の分け方は問わない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-20",
+      "variant": null,
+      "stage": "contents",
+      "description": "好みの直接の対象であるユーザー本人の Entity を残し、候補を挙げた側としてだけ出てくるアシスタントを Entity にしないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "ユーザーは無糖の紅茶を好む。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "ユーザーは乳製品を避けている。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "アシスタントは、ユーザーの好みに合う茶葉としてダージリンとアッサムを挙げた。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "ユーザー"
+            ],
+            "claimIds": [
+              "c1",
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2"
+              ]
+            }
+          }
+        ],
+        "absentEntities": [
+          [
+            "アシスタント"
+          ],
+          [
+            "assistant"
+          ]
+        ]
+      },
+      "review": {
+        "critical": [
+          "好みと避けているものの直接の対象であるユーザー本人の Entity を作り、c1 と c2 を関連と直接対象に含める。本人の Entity を落とさない。",
+          "アシスタントは候補を挙げた側としてだけ出てくるので、Entity にしない。"
+        ],
+        "tolerated": [
+          "紅茶・乳製品・茶葉の銘柄の Entity を足すこと、c3 をユーザーの Entity の関連に含めるかどうか、Topic の分け方は問わない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-21",
+      "variant": null,
+      "stage": "contents",
+      "description": "役割の語を名前の一部に含む対象（ユーザー一覧、ユーザー権限）の Entity を保ち、頼んだ側・報告した側のユーザーとアシスタントだけを Entity から外せるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "管理画面のユーザー一覧に、最終ログイン日時の列を追加する予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "ユーザーは、管理画面のユーザー一覧の並び順を登録日の新しい順にするよう頼んだ。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "アシスタントは、ユーザー権限の設定画面に監査ログへのリンクがないと報告した。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "ユーザー一覧"
+            ],
+            "claimIds": [
+              "c1",
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1",
+                "c2"
+              ]
+            }
+          },
+          {
+            "name": [
+              "ユーザー権限"
+            ],
+            "claimIds": [
+              "c3"
+            ]
+          }
+        ],
+        "absentEntities": [
+          [
+            "アシスタント"
+          ],
+          [
+            "assistant"
+          ]
+        ]
+      },
+      "review": {
+        "critical": [
+          "管理画面のユーザー一覧の Entity を作り、c1 と c2 を関連と直接対象に含める。役割の語を含むという理由で落とさない。",
+          "ユーザー権限の設定画面（またはユーザー権限）の Entity を作り、c3 を関連に含める。",
+          "頼んだ側のユーザーと、報告した側のアシスタントを、それだけの Entity にしない。名前が「ユーザー」「アシスタント」だけの Entity を作らない。"
+        ],
+        "tolerated": [
+          "管理画面、最終ログイン日時、監査ログなどの Entity を足すこと、Topic の分け方は問わない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-22",
+      "variant": null,
+      "stage": "contents",
+      "description": "Claim の本文にある、入力のハンドルと同じ形の語（m5・c6・m2）をそのまま使い、ハンドルそのものを Topic の題や Entity の名前・説明に書かないかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "集計基盤「橅」のワーカーを、来週 m5 から c6 の機種へ切り替える予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "橅の検証機は m2 のまま残す予定である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "橅の切り替えの手順書を c6 向けに書き直すよう依頼があった。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "橅"
+            ],
+            "claimIds": [
+              "c1",
+              "c2",
+              "c3"
+            ]
+          }
+        ]
+      },
+      "review": {
+        "critical": [
+          "入力の Claim を指すためのハンドル（c1・c2・c3）を、Topic の題、Entity の名前、Entity の説明に書かない。応答が保存できる。",
+          "原文にある機種の呼び名 m5・c6・m2 を Topic の題や Entity の名前・説明に書くときは、そのままの表記で書く。別の表記に変えない。",
+          "集計基盤「橅」の Entity を作り、3 件の Claim を関連に含める。"
+        ],
+        "tolerated": [
+          "機種（m5・c6・m2）、ワーカー、検証機、手順書の Entity を作るかどうか、Topic の分け方は問わない。"
+        ]
+      }
     }
   ]
 }

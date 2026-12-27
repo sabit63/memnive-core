@@ -1,6 +1,7 @@
 //! Prepares the next raw-text chunk and stores the Claims it supports.
 
 use super::extraction::body_hash;
+use super::handles::SourceHandles;
 use super::{
     LlmRejection, LlmTimeBoundary, LlmValidTime, Object, ReadView, Rebuilt, Rendered,
     SaveLlmOutcome, Ticket, input_hasher, markdown, nullable, object, origin, prompt, short_id,
@@ -110,6 +111,7 @@ struct Span {
     scalar_count: usize,
     occurred_at: Option<i64>,
     zone: String,
+    presented_text: String,
 }
 
 impl Span {
@@ -279,6 +281,7 @@ impl Chunk {
             scalar_count: scalar_len(&memory.body),
             occurred_at: memory.occurred_at,
             zone: memory.zone.clone(),
+            presented_text: text.to_owned(),
         });
         self.input.memories.push(PlanMemory {
             id: entry.id,
@@ -433,6 +436,7 @@ pub(in crate::llm) fn accepts_response(
                 scalar_count,
                 occurred_at,
                 zone: zone.into(),
+                presented_text: memory.text.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -450,12 +454,13 @@ fn validate_claims<'a>(
     };
     let mut ids = HashSet::new();
     let mut claims = Vec::new();
+    let source = SourceHandles::new(spans.iter().map(|span| span.presented_text.as_str()));
     for Object(claim) in response.claims {
         writer.check()?;
         if !short_id(&claim.id, 'c') || !ids.insert(claim.id.clone()) {
             return Ok(Err(LlmRejection::IdInvalid));
         }
-        match AcceptedClaim::validate(writer, spans, scope, claim)? {
+        match AcceptedClaim::validate(writer, spans, scope, &source, claim)? {
             Ok(claim) => claims.push(claim),
             Err(reason) => return Ok(Err(reason)),
         }
@@ -483,12 +488,16 @@ impl<'a> AcceptedClaim<'a> {
         writer: &Writer<'_>,
         spans: &'a [Span],
         scope: ScopeId,
+        source: &SourceHandles<'_>,
         claim: PlanClaim,
     ) -> Result<std::result::Result<Self, LlmRejection>> {
         if claim.text.len() > CLAIM_TEXT_BYTES
             || validate_text("text", &claim.text, CLAIM_TEXT_BYTES).is_err()
         {
             return Ok(Err(LlmRejection::TextInvalid));
+        }
+        if source.lacks_any([claim.text.as_str()]) {
+            return Ok(Err(LlmRejection::InputHandleInText));
         }
         if claim.memory_ids.is_empty() {
             return Ok(Err(LlmRejection::EmptyReferences));

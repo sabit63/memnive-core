@@ -1,6 +1,7 @@
 //! Organizes one group of new Claims or rebuilds a section from its surviving Claims.
 
 use super::extraction::{Publication, group_environment, publish_topics_and_entities};
+use super::handles::SourceHandles;
 use super::{
     LlmRejection, Object, ReadView, Rebuilt, Rendered, SaveLlmOutcome, Ticket, input_hasher,
     markdown, nullable, origin, prompt, short_id,
@@ -388,6 +389,7 @@ impl Accepted {
             .map(|claim| claim.id.as_str())
             .zip(rows.iter().copied())
             .collect();
+        let source = SourceHandles::new(input.claims.iter().map(|claim| claim.text.as_str()));
         let references = |ids: &[String]| -> Result<std::result::Result<Vec<i64>, LlmRejection>> {
             let mut seen = HashSet::new();
             let mut rows = Vec::new();
@@ -413,6 +415,9 @@ impl Accepted {
             }
             if validate_text("title", &topic.title, TITLE_CHARS).is_err() {
                 return Ok(Err(LlmRejection::TextInvalid));
+            }
+            if source.lacks_any([topic.title.as_str()]) {
+                return Ok(Err(LlmRejection::InputHandleInText));
             }
             if topic.claim_ids.is_empty() {
                 return Ok(Err(LlmRejection::EmptyReferences));
@@ -447,6 +452,11 @@ impl Accepted {
                 })
             {
                 return Ok(Err(LlmRejection::TextInvalid));
+            }
+            if source.lacks_any(
+                std::iter::once(entity.name.as_str()).chain(entity.description.as_deref()),
+            ) {
+                return Ok(Err(LlmRejection::InputHandleInText));
             }
             if entity.claim_ids.is_empty() {
                 return Ok(Err(LlmRejection::EmptyReferences));

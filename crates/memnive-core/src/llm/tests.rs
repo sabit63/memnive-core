@@ -48,6 +48,7 @@ fn rejection_codes_are_stable() {
         (DuplicateReference, "DUPLICATE_REFERENCE"),
         (UnrelatedReference, "UNRELATED_REFERENCE"),
         (NameNotGrounded, "NAME_NOT_GROUNDED"),
+        (InputHandleInText, "INPUT_HANDLE_IN_TEXT"),
     ] {
         assert_eq!(reason.code(), code, "{reason:?}");
     }
@@ -1739,6 +1740,10 @@ fn plan_rejects_bad_schema_references_and_limits_without_writing() {
         ),
         (extracted(&[claim("c1", "", &["m1"])]), TextInvalid),
         (
+            extracted(&[claim("c1", "採用は m2の案", &["m1"])]),
+            InputHandleInText,
+        ),
+        (
             extracted(&[claim("c1", &"界".repeat(5462), &["m1"])]),
             TextInvalid,
         ),
@@ -2007,6 +2012,7 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         ("/topics/0/title", json!("😀".repeat(513)), TextInvalid),
         ("/topics/0/title", json!(""), TextInvalid),
         ("/topics/0/title", json!("one\0two"), TextInvalid),
+        ("/topics/0/title", json!("m2の案"), InputHandleInText),
         ("/topics/0/category", json!("unknown"), UnlistedValue),
         ("/topics/0/claimIds", json!([]), EmptyReferences),
         (
@@ -2020,6 +2026,12 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         ("/entities/0/name", json!(""), TextInvalid),
         ("/entities/0/name", json!("   "), TextInvalid),
         ("/entities/0/name", json!("one\0two"), TextInvalid),
+        ("/entities/0/name", json!("c6"), InputHandleInText),
+        (
+            "/entities/0/description",
+            json!("m2の案"),
+            InputHandleInText,
+        ),
         (
             "/entities/0/description",
             json!("界".repeat(5462)),

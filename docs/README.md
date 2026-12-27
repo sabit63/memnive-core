@@ -58,7 +58,7 @@ flowchart LR
 | ドキュメント | 主な対象読者 | 扱う内容 |
 | --- | --- | --- |
 | [LLM 評価とモデル設定](evaluation/llm-evaluation.md) | プロンプト・モデル設定を見直す開発者 | `gpt-6-luna`・`claude-haiku-5-5` の effort・入出力上限を決めた評価経緯、判定の決まり、`prompt_eval` の実行手順と記録形式、未決事項 |
-| [プロンプトのテスト項目一覧](evaluation/prompt-tests.md) | プロンプトの仕様・ケースを編集する開発者 | 3 段階・76 項目（101 入力）の評価仕様表、指示文の行との対応、入れなかった候補（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
+| [プロンプトのテスト項目一覧](evaluation/prompt-tests.md) | プロンプトの仕様・ケースを編集する開発者 | 3 段階・89 項目（119 入力）の評価仕様表、指示文の行との対応、入れなかった候補（テストコード [prompt_cases.rs](../crates/memnive-core/src/llm/tests/prompt_cases.rs) がこの表を参照します） |
 | [検索・Embedding 評価ガイド](evaluation/search-and-embedding.md) | 検索順位・Embedding 接続先を調整する開発者 | 32 問の検索評価（`search_eval`・`search-cases/`）、手元 DB 評価（`search_db`）、Embedding 3 モデル比較の要点と閾値選定（検索 `min_similarity`・Entity 候補 `entity_min_similarity`） |
 
 ## 判断記録（`decisions/`）

@@ -122,7 +122,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 | ドキュメント | 概要 |
 | --- | --- |
 | [LLM 評価とモデル設定](docs/evaluation/llm-evaluation.md) | `prompt_eval` の判定基準・実行手順、モデル固定設定（effort・上限）の評価根拠と未決事項 |
-| [プロンプトのテスト項目一覧](docs/evaluation/prompt-tests.md) | 3 段階・76 項目（101 入力）のプロンプト評価仕様と指示文対応表 |
+| [プロンプトのテスト項目一覧](docs/evaluation/prompt-tests.md) | 3 段階・89 項目（119 入力）のプロンプト評価仕様と指示文対応表 |
 | [検索・Embedding 評価ガイド](docs/evaluation/search-and-embedding.md) | 32 問の検索評価（`search_eval`）、実 DB 評価（`search_db`）、Embedding モデル別閾値選定 |
 | [判断記録](docs/decisions/over-engineering.md) | 過剰実装と判断したレビュー指摘の一覧 |
 

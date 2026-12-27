@@ -197,6 +197,7 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 | `DuplicateReference`（`DUPLICATE_REFERENCE`） | 同一 Claim 内の重複 `mN` | 同一 Topic／Entity の `claimIds` 内の重複 `cN`（`targetClaimIds` の重複は統合） | なし |
 | `UnrelatedReference`（`UNRELATED_REFERENCE`） | 入力にはあるが該当 Claim の `memoryIds` にない `basisMemoryId` | なし | なし |
 | `NameNotGrounded`（`NAME_NOT_GROUNDED`） | なし | 英数字（`char::is_alphanumeric`）を含むのに `targetClaimIds` 追加後の `claimIds` の Claim 本文と 1 字も共有しない呼称 | 比較元の名前・説明・Claim 本文のいずれにも現れない新名前 |
+| `InputHandleInText`（`INPUT_HANDLE_IN_TEXT`） | Claim 本文に、全 Memory 本文にない `mN`／`cN` 形式の語 | Topic 題、Entity 名・説明に、全 Claim 本文にない同形式の語 | なし |
 
 ### 使用量の記録
 
@@ -343,7 +344,7 @@ LLM には永続 ID を見せず呼出しごとの簡易 ID を使い、保存�
 
 #### 検証と保存（`plan`）
 
-1. **形式・参照検証**（[plan.rs](../../crates/memnive-core/src/llm/plan.rs) `validate_claims`）: [断った理由](#失敗の印と断った理由) の表に従い検証します。
+1. **形式・参照検証**（[plan.rs](../../crates/memnive-core/src/llm/plan.rs) `validate_claims`）: [断った理由](#失敗の印と断った理由) の表に従い検証します。生成された Claim 本文中の `m`／`c` + 数字の語は、その要求に載せた Memory 本文（分割された Memory では載せた部分）のどこにも同じ語がなければ拒否します。語の前後は ASCII の英数字と `_` で区切ります。
 2. **日時解決**（[time/bounds.rs](../../crates/memnive-core/src/time/bounds.rs)）:
    - 絶対境界は `YYYY-MM-DD` または `YYYY-MM-DDTHH:MM:SS`（小数秒任意、時差・`Z` 付きや実在しない日時は `TimeInvalid`）。解決規則は [アーキテクチャの4つの時間軸と解決規則](architecture.md#4つの時間軸と解決規則) を参照してください。
    - 相対境界と発生時刻の `basisMemoryId` はその Claim の `memoryIds` 内である必要があります（範囲外は `UnrelatedReference`）。発生時刻の両端未解決や開始≧終わりは `TimeInvalid` です（適用期間の開始≧終わりは保存可能）。
@@ -429,7 +430,7 @@ Topic 応答の `claimIds` 順（`c2`, `c1`）は使わず、読取り時は常�
 #### 検証と保存（`contents`）
 
 1. **検証**（[contents.rs](../../crates/memnive-core/src/llm/contents.rs) `Accepted::validate`）:
-   - [断った理由](#失敗の印と断った理由) の表に従い検証します（説明は `null` または非空・NUL なし・16KiB 以内）。
+   - [断った理由](#失敗の印と断った理由) の表に従い検証します（説明は `null` または非空・NUL なし・16KiB 以内）。Topic 題と Entity の名前・説明にある `m`／`c` + 数字の語は、その要求に載せた Claim 本文のどこにも同じ語がなければ拒否します。
    - `targetClaimIds` にあり `claimIds` にない `cN` は断らず `claimIds` 末尾へ自動追加し、`targetClaimIds` 内の重複は 1 つに統合します（スキーマで部分集合制約を表せず、Claim 数が多い入力でモデルが外しやすいため）。
    - 空白のみの Entity 呼称は `TextInvalid` です。`char::is_alphanumeric` 文字を含むのに追加後 `claimIds` の Claim 本文と 1 文字も共有しない呼称（英数字の大小・全半角差は無視、記号のみ呼称は許容）は `NameNotGrounded` です（`claude-haiku-5-5` が稀に返す呼称「x」の 1 行応答を抑止するため）。
    - 無所属 Claim、複数 Topic 所属 Claim、Entity 非参照 Claim、Topic 0 件・Entity 0 件の応答はすべて許容します。

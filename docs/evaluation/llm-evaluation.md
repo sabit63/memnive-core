@@ -2,7 +2,7 @@
 
 `core` が持つ 3 段階の指示文（プロンプト）を実際の LLM で評価するための基準・実行手順（`prompt_eval`）と、評価結果から決めた 2 モデル（`gpt-6-luna`・`claude-haiku-5-5`）の effort・入出力上限の根拠をまとめます。
 
-- **関連文書**: 76 項目・101 入力のテスト項目一覧と指示文対応表は [プロンプトのテスト項目一覧](prompt-tests.md)、3 段階の入出力・検証仕様とバッチ送信は [知識グラフ構築パイプラインとAPI部品](../design/knowledge-pipeline.md)、検索・Embedding 閾値の評価は [検索・Embedding 評価ガイド](search-and-embedding.md) を参照してください。
+- **関連文書**: 89 項目・119 入力のテスト項目一覧と指示文対応表は [プロンプトのテスト項目一覧](prompt-tests.md)、3 段階の入出力・検証仕様とバッチ送信は [知識グラフ構築パイプラインとAPI部品](../design/knowledge-pipeline.md)、検索・Embedding 閾値の評価は [検索・Embedding 評価ガイド](search-and-embedding.md) を参照してください。
 
 この文書の数値は `llm::tests::prompt_eval::record` で実際に呼んだ記録から取っています。記録と分析は `reports/` に置きますが、`reports/` は `.gitignore` で除外しているためリポジトリには含まれません。本文中の記録フォルダー名は手元で参照するための名前です。「期待外れ」は、機械の期待に合わなかったか保存できなかった応答の数を指します。
 
@@ -31,7 +31,7 @@
 - **対象に含めるもの**：応答が `core` の保存時の検証を通る形かどうか。形の合わない応答は保存できないため、指示文の出来の一部として扱います。
 - **対象外**：DB への保存の流れ、Vector、検索、削除、再開、複数の呼出しをつないだ後の結果です。
 - **既存の単体テストとの違い**：[`llm/tests/contract.rs`](../../crates/memnive-core/src/llm/tests/contract.rs) や [`llm/tests/markdown.rs`](../../crates/memnive-core/src/llm/tests/markdown.rs) はモデルを呼ばずに Schema・指示文・入力・検証の形の一致を確かめます。`prompt_eval` は実際の応答の中身を確かめます。
-- **テスト項目と入力データ**：全 76 項目・101 入力の仕様は [プロンプトのテスト項目一覧](prompt-tests.md)、入力全文は [`crates/memnive-core/prompt-cases/`](../../crates/memnive-core/prompt-cases)（型と静的検証は [`prompt_cases.rs`](../../crates/memnive-core/src/llm/tests/prompt_cases.rs)）、指示文と応答 Schema は [`crates/memnive-core/src/llm/prompts/`](../../crates/memnive-core/src/llm/prompts) にあります。
+- **テスト項目と入力データ**：全 89 項目・119 入力の仕様は [プロンプトのテスト項目一覧](prompt-tests.md)、入力全文は [`crates/memnive-core/prompt-cases/`](../../crates/memnive-core/prompt-cases)（型と静的検証は [`prompt_cases.rs`](../../crates/memnive-core/src/llm/tests/prompt_cases.rs)）、指示文と応答 Schema は [`crates/memnive-core/src/llm/prompts/`](../../crates/memnive-core/src/llm/prompts) にあります。
 
 ---
 
@@ -89,13 +89,18 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
    - `max_tokens` を 128,000 にすると `l` も通りましたが枠の 98% を使い時間は 405 秒でした。`high`（`max_tokens` 64,000）にすると `l` の規則 216 件中 77 件を `end_turn` のまま黙って落としました。
    - そこで入力の上限を 256KiB から 48KiB に下げ、`max_tokens` を 128,000 にしました。決めたときに 48KiB 以下の入力で一番多かった出力は約 46,000 Token で枠の約 36% でした（`plan-26-haiku-budget-measure-20261122/`）。その後の全件の記録では 48KiB 以下の最大は 60,726 Token（枠の 47%）、別の版の記録では 70,409 Token です。
 4. **相対の期間の誤りは、effort ではなく Schema の直しで消えた。** `xhigh` でも相対の期間を 3 割ほど `relative` にしない誤りがありましたが、原因は Schema のキー順でした。直した後は `xhigh` で対象の入力を呼んで 30 回中 30 回通り、`high` の全 33 件でも相対の期間の誤りは出ていません（`plan-10-claude-haiku-5-5-boundary-key-order-20261122.md`）。
-5. **`xhigh` を下げるかは未決（2026-11-23）。** 全 33 件を 1 回ずつ比べた結果は次のとおりです（`all-claude-haiku-5-5-{high,medium}-x1-effort-20261123/`）。費用は `medium` で約 66% 減りますが、全件比較は 1 回ずつで品質差はまだ結論づけていません（後続の 7 入力×10 回の確認で不合格が増えたため、`medium` は採らない前提とし、費用削減策としてバッチ送信を先に実装しました。`xhigh` と `high` の比較が未決のまま残っています。[バッチ生成](../design/knowledge-pipeline.md#バッチ生成)）。
+5. **`xhigh` を下げるかは未決（2026-11-23）。** 全 33 件を 1 回ずつ比べた結果は次のとおりです（`all-claude-haiku-5-5-{high,medium}-x1-effort-20261123/`）。費用は `medium` で約 66% 減りますが、全件比較は 1 回ずつで品質差はまだ結論づけていません（後続の 7 入力×10 回の確認で不合格が増えたため、`medium` は採らない前提とし、費用削減策としてバッチ送信を先に実装しました。`xhigh` と `high` の比較は次の項目です。[バッチ生成](../design/knowledge-pipeline.md#バッチ生成)）。
 
    | effort | 期待外れ | 費用の見積もり | 最長 |
    | --- | ---: | ---: | ---: |
    | `xhigh` | 1 | 約 $0.104 | 160 秒 |
    | `high` | 2 | 約 $0.054 | 64 秒 |
    | `medium` | 2 | 約 $0.035 | 51 秒 |
+6. **`high` には下げなかった（2026-12-27）。** 今の指示文（指紋 `9372dd4f`）で `high` と `xhigh` を比べました（`p1-2-final/`）。出力は半分以下になりますが、理由・経緯・採られなかった案を決定の Claim に束ねる規則が `high` では保てないため、`xhigh` のままにしました。
+   - **`plan-03`・`13`・`21` を 10 回ずつ**：期待外れは `plan-03` だけで、`high` 2 回・`xhigh` 2 回でした（どちらも、並んだ Claim から共通の文脈が落ちる形）。
+   - **18 入力を `high` で 3 回ずつ**：全入力が 3 回中 2 回以上で通り、1 回だけの期待外れは 54 回中 4 回でした。
+   - **48KiB 以下の `plan` の全 56 入力を 1 回ずつ**：機械の検査の期待外れは `high` 2 件・`xhigh` 1 件でした。出力は `high` が約 14.5 万 Token、`xhigh` が約 31.5 万 Token、合計の時間は 596 秒と 1,248 秒です。
+   - **`plan-32` の 3 入力**：束ねずに別の Claim を重ねた回は、`high` が 18 回中 11 回、`xhigh` が 12 回中 1 回でした。`decision-en` は `high` で 6 回中 5 回です。
 
 ### `contents`（Topic・Entityの作成）
 
@@ -170,6 +175,7 @@ Haiku は `plan` だけを `xhigh` にし、ほかを `medium` にしていま�
 ### コマンド例
 
 まず呼ばずに、対象の入力、モデルごとの effort、これから行う呼出しの数を確かめます。
+`list` は `<OUTPUT>/requests.jsonl` に、これから呼ぶ入力×モデル×回ごとに、送信予定の入力と記録用の fingerprint/hash を 1 行ずつ書き出します。入力上限を超える組は含めず、モデルや API キーにはアクセスしません。
 
 ```sh
 MEMNIVE_PROMPT_EVAL_OUTPUT="$PWD/reports/entity-medium" \
@@ -196,7 +202,7 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 | `MEMNIVE_PROMPT_EVAL_EFFORT` | 選んだ組の effort を全段階で上書きします。`low`・`medium`・`high`・`xhigh`・`max` を指定できます。 | `gpt-6-luna` は `medium`、`claude-haiku-5-5` は `medium`（`plan` は `xhigh`） |
 | `MEMNIVE_PROMPT_EVAL_CASES` | 対象です。カンマ区切りで、段階（`plan`）・共通の全入力（`common`）・項目（`plan-16`）・入力（`plan-16/after`）を書けます。 | 全部 |
 | `MEMNIVE_PROMPT_EVAL_REPEATS` | 1 つの入力を 1 つの組で呼ぶ回数です（1〜10）。 | 1 |
-| `MEMNIVE_PROMPT_EVAL_MAX_CALLS` | これから行う呼出し数の上限です。超えるときは `list` でも 1 回も呼ばずに止まります。 | 200 |
+| `MEMNIVE_PROMPT_EVAL_MAX_CALLS` | これから行う呼出し数の上限です。超えるときは `list` でも 1 回も呼ばずに止まります。 | 250 |
 | `MEMNIVE_PROMPT_EVAL_PARALLEL` | 同時に呼ぶ数です（1〜8）。 | 4 |
 | `OPENAI_API_KEY`・`ANTHROPIC_API_KEY` | API キーです。`record` のときに選んだ組の分だけ読みます。記録・表示・エラー文には出しません。 | — |
 
@@ -204,7 +210,7 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 
 ### 呼出し数・記録・再開・分析
 
-- **呼出しの数**：全部の入力（101 件）を 2 つの組で 1 回ずつ評価すると最大 202 回です（`claude-haiku-5-5` の 48KiB 上限を超える 9 件を飛ばすと **193 回**）。入力が組の上限を超える場合は、その組での未記録の呼出しを飛ばします。飛ばした分は `list` の呼出し予定数と `MEMNIVE_PROMPT_EVAL_MAX_CALLS` の判定から外します。段階を指定すると（`plan` など）、その段階の共通の入力も対象に入ります。
+- **呼出しの数**：全部の入力（119 件）を 2 つの組で 1 回ずつ評価すると最大 238 回です（`claude-haiku-5-5` の 48KiB 上限を超える 9 件を飛ばすと **229 回**）。入力が組の上限を超える場合は、その組での未記録の呼出しを飛ばします。飛ばした分は `list` の呼出し予定数と `MEMNIVE_PROMPT_EVAL_MAX_CALLS` の判定から外します。段階を指定すると（`plan` など）、その段階の共通の入力も対象に入ります。
 - **記録**：1 回の呼出しを 1 つのファイルにします。場所は `<OUTPUT>/<モデル名>/<項目>[.<入力の名前>].<回>.json` です。実際に送った入力の本文、応答の文字列、使用量、判定の結果、レビューの観点が入ります。両方の組で `model.reasoningEffort` にその呼出しの段階で送った effort を入れ、完了した呼出しの `outcome.stopReason` に Provider が返した終了理由の文字列を入れます（文字列が返らなかったときは `null`）。指示文と応答 Schema は `<OUTPUT>/prompts/` に段階ごとに 1 回だけ書きます。
 - **再開**：記録が既にある呼出しは呼びません。途中で止めても、同じコマンドで続きから走ります。指示文・Schema・入力・モデルの設定（effort を含む）が記録を作ったときと違っていたら、1 回も呼ばずに止まります（違う条件の結果を混ぜないためです）。条件を変えたら別のフォルダーに記録します。
 - **機械の判定**：記録の `checks` に入ります。
@@ -221,7 +227,7 @@ cargo test --offline -p memnive-core --lib llm::tests::prompt_eval::record -- --
 
 ## 未決事項・残課題
 
-1. **Haiku の `plan` の effort**：全件比較は 1 回ずつしかなく、`xhigh` から `high` などへ下げるかは未決です（後続の 7 入力×10 回の確認で不合格が増えたため `medium` は採らない前提とし、費用削減策としてバッチ送信を先に実装しました。[バッチ生成](../design/knowledge-pipeline.md#バッチ生成)）。
+1. **Haiku の `plan` の effort**：2026-12-27 の比較で `xhigh` のままにしました。`high` は出力が半分以下になりますが、`plan-32` の束ねる規則が崩れます。この規則を `high` でも保てる指示文になれば、下げる余地があります（`medium` は、7 入力×10 回の確認で不合格が増えたため採りません）。
 2. **luna の `contents` の effort**：`medium` 以外と比べていません。
 3. **上限付近・長文での残課題**：長い文書（`plan-28`）で段落をまとめる、または落とす崩れは入力上限の内側でも残っています。また、`contents` 以降の段階の上限付近（`contents-16` は約 25KB）はまだ確かめていません。
-4. **繰り返し回数と意味判定の運用**：既定は 1 回です。全 101 入力を 2 モデルで 3 回ずつ評価すると最大 606 回（Haiku 超過分を除くと 579 回）になるため、`list` で予定数を確認して `MEMNIVE_PROMPT_EVAL_MAX_CALLS` を調整します。意味の判定を人手で行うかレビュー担当エージェントに任せるかは運用ごとに決め、結果はほかの分析と同じく `reports/` に残します。
+4. **繰り返し回数と意味判定の運用**：既定は 1 回です。全 119 入力を 2 モデルで 3 回ずつ評価すると最大 714 回（Haiku 超過分を除くと 687 回）になるため、`list` で予定数を確認して `MEMNIVE_PROMPT_EVAL_MAX_CALLS` を調整します。意味の判定を人手で行うかレビュー担当エージェントに任せるかは運用ごとに決め、結果はほかの分析と同じく `reports/` に残します。

@@ -464,7 +464,7 @@ impl Settings {
             reasoning_effort_override,
             selectors,
             repeats: number(REPEATS, 1, Some(10))?,
-            max_calls: number(MAX_CALLS, 200, None)?,
+            max_calls: number(MAX_CALLS, 250, None)?,
             parallel: number(PARALLEL, 4, Some(8))?,
         })
     }
@@ -927,6 +927,7 @@ impl<'a> Evaluation<'a> {
     fn list(&self) -> EvalResult<()> {
         let pending = self.pending(|model, stage| Some(model.input_limit_bytes(stage)))?;
         self.write_prompts()?;
+        self.write_requests(&pending.jobs)?;
         println!(
             "Selected inputs: {}",
             self.selected
@@ -943,6 +944,31 @@ impl<'a> Evaluation<'a> {
             );
         }
         self.summarize(&self.records, &pending.skipped, Some(&pending.jobs))
+    }
+
+    fn write_requests(&self, jobs: &VecDeque<Job<'_>>) -> EvalResult<()> {
+        atomic_write(&self.settings.output.join("requests.jsonl"), |file| {
+            for job in jobs {
+                let prepared = &self.cases[job.case];
+                serde_json::to_writer(
+                    &mut *file,
+                    &json!({
+                        "case": {
+                            "id": job.case.id,
+                            "variant": job.case.variant,
+                            "stage": prepared.request.stage.as_str(),
+                        },
+                        "model": job.model,
+                        "repeat": job.repeat,
+                        "promptFingerprint": prepared.prompt_fingerprint,
+                        "inputSha256": prepared.input_sha256,
+                        "input": prepared.request.input,
+                    }),
+                )?;
+                file.write_all(b"\n")?;
+            }
+            Ok(())
+        })
     }
 
     fn run(&self, generators: &[(GenerationModel, &dyn Generator)]) -> EvalResult<()> {
@@ -2372,7 +2398,7 @@ mod tests {
                 assert_eq!(defaults.reasoning_effort(model, stage), Some(expected));
             }
         }
-        assert_eq!(defaults.max_calls, 200);
+        assert_eq!(defaults.max_calls, 250);
         let evaluation = Evaluation::prepare(&defaults, &cases).unwrap();
         assert_eq!(evaluation.selected.len(), cases.len());
         let pending = evaluation
@@ -2394,7 +2420,38 @@ mod tests {
             .filter(|case| case.stage == Stage::Plan || case.id.starts_with("common-"))
             .count();
         assert_eq!(evaluation.selected.len(), selected);
+        let selected_pending = evaluation
+            .pending(|model, stage| Some(model.input_limit_bytes(stage)))
+            .unwrap();
         evaluation.list().unwrap();
+        let requests = fs::read_to_string(output.join("requests.jsonl")).unwrap();
+        let lines: Vec<Value> = requests
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), selected_pending.jobs.len());
+        for (line, job) in lines.iter().zip(&selected_pending.jobs) {
+            let prepared = &evaluation.cases[job.case];
+            assert_eq!(line["case"]["id"], job.case.id);
+            assert_eq!(line["case"]["variant"], json!(job.case.variant));
+            assert_eq!(line["case"]["stage"], prepared.request.stage.as_str());
+            assert_eq!(line["model"], json!(job.model));
+            assert_eq!(line["repeat"], job.repeat);
+            assert_eq!(line["promptFingerprint"], prepared.prompt_fingerprint);
+            assert_eq!(line["inputSha256"], prepared.input_sha256);
+            assert_eq!(line["input"], prepared.request.input);
+            assert!(line.as_object().unwrap().keys().all(|key| {
+                [
+                    "case",
+                    "model",
+                    "repeat",
+                    "promptFingerprint",
+                    "inputSha256",
+                    "input",
+                ]
+                .contains(&key.as_str())
+            }));
+        }
         let summary: Value = read_json(&output.join("summary.json")).unwrap();
         assert_eq!(summary["upcomingCalls"], 2 * selected - 9);
         assert_eq!(summary["models"][0]["upcomingCalls"], selected - 9);

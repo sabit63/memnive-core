@@ -10,6 +10,7 @@ pub(crate) mod request;
 pub use request::INPUT_FORMAT_REVISION;
 mod batch;
 mod chunks;
+mod handles;
 mod request_types;
 pub use request_types::{
     ActiveLlmRequest, BeginLlmBatch, CompleteLlmOutcome, ContentsWorkKind, FailLlmOutcome,
