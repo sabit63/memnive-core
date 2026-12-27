@@ -10,6 +10,18 @@
 //! With `PERF_JAPANESE` set, the texts are Japanese sentences, which the
 //! lexical index analyzes with IPADIC; the rare words stay `memo…` and
 //! `claim…`.
+//!
+//! To see where one search spends its time, repeat it under a sampling
+//! profiler (`sample <pid> 5` on macOS) once it prints `READY`:
+//!
+//! ```text
+//! perf search-loop vector-rare 9 0.78 5000 1024
+//! ```
+//!
+//! The arguments are the search (`lexical-rare`, `lexical-common`,
+//! `vector-rare` or `vector-common`, as in the timings above), the seconds to
+//! repeat it, the minimum similarity, and optionally the Memories and the
+//! dimensions. `PERF_LIMIT` sets the number of results, 10 by default.
 
 use memnive_core::testing::{TestClaim, TestDb, TestMemory};
 use memnive_core::{
@@ -1028,11 +1040,85 @@ fn profile_reads() {
     }
 }
 
+/// Repeats one search for a fixed time so that a sampling profiler can attach.
+fn search_loop(mut arguments: impl Iterator<Item = String>) {
+    let variant = arguments.next().expect("the search variant");
+    let seconds: f64 = arguments
+        .next()
+        .expect("the seconds")
+        .parse()
+        .expect("seconds");
+    let min_similarity: f64 = arguments
+        .next()
+        .expect("the minimum similarity")
+        .parse()
+        .expect("similarity");
+    let count: usize = arguments
+        .next()
+        .map_or(5_000, |value| value.parse().expect("Memories"));
+    let dimensions: usize = arguments
+        .next()
+        .map_or(1_024, |value| value.parse().expect("dimensions"));
+    let limit: u32 = std::env::var("PERF_LIMIT")
+        .ok()
+        .map_or(10, |value| value.parse().expect("limit"));
+    let db = TestDb::new();
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let data = build(&db, &mut random, count, dimensions);
+    let middle = data.memories.len() / 2;
+    let rare = format!("memo{middle} claim{}", data.claims.len() / 2);
+    let common = format!("{COMMON} {}", random.sentence(3));
+    let embedder = FixedEmbedder {
+        target: data.target,
+        vector: random.vector(dimensions),
+    };
+    let (query, embedder): (&str, Option<&dyn Embedder>) = match variant.as_str() {
+        "lexical-rare" => (&rare, None),
+        "lexical-common" => (&common, None),
+        "vector-rare" => (&rare, Some(&embedder)),
+        "vector-common" => (&common, Some(&embedder)),
+        other => panic!("unknown variant {other}"),
+    };
+    let cancel = Cancel::new();
+    let input = SearchInput {
+        scope_ids: vec![data.scope],
+        query: query.to_owned(),
+        min_similarity: Some(min_similarity),
+        limit: Some(limit),
+        ..SearchInput::default()
+    };
+    let run = || db.search(&input, embedder, &cancel).expect("search");
+    let (output, first) = timed(run);
+    println!(
+        "READY pid {} variant {variant} candidates {} hits {}",
+        std::process::id(),
+        output.candidates,
+        output.hits.len()
+    );
+    let start = Instant::now();
+    let mut times = vec![first];
+    while start.elapsed().as_secs_f64() < seconds {
+        let (_, time) = timed(run);
+        times.push(time);
+    }
+    times.sort_unstable();
+    println!(
+        "{variant} min_similarity {min_similarity} limit {limit}: {} runs, median {:.3} ms, p90 {:.3} ms",
+        times.len(),
+        times[times.len() / 2].as_secs_f64() * 1_000.0,
+        times[times.len() * 9 / 10].as_secs_f64() * 1_000.0,
+    );
+}
+
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let first = arguments.next();
     if first.as_deref() == Some("profile-reads") {
         profile_reads();
+        return;
+    }
+    if first.as_deref() == Some("search-loop") {
+        search_loop(arguments);
         return;
     }
     let count: usize = first.map_or(2_000, |value| {

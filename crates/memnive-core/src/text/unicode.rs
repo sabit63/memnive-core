@@ -253,6 +253,22 @@ mod tests {
     }
 
     #[test]
+    fn nfkc_casefold_maps_changed_characters_between_unchanged_ones() {
+        for (text, expected) in [
+            ("検索ﾃﾞｰﾀを検索", "検索データを検索"),
+            ("記憶Ａと記憶ｂ", "記憶aと記憶b"),
+            ("検索ΑΒ記憶", "検索αβ記憶"),
+            ("検\u{2060}索", "検索"),
+            ("設定API設定", "設定api設定"),
+            // The mark maps to U+3099 and then joins the kana before it.
+            ("カ\u{ff9e}イド", "ガイド"),
+            ("か\u{3099}き", "がき"),
+        ] {
+            assert_eq!(nfkc_casefold(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn nfkc_casefold_applies_each_mapping_before_nfc() {
         // Mapping each character first turns U+0345 into iota, then NFC
         // composes the acute accent with that iota.
