@@ -32,9 +32,24 @@ pub(crate) use query_cache::QueryVectorCache;
 pub(crate) use relations::{neighbors_sql, require_membership};
 
 #[cfg(test)]
+mod relevance_tests;
+#[cfg(test)]
 mod tests;
 
-const DEFAULT_SIMILARITY: f64 = 0.78;
+/// Minimum semantic similarity when [`SearchInput::min_similarity`] is absent.
+pub const DEFAULT_SIMILARITY: f64 = 0.78;
+
+/// Corpus-aware lexical relevance filter for Memory searches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LexicalFilter {
+    /// Minimum fraction of query terms that must match via selective terms in one passage
+    /// (in `0.0..=1.0`).
+    pub min_coverage: f64,
+    /// Maximum leave-one-out corpus prevalence `(df - 1) / (N - 1)` for a matched term
+    /// to count as selective (in `0.0..=1.0`). Terms matching at most five visible
+    /// Memories (`df <= 5`) always count as selective.
+    pub max_prevalence: f64,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct QueryVector {
@@ -220,7 +235,7 @@ pub struct SearchInput {
     /// [`Core::forget`], [`Core::delete_scope`], [`Core::clear_scope`] and
     /// [`Core::clear_query_vectors`] drop every entry.
     pub query_vector_cache: bool,
-    /// The lowest similarity (0 to 1) of a semantic candidate, defaulting to 0.78.
+    /// The lowest similarity (0 to 1) of a semantic candidate, defaulting to [`DEFAULT_SIMILARITY`].
     pub min_similarity: Option<f64>,
     /// The period for utterance time, falling back to saved time. Claims use
     /// their newest evidence time, and Topics and Entities use publication time.
@@ -543,6 +558,7 @@ impl PreparedSearch {
             environments: self.environments.as_deref(),
             conversations: self.conversations.as_deref(),
             query_vector: self.query_vector.as_ref(),
+            lexical_filter: None,
             known_at,
             input,
             options,
@@ -586,9 +602,62 @@ impl Core {
         embedder: Option<&dyn Embedder>,
         cancel: &Cancel,
     ) -> Result<SearchOutput> {
+        self.search_with_filter(input, None, embedder, cancel)
+    }
+
+    /// Searches Memories for selective lexical matches or direct semantic matches.
+    ///
+    /// A Memory qualifies if any passage meets [`LexicalFilter::min_coverage`] or its
+    /// direct similarity meets [`SearchInput::min_similarity`] (default [`DEFAULT_SIMILARITY`]).
+    /// Prevalence measures how often a term appears in the other Memories visible to
+    /// the lexical search. Filtering preserves [`Core::search`] order and [`SearchHit::lexical`]
+    /// and precedes the candidate count and result limit.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] if `input.scope.kinds` is empty, contains a kind
+    /// other than [`RecordKind::Memory`], or either threshold is outside `0.0..=1.0`
+    /// or non-finite. Also returns the same errors as [`Core::search`].
+    pub fn search_relevant_memories(
+        &self,
+        input: &SearchInput,
+        filter: LexicalFilter,
+        embedder: Option<&dyn Embedder>,
+        cancel: &Cancel,
+    ) -> Result<SearchOutput> {
+        cancel.check()?;
+        if input.scope.kinds.is_empty() {
+            return Err(Invalid::new("kinds", InvalidReason::Empty).into());
+        }
+        if input
+            .scope
+            .kinds
+            .iter()
+            .any(|&kind| kind != RecordKind::Memory)
+        {
+            return Err(Invalid::new("kinds", InvalidReason::Reserved).into());
+        }
+        for (field, value) in [
+            ("min_coverage", filter.min_coverage),
+            ("max_prevalence", filter.max_prevalence),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(Invalid::new(field, InvalidReason::OutOfRange).into());
+            }
+        }
+        self.search_with_filter(input, Some(filter), embedder, cancel)
+    }
+
+    fn search_with_filter(
+        &self,
+        input: &SearchInput,
+        filter: Option<LexicalFilter>,
+        embedder: Option<&dyn Embedder>,
+        cancel: &Cancel,
+    ) -> Result<SearchOutput> {
         let prepared = self.prepare_search(input, embedder, cancel)?;
         self.read(cancel, |reader| {
-            let snapshot = prepared.snapshot(reader, input, RankOptions::default())?;
+            let mut snapshot = prepared.snapshot(reader, input, RankOptions::default())?;
+            snapshot.lexical_filter = filter;
             snapshot.search(
                 &prepared.terms,
                 prepared.expression.as_deref(),

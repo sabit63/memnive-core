@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::types::ToSql;
 use rusqlite::{OptionalExtension, Params, Row, named_params};
@@ -8,8 +8,8 @@ use super::hits::ClaimTimes;
 use super::rank::{self, Channel, OverlapScore, ProximityScore, SemanticMatch};
 use super::relations::RelationEntry;
 use super::{
-    DEFAULT_SIMILARITY, QueryVector, RankOptions, RecencyAxis, SearchInput, SearchOutput,
-    SearchValidity, SemanticSearch,
+    DEFAULT_SIMILARITY, LexicalFilter, QueryVector, RankOptions, RecencyAxis, SearchInput,
+    SearchOutput, SearchValidity, SemanticSearch,
 };
 use crate::db::Reader;
 use crate::error::{Error, Result};
@@ -53,6 +53,12 @@ struct Matches {
 struct DocLexical {
     matched_terms: Vec<usize>,
     passages: Vec<PassageMatch>,
+}
+
+struct CollectedMatches {
+    direct: HashMap<Key, Matches>,
+    // None when every candidate passes the lexical filter, including successors.
+    covered: Option<HashSet<Key>>,
 }
 
 const HIGH_IDF_RATIO: f64 = 0.85;
@@ -112,6 +118,7 @@ pub(super) struct Snapshot<'a> {
     pub(super) known_at: i64,
     pub(super) input: &'a SearchInput,
     pub(super) query_vector: Option<&'a QueryVector>,
+    pub(super) lexical_filter: Option<LexicalFilter>,
     pub(super) options: RankOptions,
 }
 
@@ -204,8 +211,65 @@ impl Snapshot<'_> {
             return Ok(Vec::new());
         }
         let matches = self.collect_matches(terms, expression, query, minimum)?;
-        let entry_ranks = self.claim_entry_ranks(&matches, minimum)?;
-        self.rank_candidates(matches, &entry_ranks, minimum, query)
+        let entry_ranks = self.claim_entry_ranks(&matches.direct, minimum)?;
+        let mut ranked = self.rank_candidates(matches.direct, &entry_ranks, minimum, query)?;
+        // Preserve the full pool for ranking and conversation propagation.
+        if let Some(covered) = matches.covered {
+            ranked.retain(|candidate| {
+                covered.contains(&candidate.key)
+                    || (query.is_some()
+                        && candidate.semantic.is_some_and(|hit| hit.score >= minimum))
+            });
+        }
+        Ok(ranked)
+    }
+
+    fn covered_memories(
+        &self,
+        docs: &HashMap<Key, DocLexical>,
+        df: &[usize],
+    ) -> Result<Option<HashSet<Key>>> {
+        let Some(filter) = self.lexical_filter else {
+            return Ok(None);
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FROM memory_input AS r WHERE {}",
+            self.conditions_sql(Memory)
+        );
+        let period = self.input.period.unwrap_or_default();
+        let bindings = self.candidate_params(Memory, &period);
+        let population: i64 = self
+            .reader
+            .prepare_cached(&sql)?
+            .query_row(bindings.as_slice(), |row| row.get(0))?;
+        if filter.min_coverage == 0.0 {
+            return Ok(None);
+        }
+        let selective: Vec<_> = df
+            .iter()
+            .map(|&count| {
+                count <= 5
+                    || population <= 1
+                    || count.saturating_sub(1) as f64 / (population - 1) as f64
+                        <= filter.max_prevalence
+            })
+            .collect();
+        let mut covered = HashSet::new();
+        for (&key, doc) in docs {
+            self.reader.check()?;
+            // The passage with maximum selective coverage can differ from the IDF winner.
+            if doc.passages.iter().any(|passage| {
+                let count = passage
+                    .term_indices
+                    .iter()
+                    .filter(|&&idx| selective[idx])
+                    .count();
+                count as f64 / selective.len() as f64 >= filter.min_coverage
+            }) {
+                covered.insert(key);
+            }
+        }
+        Ok(Some(covered))
     }
 
     fn collect_matches(
@@ -214,7 +278,7 @@ impl Snapshot<'_> {
         expression: Option<&str>,
         query: Option<&QueryVector>,
         minimum: f64,
-    ) -> Result<HashMap<Key, Matches>> {
+    ) -> Result<CollectedMatches> {
         let mut matches: HashMap<Key, Matches> = HashMap::new();
         let mut lexical_docs: HashMap<Key, DocLexical> = HashMap::new();
         let term_index: HashMap<&str, usize> = terms
@@ -286,22 +350,28 @@ impl Snapshot<'_> {
         }
 
         let n_matched = lexical_docs.len();
-        let (term_weights, observed) = if !self.options.idf || terms.len() <= 1 || n_matched == 0 {
-            (vec![1.0; terms.len()], None)
-        } else {
-            let mut df = vec![0usize; terms.len()];
+        let use_idf = self.options.idf && terms.len() > 1 && n_matched > 0;
+        let mut df = Vec::new();
+        if use_idf || self.lexical_filter.is_some() {
+            // Combine::Any finds every document containing each query term.
+            df.resize(terms.len(), 0usize);
             for doc in lexical_docs.values() {
                 self.reader.check()?;
                 for &idx in &doc.matched_terms {
                     df[idx] += 1;
                 }
             }
+        }
+        let covered = self.covered_memories(&lexical_docs, &df)?;
+        let (term_weights, observed) = if use_idf {
             let weights: Vec<_> = df
                 .iter()
                 .map(|&count| ((n_matched + 1) as f64 / (count + 1) as f64).ln() + 1.0)
                 .collect();
             let observed = ObservedIdf::new(&weights, &df);
             (weights, observed)
+        } else {
+            (vec![1.0; terms.len()], None)
         };
         let mut weights_to_sum = term_weights.clone();
         let total_weight = sum_idf_weights(&mut weights_to_sum);
@@ -339,7 +409,10 @@ impl Snapshot<'_> {
             }
         }
 
-        Ok(matches)
+        Ok(CollectedMatches {
+            direct: matches,
+            covered,
+        })
     }
 
     fn claim_entry_ranks(

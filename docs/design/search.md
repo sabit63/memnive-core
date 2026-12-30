@@ -16,6 +16,7 @@
   - [並べ方](#並べ方)
   - [原文の並べ替え](#原文の並べ替え)
   - [意味の下限](#意味の下限)
+  - [原文の関連度による絞り込み](#原文の関連度による絞り込み)
   - [検索語の Vector の使い回し](#検索語の-vector-の使い回し)
   - [知識の条件](#知識の条件)
   - [結果](#結果)
@@ -44,6 +45,7 @@
 | --- | --- | --- |
 | `find` | どんな記録があり、この語はどこに出てくるか | 選んだ種類の記録を新しい順に抜粋付きで返す（語・期間・Source タグ絞り込み、cursor 付き） |
 | `search` | この話題について何が分かっているか | 字句・意味・関係・時間を合わせた近い順の上位。`conversations` 指定時は該当会話の原文のみ候補。続きなし・候補数付き |
+| `search_relevant_memories` | この話題に特徴的な語や意味が一致する原文はどれか | `search` の順位を保ち、条件を満たす原文の上位と絞り込み後の候補数を返す |
 | `has_knowledge` | この Scope に検索できる知識があるか | 指定 Scope のいずれかに選んだ種類の知識が記録時点で 1 件でも見えれば `true` |
 | `related` | この記録から関係を 1 歩たどると何があるか | 起点から 1 歩先の記録を新しい順に漏れなく（検索語なし、cursor 付き） |
 | `profiles` | どんな共通プロフィールがあるか | 所属 Entity 数・名前・履歴用 Entity を、語絞り込み・最終所属追加順で返す（cursor 付き） |
@@ -238,11 +240,26 @@ fused = base_rrf + contribution
 
 ### 意味の下限
 
-`SearchInput::min_similarity` は要求ごとに指定し、省略時は **`0.78`**（`(cos + 1) / 2`、cosine 約 0.56）です（`Embedder` 省略時も有限な `0..=1` に限定）。類似度そのものを使うのはこの下限と原文並べ替えの片採点だけです。
+`SearchInput::min_similarity` は要求ごとに指定し、省略時は公開定数 `DEFAULT_SIMILARITY`（**`0.78`**、`(cos + 1) / 2` で cosine 約 0.56）です（`Embedder` 省略時も有限な `0..=1` に限定）。類似度そのものを使うのはこの下限と原文並べ替えの片採点だけです。
 
-- **下限で決まる 3 点**: (1) Vector のみ一致の記録・Entity 入口を候補に入れるか（字句一致は下限未満でも残る）、(2) 意味順位を付けるか、(3) `candidates` 件数。
+- **`search` で下限が決める 3 点**: (1) Vector のみ一致の記録・Entity 入口を候補に入れるか（字句一致は下限未満でも残る）、(2) 意味順位を付けるか、(3) `candidates` 件数。
 - **呼び出し側でのモデル別設定**: cosine 分布はモデルごとに異なるため、Worker が接続先ごとに `min_similarity` を設定・管理して渡します（利用者入力へそのまま露出させず呼び出し側で管理します。`0.78` はモデル別検証値ではないため）。また、読取り Scope の 1 つでも Embedding を許可していれば Worker が `Embedder` を渡し（停止・再試行待ち中は省略）、`Failed(error)` 時は字句結果を返しつつ再試行間隔と診断を記録します。
 - Entity 保存時の候補下限（既定 `0.80`）とは独立です（[Entity 候補下限のモデル別参考値](../evaluation/search-and-embedding.md#entity-候補下限のモデル別参考値)）。`find` は網羅性と記録時点不変性を保つため Vector と下限を持ちません。
+
+### 原文の関連度による絞り込み
+
+頻出語だけの一致を除きたい場合は、`Core::search_relevant_memories` に `SearchInput` と `LexicalFilter { min_coverage, max_prevalence }` を渡します。`scope.kinds` は原文（`RecordKind::Memory`）のみを指定します。`scope.kinds` が空または他の種類を含む場合や、どちらかのしきい値が非有限または `0..=1` の範囲外の場合は `Invalid` です。
+
+1. **母数**: 読取り Scope 全体で字句検索の対象となる原文数を `N`、そのうち検索語 `t` が 1 回以上現れる原文数を `df(t)` とします。`N` にはどの語にも一致しない原文も含めます。`known_at`・期間・Environment・会話・代表済み原文の条件を適用し、`source_tag`・`known_since` で絞る前に数えます。
+2. **特徴的な語**: 一致した原文自身を除く出現率 `p(t) = (df(t) - 1) / (N - 1)` が `max_prevalence` 以下の語を数えます。`df(t) <= 5` または `N <= 1` なら出現率を問わず数えます。
+3. **文ごとの被覆率**: 重複を除いた検索語の集合を `Q`、同じ 1 文に一致した特徴的な検索語の種類数を `selective_matches` とし、`selective_coverage = selective_matches / |Q|` を求めます。分母には未出の語や頻出語も含めます。IDF で重み付けせず、字句スコアが最高の文以外も判定します。
+
+`Core::search` と同じ候補全体で順位付け・原文の並べ替え・次発言への伝播を済ませ、次のいずれかを満たす原文を残します。
+
+- いずれかの 1 文で `selective_coverage >= min_coverage`。
+- 原文の直接の類似度が `score >= effective_min_similarity` を満たす（[意味の下限](#意味の下限) は `min_similarity`、省略時は `DEFAULT_SIMILARITY`）。
+
+`min_coverage = 0` なら伝播だけで加わった原文も含めて全候補を残します。残った原文の順序と `SearchHit.lexical` は変えず、絞り込み後の件数を `candidates` とし、最後に `limit` を適用します。`Core::search` にはこの絞り込みを適用しません。
 
 ### 検索語の Vector の使い回し
 

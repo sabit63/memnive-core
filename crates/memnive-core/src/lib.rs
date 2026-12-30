@@ -150,9 +150,9 @@ pub use search::{
     SearchExplainOutput,
 };
 pub use search::{
-    RecencyAxis, SearchConditions, SearchEntity, SearchHit, SearchInput, SearchOutput,
-    SearchRanking, SearchRecord, SearchRef, SearchScope, SearchTimeRange, SearchTopic,
-    SearchValidity, SemanticSearch, ValidPeriodMode,
+    DEFAULT_SIMILARITY, LexicalFilter, RecencyAxis, SearchConditions, SearchEntity, SearchHit,
+    SearchInput, SearchOutput, SearchRanking, SearchRecord, SearchRef, SearchScope,
+    SearchTimeRange, SearchTopic, SearchValidity, SemanticSearch, ValidPeriodMode,
 };
 pub use usage::{
     LlmCallResult, LlmUsageInterval, LlmUsageRecord, LlmUsageSummary, MAX_USAGE_INTERVALS,
