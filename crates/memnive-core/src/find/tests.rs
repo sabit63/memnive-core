@@ -734,7 +734,7 @@ fn cursor_restore_id_requires_32_lowercase_hex_digits() {
     let cursor = Cursor {
         requested_at: None,
         known_at: 2,
-        memory_max: 1,
+        memory_max: Some(1),
         last: PageKey {
             at: 1,
             kind: 0,

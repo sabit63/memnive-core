@@ -97,6 +97,66 @@ impl PageKey {
     }
 }
 
+/// Record cursors share a wire format except for find's required Memory cutoff.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordCursor<const FIND: bool> {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub requested_at: Option<i64>,
+    pub known_at: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "memory_cutoff"
+    )]
+    pub memory_max: Option<i64>,
+    pub last: PageKey,
+    #[serde(
+        serialize_with = "serialize_restore_id",
+        deserialize_with = "deserialize_restore_id"
+    )]
+    pub restore_id: [u8; 16],
+    pub fingerprint: [u8; 32],
+}
+
+// Missing on related cursors. Explicit null is invalid on either route.
+fn memory_cutoff<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<Option<i64>, D::Error> {
+    i64::deserialize(de).map(Some)
+}
+
+impl<const FIND: bool> RecordCursor<FIND> {
+    const PREFIX: &'static str = if FIND { "find:" } else { "related:" };
+
+    pub fn decode(encoded: &str) -> Result<Self> {
+        let cursor: Self = decode(Self::PREFIX, encoded)?;
+        let kind = cursor
+            .last
+            .validate_for_cursor(cursor.known_at, cursor.requested_at)?;
+        if cursor.memory_max.is_some() != FIND
+            || cursor.memory_max.is_some_and(|max| {
+                max < 0 || (kind == RecordKind::Memory && cursor.last.row_id > max)
+            })
+        {
+            return Err(Error::InvalidCursor);
+        }
+        Ok(cursor)
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        encode(Self::PREFIX, self)
+    }
+
+    pub fn validate_input(&self, requested_at: Option<i64>, fingerprint: [u8; 32]) -> Result<()> {
+        if self.requested_at != requested_at {
+            return Err(Error::KnownAtMismatch);
+        }
+        if self.fingerprint != fingerprint {
+            return Err(Error::InvalidCursor);
+        }
+        Ok(())
+    }
+}
+
 /// The table of `kind` and the SQL of the time its hits are ordered by, for
 /// its row `r`. The time is NULL for a Claim without evidence in its Scope.
 pub(crate) const fn ordered_by(kind: RecordKind) -> (&'static str, &'static str) {

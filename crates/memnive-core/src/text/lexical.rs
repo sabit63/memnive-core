@@ -1,8 +1,8 @@
 //! Lexical matching and excerpts for search.
 
-use super::words::{index_tokens, index_words};
+use super::words::index_tokens;
 use crate::error::Result;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 /// The first matching token in the best-scoring passage, in Unicode scalars.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,77 +27,7 @@ pub(crate) struct PassageMatch {
     pub end: usize,
 }
 
-/// Scores term coverage using normalized words, or returns no lexical match.
-///
-/// # Errors
-/// Returns an error if word extraction fails.
-pub(crate) fn lex(text: &str, terms: &[String]) -> Result<Option<f64>> {
-    let text = index_words(text)?.into_iter().collect::<BTreeSet<_>>();
-    let found = terms.iter().filter(|t| text.contains(t.as_str())).count();
-    Ok((found > 0).then_some(found as f64 / terms.len().max(1) as f64))
-}
-
-/// Splits text at sentence endings and newlines into Unicode scalar ranges.
-pub(crate) fn passages(text: &str) -> Vec<(usize, usize)> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let chars = text.chars().collect::<Vec<_>>();
-    for (i, c) in chars.iter().enumerate() {
-        if *c == '\n'
-            || *c == '。'
-            || (*c == '.' && chars.get(i + 1).is_none_or(|c| c.is_whitespace()))
-        {
-            if i + 1 > start && !chars[start..=i].iter().all(|c| c.is_whitespace()) {
-                parts.push((start, i + 1));
-            }
-            start = i + 1;
-        }
-    }
-    if start < chars.len() {
-        parts.push((start, chars.len()));
-    }
-    if parts.is_empty() {
-        parts.push((0, chars.len()));
-    }
-    parts
-}
-
-/// Terms use the same normalization and stop words as [`lex`].
-/// Equal passage scores prefer the earliest passage and its first matching token.
-///
-/// # Errors
-/// Returns an error if word extraction fails.
-pub(crate) fn best_lexical_match(text: &str, terms: &[String]) -> Result<Option<LexicalMatch>> {
-    let mut best: Option<LexicalMatch> = None;
-    let chars = text.chars().collect::<Vec<_>>();
-    for (start, end) in passages(text) {
-        let passage = chars[start..end].iter().collect::<String>();
-        let Some(score) = lex(&passage, terms)? else {
-            continue;
-        };
-        if best.as_ref().is_some_and(|m| m.score >= score) {
-            continue;
-        }
-        // Tokens are slices of the original text, whatever their keys.
-        let Some(token) = index_tokens(&passage)?
-            .into_iter()
-            .find(|token| terms.contains(&token.key))
-            .map(|token| token.text)
-        else {
-            return Ok(None);
-        };
-        let byte = token.as_ptr() as usize - passage.as_ptr() as usize;
-        let token_start = start + passage[..byte].chars().count();
-        best = Some(LexicalMatch {
-            score,
-            start: token_start,
-            end: token_start + token.chars().count(),
-        });
-    }
-    Ok(best)
-}
-
-/// Splits text into `(char_start, slice)` passages matching [`passages`].
+/// Splits text at sentence endings and newlines, retaining scalar offsets.
 fn passage_slices(text: &str) -> Vec<(usize, &str)> {
     let mut parts = Vec::new();
     let mut start_byte = 0usize;
@@ -132,47 +62,50 @@ fn passage_slices(text: &str) -> Vec<(usize, &str)> {
     parts
 }
 
-/// Scans each passage in `text` once with `index_tokens`, returning matched
-/// query term indexes and the Unicode scalar range of each passage's first
-/// matching token. Passages with no matching terms are omitted.
-///
-/// # Errors
-/// Returns an error if word extraction fails.
-pub(crate) fn scan_lexical_passages(
-    text: &str,
+/// Yields matching passages in text order. Callers can stop at the first match.
+pub(crate) fn scan_lexical_passages<'a>(
+    text: &'a str,
+    term_index: &'a HashMap<&str, usize>,
+    check: impl Fn() -> Result<()> + 'a,
+) -> impl Iterator<Item = Result<PassageMatch>> + 'a {
+    passage_slices(text)
+        .into_iter()
+        .filter_map(move |(start, passage)| {
+            check()
+                .and_then(|()| match_passage(start, passage, term_index))
+                .transpose()
+        })
+}
+
+fn match_passage(
+    passage_start: usize,
+    passage: &str,
     term_index: &HashMap<&str, usize>,
-) -> Result<Vec<PassageMatch>> {
-    if term_index.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for (passage_start, passage) in passage_slices(text) {
-        let mut first_span = None;
-        let mut matched = Vec::new();
-        for token in index_tokens(passage)? {
-            let Some(&idx) = term_index.get(token.key.as_str()) else {
-                continue;
-            };
-            if first_span.is_none() {
-                let byte = token.text.as_ptr() as usize - passage.as_ptr() as usize;
-                let token_start = passage_start + passage[..byte].chars().count();
-                let token_end = token_start + token.text.chars().count();
-                first_span = Some((token_start, token_end));
-            }
-            if !matched.contains(&idx) {
-                matched.push(idx);
-            }
+) -> Result<Option<PassageMatch>> {
+    let mut first_span = None;
+    let mut matched = Vec::new();
+    for token in index_tokens(passage)? {
+        let Some(&idx) = term_index.get(token.key.as_str()) else {
+            continue;
+        };
+        if first_span.is_none() {
+            let byte = token.text.as_ptr() as usize - passage.as_ptr() as usize;
+            let token_start = passage_start + passage[..byte].chars().count();
+            let token_end = token_start + token.text.chars().count();
+            first_span = Some((token_start, token_end));
         }
-        if let Some((start, end)) = first_span {
-            matched.sort_unstable();
-            out.push(PassageMatch {
-                term_indices: matched,
-                start,
-                end,
-            });
+        if !matched.contains(&idx) {
+            matched.push(idx);
         }
     }
-    Ok(out)
+    Ok(first_span.map(|(start, end)| {
+        matched.sort_unstable();
+        PassageMatch {
+            term_indices: matched,
+            start,
+            end,
+        }
+    }))
 }
 
 /// A displayed text window and its position in the full Unicode scalar sequence.
@@ -226,7 +159,7 @@ pub(crate) fn excerpt(text: &str, hit: Option<(usize, usize)>, limit: usize) -> 
 mod tests {
     use super::*;
 
-    fn around(text: &str, hit: Option<&LexicalMatch>) -> Excerpt {
+    fn around(text: &str, hit: Option<&PassageMatch>) -> Excerpt {
         excerpt(text, hit.map(|hit| (hit.start, hit.end)), EXCERPT_LIMIT)
     }
 
@@ -242,7 +175,8 @@ mod tests {
             assert!(!output.omitted_before && !output.omitted_after);
         }
         let text = format!("{}needle{}", "😀".repeat(1_200), "界".repeat(1_200));
-        let hit = best_lexical_match(&text, &["needle".into()])
+        let hit = scan_lexical_passages(&text, &HashMap::from([("needle", 0)]), || Ok(()))
+            .next()
             .unwrap()
             .unwrap();
         assert_eq!((hit.start, hit.end), (1_200, 1_206));
@@ -266,7 +200,8 @@ mod tests {
     #[test]
     fn excerpts_find_late_hits_even_in_a_single_long_sentence() {
         let text = format!("{}Needle.", "padding ".repeat(300));
-        let hit = best_lexical_match(&text, &["needle".into()])
+        let hit = scan_lexical_passages(&text, &HashMap::from([("needle", 0)]), || Ok(()))
+            .next()
             .unwrap()
             .unwrap();
         let output = around(&text, Some(&hit));
@@ -279,93 +214,37 @@ mod tests {
     }
 
     #[test]
-    fn equal_lexical_scores_prefer_the_first_passage_and_token() {
-        let text = "alpha alpha. alpha.";
-        let hit = best_lexical_match(text, &["alpha".into()])
-            .unwrap()
-            .unwrap();
-        assert_eq!((hit.start, hit.end), (0, 5));
-        let invalid = LexicalMatch {
-            score: 1.0,
-            start: usize::MAX,
-            end: usize::MAX,
-        };
-        assert_eq!(around(text, Some(&invalid)), around(text, None));
-    }
-
-    #[test]
-    fn japanese_hits_point_at_the_original_characters() {
-        let hit = |text: &str, term: &str| {
-            let hit = best_lexical_match(text, &[term.to_owned()])
+    fn normalized_hits_keep_original_scalar_offsets() {
+        for (text, term, range) in [
+            ("昨日は東京タワーに行った。", "タワー", (5, 8)),
+            ("昨日は東京タワーに行った。", "行く", (9, 11)),
+            ("ﾃﾞｰﾀﾍﾞｰｽを検索", "データベース", (0, 8)),
+            ("ﾃﾞｰﾀﾍﾞｰｽを検索", "検索", (9, 11)),
+            ("温度 3\u{2060}.14", "3.14", (3, 8)),
+        ] {
+            let hit = scan_lexical_passages(text, &HashMap::from([(term, 0)]), || Ok(()))
+                .next()
                 .unwrap()
                 .unwrap();
-            (hit.start, hit.end)
-        };
-        assert_eq!(hit("昨日は東京タワーに行った。", "タワー"), (5, 8));
-        assert_eq!(hit("昨日は東京タワーに行った。", "行く"), (9, 11));
-        assert_eq!(hit("ﾃﾞｰﾀﾍﾞｰｽを検索", "データベース"), (0, 8));
-        assert_eq!(hit("ﾃﾞｰﾀﾍﾞｰｽを検索", "検索"), (9, 11));
-    }
-
-    #[test]
-    fn joined_word_parts_point_at_the_original_characters() {
-        let hit = best_lexical_match("open src/text/words.rs now", &["words".into()])
+            assert_eq!((hit.start, hit.end), range, "{term}");
+        }
+        let terms = HashMap::from([("温度", 0), ("14", 1)]);
+        let hit = scan_lexical_passages("温度 3\u{2060}.14", &terms, || Ok(()))
+            .next()
             .unwrap()
             .unwrap();
-        assert_eq!((hit.start, hit.end), (14, 19));
-    }
-
-    #[test]
-    fn joined_word_parts_count_toward_term_coverage() {
-        assert_eq!(
-            lex("src/text/words.rs", &["words".into(), "rs".into()]).unwrap(),
-            Some(1.0)
-        );
-        // An invisible mark inside a decimal does not make its digits words.
-        assert_eq!(
-            lex("温度 3\u{2060}.14", &["温度".into(), "14".into()]).unwrap(),
-            Some(0.5)
-        );
-    }
-
-    #[test]
-    fn coverage_is_the_share_of_terms_found_in_the_best_passage() {
-        let terms = ["alpha".to_owned(), "beta".to_owned()];
-        let hit = best_lexical_match("alpha only. alpha beta here.", &terms)
-            .unwrap()
-            .unwrap();
-        assert_eq!(hit.score, 1.0);
-        assert_eq!(lex("gamma", &terms).unwrap(), None);
+        assert_eq!(hit.term_indices, [0]);
     }
 
     #[test]
     fn scan_lexical_passages_matches_passage_boundaries_and_first_tokens() {
-        let samples = [
-            "",
-            "   \n  ",
-            "alpha only.\n   \nalpha beta here. tail  ",
-            "昨日は東京タワーに行った。今日は😀で食べる。\n  ",
-            "open src/text/words.rs now. Next.",
-            "foo_bar.py and ﾃﾞｰﾀﾍﾞｰｽを検索",
-        ];
-        for text in samples {
-            let chars: Vec<char> = text.chars().collect();
-            let expected: Vec<(usize, String)> = passages(text)
-                .into_iter()
-                .map(|(s, e)| (s, chars[s..e].iter().collect()))
-                .collect();
-            let actual: Vec<(usize, String)> = passage_slices(text)
-                .into_iter()
-                .map(|(s, slice)| (s, slice.to_owned()))
-                .collect();
-            assert_eq!(actual, expected, "passage mismatch for {text:?}");
-        }
-
         let term_index = HashMap::from([("alpha", 1usize), ("beta", 0usize), ("タワー", 2usize)]);
         let scanned = scan_lexical_passages(
             "今日は😀で食べる。\n   \nbeta と alpha と タワー。   ",
             &term_index,
+            || Ok(()),
         )
+        .collect::<Result<Vec<_>>>()
         .unwrap();
         assert_eq!(
             scanned,
@@ -377,16 +256,18 @@ mod tests {
         );
         let text = "open src/text/words.rs now. beta here.";
         let terms = HashMap::from([("words", 0usize), ("beta", 1usize)]);
-        let scanned = scan_lexical_passages(text, &terms).unwrap();
+        let scanned = scan_lexical_passages(text, &terms, || Ok(()))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
         assert_eq!(scanned.len(), 2);
         assert_eq!(scanned[0].term_indices, vec![0]);
         assert_eq!((scanned[0].start, scanned[0].end), (14, 19));
         assert_eq!(scanned[1].term_indices, vec![1]);
         assert_eq!((scanned[1].start, scanned[1].end), (28, 32));
         assert!(
-            scan_lexical_passages("anything", &HashMap::new())
-                .unwrap()
-                .is_empty()
+            scan_lexical_passages("anything", &HashMap::new(), || Ok(()))
+                .next()
+                .is_none()
         );
     }
 }

@@ -224,6 +224,11 @@ pub struct BatchReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BatchItemError {
+    /// Authentication failed. Release the item without counting an invalid reply.
+    Authentication {
+        /// Token counts reported by the Provider for this item.
+        usage: TokenUsage,
+    },
     /// The Provider refused this request as invalid (e.g. 400/422, `invalid_request_error`).
     Refused {
         /// HTTP status for the individual request, when available.
@@ -292,6 +297,7 @@ impl std::error::Error for SubmitError {
 impl std::fmt::Display for BatchItemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Authentication { .. } => f.write_str("batch item authentication failed"),
             Self::Refused {
                 status: Some(status),
                 ..

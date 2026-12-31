@@ -379,6 +379,198 @@ fn leases_survive_reopen_and_forgetting_only_abandons_affected_items() {
 }
 
 #[test]
+fn a_longer_prompt_resplits_a_stored_round_only_after_release() {
+    let db = TestDb::new();
+    let scopes = [db.global_scope()];
+    let cancel = Cancel::new();
+    let _ = db.memory(scopes[0], &"word ".repeat(100));
+    let lease =
+        |spec: &LeaseLlmRequests<'_>| db.lease_llm_requests(spec, &cancel).unwrap().requests;
+    let current = spec(&scopes, LlmWorkQuery::Plan, 250);
+    let first = lease(&spec(&scopes, LlmWorkQuery::Plan, 1200))
+        .pop()
+        .unwrap();
+    assert_eq!(first.chunk_count, 1);
+    // A legacy draft recorded only the total limit, before the prompt grew.
+    db.write(&cancel, |w| {
+        w.execute(
+            "UPDATE extraction_draft SET input_limit_bytes=?",
+            [current.input_limit_bytes],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(lease(&current).is_empty());
+    assert!(db.cancel_llm_request(first.request_id, &cancel).unwrap());
+    let chunks = lease(&current);
+    assert_eq!(
+        db.query_i64("SELECT input_limit_bytes FROM extraction_draft"),
+        250
+    );
+    assert!(chunks.len() > 1);
+    for chunk in chunks {
+        assert!(chunk.request.unwrap().input.len() <= 250);
+    }
+}
+
+#[test]
+fn fitting_legacy_chunks_survive_a_smaller_markdown_budget() {
+    let db = TestDb::new();
+    let scopes = [db.global_scope()];
+    let cancel = Cancel::new();
+    let group = ConversationId::random();
+    for word in ["first", "second"] {
+        memory(&db, scopes[0], group, &word.repeat(40), None);
+    }
+    let mut plan = spec(&scopes, LlmWorkQuery::Plan, 400);
+    let work = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
+    assert_eq!(work.len(), 2);
+    let reply = extracted(&[claim("c1", "kept", &["m1"])]);
+    assert_eq!(
+        db.complete_llm_request(work[0].request_id, &reply, None, &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Saved
+    );
+    assert!(db.cancel_llm_request(work[1].request_id, &cancel).unwrap());
+    let pending = db.query_i64("SELECT chunk_row_id FROM extraction_chunk WHERE status='pending'");
+    db.write(&cancel, |w| {
+        w.execute(
+            "UPDATE extraction_draft SET input_limit_bytes=?",
+            [plan.input_limit_bytes],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..2 {
+        plan.input_limit_bytes -= 1;
+        let next = db.lease_llm_requests(&plan, &cancel).unwrap().requests;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].chunk_index, 1);
+        assert_eq!(
+            db.query_i64("SELECT chunk_row_id FROM llm_request"),
+            pending
+        );
+        assert_eq!(db.count("claim"), 1);
+        assert!(db.cancel_llm_request(next[0].request_id, &cancel).unwrap());
+    }
+}
+
+#[test]
+fn shrinking_capacity_preserves_completed_ranges_and_claim_order() {
+    let db = TestDb::new();
+    let scopes = [db.global_scope()];
+    let cancel = Cancel::new();
+    let _ = db.memory(scopes[0], &"文".repeat(300));
+    let lease = |limit| {
+        db.lease_llm_requests(&spec(&scopes, LlmWorkQuery::Plan, limit), &cancel)
+            .unwrap()
+            .requests
+    };
+    let work = lease(400);
+    assert!(work.len() >= 3);
+    let middle = work[1].request_id;
+    for r in work {
+        if r.request_id == middle {
+            assert!(db.cancel_llm_request(middle, &cancel).unwrap());
+        } else {
+            let reply = extracted(&[claim("c1", "kept", &["m1"])]);
+            assert_eq!(
+                db.complete_llm_request(r.request_id, &reply, None, &cancel)
+                    .unwrap(),
+                CompleteLlmOutcome::Saved
+            );
+        }
+    }
+    let kept = db.count("claim");
+    let next = lease(220);
+    assert!(next.len() > 1);
+    assert_eq!(db.count("claim"), kept);
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM claim JOIN extraction_chunk
+                      USING(scope_id,group_id,chunk_index) WHERE status='done'"
+        ),
+        kept
+    );
+    assert_eq!(
+        db.query_i64(
+            "SELECT count(*) FROM (
+            SELECT start_char, lag(end_char,1,0) OVER (ORDER BY chunk_index) AS prev
+            FROM extraction_chunk_memory JOIN extraction_chunk USING(chunk_row_id)
+        ) WHERE start_char<>prev"
+        ),
+        0
+    );
+    assert_eq!(
+        db.query_i64("SELECT max(end_char) FROM extraction_chunk_memory"),
+        300
+    );
+    for r in next {
+        assert!(r.request.unwrap().input.len() <= 220);
+        assert_eq!(
+            db.complete_llm_request(r.request_id, super::EMPTY_PLAN, None, &cancel)
+                .unwrap(),
+            CompleteLlmOutcome::Saved
+        );
+    }
+    assert_eq!(
+        db.query_i64("SELECT phase='contents' FROM extraction_draft"),
+        1
+    );
+}
+
+#[test]
+fn shrinking_contents_preserves_plan_claims_and_completed_sections() {
+    let db = TestDb::new();
+    let scopes = [db.global_scope()];
+    let cancel = Cancel::new();
+    let _ = db.memory(scopes[0], "text");
+    let lease = |stage, limit| {
+        db.lease_llm_requests(&spec(&scopes, stage, limit), &cancel)
+            .unwrap()
+            .requests
+    };
+    let plan = lease(LlmWorkQuery::Plan, 400).pop().unwrap();
+    let reply = extracted(&["c1", "c2", "c3"].map(|id| claim(id, &"Example ".repeat(15), &["m1"])));
+    assert_eq!(
+        db.complete_llm_request(plan.request_id, &reply, None, &cancel)
+            .unwrap(),
+        CompleteLlmOutcome::Saved
+    );
+    let work = lease(LlmWorkQuery::Contents, 500);
+    assert_eq!(work.len(), 2);
+    assert!(db.cancel_llm_request(work[0].request_id, &cancel).unwrap());
+    assert_eq!(
+        db.complete_llm_request(
+            work[1].request_id,
+            &super::organized("c3", "last"),
+            None,
+            &cancel
+        )
+        .unwrap(),
+        CompleteLlmOutcome::Saved
+    );
+    let next = lease(LlmWorkQuery::Contents, 270);
+    assert_eq!(next.len(), 2);
+    assert_eq!(db.count("claim"), 3);
+    assert_eq!(db.count("section"), 1);
+    for (i, r) in next.into_iter().enumerate() {
+        let id = format!("c{}", i + 1);
+        assert!(r.request.unwrap().input.contains(&format!("### {id}")));
+        assert_eq!(
+            db.complete_llm_request(r.request_id, &super::organized(&id, "topic"), None, &cancel)
+                .unwrap(),
+            if i == 0 {
+                CompleteLlmOutcome::Saved
+            } else {
+                CompleteLlmOutcome::Published
+            }
+        );
+    }
+    assert_eq!(db.count("section"), 3);
+}
+
+#[test]
 fn limits_revision_expiry_and_retry_counts_are_persistent() {
     let db = TestDb::new();
     let scope = db.scope("scope");
@@ -387,7 +579,8 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
     let cancel = Cancel::new();
     let _ = db.memory(scope, &"word ".repeat(100));
     let old = spec(&scopes, LlmWorkQuery::Plan, 250);
-    let big = spec(&scopes, LlmWorkQuery::Plan, 1200);
+    let mut big = spec(&scopes, LlmWorkQuery::Plan, 1200);
+    big.limit = 1;
     let lease = |p: &LeaseLlmRequests<'_>| db.lease_llm_requests(p, &cancel).unwrap().requests;
     let first = lease(&LeaseLlmRequests {
         limit: 1,
@@ -396,10 +589,14 @@ fn limits_revision_expiry_and_retry_counts_are_persistent() {
     .pop()
     .unwrap();
     assert!(first.chunk_count > 1);
-    assert!(lease(&big).is_empty());
-    db.cancel_llm_request(first.request_id, &cancel).unwrap();
+    let parallel = lease(&big).pop().unwrap();
+    assert_eq!(parallel.chunk_index, 1);
+    assert_eq!(parallel.chunk_count, first.chunk_count);
+    assert!(db.cancel_llm_request(parallel.request_id, &cancel).unwrap());
+    assert!(db.cancel_llm_request(first.request_id, &cancel).unwrap());
     let next = lease(&big).pop().unwrap();
-    assert_eq!(next.chunk_count, 1);
+    assert_eq!(next.chunk_index, first.chunk_index);
+    assert_eq!(next.chunk_count, first.chunk_count);
     assert_eq!(
         db.fail_llm_request(next.request_id, Some(2), &cancel)
             .unwrap(),
@@ -1010,7 +1207,7 @@ fn contents_filters_route_section_repairs_and_topic_rebuild_rejects_an_old_respo
 }
 
 #[test]
-fn contents_lease_reaches_the_ready_group_after_discarding_old_splits() {
+fn contents_lease_reuses_fitting_splits_after_a_limit_increase() {
     let db = TestDb::new();
     let scopes = [db.scope("scope")];
     let cancel = Cancel::new();
@@ -1042,11 +1239,12 @@ fn contents_lease_reaches_the_ready_group_after_discarding_old_splits() {
     contents.limit = 1;
     let ready = db.lease_llm_requests(&contents, &cancel).unwrap().requests;
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].target_key, TargetKey::of_group(groups[2].into()));
+    assert_eq!(ready[0].target_key, TargetKey::of_group(groups[0].into()));
+    assert_eq!(db.count("claim"), 3);
 }
 
 #[test]
-fn discarding_an_appended_round_keeps_only_previously_published_origins() {
+fn increasing_capacity_keeps_appended_claims_and_their_origins() {
     for draft_generator in [GENERATOR, GeneratorId::from_bytes([2; 32])] {
         let db = TestDb::new();
         let scopes = [db.scope("scope")];
@@ -1074,14 +1272,24 @@ fn discarding_an_appended_round_keeps_only_previously_published_origins() {
         let pending = lease(&plan);
         assert_eq!(pending.chunk_count, 2);
         assert_eq!(
-            db.complete_llm_request(pending.request_id, &extracted(&[]), None, &cancel)
-                .unwrap(),
+            db.complete_llm_request(
+                pending.request_id,
+                &extracted(&[claim("c1", "kept", &["m1"])]),
+                None,
+                &cancel
+            )
+            .unwrap(),
             CompleteLlmOutcome::Saved
         );
         plan.input_limit_bytes += 500;
-        let _ = lease(&plan);
-        assert_eq!(db.count("extraction_origin"), 1);
-        assert!(
+        let next = lease(&plan);
+        assert_eq!(next.chunk_index, 1);
+        assert_eq!(db.count("claim"), 1);
+        assert_eq!(
+            db.count("extraction_origin"),
+            if draft_generator == GENERATOR { 1 } else { 2 }
+        );
+        assert_eq!(
             db.list_outdated_conversations(
                 scopes[0],
                 &AcceptedGenerators {
@@ -1092,7 +1300,8 @@ fn discarding_an_appended_round_keeps_only_previously_published_origins() {
                 &cancel
             )
             .unwrap()
-            .is_empty()
+            .is_empty(),
+            draft_generator == GENERATOR
         );
     }
 }

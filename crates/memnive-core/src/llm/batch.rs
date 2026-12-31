@@ -176,9 +176,7 @@ impl Core {
         scope_ids: &[ScopeId],
         cancel: &Cancel,
     ) -> Result<Vec<ActiveLlmRequest>> {
-        let mut scopes = scope_ids.to_vec();
-        scopes.sort_unstable();
-        scopes.dedup();
+        let scopes = request::scopes(scope_ids);
         self.read(cancel, |reader| {
             let now = system_now_ms();
             let mut q = reader.prepare_cached(

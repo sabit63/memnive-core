@@ -322,6 +322,9 @@ CREATE TABLE extraction_done (
     input_row_id INTEGER PRIMARY KEY REFERENCES memory_input(row_id)
 ) STRICT;
 
+-- extraction_draft.input_limit_bytes is the Markdown capacity used for the last
+-- split or fit check, excluding instructions and response schema (minimum 1).
+-- Legacy drafts stored the total input limit, as llm_request still does.
 CREATE TABLE extraction_draft (
     scope_id BLOB NOT NULL REFERENCES scope(scope_id),
     group_id BLOB NOT NULL CHECK (length(group_id) = 16),

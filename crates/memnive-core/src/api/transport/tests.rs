@@ -1,6 +1,5 @@
 use super::super::test_server::{Canned, TestServer};
 use super::*;
-use std::time::Instant;
 
 fn post<'a>(url: &'a Url, api_key: Option<&'a ApiKey>, limit: usize) -> Post<'a> {
     Post {
@@ -273,4 +272,55 @@ fn calls_from_many_threads_share_the_client() {
         }
     });
     assert_eq!(server.requests().len(), 8);
+}
+
+#[test]
+fn synchronous_line_delivery_does_not_spend_the_transfer_budget() {
+    let server = TestServer::start(vec![Canned::json(200, "{}\n{}\n")]);
+    let cancel = Cancel::new();
+    let mut body = Body::open(
+        client().unwrap().get(url(&server, "/")),
+        Auth::None,
+        &cancel,
+        1024,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    body.deadline = Instant::now() + Duration::from_millis(200);
+    let mut calls = 0;
+    let end = body
+        .lines(&cancel, |_| {
+            calls += 1;
+            if calls == 1 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert!(matches!(end, LineEnd::Eof));
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn a_partial_response_is_not_a_complete_body() {
+    assert_eq!(
+        validate_status(&Method::GET, StatusCode::PARTIAL_CONTENT),
+        Err(ApiErrorKind::InvalidResponse)
+    );
+}
+
+#[test]
+fn delivery_preserves_the_remaining_time_without_resetting_it() {
+    let before = Instant::now();
+    let mut deadline = before + Duration::from_secs(3);
+    let delay = Duration::from_millis(10);
+    let flow = deliver_line(&Cancel::new(), &mut deadline, || {
+        std::thread::sleep(delay);
+        Ok(std::ops::ControlFlow::Continue(()))
+    })
+    .unwrap();
+    assert!(flow.is_continue());
+    assert!(deadline >= before + Duration::from_secs(3) + delay);
+    assert!(deadline <= Instant::now() + Duration::from_secs(3));
 }

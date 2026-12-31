@@ -650,6 +650,83 @@ fn a_reply_returned_after_cancellation_still_records_usage_and_saves() {
 }
 
 #[test]
+fn forgetting_during_admission_prevents_generation() {
+    let db = TestDb::new();
+    let scope = db.scope("scope");
+    let memory = db.memory(scope, "pending");
+    let generator = Fake::new(|_, _| Ok(reply(EMPTY_PLAN)));
+    let cancel = Cancel::new();
+    let result = db
+        .run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &|_| {
+                db.forget(scope, &[memory], &cancel).unwrap();
+                true
+            },
+            &LlmPolicy::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(generator.calls.load(Relaxed), 0);
+    assert_eq!(
+        result,
+        ran(
+            scope,
+            TargetKey::of_group(memory.into()),
+            0,
+            &[],
+            LlmStepOutcome::Stale
+        )
+    );
+    assert_eq!(db.count("llm_usage"), 0);
+}
+
+#[test]
+fn expiry_during_admission_blocks_both_generation_and_the_probe() {
+    for expires_before in [0, 1] {
+        let db = TestDb::new();
+        let scope = db.scope("scope");
+        let memory = db.memory(scope, "pending");
+        let cancel = Cancel::new();
+        let generator = Fake::new(|_, _| Err(ApiErrorKind::HttpStatus(413).into()));
+        let result = db
+            .run_llm_step(
+                LlmWorkQuery::Plan,
+                &[scope],
+                &generator,
+                &|_| {
+                    if generator.calls.load(Relaxed) == expires_before {
+                        db.write(&cancel, |w| {
+                            w.execute("UPDATE llm_request SET expires_at=created_at", [])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    true
+                },
+                &LlmPolicy::default(),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(generator.calls.load(Relaxed), expires_before);
+        assert_eq!(
+            result,
+            ran_with(
+                scope,
+                TargetKey::of_group(memory.into()),
+                expires_before,
+                false,
+                &[],
+                LlmStepOutcome::Stale
+            )
+        );
+        assert_eq!(db.count("llm_failure"), 0);
+    }
+}
+
+#[test]
 fn stale_reply_records_usage_and_leaves_the_next_unit_for_another_step() {
     let db = TestDb::new();
     let scope = db.scope("scope");
@@ -1320,30 +1397,32 @@ fn mismatched_generator_keeps_usage_and_releases_work_without_saving() {
 }
 
 #[test]
-fn cancellation_during_admission_releases_oversized_work_without_marking_it() {
-    let db = TestDb::new();
-    let scope = db.scope("scope");
-    let _memory = db.memory(scope, "pending");
-    let generator = Fake {
-        limit: 1,
-        ..Fake::new(unexpected_call)
-    };
-    let cancel = Cancel::new();
-    let result = db.run_llm_step(
-        LlmWorkQuery::Plan,
-        &[scope],
-        &generator,
-        &|_| {
-            cancel.cancel();
-            true
-        },
-        &LlmPolicy::default(),
-        &cancel,
-    );
-    assert!(matches!(result, Err(Error::Cancelled)));
-    assert_eq!(db.count("llm_request"), 0);
-    assert_eq!(db.count("llm_failure"), 0);
-    assert_eq!(db.count("llm_usage"), 0);
+fn cancellation_during_admission_releases_work_without_marking_it() {
+    for limit in [1, LIMIT] {
+        let db = TestDb::new();
+        let scope = db.scope("scope");
+        let _memory = db.memory(scope, "pending");
+        let generator = Fake {
+            limit,
+            ..Fake::new(unexpected_call)
+        };
+        let cancel = Cancel::new();
+        let result = db.run_llm_step(
+            LlmWorkQuery::Plan,
+            &[scope],
+            &generator,
+            &|_| {
+                cancel.cancel();
+                true
+            },
+            &LlmPolicy::default(),
+            &cancel,
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(db.count("llm_request"), 0);
+        assert_eq!(db.count("llm_failure"), 0);
+        assert_eq!(db.count("llm_usage"), 0);
+    }
 }
 
 #[test]

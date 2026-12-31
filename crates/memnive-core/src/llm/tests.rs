@@ -312,20 +312,17 @@ fn group_memories_are_read_by_the_conversation_and_input_id_indexes() {
         expected
     );
     // Each branch reads in time order from its index; no body is sorted.
-    let after_last = "SEARCH memory_input USING INTEGER PRIMARY KEY (rowid=?)";
     let unextracted = "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)";
     assert_eq!(
         access_paths(
             &db,
             super::plan::READ_CHUNK_SQL,
-            params![scope, group, 1_i64, 0_i64, 0_i64]
+            params![scope, group, 1_i64]
         ),
         [
             "SEARCH m USING INDEX memory_input_by_conversation (scope_id=? AND conversation_id=?)",
-            after_last,
             unextracted,
             "SEARCH m USING INDEX sqlite_autoindex_memory_input_1 (input_id=?)",
-            after_last,
             unextracted,
         ]
     );

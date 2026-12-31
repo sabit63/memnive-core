@@ -129,6 +129,7 @@ impl HttpGenerator {
             }
             Ok(matched)
         };
+        let scan_started_at = chrono::Utc::now().timestamp_millis();
         self.scan_window(self.batch_path(), query, cancel, |v| {
             match inspect(v) {
                 // An unreadable candidate must not hide a later match or prove absence.
@@ -145,18 +146,28 @@ impl HttpGenerator {
         if let Some(receipt) = found {
             return Ok(Recovery::Found(receipt));
         }
-        // A submitted batch or its input upload can still be absent from the listing.
-        if running
-            || chrono::Utc::now().timestamp_millis()
-                < query.ended_at.saturating_add(LISTING_GRACE_MS)
-        {
+        if running {
+            return Ok(Recovery::NotYetKnown);
+        }
+        self.recover_unlisted(query, cancel, scan_started_at, undetermined)
+    }
+
+    pub(super) fn recover_unlisted(
+        &self,
+        query: &RecoveryQuery<'_>,
+        cancel: &Cancel,
+        scan_started_at: i64,
+        undetermined: bool,
+    ) -> Result<Recovery, ApiError> {
+        // An early listing cannot prove absence, even if it finished after grace.
+        if scan_started_at < query.ended_at.saturating_add(LISTING_GRACE_MS) {
             return Ok(Recovery::NotYetKnown);
         }
         if undetermined {
             return Err(INVALID.into());
         }
         if self.openai() {
-            let filename = format!("{submission}.jsonl");
+            let filename = format!("{}.jsonl", query.submission);
             let mut files = Vec::new();
             self.scan_window("/v1/files", query, cancel, |v| {
                 if v["filename"].as_str() == Some(&filename) {

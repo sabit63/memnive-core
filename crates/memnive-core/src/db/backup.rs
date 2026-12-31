@@ -107,6 +107,27 @@ fn has_leftovers(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn require_standalone(backup: &Path, resolved: &Path) -> Result<()> {
+    if has_leftovers(backup)? || (backup != resolved && has_leftovers(resolved)?) {
+        return Err(Error::StaleWal);
+    }
+    Ok(())
+}
+
+fn same_file(path: &Path, resolved_backup: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target = fs::metadata(path)?;
+        let source = fs::metadata(resolved_backup)?;
+        Ok((target.dev(), target.ino()) == (source.dev(), source.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(fs::canonicalize(path)? == resolved_backup)
+    }
+}
+
 impl Core {
     /// Copies the whole database to a new file at `destination` with
     /// SQLite's backup mechanism. The database stays open and usable.
@@ -204,7 +225,9 @@ impl Core {
     /// Everything forgotten after the backup comes back.
     ///
     /// # Errors
-    /// - [`Error::InUse`] if a process has the database open.
+    /// - [`Error::InUse`] if a process has the database open or the backup changes during copying.
+    /// - [`Error::StaleWal`] if a journal, WAL or shared-memory file accompanies the backup.
+    /// - [`Error::DestinationExists`] if the backup and destination resolve to the same file.
     /// - [`Error::SymbolicLink`] if `db_path` is a symbolic link.
     /// - [`Error::NotCoreDatabase`] if the backup or the file it would
     ///   replace is not a core database.
@@ -222,9 +245,15 @@ impl Core {
         let _lock = LockFile::acquire(path)?;
         require_sqlite_features()?;
         let temporary = temporary_beside(path, "restore");
-        let source = File::open(backup_path)?;
+        let backup = backup_path.as_ref();
+        let resolved = fs::canonicalize(backup)?;
+        if path.try_exists()? && same_file(path, &resolved)? {
+            return Err(Error::DestinationExists);
+        }
+        require_standalone(backup, &resolved)?;
+        let source = File::open(&resolved)?;
         let copy = create_temporary(&temporary)?;
-        let restored = restore_through(path, source, &temporary, copy);
+        let restored = restore_through(path, backup, &resolved, source, &temporary, copy);
         if restored.is_err() {
             discard(&temporary);
         }
@@ -288,8 +317,35 @@ fn refuse_newer_destination(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: File) -> Result<()> {
-    io::copy(&mut source, &mut copy)?;
+// The source is unlocked. A WAL-only commit can leave both size and mtime unchanged.
+fn verify_backup_copy(
+    backup: &Path,
+    resolved: &Path,
+    before: &fs::Metadata,
+    copied: u64,
+) -> Result<()> {
+    let after = fs::metadata(resolved)?;
+    require_standalone(backup, resolved)?;
+    if copied != before.len()
+        || copied != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(Error::InUse);
+    }
+    Ok(())
+}
+
+fn restore_through(
+    path: &Path,
+    backup: &Path,
+    resolved: &Path,
+    mut source: File,
+    temporary: &Path,
+    mut copy: File,
+) -> Result<()> {
+    let before = source.metadata()?;
+    let copied = io::copy(&mut source, &mut copy)?;
+    verify_backup_copy(backup, resolved, &before, copied)?;
     copy.sync_all()?;
     drop(copy);
 
@@ -352,6 +408,64 @@ fn restore_through(path: &Path, mut source: File, temporary: &Path, mut copy: Fi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_copy_rechecks_sidecars_size_and_modification_time() {
+        let db = crate::testing::TestDb::new();
+        let backup = db.directory().join("copy.db");
+        fs::write(&backup, b"data").unwrap();
+        let before = fs::metadata(&backup).unwrap();
+        let verify = || verify_backup_copy(&backup, &backup, &before, before.len());
+        verify().unwrap();
+        let wal = beside(&backup, "-wal");
+        fs::write(&wal, b"pending").unwrap();
+        assert!(matches!(verify(), Err(Error::StaleWal)));
+        fs::remove_file(wal).unwrap();
+        if before.modified().is_ok() {
+            File::options()
+                .write(true)
+                .open(&backup)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+            assert!(matches!(verify(), Err(Error::InUse)));
+        }
+        fs::write(&backup, b"longer").unwrap();
+        assert!(matches!(verify(), Err(Error::InUse)));
+    }
+
+    #[test]
+    fn restore_requires_a_separate_standalone_backup() {
+        let db = crate::testing::TestDb::new();
+        let backup = db.directory().join("copy.db");
+        let target = db.directory().join("target.db");
+        db.backup(&backup, &Cancel::new()).unwrap();
+        let original = fs::read(&backup).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = beside(&backup, suffix);
+            fs::write(&sidecar, b"pending").unwrap();
+            assert!(matches!(
+                Core::restore(&target, &backup),
+                Err(Error::StaleWal)
+            ));
+            assert!(!target.exists());
+            fs::remove_file(sidecar).unwrap();
+        }
+        let alias = db.directory().join(".").join("copy.db");
+        assert!(matches!(
+            Core::restore(&backup, alias),
+            Err(Error::DestinationExists)
+        ));
+        #[cfg(unix)]
+        {
+            fs::hard_link(&backup, &target).unwrap();
+            assert!(matches!(
+                Core::restore(&target, &backup),
+                Err(Error::DestinationExists)
+            ));
+        }
+        assert_eq!(fs::read(backup).unwrap(), original);
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

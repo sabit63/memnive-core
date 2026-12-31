@@ -1024,7 +1024,7 @@ fn anthropic_recovery_requires_readable_evidence_after_grace() {
 }
 
 #[test]
-fn results_deliver_valid_items_across_files_before_reporting_bad_ids() {
+fn results_deliver_valid_items_across_files_before_reporting_malformed_lines() {
     let model = GenerationModel::Gpt6Luna;
     let receipt = receipt(model);
     let requests = [1, 2, 3].map(|n| RequestId::from_bytes([n; 16]));
@@ -1037,7 +1037,7 @@ fn results_deliver_valid_items_across_files_before_reporting_bad_ids() {
     };
     let (first, second) = (success(first), success(second));
     let error = json!({"custom_id":third,"error":{"code":"batch_expired"}});
-    for row in [json!({}), json!({"custom_id":"not-an-id"})] {
+    for row in ["{", "{}", r#"{"custom_id":"not-an-id"}"#] {
         let output = format!("{first}\n{row}\n{second}");
         let (_server, http) = server(
             model,
@@ -1081,4 +1081,141 @@ fn poll_treats_missing_batches_as_expired_only_for_anthropic() {
             assert_eq!(http.poll(&receipt(model), &Cancel::new()), expected);
         }
     }
+}
+
+#[test]
+fn completed_items_require_an_output_file() {
+    let model = GenerationModel::Gpt6Luna;
+    for output in [json!({}), json!({"output_file_id":null})] {
+        let mut details = output;
+        details["status"] = json!("completed");
+        details["request_counts"] = json!({"completed":1});
+        let http = HttpGenerator::new(model, ApiKey::new("test").unwrap());
+        assert_eq!(
+            http.collect_results(
+                &receipt(model),
+                &details,
+                &mut |_| panic!(),
+                |_, _| panic!()
+            ),
+            Err(INVALID.into())
+        );
+    }
+}
+
+#[test]
+fn partial_details_and_partial_result_files_are_rejected() {
+    let model = GenerationModel::Gpt6Luna;
+    let r = receipt(model);
+    for (status, file_status) in [(206, 200), (200, 206)] {
+        let (_server, http) = server(
+            model,
+            vec![
+                Canned::json(status, r#"{"status":"completed","output_file_id":"out"}"#),
+                Canned::json(
+                    file_status,
+                    &json!({"custom_id": custom_id(r.submission,RequestId::random())}).to_string(),
+                ),
+            ],
+        );
+        assert_eq!(
+            http.results(&r, &mut |_| panic!(), &Cancel::new()),
+            Err(INVALID.into())
+        );
+    }
+}
+
+#[test]
+fn item_authentication_errors_do_not_count_as_invalid_responses() {
+    let openai = HttpGenerator::new(GenerationModel::Gpt6Luna, ApiKey::new("test").unwrap());
+    for status in [401, 403] {
+        let row = json!({"response":{"status_code":status,"body":{"usage":{"prompt_tokens":7}}}});
+        assert!(matches!(
+            openai.parse_item(&row),
+            Err(BatchItemError::Authentication {
+                usage: TokenUsage {
+                    input_tokens: Some(7),
+                    ..
+                }
+            })
+        ));
+    }
+    let anthropic =
+        HttpGenerator::new(GenerationModel::ClaudeHaiku55, ApiKey::new("test").unwrap());
+    for (http, row) in [
+        (&openai, json!({"error":{"code":"authentication_error"}})),
+        (&openai, json!({"error":{"code":"invalid_api_key"}})),
+        (
+            &anthropic,
+            json!({"result":{"type":"errored","error":{"type":"error","error":{"type":"permission_error"}}}}),
+        ),
+        (
+            &anthropic,
+            json!({"result":{"type":"errored","error":{"type":"permission_error"}}}),
+        ),
+        (
+            &openai,
+            json!({"response":{"body":{"error":{"type":"authentication_error"}}}}),
+        ),
+        (
+            &anthropic,
+            json!({"result":{"type":"errored","error":{"error":{"type":"authentication_error"}}}}),
+        ),
+    ] {
+        assert!(matches!(
+            http.parse_item(&row),
+            Err(BatchItemError::Authentication { .. })
+        ));
+    }
+}
+
+#[test]
+fn listing_started_before_grace_cannot_prove_absence_after_grace() {
+    let http = HttpGenerator::new(GenerationModel::Gpt6Luna, ApiKey::new("test").unwrap());
+    let query = RecoveryQuery {
+        submission: SubmissionId::random(),
+        started_at: 0,
+        ended_at: 1_000,
+        exclude: &[],
+    };
+    // Simulate an empty response arriving long after grace. Any attempt
+    // to list or remove files would encounter cancellation.
+    let start = query.ended_at + 5 * 60 * 1000 - 1;
+    let cancel = Cancel::new();
+    cancel.cancel();
+    assert_eq!(
+        http.recover_unlisted(&query, &cancel, start, false),
+        Ok(Recovery::NotYetKnown)
+    );
+    assert_eq!(
+        http.recover_unlisted(&query, &cancel, start + 1, false),
+        Err(ApiErrorKind::Cancelled.into())
+    );
+}
+
+#[test]
+fn json_syntax_error_does_not_interrupt_either_result_file() {
+    let model = GenerationModel::Gpt6Luna;
+    let http = HttpGenerator::new(model, ApiKey::new("test").unwrap());
+    let receipt = receipt(model);
+    let details = json!({"status":"completed","output_file_id":"out","error_file_id":"err"});
+    let requests = [RequestId::random(), RequestId::random()];
+    let mut delivered = Vec::new();
+    let result = http.collect_results(&receipt, &details, &mut |item| {
+        delivered.push(item.request_id);
+        ControlFlow::Continue(())
+    }, |url, visit| {
+        let id = if url.path() == "/v1/files/out/content" {
+            assert!(visit(b"{")?.is_continue());
+            requests[0]
+        } else {
+            assert_eq!(url.path(), "/v1/files/err/content");
+            requests[1]
+        };
+        let line = json!({"custom_id":custom_id(receipt.submission,id),"error":{"code":"batch_expired"}});
+        assert!(visit(line.to_string().as_bytes())?.is_continue());
+        Ok(LineEnd::Eof)
+    });
+    assert_eq!(delivered, requests);
+    assert_eq!(result, Err(INVALID.into()));
 }

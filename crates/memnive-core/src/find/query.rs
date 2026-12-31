@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::knowledge::visibility::published_at;
 use crate::model::{Position, TopicCategory};
 use crate::text::index::{entity_terms_json, knowledge_index_fields, matching_entities_sql};
-use crate::text::lexical::{self, EXCERPT_LIMIT, best_lexical_match, excerpt};
+use crate::text::lexical::{EXCERPT_LIMIT, excerpt, scan_lexical_passages};
 use crate::types::{Period, RecordKind};
 
 pub(super) struct Query<'a> {
@@ -269,15 +269,13 @@ fn first_match(
     if terms.is_empty() {
         return Ok(None);
     }
-    // The shared lexical scorer prefers passages with more terms. Applying it
-    // one passage at a time keeps a later passage from moving the find excerpt.
-    let chars: Vec<_> = text.chars().collect();
-    for (start, end) in lexical::passages(text) {
-        reader.check()?;
-        let passage: String = chars[start..end].iter().collect();
-        if let Some(hit) = best_lexical_match(&passage, terms)? {
-            return Ok(Some((start + hit.start, start + hit.end)));
-        }
-    }
-    Ok(None)
+    let term_index = terms
+        .iter()
+        .enumerate()
+        .map(|(idx, term)| (term.as_str(), idx))
+        .collect();
+    let first = scan_lexical_passages(text, &term_index, || reader.check())
+        .next()
+        .transpose()?;
+    Ok(first.map(|hit| (hit.start, hit.end)))
 }

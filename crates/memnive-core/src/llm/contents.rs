@@ -543,24 +543,37 @@ impl Accepted {
     }
 }
 
-pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<()> {
+pub(super) fn split_round(
+    w: &Writer<'_>,
+    t: &Ticket,
+    group: GroupId,
+    mut index: u32,
+) -> Result<u32> {
     let db = ReadView::Writer(w);
-    let mut q = w.prepare_cached(
-        "SELECT row_id, text, position
-            FROM claim
-            WHERE scope_id=? AND group_id=? AND known_from IS NULL
-            ORDER BY chunk_index, row_id",
-    )?;
-    let mut rows = q.query(params![t.scope_id, group])?;
+    let mut q = w.prepare_cached(if t.chunk.is_some() {
+        "SELECT c.row_id, c.text, c.position, i.short_id_number
+         FROM extraction_chunk_claim i JOIN claim c ON c.row_id=i.claim_row_id
+         WHERE i.chunk_row_id=? ORDER BY i.position"
+    } else {
+        "SELECT row_id, text, position FROM claim
+         WHERE scope_id=? AND group_id=? AND known_from IS NULL ORDER BY chunk_index, row_id"
+    })?;
+    let mut rows = match t.chunk {
+        Some(id) => q.query([id])?,
+        None => q.query(params![t.scope_id, group])?,
+    };
     let heading = ContentsInput { claims: Vec::new() }.markdown().len();
     let mut size = heading;
-    let mut index = 0;
     let mut number = 0;
     let mut position = 0;
     let mut chunk = None;
     while let Some(row) = rows.next()? {
         w.check()?;
-        number += 1;
+        number = if t.chunk.is_some() {
+            row.get(3)?
+        } else {
+            number + 1
+        };
         let claim_row: i64 = row.get(0)?;
         let claim = ContentsClaim {
             id: format!("c{number}"),
@@ -592,5 +605,5 @@ pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<
         size += item.len();
         position += 1;
     }
-    Ok(())
+    Ok(index)
 }

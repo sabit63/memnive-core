@@ -17,7 +17,7 @@ use crate::find::source_tag_sql;
 use crate::ids::ScopeId;
 use crate::knowledge::ProfileView;
 use crate::knowledge::visibility::{open_at, published_at};
-use crate::text::index::KnowledgeText;
+use crate::text::index::{Combine, KnowledgeText, match_expression};
 use crate::text::lexical::{LexicalMatch, PassageMatch, scan_lexical_passages};
 use crate::types::Period;
 use crate::types::RecordKind::{self, Claim, Entity, Memory, Topic};
@@ -55,12 +55,36 @@ struct DocLexical {
     passages: Vec<PassageMatch>,
 }
 
+impl DocLexical {
+    fn add(&mut self, passage: PassageMatch) {
+        for &idx in &passage.term_indices {
+            if !self.matched_terms.contains(&idx) {
+                self.matched_terms.push(idx);
+            }
+        }
+        if !self
+            .passages
+            .iter()
+            .any(|p| p.term_indices == passage.term_indices)
+        {
+            self.passages.push(passage);
+        }
+    }
+
+    fn count_terms(&self, df: &mut [usize]) {
+        for &idx in &self.matched_terms {
+            df[idx] += 1;
+        }
+    }
+}
+
 struct CollectedMatches {
     direct: HashMap<Key, Matches>,
     // None when every candidate passes the lexical filter, including successors.
     covered: Option<HashSet<Key>>,
 }
 
+const SMALL_CORPUS_MAX: i64 = 10;
 const HIGH_IDF_RATIO: f64 = 0.85;
 
 struct ObservedIdf {
@@ -227,31 +251,48 @@ impl Snapshot<'_> {
     fn covered_memories(
         &self,
         docs: &HashMap<Key, DocLexical>,
-        df: &[usize],
+        terms: &[String],
     ) -> Result<Option<HashSet<Key>>> {
-        let Some(filter) = self.lexical_filter else {
+        let Some(filter) = self.lexical_filter.filter(|f| f.min_coverage > 0.0) else {
             return Ok(None);
         };
+        if docs.is_empty() {
+            return Ok(Some(HashSet::new()));
+        }
+        // Count each visible Memory once per term, without reading excluded bodies.
+        let mut count = self.reader.prepare_cached(&format!(
+            "SELECT COUNT(*) FROM memory_fts
+             JOIN memory_input AS r ON r.row_id = memory_fts.rowid
+             WHERE memory_fts MATCH :term AND {}",
+            scope_conditions(Memory)
+        ))?;
+        let mut df = Vec::with_capacity(terms.len());
+        for term in terms {
+            self.reader.check()?;
+            let expression = match_expression(std::slice::from_ref(term), Combine::Any);
+            df.push(count.query_row(
+                named_params! { ":scopes": self.scopes, ":known_at": self.known_at, ":term": expression },
+                |row| row.get::<_, i64>(0),
+            )?);
+        }
+        let observed = df.iter().filter(|&&count| count != 0).count();
+        if observed == 0 {
+            return Ok(Some(HashSet::new()));
+        }
         let sql = format!(
             "SELECT COUNT(*) FROM memory_input AS r WHERE {}",
-            self.conditions_sql(Memory)
+            scope_conditions(Memory)
         );
-        let period = self.input.period.unwrap_or_default();
-        let bindings = self.candidate_params(Memory, &period);
-        let population: i64 = self
-            .reader
-            .prepare_cached(&sql)?
-            .query_row(bindings.as_slice(), |row| row.get(0))?;
-        if filter.min_coverage == 0.0 {
-            return Ok(None);
-        }
+        let population: i64 = self.reader.prepare_cached(&sql)?.query_row(
+            named_params! { ":scopes": self.scopes, ":known_at": self.known_at },
+            |row| row.get(0),
+        )?;
         let selective: Vec<_> = df
             .iter()
             .map(|&count| {
-                count <= 5
-                    || population <= 1
-                    || count.saturating_sub(1) as f64 / (population - 1) as f64
-                        <= filter.max_prevalence
+                count > 0
+                    && (population <= SMALL_CORPUS_MAX
+                        || (count - 1) as f64 / (population - 1) as f64 <= filter.max_prevalence)
             })
             .collect();
         let mut covered = HashSet::new();
@@ -264,7 +305,7 @@ impl Snapshot<'_> {
                     .iter()
                     .filter(|&&idx| selective[idx])
                     .count();
-                count as f64 / selective.len() as f64 >= filter.min_coverage
+                count as f64 / observed as f64 >= filter.min_coverage
             }) {
                 covered.insert(key);
             }
@@ -299,79 +340,82 @@ impl Snapshot<'_> {
             }
             if let Some(expression) = expression {
                 self.lexical(kind, expression, &mut |key, text, profile_wide| {
-                    let passages = scan_lexical_passages(text, &term_index)?;
-                    if passages.is_empty() {
-                        return Ok(());
-                    }
-                    let doc = lexical_docs.entry(key).or_default();
-                    if profile_wide {
-                        matches.entry(key).or_default().profile_wide_entry = true;
-                    }
-                    for passage in passages {
-                        for &idx in &passage.term_indices {
-                            if !doc.matched_terms.contains(&idx) {
-                                doc.matched_terms.push(idx);
-                            }
-                        }
-                        if !doc
-                            .passages
-                            .iter()
-                            .any(|existing| existing.term_indices == passage.term_indices)
-                        {
-                            doc.passages.push(passage);
+                    for passage in scan_lexical_passages(text, &term_index, || self.reader.check())
+                    {
+                        lexical_docs.entry(key).or_default().add(passage?);
+                        if profile_wide {
+                            matches.entry(key).or_default().profile_wide_entry = true;
                         }
                     }
                     Ok(())
                 })?;
             }
             if let Some(query) = query {
-                self.semantic(kind, query, &mut |key, embedding, start, name_field| {
-                    let score = math::similarity(&query.vector, embedding)
-                        .ok_or(Error::Corrupt("incomparable stored Vector"))?;
-                    // A lexical hit can still report its measured similarity
-                    // when the score is too low to earn a semantic rank.
-                    if score >= minimum
-                        || lexical_docs.contains_key(&key)
-                        || matches.contains_key(&key)
-                    {
-                        if name_field && score >= minimum {
-                            matches.entry(key).or_default().profile_wide_entry = true;
-                        }
-                        let current = &mut matches.entry(key).or_default().semantic;
-                        if current.is_none_or(|old| {
-                            score > old.score || (score == old.score && start < old.start)
-                        }) {
-                            *current = Some(SemanticMatch { score, start });
-                        }
-                    }
-                    Ok(())
-                })?;
+                self.collect_semantic(kind, query, minimum, &lexical_docs, &mut matches)?;
             }
         }
 
-        let n_matched = lexical_docs.len();
-        let use_idf = self.options.idf && terms.len() > 1 && n_matched > 0;
-        let mut df = Vec::new();
-        if use_idf || self.lexical_filter.is_some() {
-            // Combine::Any finds every document containing each query term.
-            df.resize(terms.len(), 0usize);
+        // Keep IDF local to candidates even when the prevalence corpus is larger.
+        let mut df = vec![0; terms.len()];
+        if self.options.idf && terms.len() > 1 {
             for doc in lexical_docs.values() {
                 self.reader.check()?;
-                for &idx in &doc.matched_terms {
-                    df[idx] += 1;
-                }
+                doc.count_terms(&mut df);
             }
         }
-        let covered = self.covered_memories(&lexical_docs, &df)?;
+        let covered = self.covered_memories(&lexical_docs, terms)?;
+        self.score_lexical(lexical_docs, &df, &mut matches)?;
+        Ok(CollectedMatches {
+            direct: matches,
+            covered,
+        })
+    }
+
+    fn collect_semantic(
+        &self,
+        kind: RecordKind,
+        query: &QueryVector,
+        minimum: f64,
+        lexical_docs: &HashMap<Key, DocLexical>,
+        matches: &mut HashMap<Key, Matches>,
+    ) -> Result<()> {
+        self.semantic(kind, query, &mut |key, embedding, start, name_field| {
+            let score = math::similarity(&query.vector, embedding)
+                .ok_or(Error::Corrupt("incomparable stored Vector"))?;
+            // A lexical hit can still report its measured similarity
+            // when the score is too low to earn a semantic rank.
+            if score >= minimum || lexical_docs.contains_key(&key) || matches.contains_key(&key) {
+                if name_field && score >= minimum {
+                    matches.entry(key).or_default().profile_wide_entry = true;
+                }
+                let current = &mut matches.entry(key).or_default().semantic;
+                if current.is_none_or(|old| {
+                    score > old.score || (score == old.score && start < old.start)
+                }) {
+                    *current = Some(SemanticMatch { score, start });
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn score_lexical(
+        &self,
+        lexical_docs: HashMap<Key, DocLexical>,
+        df: &[usize],
+        matches: &mut HashMap<Key, Matches>,
+    ) -> Result<()> {
+        let n_matched = lexical_docs.len();
+        let use_idf = self.options.idf && df.len() > 1 && n_matched > 0;
         let (term_weights, observed) = if use_idf {
             let weights: Vec<_> = df
                 .iter()
                 .map(|&count| ((n_matched + 1) as f64 / (count + 1) as f64).ln() + 1.0)
                 .collect();
-            let observed = ObservedIdf::new(&weights, &df);
+            let observed = ObservedIdf::new(&weights, df);
             (weights, observed)
         } else {
-            (vec![1.0; terms.len()], None)
+            (vec![1.0; df.len()], None)
         };
         let mut weights_to_sum = term_weights.clone();
         let total_weight = sum_idf_weights(&mut weights_to_sum);
@@ -380,7 +424,7 @@ impl Snapshot<'_> {
             self.reader.check()?;
             let mut best: Option<LexicalMatch> = None;
             for passage in doc.passages {
-                let score = if passage.term_indices.len() == terms.len() {
+                let score = if passage.term_indices.len() == df.len() {
                     1.0
                 } else {
                     weights_to_sum.clear();
@@ -409,10 +453,7 @@ impl Snapshot<'_> {
             }
         }
 
-        Ok(CollectedMatches {
-            direct: matches,
-            covered,
-        })
+        Ok(())
     }
 
     fn claim_entry_ranks(
@@ -558,7 +599,7 @@ impl Snapshot<'_> {
             self.conditions_sql(Memory)
         );
         let period = self.input.period.unwrap_or_default();
-        let mut bindings = self.candidate_params(Memory, &period);
+        let mut bindings = self.candidate_params(Memory);
         bindings.extend([
             (":scope", &source.scope as &dyn ToSql),
             (":row", &source.key.row),
@@ -681,8 +722,7 @@ impl Snapshot<'_> {
     }
 
     fn conditions_sql(&self, kind: RecordKind) -> String {
-        let visible = visible("r", kind);
-        let mut conditions = format!("{visible} AND {}", readable("r"));
+        let mut conditions = scope_conditions(kind);
         if matches!(kind, Memory | Claim) && self.environments.is_some() {
             conditions.push_str(crate::environment::FILTER_SQL);
         }
@@ -770,8 +810,7 @@ impl Snapshot<'_> {
                 )
             }
         };
-        let period = self.input.period.unwrap_or_default();
-        let mut bindings = self.candidate_params(kind, &period);
+        let mut bindings = self.candidate_params(kind);
         bindings.push((":expression", &expression));
         let mut statement = self.reader.prepare_cached(&sql)?;
         let mut rows = statement.query(bindings.as_slice())?;
@@ -807,8 +846,7 @@ impl Snapshot<'_> {
             table(kind),
             self.conditions_sql(kind)
         );
-        let period = self.input.period.unwrap_or_default();
-        let mut bindings = self.candidate_params(kind, &period);
+        let mut bindings = self.candidate_params(kind);
         bindings.push((":target", &query.target.id));
         let mut statement = self.reader.prepare_cached(&sql)?;
         let mut rows = statement.query(bindings.as_slice())?;
@@ -825,11 +863,7 @@ impl Snapshot<'_> {
         Ok(())
     }
 
-    fn candidate_params<'a>(
-        &'a self,
-        kind: RecordKind,
-        period: &'a Period,
-    ) -> Vec<(&'static str, &'a dyn ToSql)> {
+    fn candidate_params(&self, kind: RecordKind) -> Vec<(&'static str, &dyn ToSql)> {
         let mut params: Vec<(&str, &dyn ToSql)> =
             vec![(":known_at", &self.known_at), (":scopes", &self.scopes)];
         if matches!(kind, Memory | Claim)
@@ -841,6 +875,10 @@ impl Snapshot<'_> {
             if let Some(conversations) = &self.conversations {
                 params.push((":conversations", conversations));
             }
+            let period = self.input.period.as_ref().unwrap_or(&Period {
+                from: None,
+                to: None,
+            });
             params.extend([(":from", &period.from as &dyn ToSql), (":to", &period.to)]);
         }
         params
@@ -860,6 +898,10 @@ impl Snapshot<'_> {
         }
         Ok(values)
     }
+}
+
+fn scope_conditions(kind: RecordKind) -> String {
+    format!("{} AND {}", visible("r", kind), readable("r"))
 }
 
 // Equal weight multisets must tie regardless of query term order.

@@ -4,11 +4,13 @@ use std::cmp::Reverse;
 
 use rusqlite::{OptionalExtension, named_params};
 
+#[cfg(test)]
+use crate::Error;
 use crate::FindHit;
 use crate::cancel::Cancel;
 use crate::cursor::{PageKey, ordered_by};
 use crate::db::{self, Core, Reader};
-use crate::error::{Error, Invalid, InvalidReason, Result};
+use crate::error::{Invalid, InvalidReason, Result};
 use crate::ids::ScopeId;
 use crate::search::{SearchRef, neighbors_sql, record_table, require_membership, visible_at};
 use crate::types::{DEFAULT_LIMIT, RecordKind, checked_limit};
@@ -98,12 +100,7 @@ impl Core {
             .transpose()?;
         let fingerprint = cursor::fingerprint(input, kinds);
         if let Some(cursor) = &cursor {
-            if cursor.requested_at != input.known_at {
-                return Err(Error::KnownAtMismatch);
-            }
-            if cursor.fingerprint != fingerprint {
-                return Err(Error::InvalidCursor);
-            }
+            cursor.validate_input(input.known_at, fingerprint)?;
         }
 
         self.read(cancel, |reader| {
@@ -154,6 +151,7 @@ impl Core {
                     cursor::Cursor {
                         requested_at: input.known_at,
                         known_at,
+                        memory_max: None,
                         last: keys[limit as usize - 1],
                         restore_id: state.restore_id,
                         fingerprint,

@@ -294,7 +294,10 @@ impl HttpGenerator {
         } else {
             let result = &v["result"];
             let kind = result["type"].as_str();
-            let code = result["error"]["error"]["type"].as_str().or(kind);
+            let code = result["error"]["error"]["type"]
+                .as_str()
+                .or(result["error"]["type"].as_str())
+                .or(kind);
             (
                 &result["message"],
                 None,
@@ -303,6 +306,22 @@ impl HttpGenerator {
             )
         };
         let usage = || reply_usage(format, body);
+        if matches!(status, Some(401 | 403))
+            || [
+                code,
+                body["error"]["type"].as_str(),
+                v["error"]["type"].as_str(),
+            ]
+            .into_iter()
+            .any(|kind| {
+                matches!(
+                    kind,
+                    Some("authentication_error" | "permission_error" | "invalid_api_key")
+                )
+            })
+        {
+            return Err(BatchItemError::Authentication { usage: usage() });
+        }
         let end = match code {
             Some("batch_cancelled" | "canceled" | "cancelled") => Some(BatchItemEnd::Cancelled),
             Some("batch_expired" | "expired") => Some(BatchItemEnd::Expired),
@@ -512,53 +531,7 @@ impl BatchGenerator for HttpGenerator {
             }) if !self.openai() => return Ok(BatchResults::Expired),
             result => result?,
         };
-        let BatchState::Ended(_) = self.state(&v)? else {
-            return Err(INVALID.into());
-        };
-        let mut urls = Vec::new();
-        if self.openai() {
-            for key in ["output_file_id", "error_file_id"] {
-                if let Some(id) = optional_file_id(&v, key)? {
-                    urls.push(self.file_url(id, true)?);
-                }
-            }
-        } else if let Some(url) = anthropic_results_url(&v)? {
-            urls.push(url);
-        } else {
-            return Ok(BatchResults::Expired);
-        }
-        let mut seen = HashSet::new();
-        let mut collected = BatchResults::Complete;
-        let mut malformed = false;
-        for url in urls {
-            match self.stream(&url, cancel, |line| {
-                let v: Value = serde_json::from_slice(line).map_err(|_| INVALID)?;
-                let Some((sub, request_id)) = ids(&v["custom_id"]) else {
-                    malformed = true;
-                    return Ok(ControlFlow::Continue(()));
-                };
-                if sub != r.submission || !seen.insert(request_id) {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                Ok(sink(BatchResult {
-                    request_id,
-                    outcome: self.parse_item(&v),
-                }))
-            }) {
-                Ok(LineEnd::Eof) => {}
-                Ok(LineEnd::Stopped) => return Ok(BatchResults::Stopped),
-                Ok(LineEnd::TooLong) => return Err(INVALID.into()),
-                Err(ApiError {
-                    kind: ApiErrorKind::HttpStatus(404 | 410),
-                    ..
-                }) => collected = BatchResults::Expired,
-                Err(e) => return Err(e),
-            }
-        }
-        if malformed {
-            return Err(INVALID.into());
-        }
-        Ok(collected)
+        self.collect_results(r, &v, sink, |url, visit| self.stream(url, cancel, visit))
     }
     fn cancel_batch(&self, r: &BatchReceipt, cancel: &Cancel) -> Result<(), ApiError> {
         let url = self.batch_url(&format!("{}/cancel", self.receipt_path(r)?));
@@ -601,5 +574,73 @@ impl BatchGenerator for HttpGenerator {
             self.remove(&url, cancel)?;
         }
         Ok(())
+    }
+}
+
+impl HttpGenerator {
+    fn collect_results(
+        &self,
+        r: &BatchReceipt,
+        v: &Value,
+        sink: &mut dyn FnMut(BatchResult) -> ControlFlow<()>,
+        mut stream: impl FnMut(
+            &Url,
+            &mut dyn FnMut(&[u8]) -> Result<ControlFlow<()>, ApiErrorKind>,
+        ) -> Result<LineEnd, ApiError>,
+    ) -> Result<BatchResults, ApiError> {
+        let BatchState::Ended(_) = self.state(v)? else {
+            return Err(INVALID.into());
+        };
+        let mut urls = Vec::new();
+        let mut malformed = false;
+        if self.openai() {
+            malformed = v["request_counts"]["completed"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+                && v["output_file_id"].is_null();
+            for key in ["output_file_id", "error_file_id"] {
+                if let Some(id) = optional_file_id(v, key)? {
+                    urls.push(self.file_url(id, true)?);
+                }
+            }
+        } else if let Some(url) = anthropic_results_url(v)? {
+            urls.push(url);
+        } else {
+            return Ok(BatchResults::Expired);
+        }
+        let mut seen = HashSet::new();
+        let mut collected = BatchResults::Complete;
+        for url in urls {
+            match stream(&url, &mut |line| {
+                let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                    malformed = true;
+                    return Ok(ControlFlow::Continue(()));
+                };
+                let Some((sub, request_id)) = ids(&v["custom_id"]) else {
+                    malformed = true;
+                    return Ok(ControlFlow::Continue(()));
+                };
+                if sub != r.submission || !seen.insert(request_id) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                Ok(sink(BatchResult {
+                    request_id,
+                    outcome: self.parse_item(&v),
+                }))
+            }) {
+                Ok(LineEnd::Eof) => {}
+                Ok(LineEnd::Stopped) => return Ok(BatchResults::Stopped),
+                Ok(LineEnd::TooLong) => return Err(INVALID.into()),
+                Err(ApiError {
+                    kind: ApiErrorKind::HttpStatus(404 | 410),
+                    ..
+                }) => collected = BatchResults::Expired,
+                Err(e) => return Err(e),
+            }
+        }
+        if malformed {
+            return Err(INVALID.into());
+        }
+        Ok(collected)
     }
 }

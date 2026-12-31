@@ -25,7 +25,6 @@ pub(super) fn index(w: &Writer<'_>, chunk: i64) -> Result<u32> {
 pub(super) enum Split {
     Ready,
     InUse,
-    Discarded,
 }
 
 pub(super) const ACTIVE_GROUP_REQUEST: &str =
@@ -34,63 +33,125 @@ pub(super) const ACTIVE_GROUP_REQUEST: &str =
 
 /// Stage-specific limits may differ even for the same model.
 pub(super) fn ensure(w: &Writer<'_>, t: &Ticket, group: GroupId) -> Result<Split> {
-    let existing = w
-        .query_row(
-            "SELECT max_input_row_id, input_limit_bytes
-            FROM extraction_draft
-            WHERE scope_id=? AND group_id=?",
-            params![t.scope_id, group],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)),
-        )
-        .optional()?;
-    let mut retained_draft = false;
-    if let Some((_, limit)) = existing {
-        let split = w
-            .prepare_cached(
-                "SELECT 1 FROM extraction_chunk WHERE scope_id=? AND group_id=? AND stage=?",
-            )?
-            .exists(params![t.scope_id, group, t.stage.as_str()])?;
-        if split && limit == t.input_limit_bytes {
-            return Ok(Split::Ready);
-        }
+    // The column is positive. Even the Markdown header exceeds one byte.
+    let capacity = t.markdown_limit().max(1) as u32;
+    let existing = w.query_row(
+        "SELECT max_input_row_id, input_limit_bytes,
+                EXISTS(SELECT 1 FROM extraction_chunk WHERE scope_id=?1 AND group_id=?2 AND stage=?3)
+         FROM extraction_draft WHERE scope_id=?1 AND group_id=?2",
+        params![t.scope_id, group, t.stage.as_str()],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, bool>(2)?)),
+    ).optional()?;
+    if let Some((end, limit, split)) = existing {
         if split {
+            if limit <= capacity {
+                return Ok(Split::Ready);
+            }
+            // Older drafts stored the total budget. Check the actual pending inputs
+            // before changing any boundaries, even when the stored limit is larger.
+            if !resize(w, t, group, end)? {
+                return Ok(Split::InUse);
+            }
+        } else {
+            split_input(w, t, group, end, 0)?;
+        }
+        w.execute(
+            "UPDATE extraction_draft SET input_limit_bytes=? WHERE scope_id=? AND group_id=?",
+            params![capacity, t.scope_id, group],
+        )?;
+    } else {
+        let end = w.query_row("SELECT max(row_id) FROM memory_input", [], |r| r.get(0))?;
+        w.execute(
+            "INSERT INTO extraction_draft(scope_id, group_id, max_input_row_id, phase, input_limit_bytes)
+             VALUES (?,?,?,'plan',?)",
+            params![t.scope_id, group, end, capacity],
+        )?;
+        split_input(w, t, group, end, 0)?;
+    }
+    Ok(Split::Ready)
+}
+
+fn split_input(w: &Writer<'_>, t: &Ticket, group: GroupId, end: i64, index: u32) -> Result<u32> {
+    match t.stage {
+        Stage::Plan => plan::split_round(w, t, group, end, index),
+        Stage::Contents => contents::split_round(w, t, group, index),
+        Stage::Entity => Err(crate::Error::Corrupt("extraction stage")),
+    }
+}
+
+fn resize(w: &Writer<'_>, t: &Ticket, group: GroupId, end: i64) -> Result<bool> {
+    let mut ticket = t.clone();
+    let mut chunks = Vec::new();
+    let mut select = w.prepare_cached(
+        "SELECT chunk_row_id, chunk_index, status='pending' FROM extraction_chunk
+         WHERE scope_id=? AND group_id=? AND stage=? ORDER BY chunk_index",
+    )?;
+    let mut rows = select.query(params![t.scope_id, group, t.stage.as_str()])?;
+    while let Some(row) = rows.next()? {
+        w.check()?;
+        let id = row.get(0)?;
+        let pending: bool = row.get(2)?;
+        ticket.chunk = Some(id);
+        let split = pending
+            && super::rebuild(&super::ReadView::Writer(w), &ticket)?
+                .ok_or(crate::Error::Corrupt("missing extraction chunk"))?
+                .input
+                .is_none();
+        if chunks.is_empty() {
+            if !split {
+                continue;
+            }
             if w.prepare_cached(ACTIVE_GROUP_REQUEST)?
                 .exists(params![t.scope_id, t.target_key])?
             {
-                return Ok(Split::InUse);
+                return Ok(false);
             }
-            crate::delete::discard_extraction(w, t.scope_id, group)?;
-            if t.stage == Stage::Contents {
-                return Ok(Split::Discarded);
-            }
+        }
+        chunks.push((id, row.get::<_, u32>(1)?, pending, split));
+    }
+    let Some(&(_, mut next, ..)) = chunks.first() else {
+        return Ok(true);
+    };
+
+    // Park the old indices beyond the u32 range until their replacements are
+    // assigned in reading order. Completed chunks can occur anywhere in a batch.
+    w.execute(
+        "UPDATE extraction_chunk SET chunk_index=chunk_index+?
+         WHERE scope_id=? AND group_id=? AND stage=? AND chunk_index>=?",
+        params![
+            i64::from(u32::MAX) + 1,
+            t.scope_id,
+            group,
+            t.stage.as_str(),
+            next
+        ],
+    )?;
+    let mut moved = Vec::new();
+    for (id, old, pending, split) in chunks {
+        w.check()?;
+        if split {
+            ticket.chunk = Some(id);
+            next = split_input(w, &ticket, group, end, next)?;
+            w.execute("DELETE FROM extraction_chunk WHERE chunk_row_id=?", [id])?;
         } else {
-            retained_draft = true;
             w.execute(
-                "UPDATE extraction_draft SET input_limit_bytes=? WHERE scope_id=? AND group_id=?",
-                params![t.input_limit_bytes, t.scope_id, group],
+                "UPDATE extraction_chunk SET chunk_index=? WHERE chunk_row_id=?",
+                params![next, id],
             )?;
-        }
-    }
-    match t.stage {
-        Stage::Plan => {
-            // Re-splitting a round keeps the input cutoff used for its quiet period.
-            let end = match existing {
-                Some((end, _)) => end,
-                None => w.query_row("SELECT max(row_id) FROM memory_input", [], |r| r.get(0))?,
-            };
-            if !retained_draft {
-                w.execute(
-                    "INSERT INTO extraction_draft(scope_id, group_id, max_input_row_id, phase, input_limit_bytes)
-                     VALUES (?,?,?,'plan',?)",
-                    params![t.scope_id, group, end, t.input_limit_bytes],
-                )?;
+            if t.stage == Stage::Plan && !pending && old != next {
+                moved.push((old, next));
             }
-            plan::split_round(w, t, group, end)?;
+            next += 1;
         }
-        Stage::Contents => contents::split_round(w, t, group)?,
-        Stage::Entity => return Err(crate::Error::Corrupt("extraction stage")),
     }
-    Ok(Split::Ready)
+    // Splits only move later chunks to the right. Update their Claims right to left.
+    for (old, new) in moved.into_iter().rev() {
+        w.execute(
+            "UPDATE claim SET chunk_index=? WHERE scope_id=? AND group_id=? AND known_from IS NULL AND chunk_index=?",
+            params![new, t.scope_id, group, old],
+        )?;
+    }
+    Ok(true)
 }
 
 pub(super) fn finish(

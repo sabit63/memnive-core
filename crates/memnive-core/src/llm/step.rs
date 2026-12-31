@@ -261,6 +261,19 @@ struct Step<'a> {
 }
 
 impl Step<'_> {
+    // Admission runs outside the transaction and can invalidate the lease.
+    fn still_active(&self, id: RequestId) -> Result<bool> {
+        let active = self.core.read(self.cancel, |reader| {
+            Ok(reader.prepare_cached(
+                "SELECT 1 FROM llm_request WHERE request_id=? AND status='active' AND expires_at>?",
+            )?.exists(rusqlite::params![id, system_now_ms()])?)
+        });
+        if active.is_err() {
+            self.core.cancel_llm_request(id, &self.finish)?;
+        }
+        active
+    }
+
     // None means the reply was rejected below the limit. Lease the same work again.
     fn attempt(
         &mut self,
@@ -283,6 +296,9 @@ impl Step<'_> {
                 .mark_step_failed(id, LlmMarkReason::InputTooLarge, &self.finish)
                 .map(Some);
         };
+        if !self.still_active(id)? {
+            return Ok(Some(LlmStepOutcome::Stale));
+        }
         let (mut reply, mut recorded) =
             self.generate(&work, generator_id, &request, work.call_id)?;
         let mut rejected_status = None;
@@ -297,6 +313,9 @@ impl Step<'_> {
             // Change only the input. A stage-wide schema or settings error
             // must also fail the check and leave the work pending.
             request.input = PROBE_TEXT.to_owned();
+            if !self.still_active(id)? {
+                return Ok(Some(LlmStepOutcome::Stale));
+            }
             let (probe, usage) = self.generate(&work, generator_id, &request, CallId::random())?;
             reply = probe.map_err(|_| original);
             recorded = usage;

@@ -5,10 +5,10 @@
 //! request when the flag is raised or the timeout passes closes it.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Method, StatusCode};
 use tokio::runtime::Runtime;
 use url::Url;
 
@@ -146,7 +146,7 @@ async fn send(
     }
     let request = authorize(request, auth)?;
     let mut response = request.send().await.map_err(|_| ApiErrorKind::Connection)?;
-    validate(&response, limit)?;
+    validate(&Method::POST, &response, limit)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -181,14 +181,26 @@ fn authorize(
     Ok(request)
 }
 
-fn validate(response: &reqwest::Response, limit: usize) -> Result<(), ApiErrorKind> {
-    let status = response.status();
+fn validate_status(method: &Method, status: StatusCode) -> Result<(), ApiErrorKind> {
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Err(ApiErrorKind::Authentication);
+    }
+    // Every GET requests the complete resource.
+    if method == Method::GET && status == StatusCode::PARTIAL_CONTENT {
+        return Err(ApiErrorKind::InvalidResponse);
     }
     if !status.is_success() {
         return Err(ApiErrorKind::HttpStatus(status.as_u16()));
     }
+    Ok(())
+}
+
+fn validate(
+    method: &Method,
+    response: &reqwest::Response,
+    limit: usize,
+) -> Result<(), ApiErrorKind> {
+    validate_status(method, response.status())?;
     if compressed(response)
         || response
             .content_length()
@@ -242,7 +254,7 @@ pub(super) enum LineEnd {
 /// A bounded response reader. The runtime is entered only while receiving bytes.
 pub(super) struct Body {
     response: reqwest::Response,
-    deadline: std::time::Instant,
+    deadline: Instant,
     remaining: usize,
 }
 
@@ -255,13 +267,14 @@ impl Body {
         header_timeout: Duration,
         total_timeout: Duration,
     ) -> Result<Self, ApiErrorKind> {
-        let deadline = std::time::Instant::now() + total_timeout;
-        let response = receive(
-            cancel,
-            header_timeout.min(total_timeout),
-            authorize(request, auth)?.send(),
-        )?;
-        validate(&response, limit)?;
+        let deadline = Instant::now() + total_timeout;
+        let (client, request) = authorize(request, auth)?.build_split();
+        let request = request.map_err(|_| ApiErrorKind::Connection)?;
+        let method = request.method().clone();
+        let response = receive(cancel, header_timeout.min(total_timeout), async {
+            client.execute(request).await
+        })?;
+        validate(&method, &response, limit)?;
         check_cancel(cancel)?;
         Ok(Self {
             response,
@@ -274,7 +287,7 @@ impl Body {
         const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
         let timeout = self
             .deadline
-            .saturating_duration_since(std::time::Instant::now())
+            .saturating_duration_since(Instant::now())
             .min(READ_IDLE_TIMEOUT);
         let chunk = receive(cancel, timeout, self.response.chunk())?;
         if let Some(bytes) = &chunk {
@@ -302,12 +315,6 @@ impl Body {
         mut sink: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, ApiErrorKind>,
     ) -> Result<LineEnd, ApiErrorKind> {
         const LINE_LIMIT: usize = 16 * 1024 * 1024;
-        let mut deliver = |line: &[u8]| {
-            check_cancel(cancel)?;
-            let flow = sink(line);
-            check_cancel(cancel)?;
-            flow
-        };
         let mut line = Vec::new();
         while let Some(chunk) = self.chunk(cancel)? {
             for part in chunk.as_ref().split_inclusive(|b| *b == b'\n') {
@@ -320,7 +327,7 @@ impl Body {
                     if payload.len() > LINE_LIMIT {
                         return Ok(LineEnd::TooLong);
                     }
-                    if deliver(payload)?.is_break() {
+                    if deliver_line(cancel, &mut self.deadline, || sink(payload))?.is_break() {
                         return Ok(LineEnd::Stopped);
                     }
                     line.clear();
@@ -332,13 +339,27 @@ impl Body {
         }
         if !line.is_empty() {
             // A complete final JSON value may omit the optional trailing newline.
-            if deliver(&line)?.is_break() {
+            if deliver_line(cancel, &mut self.deadline, || sink(&line))?.is_break() {
                 return Ok(LineEnd::Stopped);
             }
         }
         check_cancel(cancel)?;
         Ok(LineEnd::Eof)
     }
+}
+
+// Preserve the remaining transfer budget across synchronous delivery.
+fn deliver_line(
+    cancel: &Cancel,
+    deadline: &mut Instant,
+    deliver: impl FnOnce() -> Result<std::ops::ControlFlow<()>, ApiErrorKind>,
+) -> Result<std::ops::ControlFlow<()>, ApiErrorKind> {
+    check_cancel(cancel)?;
+    let started = Instant::now();
+    let flow = deliver();
+    *deadline += started.elapsed();
+    check_cancel(cancel)?;
+    flow
 }
 
 /// Whether the response names a content coding other than `identity`.

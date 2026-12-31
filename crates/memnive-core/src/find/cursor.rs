@@ -1,48 +1,9 @@
-use crate::cursor::{PageKey, deserialize_restore_id, serialize_restore_id};
-use serde::{Deserialize, Serialize};
-
 use super::FindInput;
 use crate::cancel::Cancel;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::hash::FieldHasher;
-use crate::types::RecordKind;
 
-const PREFIX: &str = "find:";
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Cursor {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub(super) requested_at: Option<i64>,
-    pub(super) known_at: i64,
-    pub(super) memory_max: i64,
-    pub(super) last: PageKey,
-    #[serde(
-        serialize_with = "serialize_restore_id",
-        deserialize_with = "deserialize_restore_id"
-    )]
-    pub(super) restore_id: [u8; 16],
-    pub(super) fingerprint: [u8; 32],
-}
-
-impl Cursor {
-    pub(super) fn decode(encoded: &str) -> Result<Self> {
-        let cursor: Self = crate::cursor::decode(PREFIX, encoded)?;
-        let kind = cursor
-            .last
-            .validate_for_cursor(cursor.known_at, cursor.requested_at)?;
-        if cursor.memory_max < 0
-            || (kind == RecordKind::Memory && cursor.last.row_id > cursor.memory_max)
-        {
-            return Err(Error::InvalidCursor);
-        }
-        Ok(cursor)
-    }
-
-    pub(super) fn encode(&self) -> Result<String> {
-        crate::cursor::encode(PREFIX, self)
-    }
-}
+pub(super) type Cursor = crate::cursor::RecordCursor<true>;
 
 pub(super) fn fingerprint(input: &FindInput, cancel: &Cancel) -> Result<[u8; 32]> {
     cancel.check()?;

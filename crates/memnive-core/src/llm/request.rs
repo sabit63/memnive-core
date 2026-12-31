@@ -75,7 +75,7 @@ pub(crate) fn invalidate_scope(w: &Writer<'_>, scope: ScopeId) -> Result<()> {
     Ok(())
 }
 
-fn scopes(scope_ids: &[ScopeId]) -> Vec<ScopeId> {
+pub(super) fn scopes(scope_ids: &[ScopeId]) -> Vec<ScopeId> {
     let mut scopes = scope_ids.to_vec();
     scopes.sort_unstable();
     scopes.dedup();
@@ -185,11 +185,10 @@ fn lease_listed(
     lifetime: LeaseLifetime,
     work_list: Vec<LlmWork>,
     leased: &mut LeasedLlmRequests,
-) -> Result<bool> {
+) -> Result<()> {
     let stage = spec.query.stage();
     let reader = w.reader();
     let now = lifetime.created_at;
-    let mut discarded = false;
     for work in work_list {
         w.check()?;
         let mut t = Ticket {
@@ -214,15 +213,10 @@ fn lease_listed(
         if leased.requests.len() >= spec.limit as usize {
             break;
         }
-        if let Some(group) = t.target_key.group() {
-            match chunks::ensure(w, &t, group)? {
-                chunks::Split::Ready => {}
-                chunks::Split::InUse => continue,
-                chunks::Split::Discarded => {
-                    discarded = true;
-                    continue;
-                }
-            }
+        if let Some(group) = t.target_key.group()
+            && chunks::ensure(w, &t, group)? == chunks::Split::InUse
+        {
+            continue;
         }
         for (chunk, index, count) in chunk_indices(
             &reader,
@@ -256,7 +250,7 @@ fn lease_listed(
             }
         }
     }
-    Ok(discarded)
+    Ok(())
 }
 
 impl Core {
@@ -312,16 +306,7 @@ impl Core {
                 waiting_for_vectors: list.waiting_for_vectors,
                 next_ready_at: None,
             };
-            let mut work_list = list.work;
-            loop {
-                let discarded = lease_listed(w, spec, lifetime, work_list, &mut leased)?;
-                if !discarded || leased.requests.len() == spec.limit as usize {
-                    break;
-                }
-                // A discarded Contents draft has returned to Plan. The next
-                // page can now include work beyond the original list limit.
-                work_list = list_work(&w.reader(), spec.query, &scopes, listed_limit, kind)?.work;
-            }
+            lease_listed(w, spec, lifetime, list.work, &mut leased)?;
             Ok(leased)
         })
     }

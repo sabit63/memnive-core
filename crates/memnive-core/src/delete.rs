@@ -21,7 +21,6 @@ pub struct RebuiltConversations {
 }
 
 mod forget;
-pub(crate) use forget::discard_extraction;
 mod records;
 pub(crate) mod scopes;
 

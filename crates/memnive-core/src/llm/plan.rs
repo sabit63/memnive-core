@@ -225,7 +225,17 @@ struct Entry<'a> {
     observed_at: Option<String>,
 }
 
-impl Entry<'_> {
+impl<'m> Entry<'m> {
+    fn new(memory: &'m Memory, position: usize, start_byte: usize, start_char: usize) -> Self {
+        Self {
+            memory,
+            id: format!("m{}", position + 1),
+            start_byte,
+            start_char,
+            observed_at: memory.observed_at(),
+        }
+    }
+
     fn view<'a>(&'a self, text: &'a str) -> MemoryView<'a> {
         let continues_after = self.start_byte + text.len() < self.memory.body.len();
         let continues_before = self.start_byte != 0;
@@ -254,17 +264,6 @@ impl Chunk {
                 memories: Vec::new(),
             },
             spans: Vec::new(),
-        }
-    }
-
-    fn entry<'a>(&self, memory: &'a Memory, start_byte: usize, start_char: usize) -> Entry<'a> {
-        let number = self.spans.len() + 1;
-        Entry {
-            memory,
-            id: format!("m{number}"),
-            start_byte,
-            start_char,
-            observed_at: memory.observed_at(),
         }
     }
 
@@ -305,7 +304,7 @@ pub(super) fn prepare(db: &ReadView<'_>, ticket: &Ticket) -> Result<Option<Rebui
 
 // One branch for each way of naming a group, as in `group_memory_rows`.
 // Each branch reads in time order from its index and the compound ORDER BY
-// merges them, so no body is sorted and the read stops at the chunk limit.
+// merges them without sorting bodies or restarting for each fragment.
 macro_rules! chunk_rows {
     ($group:literal) => {
         concat!(
@@ -315,11 +314,7 @@ macro_rules! chunk_rows {
              WHERE ",
             $group,
             " AND m.row_id <= ?3
-               AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)
-               AND (?4 = 0 OR (coalesce(m.occurred_at, m.saved_at), m.row_id) >
-                              (SELECT coalesce(occurred_at, saved_at), row_id
-                               FROM memory_input WHERE row_id = ?4)
-                    OR (m.row_id = ?4 AND length(m.body) > ?5))"
+               AND NOT EXISTS (SELECT 1 FROM extraction_done e WHERE e.input_row_id = m.row_id)"
         )
     };
 }
@@ -330,59 +325,6 @@ pub(super) const READ_CHUNK_SQL: &str = concat!(
     chunk_rows!("m.scope_id = ?1 AND m.conversation_id IS NULL AND m.input_id = ?2"),
     " ORDER BY at, row_id"
 );
-
-fn read_chunk(
-    db: &ReadView<'_>,
-    scope: ScopeId,
-    group: GroupId,
-    max_row: i64,
-    (read_row, read_char): (i64, usize),
-    chunk: &mut Chunk,
-    limit: usize,
-) -> Result<bool> {
-    let mut statement = db.prepare_cached(READ_CHUNK_SQL)?;
-    let rows = statement.query_map(
-        params![scope, group, max_row, read_row, read_char as i64],
-        Memory::read,
-    )?;
-    let mut available = limit.saturating_sub(markdown::TITLE.len() + MEMORIES_HEADING.len());
-    for memory in rows {
-        db.check()?;
-        let memory = memory?;
-        let start = if memory.row == read_row { read_char } else { 0 };
-        let (from, _) = scalar_range(&memory.body, start, start)
-            .ok_or(Error::Corrupt("extraction read position"))?;
-        let entry = chunk.entry(&memory, from, start);
-        let remaining = &memory.body[from..];
-        if remaining.len() <= available {
-            let bytes = entry.view(remaining).markdown_bytes();
-            if bytes <= available {
-                available -= bytes;
-                chunk.push(entry, remaining);
-                continue;
-            }
-        }
-        if !chunk.spans.is_empty() {
-            return Ok(false);
-        }
-
-        let piece = first_piece(remaining, |text| {
-            db.check().is_ok()
-                && text.len() <= available
-                && entry.view(text).markdown_bytes() <= available
-        });
-        db.check()?;
-        let Some(piece) = piece else {
-            if remaining.is_empty() {
-                return Err(Error::Corrupt("empty Memory split"));
-            }
-            return Ok(false);
-        };
-        chunk.push(entry, piece);
-        return Ok(false);
-    }
-    Ok(true)
-}
 
 pub(super) fn save(
     writer: &Writer<'_>,
@@ -672,59 +614,104 @@ fn absolute(
     })
 }
 
-/// Fixes the complete set of Memory ranges before any provider call.
-pub(super) fn split_round(w: &Writer<'_>, t: &Ticket, group: GroupId, max: i64) -> Result<()> {
-    let db = ReadView::Writer(w);
-    let mut cursor = (0, 0);
-    for index in 0u32.. {
-        let mut chunk = Chunk::new();
-        let done = read_chunk(
-            &db,
-            t.scope_id,
-            group,
-            max,
-            cursor,
-            &mut chunk,
-            t.markdown_limit(),
-        )?;
-        let oversized = chunk.spans.is_empty();
-        if oversized && done {
-            break;
-        }
-        let id = super::chunks::insert(w, t, group, index)?;
-        if oversized {
-            let memory = w.query_row(
-                READ_CHUNK_SQL,
-                params![t.scope_id, group, max, cursor.0, cursor.1 as i64],
-                Memory::read,
-            )?;
-            let end = scalar_len(&memory.body);
-            let start = if cursor.0 == memory.row { cursor.1 } else { 0 };
-            w.execute(
-                "INSERT INTO extraction_chunk_memory VALUES (?,0,?,?,?)",
-                params![id, memory.row, start as i64, end as i64],
-            )?;
-            cursor = (memory.row, end);
+const STORED_MEMORIES: &str =
+    "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.owner, m.body, m.occurred_at,
+            m.saved_time_zone, i.start_char, i.end_char
+            FROM extraction_chunk_memory i
+            JOIN memory_input m ON m.row_id=i.input_row_id
+            WHERE i.chunk_row_id=?
+            ORDER BY i.position";
+
+fn stored_range(row: &Row<'_>, body: &str) -> Result<(usize, usize, usize)> {
+    let start = row.get::<_, u32>(8)? as usize;
+    let end = row.get::<_, u32>(9)? as usize;
+    let (a, b) = scalar_range(body, start, end).ok_or(Error::Corrupt("plan Memory range"))?;
+    Ok((a, b, start))
+}
+
+/// Split the original round or just one oversized pending chunk.
+pub(super) fn split_round(
+    w: &Writer<'_>,
+    t: &Ticket,
+    group: GroupId,
+    max: i64,
+    mut index: u32,
+) -> Result<u32> {
+    let capacity = t
+        .markdown_limit()
+        .saturating_sub(markdown::TITLE.len() + MEMORIES_HEADING.len());
+    let mut available = capacity;
+    let mut position = 0;
+    let mut chunk = None;
+    let mut statement = w.prepare_cached(if t.chunk.is_some() {
+        STORED_MEMORIES
+    } else {
+        READ_CHUNK_SQL
+    })?;
+    let mut rows = match t.chunk {
+        Some(id) => statement.query([id])?,
+        None => statement.query(params![t.scope_id, group, max])?,
+    };
+    let mut insert = w.prepare_cached("INSERT INTO extraction_chunk_memory VALUES (?,?,?,?,?)")?;
+
+    // Walk each body once, keeping both offsets so no prefix is decoded again.
+    while let Some(row) = rows.next()? {
+        let memory = Memory::read(row)?;
+        let (mut byte, stop, mut start) = if t.chunk.is_some() {
+            stored_range(row, &memory.body)?
         } else {
-            for (position, span) in chunk.spans.iter().enumerate() {
-                w.execute(
-                    "INSERT INTO extraction_chunk_memory VALUES (?,?,?,?,?)",
-                    params![
-                        id,
-                        position as i64,
-                        span.row,
-                        span.start as i64,
-                        span.end as i64
-                    ],
-                )?;
-                cursor = (span.row, span.end);
+            (0, memory.body.len(), 0)
+        };
+        loop {
+            w.check()?;
+            let remaining = &memory.body[byte..stop];
+            let entry = Entry::new(&memory, position, byte, start);
+            let size =
+                (remaining.len() <= available).then(|| entry.view(remaining).markdown_bytes());
+            let (piece, used) = if let Some(size) = size.filter(|&size| size <= available) {
+                (remaining, size)
+            } else if chunk.is_some() {
+                // Only split a Memory if it cannot fit a fresh chunk by itself.
+                chunk = None;
+                available = capacity;
+                position = 0;
+                continue;
+            } else {
+                let piece = first_piece(remaining, |text| {
+                    w.check().is_ok()
+                        && text.len() <= available
+                        && entry.view(text).markdown_bytes() <= available
+                });
+                w.check()?;
+                // Keep an unsplittable remainder as a standalone oversized ticket.
+                (piece.unwrap_or(remaining), capacity)
+            };
+            let id = if let Some(id) = chunk {
+                id
+            } else {
+                let id = super::chunks::insert(w, t, group, index)?;
+                index += 1;
+                chunk = Some(id);
+                id
+            };
+            let end = start + scalar_len(piece);
+            insert.execute(params![
+                id,
+                position as i64,
+                memory.row,
+                start as i64,
+                end as i64
+            ])?;
+            position += 1;
+            available -= used;
+            byte += piece.len();
+            start = end;
+            if byte == stop {
+                break;
             }
         }
-        if done {
-            break;
-        }
     }
-    Ok(())
+    Ok(index)
 }
 
 fn prepare_stored(
@@ -749,26 +736,16 @@ fn prepare_stored(
     else {
         return Ok(None);
     };
-    let mut q = db.prepare_cached(
-        "SELECT m.row_id, m.scope_id, m.input_id, m.content_hash, m.owner, m.body, m.occurred_at,
-            m.saved_time_zone, i.start_char, i.end_char
-            FROM extraction_chunk_memory i
-            JOIN memory_input m ON m.row_id=i.input_row_id
-            WHERE i.chunk_row_id=?
-            ORDER BY i.position",
-    )?;
+    let mut q = db.prepare_cached(STORED_MEMORIES)?;
     let mut rows = q.query([id])?;
     let mut chunk = Chunk::new();
     let mut hash = input_hasher(t, &prompt::for_stage(t.stage).fingerprint());
     while let Some(row) = rows.next()? {
         db.check()?;
         let memory = Memory::read(row)?;
-        let start = row.get::<_, u32>(8)? as usize;
-        let end = row.get::<_, u32>(9)? as usize;
-        let (a, b) =
-            scalar_range(&memory.body, start, end).ok_or(Error::Corrupt("plan Memory range"))?;
+        let (a, b, start) = stored_range(row, &memory.body)?;
         let text = &memory.body[a..b];
-        let entry = chunk.entry(&memory, a, start);
+        let entry = Entry::new(&memory, chunk.spans.len(), a, start);
         chunk.push(entry, text);
         hash.optional(memory.speaker.as_deref().map(str::as_bytes));
     }

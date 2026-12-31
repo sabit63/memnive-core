@@ -42,12 +42,12 @@ pub const DEFAULT_SIMILARITY: f64 = 0.78;
 /// Corpus-aware lexical relevance filter for Memory searches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LexicalFilter {
-    /// Minimum fraction of query terms that must match via selective terms in one passage
+    /// Minimum fraction of observed query terms that must match via selective terms in one passage
     /// (in `0.0..=1.0`).
     pub min_coverage: f64,
     /// Maximum leave-one-out corpus prevalence `(df - 1) / (N - 1)` for a matched term
-    /// to count as selective (in `0.0..=1.0`). Terms matching at most five visible
-    /// Memories (`df <= 5`) always count as selective.
+    /// to count as selective (in `0.0..=1.0`). For at most ten Memories in the
+    /// selected Scopes (`N <= 10`), all observed terms count as selective.
     pub max_prevalence: f64,
 }
 
@@ -609,8 +609,8 @@ impl Core {
     ///
     /// A Memory qualifies if any passage meets [`LexicalFilter::min_coverage`] or its
     /// direct similarity meets [`SearchInput::min_similarity`] (default [`DEFAULT_SIMILARITY`]).
-    /// Prevalence measures how often a term appears in the other Memories visible to
-    /// the lexical search. Filtering preserves [`Core::search`] order and [`SearchHit::lexical`]
+    /// Prevalence counts all Memories in the selected Scopes at `known_at`, before
+    /// candidate restrictions. Filtering preserves [`Core::search`] order and [`SearchHit::lexical`]
     /// and precedes the candidate count and result limit.
     ///
     /// # Errors

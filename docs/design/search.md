@@ -250,9 +250,9 @@ fused = base_rrf + contribution
 
 頻出語だけの一致を除きたい場合は、`Core::search_relevant_memories` に `SearchInput` と `LexicalFilter { min_coverage, max_prevalence }` を渡します。`scope.kinds` は原文（`RecordKind::Memory`）のみを指定します。`scope.kinds` が空または他の種類を含む場合や、どちらかのしきい値が非有限または `0..=1` の範囲外の場合は `Invalid` です。
 
-1. **母数**: 読取り Scope 全体で字句検索の対象となる原文数を `N`、そのうち検索語 `t` が 1 回以上現れる原文数を `df(t)` とします。`N` にはどの語にも一致しない原文も含めます。`known_at`・期間・Environment・会話・代表済み原文の条件を適用し、`source_tag`・`known_since` で絞る前に数えます。
-2. **特徴的な語**: 一致した原文自身を除く出現率 `p(t) = (df(t) - 1) / (N - 1)` が `max_prevalence` 以下の語を数えます。`df(t) <= 5` または `N <= 1` なら出現率を問わず数えます。
-3. **文ごとの被覆率**: 重複を除いた検索語の集合を `Q`、同じ 1 文に一致した特徴的な検索語の種類数を `selective_matches` とし、`selective_coverage = selective_matches / |Q|` を求めます。分母には未出の語や頻出語も含めます。IDF で重み付けせず、字句スコアが最高の文以外も判定します。
+1. **母数**: `known_at` 時点の読取り Scope 全体の原文数を `N`、そのうち検索語 `t` が 1 回以上現れる原文数を `df(t)` とします。`N` にはどの語にも一致しない原文も含めます。期間・Environment・会話・代表済み原文・`source_tag`・`known_since` の条件は候補だけに適用します。この集計は被覆率の判定専用で、順位付け用の IDF は通常検索と同じ候補から計算します。
+2. **特徴的な語**: 一致した原文自身を除く出現率 `p(t) = (df(t) - 1) / (N - 1)` が `max_prevalence` 以下の語を数えます。`N <= 10` なら出現率を問わず数えます。
+3. **文ごとの被覆率**: 重複を除いた検索語のうち `df(t) > 0` の語の集合を `Q`、同じ 1 文に一致した特徴的な検索語の種類数を `selective_matches` とし、`selective_coverage = selective_matches / |Q|` を求めます。分母には頻出語を含め、未出語は除きます。全語が未出なら被覆率は 0 とします。IDF で重み付けせず、字句スコアが最高の文以外も判定します。
 
 `Core::search` と同じ候補全体で順位付け・原文の並べ替え・次発言への伝播を済ませ、次のいずれかを満たす原文を残します。
 

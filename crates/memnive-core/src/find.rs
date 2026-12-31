@@ -178,12 +178,7 @@ impl Core {
             .transpose()?;
         let fingerprint = cursor::fingerprint(input, cancel)?;
         if let Some(cursor) = &cursor {
-            if cursor.requested_at != input.known_at {
-                return Err(Error::KnownAtMismatch);
-            }
-            if cursor.fingerprint != fingerprint {
-                return Err(Error::InvalidCursor);
-            }
+            cursor.validate_input(input.known_at, fingerprint)?;
         }
 
         let terms = if let Some(text) = &input.words {
@@ -204,7 +199,10 @@ impl Core {
             let state = db::core_state(reader)?;
             let (known_at, memory_max) = if let Some(cursor) = &cursor {
                 crate::cursor::validate_snapshot(&state, cursor.restore_id, cursor.known_at)?;
-                (cursor.known_at, cursor.memory_max)
+                (
+                    cursor.known_at,
+                    cursor.memory_max.ok_or(Error::InvalidCursor)?,
+                )
             } else {
                 for &scope in &input.scope_ids {
                     reader.check()?;
@@ -245,7 +243,7 @@ impl Core {
                     cursor::Cursor {
                         requested_at: input.known_at,
                         known_at,
-                        memory_max,
+                        memory_max: Some(memory_max),
                         last,
                         restore_id: state.restore_id,
                         fingerprint,

@@ -87,7 +87,7 @@ fn a_lone_memory_passes_even_at_zero_prevalence() {
 }
 
 #[test]
-fn selective_coverage_counts_unseen_terms_and_stays_independent_of_idf() {
+fn selective_coverage_ignores_unseen_terms_and_stays_independent_of_idf() {
     for df in [1, 2] {
         let db = TestDb::new();
         let scope = db.global_scope();
@@ -99,7 +99,7 @@ fn selective_coverage_counts_unseen_terms_and_stays_independent_of_idf() {
             db.search(&long, None, &Cancel::new()).unwrap().candidates,
             df
         );
-        assert_eq!(relevant(&db, &long, FILTER).candidates, 0);
+        assert_eq!(relevant(&db, &long, FILTER).candidates, df);
 
         for query in ["Beacon", "Beaconについて相談"] {
             let request = input(scope, query);
@@ -114,10 +114,10 @@ fn selective_coverage_counts_unseen_terms_and_stays_independent_of_idf() {
         };
         assert_eq!(relevant(&db, &request, filter).candidates, df);
         let stricter = LexicalFilter {
-            min_coverage: 0.51,
+            min_coverage: 1.0,
             ..FILTER
         };
-        assert_eq!(relevant(&db, &request, stricter).candidates, 0);
+        assert_eq!(relevant(&db, &request, stricter).candidates, df);
     }
 }
 
@@ -155,15 +155,15 @@ fn frequent_single_terms_are_rejected_and_rare_topics_survive() {
 }
 
 #[test]
-fn prevalence_exempts_up_to_five_matching_memories() {
+fn prevalence_exempts_populations_up_to_ten() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let request = input(scope, "Beacon");
     for count in 1..=15 {
         let _ = db.memory(scope, "Beacon");
-        if count == 2 || count == 5 {
+        if count <= 10 {
             assert_eq!(relevant(&db, &request, FILTER).hits.len(), count);
-        } else if count == 6 {
+        } else if count == 11 {
             assert_eq!(relevant(&db, &request, FILTER).candidates, 0);
         }
     }
@@ -180,7 +180,7 @@ fn prevalence_exempts_up_to_five_matching_memories() {
 }
 
 #[test]
-fn prevalence_uses_only_the_lexical_population_at_the_requested_time() {
+fn prevalence_counts_the_scope_at_known_at_before_period_filtering() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let other = db.scope("elsewhere");
@@ -198,7 +198,16 @@ fn prevalence_uses_only_the_lexical_population_at_the_requested_time() {
         let _ = save(scope, 10, "unrelated");
     }
     let _ = save(other, 10, "elsewhere");
-    let _ = save(scope, 20, "outside");
+    let _ = save(scope, 20, "Beacon. Beacon.");
+    // Leave only the index entry matching outside the candidate period.
+    db.write(&Cancel::new(), |w| {
+        w.execute(
+            "UPDATE memory_input SET body='outside' WHERE occurred_at=20",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let mut request = input(scope, "Beacon");
     request.known_at = Some(db.last_write_at());
     request.period = Some(Period {
@@ -206,10 +215,14 @@ fn prevalence_uses_only_the_lexical_population_at_the_requested_time() {
         to: Some(20),
     });
     let _ = save(scope, 10, "later");
-    // Six of sixteen documents give exactly 1/3 after leaving one out.
-    assert_eq!(relevant(&db, &request, FILTER).candidates, 6);
+    // Seven of seventeen documents give 6/16, including the out-of-period Memory.
+    let exact = LexicalFilter {
+        max_prevalence: 6.0 / 16.0,
+        ..FILTER
+    };
+    assert_eq!(relevant(&db, &request, exact).candidates, 6);
     let stricter = LexicalFilter {
-        max_prevalence: 0.32,
+        max_prevalence: 5.0 / 16.0,
         ..FILTER
     };
     assert_eq!(relevant(&db, &request, stricter).candidates, 0);
@@ -225,6 +238,9 @@ fn coverage_is_the_best_single_passage_even_when_idf_prefers_another() {
     let _ = db.memory(scope, "red green blue. Beacon. lunar.");
     let _ = db.memory(scope, "red green blue");
     let _ = db.memory(scope, "red green blue");
+    for _ in 0..5 {
+        let _ = db.memory(scope, "red green blue");
+    }
     let request = input(scope, "red green blue Beacon lunar");
     let original = db.search(&request, None, &Cancel::new()).unwrap();
     let expected = original
@@ -272,7 +288,7 @@ fn only_direct_similarity_at_or_above_the_threshold_rescues_weak_coverage() {
         );
         memory
     };
-    let low = save("Beacon low", [0.0, 1.0]);
+    let low = save("Beacon low. project. status.", [0.0, 1.0]);
     let high = save("Beacon high", [3.0, 4.0]);
     let semantic = save("different wording", [1.0, 0.0]);
     let mut request = input(scope, "Beacon project status");
@@ -322,6 +338,9 @@ fn filters_after_ranking_and_before_count_and_limit() {
     for _ in 0..6 {
         let _ = db.memory(scope, "common common common");
     }
+    for _ in 0..3 {
+        let _ = db.memory(scope, "unrelated");
+    }
     let mut request = input(scope, "common Beacon");
     let original = db.search(&request, None, &Cancel::new()).unwrap();
     let filtered = relevant(&db, &request, FILTER);
@@ -356,4 +375,84 @@ fn propagation_alone_only_passes_at_zero_coverage() {
         max_prevalence: 1.0,
     };
     assert_eq!(relevant(&db, &request, permissive), original);
+}
+
+#[test]
+fn conversation_environment_and_representation_only_restrict_candidates() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let conversation_id = ConversationId::random();
+    let environment_id = db.environment("selected");
+    let candidate = db.memory_with(&TestMemory {
+        conversation_id: Some(conversation_id),
+        environment_id,
+        ..TestMemory::new(scope, "common Beacon")
+    });
+    for _ in 0..4 {
+        let other = db.memory(scope, "common");
+        let _ = db.claim(scope, "represented", &[other]);
+    }
+    for _ in 0..6 {
+        let _ = db.memory(scope, "unrelated");
+    }
+    // Even df=5 exceeds the threshold at N=11, including represented Memories.
+    let mut request = input(scope, "common");
+    request.conversations = Some(vec![crate::ScopedConversation {
+        scope_id: scope,
+        conversation_id,
+    }]);
+    assert_eq!(relevant(&db, &request, FILTER).candidates, 0);
+    request.conversations = None;
+    request.environment_ids = Some(vec![environment_id]);
+    let _ = db.claim(scope, "candidate", &[candidate]);
+    request.query = "Beacon".into();
+    assert_eq!(relevant(&db, &request, FILTER).candidates, 0);
+    request.scope.include_represented = true;
+    assert_eq!(relevant(&db, &request, FILTER).candidates, 1);
+    request.query = "common".into();
+    assert_eq!(relevant(&db, &request, FILTER).candidates, 0);
+    request.query = "common Beacon unseen".into();
+    let half = LexicalFilter {
+        min_coverage: 0.5,
+        ..FILTER
+    };
+    let output = relevant(&db, &request, half);
+    assert_eq!(output.candidates, 1);
+    assert_eq!(id(&output.hits[0]), candidate);
+    let stricter = LexicalFilter {
+        min_coverage: 0.51,
+        ..FILTER
+    };
+    assert_eq!(relevant(&db, &request, stricter).candidates, 0);
+}
+
+#[test]
+fn failed_embedding_keeps_lexical_matches_and_unseen_queries_return_nothing() {
+    struct Failing;
+    impl Embedder for Failing {
+        fn target(&self) -> VectorTarget {
+            FixedEmbedder.target()
+        }
+        fn embed(&self, _: &[&str], _: &Cancel) -> Result<Vec<Vec<f32>>, ApiError> {
+            Err(crate::ApiErrorKind::Timeout.into())
+        }
+    }
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let beacon = db.memory(scope, "Beacon");
+    db.vector(
+        &Failing.target(),
+        VectorSubjectId::Memory(beacon),
+        &[1.0, 0.0],
+    );
+    for (query, count) in [("Beacon project status", 1), ("project status", 0)] {
+        let out = db
+            .search_relevant_memories(&input(scope, query), FILTER, Some(&Failing), &Cancel::new())
+            .unwrap();
+        assert_eq!(
+            out.semantic,
+            crate::SemanticSearch::Failed(crate::ApiErrorKind::Timeout.into())
+        );
+        assert_eq!(out.candidates, count);
+    }
 }
