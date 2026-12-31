@@ -87,7 +87,7 @@ fn a_lone_memory_passes_even_at_zero_prevalence() {
 }
 
 #[test]
-fn selective_coverage_ignores_unseen_terms_and_stays_independent_of_idf() {
+fn selective_coverage_counts_all_query_terms_and_stays_independent_of_idf() {
     for df in [1, 2] {
         let db = TestDb::new();
         let scope = db.global_scope();
@@ -99,15 +99,17 @@ fn selective_coverage_ignores_unseen_terms_and_stays_independent_of_idf() {
             db.search(&long, None, &Cancel::new()).unwrap().candidates,
             df
         );
-        assert_eq!(relevant(&db, &long, FILTER).candidates, df);
+        assert_eq!(relevant(&db, &long, FILTER).candidates, 0);
 
-        for query in ["Beacon", "Beaconについて相談"] {
-            let request = input(scope, query);
-            let original = db.search(&request, None, &Cancel::new()).unwrap();
-            assert_eq!(original.candidates, df);
-            assert_eq!(relevant(&db, &request, FILTER), original);
-        }
+        let single = input(scope, "Beacon");
+        let original = db.search(&single, None, &Cancel::new()).unwrap();
+        assert_eq!(original.candidates, df);
+        assert_eq!(relevant(&db, &single, FILTER), original);
+
         let request = input(scope, "Beaconについて相談");
+        let original = db.search(&request, None, &Cancel::new()).unwrap();
+        assert_eq!(original.candidates, df);
+        assert_eq!(relevant(&db, &request, FILTER), original);
         let filter = LexicalFilter {
             min_coverage: 0.5,
             ..FILTER
@@ -117,7 +119,7 @@ fn selective_coverage_ignores_unseen_terms_and_stays_independent_of_idf() {
             min_coverage: 1.0,
             ..FILTER
         };
-        assert_eq!(relevant(&db, &request, stricter).candidates, df);
+        assert_eq!(relevant(&db, &request, stricter).candidates, 0);
     }
 }
 
@@ -412,15 +414,15 @@ fn conversation_environment_and_representation_only_restrict_candidates() {
     request.query = "common".into();
     assert_eq!(relevant(&db, &request, FILTER).candidates, 0);
     request.query = "common Beacon unseen".into();
-    let half = LexicalFilter {
-        min_coverage: 0.5,
+    let third = LexicalFilter {
+        min_coverage: 1.0 / 3.0,
         ..FILTER
     };
-    let output = relevant(&db, &request, half);
+    let output = relevant(&db, &request, third);
     assert_eq!(output.candidates, 1);
     assert_eq!(id(&output.hits[0]), candidate);
     let stricter = LexicalFilter {
-        min_coverage: 0.51,
+        min_coverage: 0.34,
         ..FILTER
     };
     assert_eq!(relevant(&db, &request, stricter).candidates, 0);
@@ -445,7 +447,11 @@ fn failed_embedding_keeps_lexical_matches_and_unseen_queries_return_nothing() {
         VectorSubjectId::Memory(beacon),
         &[1.0, 0.0],
     );
-    for (query, count) in [("Beacon project status", 1), ("project status", 0)] {
+    for (query, count) in [
+        ("Beacon", 1),
+        ("Beacon project status", 0),
+        ("project status", 0),
+    ] {
         let out = db
             .search_relevant_memories(&input(scope, query), FILTER, Some(&Failing), &Cancel::new())
             .unwrap();

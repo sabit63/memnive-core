@@ -275,8 +275,7 @@ impl Snapshot<'_> {
                 |row| row.get::<_, i64>(0),
             )?);
         }
-        let observed = df.iter().filter(|&&count| count != 0).count();
-        if observed == 0 {
+        if df.iter().all(|&count| count == 0) {
             return Ok(Some(HashSet::new()));
         }
         let sql = format!(
@@ -305,7 +304,7 @@ impl Snapshot<'_> {
                     .iter()
                     .filter(|&&idx| selective[idx])
                     .count();
-                count as f64 / observed as f64 >= filter.min_coverage
+                count as f64 / terms.len() as f64 >= filter.min_coverage
             }) {
                 covered.insert(key);
             }
