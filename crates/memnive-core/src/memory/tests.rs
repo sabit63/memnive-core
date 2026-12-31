@@ -389,6 +389,156 @@ fn save_observed_now_takes_the_saved_time_and_a_resend_returns_the_first_id() {
 }
 
 #[test]
+fn retries_reuse_the_original_conversation_including_null_only_when_requested() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let a = Some(ConversationId::random());
+    let b = Some(ConversationId::random());
+    for (key, original, incoming) in [(1, a, b), (2, None, b), (3, a, None)] {
+        let mut note = SaveInput {
+            conversation_id: original,
+            dedupe_key: Some(vec![key]),
+            ..input(scope, "note")
+        };
+        let id = db.save_observed_now(&note, &cancel).unwrap();
+        note.conversation_id = incoming;
+        assert!(matches!(
+            db.save_observed_now(&note, &cancel),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            db.save_observed_now_reusing_conversation(&note, &cancel)
+                .unwrap(),
+            id
+        );
+        let memory = db.get(scope, id, &cancel).unwrap().unwrap();
+        assert_eq!(memory.attributes.conversation_id, original);
+    }
+}
+
+#[test]
+fn reusing_a_conversation_still_compares_every_other_content_field() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let save = |note: &SaveInput| db.save_observed_now_reusing_conversation(note, &cancel);
+    let mut retry = SaveInput {
+        conversation_id: Some(ConversationId::random()),
+        dedupe_key: Some(vec![1]),
+        ..input(scope, "note")
+    };
+    let id = save(&retry).unwrap();
+    let saved = db
+        .get(scope, id, &cancel)
+        .unwrap()
+        .unwrap()
+        .attributes
+        .saved_at;
+    retry.conversation_id = None;
+    assert_eq!(save(&retry).unwrap(), id);
+    for changed in [
+        SaveInput {
+            body: "other".into(),
+            ..retry.clone()
+        },
+        SaveInput {
+            speaker: Some("Aoi".into()),
+            ..retry.clone()
+        },
+        SaveInput {
+            source_tag: Some("capture".into()),
+            ..retry.clone()
+        },
+        SaveInput {
+            occurred_at: Some(saved),
+            ..retry
+        },
+    ] {
+        assert!(matches!(save(&changed), Err(Error::Conflict)));
+    }
+}
+
+#[test]
+fn reusing_a_conversation_checks_reserved_ids_before_deduplication_and_ownership_after() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let save = |note: &SaveInput| db.save_observed_now_reusing_conversation(note, &cancel);
+    let mut note = SaveInput {
+        conversation_id: Some(ConversationId::random()),
+        dedupe_key: Some(vec![1]),
+        ..input(scope, "note")
+    };
+    let id = save(&note).unwrap();
+    let second_env = db.environment("second");
+    let other_conversation = Some(ConversationId::random());
+    // Seed a conversation owned by the second environment.
+    let other_env_note = SaveInput {
+        environment_id: second_env,
+        conversation_id: other_conversation,
+        dedupe_key: None,
+        ..input(scope, "other")
+    };
+    save(&other_env_note).unwrap();
+
+    // Matching key succeeds across environments and even with a conversation
+    // owned by another environment because ownership is checked after dedupe.
+    note.environment_id = second_env;
+    assert_eq!(save(&note).unwrap(), id);
+    note.environment_id = input(scope, "note").environment_id;
+    note.conversation_id = other_conversation;
+    assert_eq!(save(&note).unwrap(), id);
+
+    // An unseen key targeting a conversation owned by another environment fails.
+    let new_key_foreign_conversation = SaveInput {
+        dedupe_key: Some(vec![2]),
+        ..note.clone()
+    };
+    assert!(matches!(
+        save(&new_key_foreign_conversation),
+        Err(Error::Invalid(Invalid {
+            field: "conversation_id",
+            reason: InvalidReason::Reserved
+        }))
+    ));
+
+    // Reserved input ID checks still run before deduplication.
+    note.conversation_id = Some(ConversationId::from_bytes(*id.as_bytes()));
+    assert!(matches!(
+        save(&note),
+        Err(Error::Invalid(Invalid {
+            field: "conversation_id",
+            reason: InvalidReason::Reserved
+        }))
+    ));
+}
+
+#[test]
+fn forgetting_removes_the_conversation_used_for_retries() {
+    let db = TestDb::new();
+    let scope = db.scope("project");
+    let cancel = Cancel::new();
+    let save = |note: &SaveInput| db.save_observed_now_reusing_conversation(note, &cancel);
+    let mut note = SaveInput {
+        conversation_id: Some(ConversationId::random()),
+        dedupe_key: Some(vec![1]),
+        ..input(scope, "note")
+    };
+    let id = save(&note).unwrap();
+    assert_eq!(db.forget(scope, &[id], &cancel).unwrap(), [id]);
+    note.conversation_id = Some(ConversationId::random());
+    let new_id = save(&note).unwrap();
+    assert_ne!(new_id, id);
+    let memory = db.get(scope, new_id, &cancel).unwrap().unwrap();
+    assert_eq!(memory.attributes.conversation_id, note.conversation_id);
+    assert_eq!(
+        memory.attributes.occurred_at,
+        Some(memory.attributes.saved_at)
+    );
+}
+
+#[test]
 fn dedupe_scopes_returns_live_scopes_in_order_for_each_input_key() {
     let mut db = TestDb::new();
     db.stop_scope_sweeper();

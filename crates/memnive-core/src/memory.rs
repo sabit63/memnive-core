@@ -118,7 +118,7 @@ impl Core {
     /// - [`crate::Error::Invalid`] for invalid fields, an unknown Environment, or a reserved conversation ID.
     /// - [`crate::Error::Conflict`] if the dedupe key exists with other content.
     pub fn save(&self, input: &SaveInput, cancel: &Cancel) -> Result<InputId> {
-        self.save_single(input, Observed::AsGiven, cancel)
+        self.save_single(input, Observed::AsGiven, DedupeConversation::Exact, cancel)
     }
 
     /// Saves one input as [`Self::save`] does, taking the saved time as its
@@ -130,18 +130,54 @@ impl Core {
     /// # Errors
     /// As [`Self::save`].
     pub fn save_observed_now(&self, input: &SaveInput, cancel: &Cancel) -> Result<InputId> {
-        self.save_single(input, Observed::WhenSaved, cancel)
+        self.save_single(
+            input,
+            Observed::WhenSaved,
+            DedupeConversation::Exact,
+            cancel,
+        )
+    }
+
+    /// Saves as [`Self::save_observed_now`] does. If the dedupe key already
+    /// exists in the Scope, compares the content hash using the stored
+    /// conversation ID (including `NULL`), returns the original [`InputId`],
+    /// and leaves the stored conversation unchanged. Other changed fields
+    /// (body, speaker, source tag, or explicit/omitted `occurred_at`) still
+    /// return [`crate::Error::Conflict`].
+    ///
+    /// Callers must supply keys unique within the Scope without relying on the
+    /// conversation ID to distinguish distinct inputs; a difference in
+    /// conversation ID alone is not reported as a conflict. If a follow-up
+    /// save needs the adopted conversation ID, read it back with [`Self::get`].
+    /// Incoming conversation IDs are still checked against reserved input IDs
+    /// before deduplication. Forgetting the input or clearing the Scope
+    /// removes the key, so a later retry saves anew.
+    ///
+    /// # Errors
+    /// As [`Self::save_observed_now`].
+    pub fn save_observed_now_reusing_conversation(
+        &self,
+        input: &SaveInput,
+        cancel: &Cancel,
+    ) -> Result<InputId> {
+        self.save_single(
+            input,
+            Observed::WhenSaved,
+            DedupeConversation::ReuseStored,
+            cancel,
+        )
     }
 
     fn save_single(
         &self,
         input: &SaveInput,
         observed: Observed,
+        dedupe: DedupeConversation,
         cancel: &Cancel,
     ) -> Result<InputId> {
         let zone = OnceCell::new();
         self.write(cancel, |writer| {
-            match save_one(writer, input, observed, &zone)? {
+            match save_one(writer, input, observed, dedupe, &zone)? {
                 SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(id),
                 SaveManyOutcome::Conflict => Err(Error::Conflict),
                 SaveManyOutcome::Invalid(invalid) if invalid == UNKNOWN_SCOPE => {
@@ -167,7 +203,13 @@ impl Core {
             let mut outcomes = Vec::with_capacity(inputs.len());
             for input in inputs {
                 writer.check()?;
-                outcomes.push(save_one(writer, input, Observed::AsGiven, &zone)?);
+                outcomes.push(save_one(
+                    writer,
+                    input,
+                    Observed::AsGiven,
+                    DedupeConversation::Exact,
+                    &zone,
+                )?);
             }
             Ok(outcomes)
         })
@@ -371,17 +413,19 @@ fn validate_input(input: &SaveInput) -> std::result::Result<(), Invalid> {
 }
 
 fn content_hash(input: &SaveInput) -> [u8; 32] {
+    content_hash_with_conversation(input, input.conversation_id)
+}
+
+fn content_hash_with_conversation(
+    input: &SaveInput,
+    conversation_id: Option<ConversationId>,
+) -> [u8; 32] {
     FieldHasher::new("memory-input")
         .optional(input.speaker.as_deref().map(str::as_bytes))
         .text(&input.body)
         .optional_int(input.occurred_at)
         .optional(input.source_tag.as_deref().map(str::as_bytes))
-        .optional(
-            input
-                .conversation_id
-                .as_ref()
-                .map(|id| id.as_bytes().as_slice()),
-        )
+        .optional(conversation_id.as_ref().map(|id| id.as_bytes().as_slice()))
         .finish()
 }
 
@@ -394,10 +438,18 @@ enum Observed {
     WhenSaved,
 }
 
+/// Which conversation ID to include when comparing a retry.
+#[derive(Clone, Copy)]
+enum DedupeConversation {
+    Exact,
+    ReuseStored,
+}
+
 fn save_one(
     writer: &Writer<'_>,
     input: &SaveInput,
     observed: Observed,
+    dedupe: DedupeConversation,
     system_zone: &OnceCell<String>,
 ) -> Result<SaveManyOutcome> {
     if !scope_exists(writer, input.scope_id)? {
@@ -441,17 +493,21 @@ fn save_one(
     let mut hash = None;
     if let Some(key) = &input.dedupe_key {
         let key = sha256(key);
-        let content = content_hash(input);
-        let existing: Option<(InputId, [u8; 32])> = writer
+        let existing: Option<(InputId, [u8; 32], Option<ConversationId>)> = writer
             .prepare_cached(
-                "SELECT input_id, content_hash FROM memory_input \
+                "SELECT input_id, content_hash, conversation_id FROM memory_input \
                  WHERE scope_id = ? AND dedupe_key = ?",
             )?
             .query_row(params![input.scope_id, key], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                let conversation = match dedupe {
+                    DedupeConversation::Exact => input.conversation_id,
+                    DedupeConversation::ReuseStored => row.get(2)?,
+                };
+                Ok((row.get(0)?, row.get(1)?, conversation))
             })
             .optional()?;
-        if let Some((id, stored)) = existing {
+        if let Some((id, stored, conversation)) = existing {
+            let content = content_hash_with_conversation(input, conversation);
             return Ok(if stored == content {
                 SaveManyOutcome::Duplicate(id)
             } else {
@@ -459,7 +515,7 @@ fn save_one(
             });
         }
         dedupe_key = Some(key);
-        hash = Some(content);
+        hash = Some(content_hash(input));
     }
     if let Some(conversation) = input.conversation_id {
         let environment: Option<EnvironmentId> = writer
