@@ -328,12 +328,14 @@ fn all_words_and_whole_tokens_are_required_and_represented_memories_are_kept() {
     let mut input = FindInput {
         scope_ids: vec![scope],
         words: Some("alpha the beta".into()),
-        known_at: Some(0),
         ..FindInput::default()
     };
     let cancel = Cancel::new();
     let page = db.find(&input, &cancel).unwrap();
-    assert_eq!((page.known_at, page.next_cursor), (0, None));
+    assert_eq!(
+        (page.known_at, page.next_cursor),
+        (db.last_write_at(), None)
+    );
     assert_eq!(page.hits.len(), 1);
     let hit = &page.hits[0];
     assert_eq!(
@@ -578,7 +580,7 @@ fn equal_time_pages_reach_every_memory_and_respect_the_default_page_size() {
 }
 
 #[test]
-fn cursor_freezes_memory_row_ids_and_clamped_knowledge_time() {
+fn cursor_freezes_the_clamped_record_time() {
     let db = TestDb::new();
     let scope = db.scope("snapshot");
     let old = memory_at(&db, scope, "alpha", 10);
@@ -890,7 +892,7 @@ fn cursor_expires_when_an_earlier_backup_is_restored_after_removing_the_database
 }
 
 #[test]
-fn filterless_find_pages_chosen_targets_at_the_first_page_snapshot() {
+fn filterless_find_pages_chosen_targets_recorded_by_the_record_time() {
     let db = TestDb::new();
     let scope = db.global_scope();
     let other = db.scope("other");
@@ -913,15 +915,19 @@ fn filterless_find_pages_chosen_targets_at_the_first_page_snapshot() {
         ..Default::default()
     };
     let page = db.find(&input, &cancel).unwrap();
-    assert_eq!(memory_ids(&page), [second]);
+    assert_eq!(memory_ids(&page), [first]);
     input.cursor = Some(page.next_cursor.unwrap());
     let _ = memory_at(&db, scope, "saved between pages", 0);
     input.limit = Some(10);
     let page = db.find(&input, &cancel).unwrap();
     assert!(page.next_cursor.is_none());
-    let [older, knowledge] = page.hits.as_slice() else {
-        panic!("expected remaining Memory and Claim")
+    let [knowledge] = page.hits.as_slice() else {
+        panic!("expected only the Claim recorded by the record time")
     };
-    assert!(matches!(&older.record, FindRecord::Memory(attrs) if attrs.input_id == first));
     assert!(matches!(knowledge.record, FindRecord::Claim { id, .. } if id == claim));
+    input.cursor = None;
+    input.words = Some("new".into());
+    assert!(db.find(&input, &cancel).unwrap().hits.is_empty());
+    input.known_at = None;
+    assert_eq!(memory_ids(&db.find(&input, &cancel).unwrap()), [second]);
 }

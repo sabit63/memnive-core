@@ -135,7 +135,7 @@ flowchart TB
 
 | 種類 | Source タグ一致条件（`find`・`search` 共通） | 並べる順に使う時刻 | 見える記録（`find`） |
 | --- | --- | --- | --- |
-| 原文（Memory） | その Memory のタグが一致 | 発言日時（なければ保存時刻） | `row_id` が 1 ページ目時点の最大値以下 |
+| 原文（Memory） | その Memory のタグが一致 | 発言日時（なければ保存時刻） | 記録時点までに保存済み |
 | Claim | 同 Scope で記録時点までに保存された根拠 Memory の 1 件以上が一致 | 同 Scope で記録時点までに保存された根拠 Memory の最新発言日時（なければ保存時刻） | 記録時点までに公開済み |
 | Topic | 記録時点までに公開された所属 Claim の 1 件以上が上条件に該当 | 公開時刻 | 記録時点までに公開済み |
 | Entity | 記録時点までに公開された関連 Claim の 1 件以上が上条件に該当（適用対象かは不問） | 公開時刻 | 記録時点までに公開済み |
@@ -144,7 +144,7 @@ flowchart TB
 
 ### cursor と続きの要求
 
-cursor は DB 非保存の文字列です（[find/cursor.rs](../../crates/memnive-core/src/find/cursor.rs)）。渡された記録時点（省略含む）・1 ページ目時点の最大 `row_id`・切り詰め後 `known_at`・末尾結果の時刻／種類／`row_id`・復元 ID・条件ハッシュを持ちます。
+cursor は DB 非保存の文字列です（[find/cursor.rs](../../crates/memnive-core/src/find/cursor.rs)）。渡された記録時点（省略含む）・切り詰め後 `known_at`・その時点までに保存された原文の最大 `row_id`・末尾結果の時刻／種類／`row_id`・復元 ID・条件ハッシュを持ちます。
 
 - `find` と `profiles` は続き要求でも cursor 照合前に検索語を検証し、空・NUL は `Invalid` を返します。
 - 条件ハッシュは Scope 集合（順・重複不問）・Environment 集合（順・重複不問、省略と指定は別）・生の検索語文字列・期間・Source タグ・対象・渡された記録時点から作ります。続き要求には初回と同じ入力（`known_at` も切り詰め前の値または省略のまま）を渡します。
@@ -465,7 +465,7 @@ Claim 時間境界の `basis` は返却根拠配列の 0 始まりインデッ�
 - **既定と切り詰め**: 省略時は `core_state.last_write_at`、それより未来の値も `last_write_at` へ切り詰めます（負値は拒否）。`find`・`search`・`related`・`profiles`・`profile_history`・`recent_conversations`・`conversation_context` は切り詰め後 `known_at` を返します。
 - **可視性**（[knowledge/visibility.rs](../../crates/memnive-core/src/knowledge/visibility.rs)）:
   - **知識**: `known_from <= known_at` の Claim・Topic・Entity と、`known_from <= known_at` かつ（`known_to IS NULL` または `known_to > known_at`）の共通プロフィール所属・名前。
-  - **原文**: `search`・`related`・`recent_conversations`・`conversation_context` は `saved_at <= known_at`、`find` は 1 ページ目時点の最大 `row_id` 以下。
+  - **原文**: `saved_at <= known_at`。`search`・`find`・`related`・`recent_conversations`・`conversation_context` で共通です。`row_id` は再利用されず（`AUTOINCREMENT`）、保存時刻は書込みごとに進むので、`find` はこれを 1 ページ目で求めた「その時点までに保存された最大 `row_id`」以下として判定し、時刻順の索引だけで読みます。
 - **記録区間（`known_since`）**: `search` で指定すると `(known_since, 切り詰め後 known_at]` に新たに可視になった記録のみ残します（負値・明示 `known_at` 超は拒否、切り詰め後 `known_at` 以上は空結果）。
 - **削除と Vector**: 忘却・作り直しで消した記録は過去の記録時点でも戻りません。Vector は記録時点の対象外のため、後から Vector が増えると同一 `known_at` でも意味順位は変わります。
 

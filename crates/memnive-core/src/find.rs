@@ -58,7 +58,7 @@ pub struct FindInput {
     pub source_tag: Option<String>,
     /// The kinds of records to look through.
     pub targets: FindTargets,
-    /// The record time for knowledge; the time of the last write when absent.
+    /// The record time; the time of the last write when absent.
     /// Pass the same option on continuation, even when it was clamped.
     pub known_at: Option<i64>,
     /// The most results (1 to 100; 20 when absent).
@@ -209,9 +209,13 @@ impl Core {
                     db::require_scope(reader, scope)?;
                 }
                 let known_at = db::known_at(reader, input.known_at)?;
+                // Row IDs never repeat and saves get later times, so the last
+                // row saved by known_at bounds the visible Memories. The bound
+                // keeps the page on the covering time index.
                 let memory_max = reader.query_row(
-                    "SELECT coalesce(max(row_id), 0) FROM memory_input",
-                    [],
+                    "SELECT coalesce((SELECT row_id FROM memory_input WHERE saved_at <= ?
+                                      ORDER BY row_id DESC LIMIT 1), 0)",
+                    [known_at],
                     |row| row.get(0),
                 )?;
                 (known_at, memory_max)
