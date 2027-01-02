@@ -246,8 +246,8 @@ fn bundled_contracts_match_prepared_inputs_and_saved_responses() {
         &json!({
             "topics":[{"id":"d1","title":"Beacon","category":"semantic","claimIds":["c1","c2"]}],
             "entities":[
-                {"id":"e1","name":"Beacon","description":null,"claimIds":["c1"],"targetClaimIds":[]},
-                {"id":"e2","name":"Beacon","description":"Monitoring service","claimIds":["c2"],"targetClaimIds":["c2"]}
+                {"id":"e1","name":"Beacon","aliases":[],"description":null,"claimIds":["c1"],"targetClaimIds":[]},
+                {"id":"e2","name":"Beacon","aliases":[],"description":"Monitoring service","claimIds":["c2"],"targetClaimIds":["c2"]}
             ]
         }),
         Published,
@@ -326,4 +326,29 @@ fn plan_fragment_contract_matches_the_prepared_input() {
         assert!(request.instructions.contains(field), "{field}");
         assert!(request.input.contains(section), "{section}");
     }
+}
+
+#[test]
+fn contents_schema_requires_an_uncapped_alias_array_after_name() {
+    let schema: Value =
+        serde_json::from_str(super::super::prompt::for_stage(Stage::Contents).response_schema)
+            .unwrap();
+    let entity = &schema["properties"]["entities"]["items"];
+    let properties = entity["properties"].as_object().unwrap();
+    assert!(
+        entity["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("aliases"))
+    );
+    let keys: Vec<_> = properties.keys().map(String::as_str).collect();
+    assert!(keys.windows(2).any(|pair| pair == ["name", "aliases"]));
+    assert_eq!(
+        properties["aliases"],
+        json!({
+            "type":"array", "items":{
+                "type":"string", "minLength":1, "maxLength":512, "pattern":r"^[^\u0000]*$"
+            }
+        })
+    );
 }

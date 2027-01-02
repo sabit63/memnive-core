@@ -24,7 +24,7 @@ use crate::WorkFailureSummary;
 use crate::cancel::Cancel;
 use crate::db::{Core, Reader, Writer, require_scope};
 use crate::error::{Error, Invalid, InvalidReason, Result};
-use crate::ids::{ClaimId, EntityId, InputId, ScopeId, TargetId};
+use crate::ids::{ClaimId, EntityAliasId, EntityId, InputId, ScopeId, TargetId};
 use crate::text::{
     scalar_len,
     split::{SplitError, split},
@@ -53,6 +53,8 @@ pub enum VectorSubjectId {
     EntityName(EntityId),
     /// The description of an Entity.
     EntityDescription(EntityId),
+    /// One explicit alias of a published Entity.
+    EntityAlias(EntityAliasId),
 }
 
 impl VectorSubjectId {
@@ -62,6 +64,7 @@ impl VectorSubjectId {
         match self {
             Self::Memory(_) => VectorSubject::Memory,
             Self::Claim(_) => VectorSubject::Claim,
+            Self::EntityAlias(_) => VectorSubject::EntityAlias,
             Self::EntityName(_) => VectorSubject::EntityName,
             Self::EntityDescription(_) => VectorSubject::EntityDescription,
         }
@@ -71,6 +74,7 @@ impl VectorSubjectId {
         match self {
             Self::Memory(id) => id.as_bytes(),
             Self::Claim(id) => id.as_bytes(),
+            Self::EntityAlias(id) => id.as_bytes(),
             Self::EntityName(id) | Self::EntityDescription(id) => id.as_bytes(),
         }
     }
@@ -392,7 +396,7 @@ impl Core {
     /// Reads the remaining failure marks for one embedding target and subject in a Scope.
     ///
     /// The reason codes are `VECTOR_INPUT_REJECTED` and `VECTOR_REJECTED`.
-    /// Entity names and descriptions are counted separately. A new target has no marks.
+    /// Entity names, descriptions and individual aliases are counted separately. A new target has no marks.
     ///
     /// # Errors
     /// Returns [`crate::Error::UnknownScope`] for an unknown Scope.
@@ -514,6 +518,7 @@ fn missing_chunks(
         let subject = match subject {
             VectorSubject::Memory => VectorSubjectId::Memory(row.get(0)?),
             VectorSubject::Claim => VectorSubjectId::Claim(row.get(0)?),
+            VectorSubject::EntityAlias => VectorSubjectId::EntityAlias(row.get(0)?),
             VectorSubject::EntityName => VectorSubjectId::EntityName(row.get(0)?),
             VectorSubject::EntityDescription => VectorSubjectId::EntityDescription(row.get(0)?),
         };

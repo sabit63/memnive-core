@@ -87,7 +87,7 @@ impl Snapshot<'_> {
         entries: &[Candidate],
     ) -> Result<HashMap<Key, RelationEntry>> {
         let mut ranks = HashMap::<Key, RelationEntry>::new();
-        // A name stands for the whole profile. A description says what one member did,
+        // A name or alias stands for the whole profile. A description says what one member did,
         // so it leads only to that member's own Claims.
         let spans_profile =
             |entry: &Candidate| entry.key.kind == Entity && entry.profile_wide_entry;

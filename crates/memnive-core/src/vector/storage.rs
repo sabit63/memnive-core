@@ -1,4 +1,4 @@
-//! Storage shared by the four Vector subjects.
+//! Storage shared by all Vector subjects.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
@@ -74,6 +74,21 @@ const ENTITY_NAME: SubjectStorage = SubjectStorage {
     claim_order: None,
 };
 
+// Aliases inherit both publication and Scope from the parent, including moves
+// into a hidden Scope. Only fields of entity participate in peer selection.
+const ENTITY_ALIAS: SubjectStorage = SubjectStorage {
+    table: "(SELECT a.row_id, a.alias_id, a.name, e.scope_id, e.known_from
+             FROM entity_alias AS a JOIN entity AS e ON e.row_id = a.entity_row_id)",
+    id: "alias_id",
+    text: "name",
+    eligible: "s.known_from IS NOT NULL",
+    vectors: "entity_alias_vector",
+    failures: "entity_alias_vector_failure",
+    foreign_key: "alias_row_id",
+    field: None,
+    claim_order: None,
+};
+
 const ENTITY_DESCRIPTION: SubjectStorage = SubjectStorage {
     text: EntityField::Description.as_str(),
     eligible: "s.known_from IS NOT NULL AND s.description IS NOT NULL",
@@ -86,6 +101,7 @@ impl SubjectStorage {
         match subject {
             VectorSubject::Memory => MEMORY,
             VectorSubject::Claim => CLAIM,
+            VectorSubject::EntityAlias => ENTITY_ALIAS,
             VectorSubject::EntityName => ENTITY_NAME,
             VectorSubject::EntityDescription => ENTITY_DESCRIPTION,
         }
@@ -311,8 +327,8 @@ fn delete_rows(
     table_for: impl Fn(&SubjectStorage) -> &'static str,
 ) -> Result<u64> {
     let mut count = 0;
-    // Entity name and description share the same tables.
-    for storage in [MEMORY, CLAIM, ENTITY_NAME] {
+    // Entity names and descriptions share tables. Aliases have their own.
+    for storage in [MEMORY, CLAIM, ENTITY_NAME, ENTITY_ALIAS] {
         writer.check()?;
         let table = table_for(&storage);
         count += writer

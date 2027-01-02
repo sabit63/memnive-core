@@ -123,7 +123,7 @@ fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of
             .map(|i| {
                 claim(
                     &format!("c{i}"),
-                    &format!("Example {i} ").repeat(14),
+                    &format!("Example alias{i} ").repeat(9),
                     &["m1"],
                 )
             })
@@ -141,7 +141,13 @@ fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of
             &requests.iter().map(|r| r.request_id).collect::<Vec<_>>(),
         );
         for (step, index) in order.into_iter().enumerate() {
-            let response = super::organized(&format!("c{}", index + 1), &index.to_string());
+            let mut reply: serde_json::Value = serde_json::from_str(&super::organized(
+                &format!("c{}", index + 1),
+                &index.to_string(),
+            ))
+            .unwrap();
+            reply["entities"][0]["aliases"] = serde_json::json!([format!("alias{}", index + 1)]);
+            let response = reply.to_string();
             assert_eq!(
                 db.complete_llm_request(requests[index].request_id, &response, None, &cancel)
                     .unwrap(),
@@ -151,7 +157,56 @@ fn same_name_entity_pairs_follow_contents_order_when_batch_replies_arrive_out_of
                     CompleteLlmOutcome::Saved
                 }
             );
+            if step == 0 {
+                assert_eq!(db.count("entity_alias"), 1);
+                assert_eq!(
+                    db.query_i64("SELECT count(*) FROM knowledge_text WHERE kind='entity_alias'"),
+                    0
+                );
+                assert_eq!(
+                    db.count_missing_vectors(
+                        &super::target(1),
+                        VectorSubject::EntityAlias,
+                        &scopes,
+                        10,
+                        &cancel
+                    )
+                    .unwrap(),
+                    0
+                );
+                let query = SearchInput {
+                    scope_ids: scopes.to_vec(),
+                    query: format!("alias{}", index + 1),
+                    scope: SearchScope {
+                        kinds: vec![RecordKind::Entity],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                assert!(db.search(&query, None, &cancel).unwrap().hits.is_empty());
+            }
         }
+        assert_eq!(
+            db.count_missing_vectors(
+                &super::target(1),
+                VectorSubject::EntityAlias,
+                &scopes,
+                10,
+                &cancel
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT count(*) FROM entity_alias a JOIN entity_claim ec USING (entity_row_id)
+             JOIN claim c ON c.row_id = ec.claim_row_id
+             JOIN knowledge_text k ON k.kind = 'entity_alias' AND k.record_row_id = a.row_id
+             JOIN knowledge_fts f ON f.rowid = k.row_id
+             WHERE instr(c.text, a.name) > 0 AND instr(f.terms, a.name) > 0"
+            ),
+            7
+        );
         assert_eq!(
             db.query_i64(
                 "SELECT count(*) FROM entity_claim ec

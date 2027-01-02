@@ -159,7 +159,8 @@ fn text_columns_reject_embedded_nul() {
     let memory = db.memory(scope, "memory");
     let claim = db.claim(scope, "claim", &[memory]);
     let _ = db.topic(scope, "topic", &[claim]);
-    let _ = db.entity(scope, "entity", Some("description"), &[(claim, true)]);
+    let entity = db.entity(scope, "entity", Some("description"), &[(claim, true)]);
+    let _ = db.entity_alias(entity, "nickname");
 
     db.write(&Cancel::new(), |writer| {
         writer.execute_batch(
@@ -190,6 +191,7 @@ fn text_columns_reject_embedded_nul() {
             ("topic", &["title"]),
             ("entity", &["name", "name_key", "description"]),
             ("entity_profile_name", &["name", "name_key"]),
+            ("entity_alias", &["name", "name_key"]),
             ("llm_batch", &["provider_id", "model_id"]),
             ("llm_retry_reference", &["stage"]),
         ] {

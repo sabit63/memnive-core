@@ -98,7 +98,7 @@ pub enum Error {
     StaleWal,
     /// The file is not a core database (`application_id` differs).
     NotCoreDatabase,
-    /// The database has older schema or lexical rules, or different DDL.
+    /// The database has an unsupported older version or different DDL.
     SchemaMismatch,
     /// The database's schema or lexical rules are newer than this build's.
     NewerDatabase,

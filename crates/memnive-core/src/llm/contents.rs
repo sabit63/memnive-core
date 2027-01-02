@@ -1,5 +1,6 @@
 //! Organizes one group of new Claims or rebuilds a section from its surviving Claims.
 
+use super::entity::name_key;
 use super::extraction::{Publication, group_environment, publish_topics_and_entities};
 use super::handles::SourceHandles;
 use super::{
@@ -10,7 +11,9 @@ use super::{
 use crate::db::Writer;
 use crate::error::{Error, Result};
 use crate::hash::FieldHasher;
-use crate::ids::{ClaimId, EntityId, GeneratorId, GroupId, InputId, ScopeId, TopicId};
+use crate::ids::{
+    ClaimId, EntityAliasId, EntityId, GeneratorId, GroupId, InputId, ScopeId, TopicId,
+};
 use crate::model::{Position, TopicCategory};
 use crate::text::validate_text;
 use rusqlite::{OptionalExtension, params};
@@ -84,6 +87,7 @@ struct TopicResponse {
 struct EntityResponse {
     id: String,
     name: String,
+    aliases: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     description: Option<String>,
     claim_ids: Vec<String>,
@@ -367,6 +371,7 @@ struct Accepted {
 
 struct AcceptedEntity {
     name: String,
+    aliases: Vec<String>,
     description: Option<String>,
     claims: Vec<i64>,
     targets: HashSet<i64>,
@@ -489,8 +494,26 @@ impl Accepted {
             {
                 return Ok(Err(LlmRejection::NameNotGrounded));
             }
+            let mut aliases = Vec::new();
+            let mut names = HashSet::from([name_key(&entity.name)]);
+            for alias in entity.aliases {
+                writer.check()?;
+                if alias.trim().is_empty() || validate_text("alias", &alias, NAME_CHARS).is_err() {
+                    return Ok(Err(LlmRejection::TextInvalid));
+                }
+                if source.lacks_any([alias.as_str()]) {
+                    return Ok(Err(LlmRejection::InputHandleInText));
+                }
+                if !claims.iter().any(|row| claim_texts[row].contains(&alias)) {
+                    return Ok(Err(LlmRejection::NameNotGrounded));
+                }
+                if names.insert(name_key(&alias)) {
+                    aliases.push(alias);
+                }
+            }
             entities.push(AcceptedEntity {
                 name: entity.name,
+                aliases,
                 description: entity.description,
                 claims,
                 targets,
@@ -516,6 +539,9 @@ impl Accepted {
                 )?;
             }
         }
+        let mut insert_alias = writer.prepare_cached(
+            "INSERT INTO entity_alias(alias_id, entity_row_id, name, name_key) VALUES (?, ?, ?, ?)",
+        )?;
         for entity in self.entities {
             writer.check()?;
             let entity_row = writer.query_row(
@@ -526,11 +552,20 @@ impl Accepted {
                     scope,
                     section,
                     entity.name,
-                    super::entity::name_key(&entity.name),
+                    name_key(&entity.name),
                     entity.description
                 ],
                 |row| row.get::<_, i64>(0),
             )?;
+            for alias in entity.aliases {
+                writer.check()?;
+                insert_alias.execute(params![
+                    EntityAliasId::random(),
+                    entity_row,
+                    alias,
+                    name_key(&alias)
+                ])?;
+            }
             for claim in entity.claims {
                 writer.check()?;
                 writer.execute(
@@ -606,4 +641,46 @@ pub(super) fn split_round(
         position += 1;
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cancel, testing::TestDb};
+    use serde_json::json;
+
+    #[test]
+    fn aliases_are_grounded_after_target_repair_and_deduplicated_per_entity() {
+        let long = "界".repeat(512);
+        let input = ContentsInput {
+            claims: [
+                String::from("Beacon BEACON"),
+                format!("North Star NORTH  STAR {long}"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| ContentsClaim {
+                id: format!("c{}", i + 1),
+                text,
+                position: None,
+                validity: ClaimValidity::default(),
+            })
+            .collect(),
+        };
+        let response = json!({"topics":[],"entities":[
+            {"id":"e1","name":"Beacon","aliases":["BEACON","North Star","NORTH  STAR",long],
+             "description":null,"claimIds":["c1"],"targetClaimIds":["c2"]},
+            {"id":"e2","name":"North Star","aliases":[long],
+             "description":null,"claimIds":["c2"],"targetClaimIds":[]}
+        ]})
+        .to_string();
+        let accepted = TestDb::new()
+            .write(&Cancel::new(), |writer| {
+                Accepted::validate(writer, &input, &[10, 20], &response)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.entities[0].aliases, ["North Star", long.as_str()]);
+        assert_eq!(accepted.entities[1].aliases, [long]);
+    }
 }

@@ -31,6 +31,8 @@ pub(crate) enum KnowledgeText {
     TopicTitle,
     /// The name of an Entity (`entity.row_id`).
     EntityName,
+    /// One alias of an Entity (`entity_alias.row_id`).
+    EntityAlias,
     /// The description of an Entity (`entity.row_id`).
     EntityDescription,
     /// The name of a shared profile (`entity_profile_name.row_id`).
@@ -44,6 +46,7 @@ impl KnowledgeText {
             Self::Claim => "claim",
             Self::TopicTitle => "topic_title",
             Self::EntityName => "entity_name",
+            Self::EntityAlias => "entity_alias",
             Self::EntityDescription => "entity_description",
             Self::ProfileName => "profile_name",
         }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 
 use rusqlite::types::ToSql;
 use rusqlite::{OptionalExtension, Params, Row, named_params};
@@ -45,7 +46,7 @@ struct Matches {
     lexical: Option<LexicalMatch>,
     weak_lexical: bool,
     semantic: Option<SemanticMatch>,
-    // An Entity matched by its own name or its profile's name, not only by its description.
+    // An Entity matched by its name, an alias or its profile's name, not only by its description.
     profile_wide_entry: bool,
 }
 
@@ -740,7 +741,6 @@ impl Snapshot<'_> {
                 );
             }
             if !self.input.scope.include_represented {
-                use std::fmt::Write;
                 write!(conditions,
                     " AND NOT EXISTS (
                         SELECT 1 FROM claim_evidence AS ce JOIN claim AS c ON c.row_id = ce.claim_row_id
@@ -783,9 +783,10 @@ impl Snapshot<'_> {
                 "0",
             ),
             Entity => {
-                let [name, desc, profile_name] = [
+                let [name, desc, alias, profile_name] = [
                     KnowledgeText::EntityName,
                     KnowledgeText::EntityDescription,
+                    KnowledgeText::EntityAlias,
                     KnowledgeText::ProfileName,
                 ]
                 .map(KnowledgeText::as_str);
@@ -796,6 +797,12 @@ impl Snapshot<'_> {
                 );
                 format!(
                     "{entities}
+                     UNION ALL
+                     SELECT r.row_id, a.name, 1
+                     FROM {index}
+                     JOIN entity_alias AS a ON a.row_id = k.record_row_id
+                     JOIN entity AS r ON r.row_id = a.entity_row_id
+                     WHERE knowledge_fts MATCH :expression AND k.kind = '{alias}' AND {conditions}
                      UNION ALL
                      SELECT r.row_id, n.name, 1
                      FROM {index}
@@ -838,13 +845,25 @@ impl Snapshot<'_> {
         } else {
             "0"
         };
-        let sql = format!(
+        let conditions = self.conditions_sql(kind);
+        let mut sql = format!(
             "SELECT r.row_id, v.start_char, v.embedding, {named}
              FROM {vector_table} AS v JOIN {} AS r ON r.row_id = v.{foreign_key}
-             WHERE v.target_id = :target AND {}",
-            table(kind),
-            self.conditions_sql(kind)
+             WHERE v.target_id = :target AND {conditions}",
+            table(kind)
         );
+        if kind == Entity {
+            write!(
+                sql,
+                " UNION ALL
+                  SELECT r.row_id, v.start_char, v.embedding, 1
+                  FROM entity_alias_vector AS v
+                  JOIN entity_alias AS a ON a.row_id = v.alias_row_id
+                  JOIN entity AS r ON r.row_id = a.entity_row_id
+                  WHERE v.target_id = :target AND {conditions}"
+            )
+            .expect("writing to a String cannot fail");
+        }
         let mut bindings = self.candidate_params(kind);
         bindings.push((":target", &query.target.id));
         let mut statement = self.reader.prepare_cached(&sql)?;

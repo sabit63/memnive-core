@@ -186,12 +186,14 @@ fn order_draft_entities(writer: &Writer<'_>, scope: ScopeId, group: GroupId) -> 
         .filter(|(old, new)| old != new)
         .collect();
 
-    // Only entity_claim can reference a draft Entity. Stage the moved rows in
+    // Claims and aliases reference draft Entities. Stage the moved rows in
     // negative slots to permit swaps; SQLite checks their FKs at commit.
     writer.pragma_update(None, "defer_foreign_keys", true)?;
     let mut entity = writer.prepare_cached("UPDATE entity SET row_id = ?2 WHERE row_id = ?1")?;
     let mut links = writer
         .prepare_cached("UPDATE entity_claim SET entity_row_id = ?2 WHERE entity_row_id = ?1")?;
+    let mut aliases = writer
+        .prepare_cached("UPDATE entity_alias SET entity_row_id = ?2 WHERE entity_row_id = ?1")?;
     for (from, to) in moves
         .iter()
         .map(|&(old, _)| (old, -old))
@@ -200,6 +202,7 @@ fn order_draft_entities(writer: &Writer<'_>, scope: ScopeId, group: GroupId) -> 
         writer.check()?;
         entity.execute(params![from, to])?;
         links.execute(params![from, to])?;
+        aliases.execute(params![from, to])?;
     }
     Ok(())
 }
@@ -273,6 +276,8 @@ pub(super) fn publish_topics_and_entities(
         let title: String = row.get(1)?;
         index_knowledge(writer, KnowledgeText::TopicTitle, row.get(0)?, &title)?;
     }
+    let mut aliases =
+        writer.prepare_cached("SELECT row_id, name FROM entity_alias WHERE entity_row_id = ?")?;
     let mut published = Vec::new();
     let mut rows = entities.query(params![now, scope, group, section, environment])?;
     while let Some(row) = rows.next()? {
@@ -287,6 +292,12 @@ pub(super) fn publish_topics_and_entities(
                 row_id,
                 &description,
             )?;
+        }
+        let mut names = aliases.query([row_id])?;
+        while let Some(alias) = names.next()? {
+            writer.check()?;
+            let text: String = alias.get(1)?;
+            index_knowledge(writer, KnowledgeText::EntityAlias, alias.get(0)?, &text)?;
         }
         crate::entity_profiles::create(writer, scope, row_id, &name)?;
         published.push((row_id, row.get(3)?));

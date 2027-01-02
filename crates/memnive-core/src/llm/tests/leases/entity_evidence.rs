@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 
 const SHORT: &str = "Example short evidence.";
 const CONTENTS: &str = r#"{"topics":[],"entities":[
-    {"id":"e1","name":"Example","description":null,"claimIds":["c1"],"targetClaimIds":[]},
-    {"id":"e2","name":"Example","description":null,"claimIds":["c1","c2"],"targetClaimIds":["c1","c2"]}
+    {"id":"e1","name":"Example","aliases":["evidence"],"description":null,"claimIds":["c1"],"targetClaimIds":[]},
+    {"id":"e2","name":"Example","aliases":["evidence"],"description":null,"claimIds":["c1","c2"],"targetClaimIds":["c1","c2"]}
 ]}"#;
 
 fn entity_step(
@@ -76,6 +76,7 @@ fn batch_entity_evidence_matches_run_llm_step_when_short_claim_is_first() {
     let input = sequential.1.as_ref().unwrap();
     let (source, _) = input.split_once("## candidates").unwrap();
     assert!(source.contains(SHORT));
+    assert!(!input.contains("aliases"));
     assert!(!input.contains("Example long evidence."));
     assert_eq!(entity_step(order, Some((0, 1))), sequential);
 }

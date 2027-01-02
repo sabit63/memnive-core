@@ -115,6 +115,8 @@ pub enum VectorSubject {
     EntityName,
     /// The description of an Entity.
     EntityDescription,
+    /// One explicit alias of a published Entity.
+    EntityAlias,
 }
 
 #[cfg(test)]

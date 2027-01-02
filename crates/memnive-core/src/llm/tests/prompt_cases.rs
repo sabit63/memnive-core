@@ -238,6 +238,10 @@ struct ContentsExpect {
     entities: Option<Vec<Object<ExpectedEntity>>>,
     #[serde(rename = "absentEntities", default, deserialize_with = "present")]
     absent_entities: Option<Vec<Vec<String>>>,
+    #[serde(rename = "absentAliases", default, deserialize_with = "present")]
+    absent_aliases: Option<Vec<String>>,
+    #[serde(rename = "aliasCount", default, deserialize_with = "present")]
+    alias_count: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     topics: Option<Vec<Object<ExpectedTopic>>>,
 }
@@ -249,6 +253,14 @@ struct ExpectedEntity {
     name: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     name_is: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    aliases_include: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    aliases_exclude: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    aliases_empty: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    name_or_aliases_include: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     claim_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
@@ -482,11 +494,38 @@ fn contents_input(input: ContentsCaseInput, expect: ContentsExpect) -> Check<Con
             claim.valid_to.as_deref(),
         )?;
     }
+    let mut required_aliases = BTreeSet::new();
     for Object(entity) in expect.entities.into_iter().flatten() {
         match (&entity.name, &entity.name_is) {
             (Some(name), None) => check_match_strings("expect.entities[].name", name)?,
             (None, Some(name_is)) => check_match_strings("expect.entities[].nameIs", name_is)?,
             _ => return Err("expect.entities[] must contain exactly one of name or nameIs".into()),
+        }
+        for (field, values) in [
+            ("expect.entities[].aliasesInclude", &entity.aliases_include),
+            ("expect.entities[].aliasesExclude", &entity.aliases_exclude),
+            (
+                "expect.entities[].nameOrAliasesInclude",
+                &entity.name_or_aliases_include,
+            ),
+        ] {
+            if let Some(strings) = values {
+                check_match_strings(field, strings)?;
+            }
+        }
+        if entity.aliases_empty == Some(true) && entity.aliases_include.is_some() {
+            return Err("expect.entities[].aliasesEmpty is true but aliasesInclude is set".into());
+        }
+        if expect.alias_count == Some(0) && entity.aliases_empty == Some(false) {
+            return Err("expect.aliasCount is zero but aliasesEmpty is false".into());
+        }
+        for alias in entity.aliases_include.into_iter().flatten() {
+            if entity.aliases_exclude.iter().flatten().any(|a| a == &alias) {
+                return Err(format!(
+                    "aliasesInclude and aliasesExclude both contain {alias:?}"
+                ));
+            }
+            required_aliases.insert(alias);
         }
         check_references(
             "expect.entities[].claimIds",
@@ -505,6 +544,24 @@ fn contents_input(input: ContentsCaseInput, expect: ContentsExpect) -> Check<Con
                 &ids,
             )?;
         }
+    }
+    if let Some(strings) = expect.absent_aliases {
+        check_match_strings("expect.absentAliases", &strings)?;
+        for alias in strings {
+            if required_aliases.contains(&alias) {
+                return Err(format!(
+                    "aliasesInclude and absentAliases both contain {alias:?}"
+                ));
+            }
+        }
+    }
+    if let Some(count) = expect.alias_count {
+        require(count >= required_aliases.len(), || {
+            format!(
+                "expect.aliasCount is {count} but aliasesInclude requires at least {} distinct aliases",
+                required_aliases.len()
+            )
+        })?;
     }
     for strings in expect.absent_entities.into_iter().flatten() {
         check_match_strings("expect.absentEntities[]", &strings)?;
@@ -1051,6 +1108,16 @@ fn contents_case_shape_and_references() {
                 r#""name":[""]"#,
                 "expect.entities[].name",
             ),
+            (
+                r#""name":["北星"]"#,
+                r#""name":["北星"],"aliasesInclude":[] "#,
+                "expect.entities[].aliasesInclude",
+            ),
+            (
+                r#""name":["北星"]"#,
+                r#""name":["北星"],"nameOrAliasesInclude":[""]"#,
+                "expect.entities[].nameOrAliasesInclude",
+            ),
             (r#"["855組"]"#, "[]", "expect.absentEntities[]"),
             (r#"["855組"]"#, r#"[""]"#, "expect.absentEntities[]"),
             (
@@ -1086,6 +1153,52 @@ fn contents_case_shape_and_references() {
     assert!(
         error.contains("claims must contain at least one Claim"),
         "{error}"
+    );
+}
+
+#[test]
+fn contents_alias_expectations_must_be_consistent() {
+    let fixture = replace_fixture(
+        CONTENTS_CASE,
+        r#""entities":[{"name":["北星"]"#,
+        r#""aliasCount":1,"entities":[{"name":["北星"],"aliasesInclude":["K2"]"#,
+    );
+    check_fixture(
+        Stage::Contents,
+        &fixture,
+        "北星を承認した。",
+        &[
+            (
+                r#""aliasesInclude":["K2"]"#,
+                r#""aliasesEmpty":true,"aliasesInclude":["K2"]"#,
+                "aliasesEmpty is true but aliasesInclude is set",
+            ),
+            (
+                r#""aliasesInclude":["K2"]"#,
+                r#""aliasesInclude":["K2"],"aliasesExclude":["K2"]"#,
+                "aliasesInclude and aliasesExclude",
+            ),
+            (
+                r#""aliasCount":1"#,
+                r#""absentAliases":["K2"]"#,
+                "aliasesInclude and absentAliases",
+            ),
+            (
+                r#""aliasCount":1"#,
+                r#""aliasCount":0"#,
+                "aliasCount is 0 but aliasesInclude requires at least 1",
+            ),
+            (
+                r#""aliasesInclude":["K2"]"#,
+                r#""aliasesInclude":["K2","K3"]"#,
+                "aliasCount is 1 but aliasesInclude requires at least 2",
+            ),
+            (
+                r#""aliasCount":1,"entities":[{"name":["北星"],"aliasesInclude":["K2"]"#,
+                r#""aliasCount":0,"entities":[{"name":["北星"],"aliasesEmpty":false"#,
+                "aliasCount is zero but aliasesEmpty is false",
+            ),
+        ],
     );
 }
 

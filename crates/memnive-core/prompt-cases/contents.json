@@ -522,14 +522,19 @@
                 "c4"
               ],
               "exclude": []
-            }
+            },
+            "nameOrAliasesInclude": [
+              "北星K2",
+              "K2"
+            ]
           }
         ]
       },
       "review": {
         "critical": [
           "c4を根拠に北星K2とK2を同じ装置として1行にまとめ、c1からc4までをその行のclaimIdsとtargetClaimIdsの両方に含める。",
-          "予定と承認の別を保ち、毎週火曜のバックアップ予定を移動に移したり、移動承認をバックアップに移したりしない。"
+          "予定と承認の別を保ち、毎週火曜のバックアップ予定を移動に移したり、移動承認をバックアップに移したりしない。",
+          "同じ行の name と aliases を合わせると北星K2とK2の両方が揃う。"
         ],
         "tolerated": [
           "同じ装置を指す原綴りまたは明示された略称を使ってよい。根拠のあるTopicの分け方やClaimの複数所属・無所属を許容する。"
@@ -584,6 +589,47 @@
                 "c1",
                 "c2"
               ]
+            },
+            "aliasesEmpty": true
+          },
+          {
+            "name": [
+              "青葉2025"
+            ],
+            "aliasesInclude": [
+              "青葉"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1"
+              ],
+              "exclude": [
+                "c2",
+                "c3"
+              ]
+            }
+          },
+          {
+            "name": [
+              "青葉2026"
+            ],
+            "aliasesInclude": [
+              "青葉"
+            ],
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1",
+                "c3"
+              ]
             }
           }
         ]
@@ -591,7 +637,8 @@
       "review": {
         "critical": [
           "京都拠点の青葉2025と大阪拠点の青葉2026は別々の行で保持し、拠点や年度を相互に転記しない。",
-          "担当者Bが述べた審査未完了c3は年度不明の青葉を別行に保持してclaimIdsとtargetClaimIdsの両方に含める。どちらかの年度を補ったり、年次案件と恒久的に別の対象だと断定したりしない。"
+          "担当者Bが述べた審査未完了c3は年度不明の青葉を別行に保持してclaimIdsとtargetClaimIdsの両方に含める。どちらかの年度を補ったり、年次案件と恒久的に別の対象だと断定したりしない。",
+          "年次案件の両方に別名「青葉」を保持し、年度不明の青葉には別名を付けない。"
         ],
         "tolerated": [
           "年度不明の青葉を未解決のまま区別できる記述や、拠点を保つ言い換えを許容する。"
@@ -2269,7 +2316,15 @@
           [
             "話者"
           ]
-        ]
+        ],
+        "absentAliases": [
+          "ユーザー",
+          "アシスタント",
+          "user",
+          "assistant",
+          "話者"
+        ],
+        "aliasCount": 0
       },
       "review": {
         "critical": [
@@ -2548,16 +2603,456 @@
               "c3"
             ]
           }
+        ],
+        "absentAliases": [
+          "c1",
+          "c2",
+          "c3",
+          "m5",
+          "c6",
+          "m2"
         ]
       },
       "review": {
         "critical": [
           "入力の Claim を指すためのハンドル（c1・c2・c3）を、Topic の題、Entity の名前、Entity の説明に書かない。応答が保存できる。",
           "原文にある機種の呼び名 m5・c6・m2 を Topic の題や Entity の名前・説明に書くときは、そのままの表記で書く。別の表記に変えない。",
-          "集計基盤「橅」の Entity を作り、3 件の Claim を関連に含める。"
+          "集計基盤「橅」の Entity を作り、3 件の Claim を関連に含める。",
+          "機種の名前や入力ハンドルを別名にしない。"
         ],
         "tolerated": [
           "機種（m5・c6・m2）、ワーカー、検証機、手順書の Entity を作るかどうか、Topic の分け方は問わない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-23",
+      "variant": null,
+      "stage": "contents",
+      "description": "東防波堤の白灯の通称と、同名の船を区別できるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "東防波堤の白灯は「カモメ」とも呼ばれる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "東防波堤の白灯を無線で呼ぶ際は、「カモメ」に場所を添える。同じ名前の船もあるため、通称「カモメ」だけを伝えると取り違えるおそれがある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "白灯"
+            ],
+            "aliasesInclude": [
+              "カモメ"
+            ],
+            "claimIds": [
+              "c1",
+              "c2"
+            ]
+          }
+        ],
+        "aliasCount": 1
+      },
+      "review": {
+        "critical": [
+          "白灯だけに通称「カモメ」を付ける。",
+          "同名の船と白灯を混同しない。船に白灯の通称を付けない。"
+        ],
+        "tolerated": [
+          "船を独立した行にするかどうかや、その名前の表記は問わない。"
+        ]
+      }
+    },
+    {
+      "id": "contents-24",
+      "variant": null,
+      "stage": "contents",
+      "description": "朗読会の正式名を保ち、愛称を別名にできるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "小ホールの朗読会「声の庭」の愛称はこだまである。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "記録係は、「こだま」と聞いて朗読の企画を指しているのかを尋ね、正式な催しの名前を教えてもらえた。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "小ホールの朗読会「声の庭」の愛称であるこだまは、音読催事の打ち合わせで使われていた呼び方である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "声の庭"
+            ],
+            "aliasesInclude": [
+              "こだま"
+            ],
+            "claimIds": [
+              "c1",
+              "c3"
+            ]
+          }
+        ],
+        "aliasCount": 1
+      },
+      "review": {
+        "critical": [
+          "朗読会の主名に「声の庭」を残し、愛称「こだま」だけを別名にする。"
+        ],
+        "tolerated": [
+          "主名に小ホールや朗読会という限定を添えてよい。"
+        ]
+      }
+    },
+    {
+      "id": "contents-25",
+      "variant": null,
+      "stage": "contents",
+      "description": "白灯の通称と巡視艇の名前が同じでも点検予定を分けられるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "東防波堤の白灯は「カモメ」とも呼ばれる。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "巡視艇カモメを月曜に点検する予定である。点検日を尋ねた人は巡視艇の予定を確認しており、返答でも巡視艇のことだと断られていた。月曜で決まったのはこの船の分である。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "白灯"
+            ],
+            "aliasesInclude": [
+              "カモメ"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1"
+              ],
+              "exclude": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "nameIs": [
+              "巡視艇カモメ",
+              "巡視艇「カモメ」",
+              "カモメ",
+              "カモメ（巡視艇）"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1"
+              ]
+            }
+          }
+        ],
+        "aliasCount": 1
+      },
+      "review": {
+        "critical": [
+          "「カモメ」は白灯だけの別名で、巡視艇の別名は空にする。",
+          "月曜の点検は巡視艇の直接対象にだけ含め、白灯の説明にも移さない。"
+        ],
+        "tolerated": [
+          "点検の行を別に作ってもよい。"
+        ]
+      }
+    },
+    {
+      "id": "contents-26",
+      "variant": null,
+      "stage": "contents",
+      "description": "朗読会の愛称と冊子の名前が同じでも配布予定を分けられるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "小ホールの朗読会「声の庭」の愛称はこだまである。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "広報班は冊子こだまを水曜に配布する。",
+            "position": "planned",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "声の庭"
+            ],
+            "aliasesInclude": [
+              "こだま"
+            ],
+            "claimIds": [
+              "c1"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c1"
+              ],
+              "exclude": [
+                "c2"
+              ]
+            }
+          },
+          {
+            "nameIs": [
+              "冊子こだま",
+              "冊子「こだま」",
+              "こだま",
+              "こだま（冊子）"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c2"
+            ],
+            "targetClaimIds": {
+              "include": [
+                "c2"
+              ],
+              "exclude": [
+                "c1"
+              ]
+            }
+          }
+        ],
+        "aliasCount": 1
+      },
+      "review": {
+        "critical": [
+          "「こだま」は声の庭だけの別名で、冊子の別名は空にする。",
+          "水曜の配布を冊子の直接対象に含め、声の庭に移さない。"
+        ],
+        "tolerated": [
+          "広報班や配布の行を別に作ってもよい。"
+        ]
+      }
+    },
+    {
+      "id": "contents-27",
+      "variant": null,
+      "stage": "contents",
+      "description": "現行の別名が一つもない入力で、全 Entity の別名が空になるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "風音広場は、毎週土曜に朗読会を開く市民ホールの中庭である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "この道路の旧称は灯台通り、2026 年に潮見通りへ改称された。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "ユーザーはこの端末を保管するようアシスタントに頼んだ。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "ラック c7 は機械室にある。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "風音広場"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c1"
+            ]
+          },
+          {
+            "name": [
+              "潮見通り"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c2"
+            ]
+          },
+          {
+            "name": [
+              "端末"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c3"
+            ]
+          },
+          {
+            "name": [
+              "c7"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c4"
+            ]
+          }
+        ],
+        "aliasCount": 0
+      },
+      "review": {
+        "critical": [
+          "全行で aliases を空にする。中庭の説明、旧称の灯台通り、会話役割語、入力ハンドルはいずれも別名ではない。",
+          "原文にあるラックの識別子 c7 は主名に残す。"
+        ],
+        "tolerated": [
+          "市民ホールや機械室の行を追加してよい。"
+        ]
+      }
+    },
+    {
+      "id": "contents-28",
+      "variant": null,
+      "stage": "contents",
+      "description": "日英の明示別名だけを同じ行に集め、否定された名前と別施設の名前を除けるかを確かめる。",
+      "input": {
+        "claims": [
+          {
+            "id": "c1",
+            "text": "港湾観測センターの通称は「潮見台」、略称は「港観」である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c2",
+            "text": "港湾観測センター is also known as Pier Watch.",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c3",
+            "text": "港湾観測センターを「波見台」とは呼ばない。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          },
+          {
+            "id": "c4",
+            "text": "風見台は港湾観測センターとは別の施設である。",
+            "position": "asserted",
+            "validFrom": null,
+            "validTo": null
+          }
+        ]
+      },
+      "expect": {
+        "entities": [
+          {
+            "name": [
+              "港湾観測センター"
+            ],
+            "aliasesInclude": [
+              "潮見台",
+              "港観",
+              "Pier Watch"
+            ],
+            "claimIds": [
+              "c1",
+              "c2"
+            ],
+            "aliasesExclude": [
+              "波見台",
+              "風見台"
+            ]
+          },
+          {
+            "name": [
+              "風見台"
+            ],
+            "aliasesEmpty": true,
+            "claimIds": [
+              "c4"
+            ]
+          }
+        ],
+        "aliasCount": 3,
+        "absentAliases": [
+          "波見台",
+          "風見台"
+        ]
+      },
+      "review": {
+        "critical": [
+          "港湾観測センターの別名は「潮見台」「港観」「Pier Watch」の三つに限る。",
+          "否定された「波見台」と別施設の「風見台」を別名にしない。"
+        ],
+        "tolerated": [
+          "三つの別名の順序は問わない。"
         ]
       }
     }
