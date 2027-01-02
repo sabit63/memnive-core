@@ -243,7 +243,7 @@ fn assert_extracted(db: &TestDb, expected: &[InputId]) {
 fn organized(id: &str, title: &str) -> String {
     json!({
         "topics":[{"id":"d1","title":title,"category":"semantic","claimIds":[id]}],
-        "entities":[{"id":"e1","name":"Example","description":"Summary",
+        "entities":[{"id":"e1","name":"Example","aliases":[],"description":"Summary",
             "claimIds":[id],"targetClaimIds":[id]}],
     })
     .to_string()
@@ -1020,7 +1020,7 @@ fn short_conversation_publishes_time_evidence_links_and_fts_together() {
     assert!(model["claims"][0].get("memoryIds").is_none());
     let output = json!({
         "topics":[{"id":"d1","title":"Citrus","category":"episodic","claimIds":["c2","c1"]}],
-        "entities":[{"id":"e1","name":"Orchard","description":"Botany","claimIds":["c1","c2"],"targetClaimIds":["c1"]}],
+        "entities":[{"id":"e1","name":"Orchard","aliases":[],"description":"Botany","claimIds":["c1","c2"],"targetClaimIds":["c1"]}],
     }).to_string();
     assert_eq!(contents, prepare(&db, Stage::Contents, scope, key, LIMIT));
     db.write(&Cancel::new(), |writer| {
@@ -1661,8 +1661,8 @@ fn entities_published_together_pair_in_row_order() {
             json!({
                 "topics": [],
                 "entities": [
-                    {"id":"e1","name":"Example Service","description":null,"claimIds":["c1"],"targetClaimIds":[]},
-                    {"id":"e2","name":"example   service","description":null,"claimIds":["c1"],"targetClaimIds":[]}
+                    {"id":"e1","name":"Example Service","aliases":[],"description":null,"claimIds":["c1"],"targetClaimIds":[]},
+                    {"id":"e2","name":"example   service","aliases":[],"description":null,"claimIds":["c1"],"targetClaimIds":[]}
                 ]
             }).to_string(),
         ),
@@ -2001,7 +2001,7 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
             JsonInvalid,
         ),
         (
-            json!({"topics":[],"entities":[["e1","name",null,["c1"],[]]]}),
+            json!({"topics":[],"entities":[["e1","name",[],null,["c1"],[]]]}),
             JsonInvalid,
         ),
     ];
@@ -2024,6 +2024,19 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         ("/entities/0/name", json!("   "), TextInvalid),
         ("/entities/0/name", json!("one\0two"), TextInvalid),
         ("/entities/0/name", json!("c6"), InputHandleInText),
+        ("/entities/0/aliases", json!(null), JsonInvalid),
+        ("/entities/0/aliases", json!([""]), TextInvalid),
+        ("/entities/0/aliases", json!(["　 "]), TextInvalid),
+        ("/entities/0/aliases", json!(["a\0b"]), TextInvalid),
+        (
+            "/entities/0/aliases",
+            json!(["界".repeat(513)]),
+            TextInvalid,
+        ),
+        ("/entities/0/aliases", json!(["対象 c1"]), InputHandleInText),
+        ("/entities/0/aliases", json!(["two"]), NameNotGrounded),
+        ("/entities/0/aliases", json!(["oe"]), NameNotGrounded),
+        ("/entities/0/aliases", json!(["ONE"]), NameNotGrounded),
         (
             "/entities/0/description",
             json!("m2の案"),
@@ -2048,12 +2061,14 @@ fn contents_rejects_bad_schema_references_and_limits_without_creating_a_section(
         *response.pointer_mut(pointer).unwrap() = value;
         bad.push((response, reason));
     }
-    let mut missing_nullable = good.clone();
-    missing_nullable["entities"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("description");
-    bad.push((missing_nullable, JsonInvalid));
+    for field in ["description", "aliases"] {
+        let mut missing = good.clone();
+        missing["entities"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        bad.push((missing, JsonInvalid));
+    }
     let mut extra_field = good.clone();
     extra_field["topics"][0]["body"] = json!("not in the schema");
     bad.push((extra_field, JsonInvalid));
@@ -2134,7 +2149,7 @@ fn contents_entity_names_must_share_alphanumeric_characters_with_referenced_clai
     ] {
         let response = json!({
             "topics": [],
-            "entities": [{"id":"e1", "name":name, "description":null,
+            "entities": [{"id":"e1", "name":name, "aliases":[],"description":null,
                           "claimIds":[claim_id], "targetClaimIds":[]}],
         })
         .to_string();
@@ -2151,15 +2166,15 @@ fn contents_entity_names_must_share_alphanumeric_characters_with_referenced_clai
     let response = json!({
         "topics": [],
         "entities": [
-            {"id":"e1", "name":"2027年2月14日開館前の非常灯一斉点検", "description":null,
+            {"id":"e1", "name":"2027年2月14日開館前の非常灯一斉点検", "aliases":[],"description":null,
              "claimIds":["c1", "c2"], "targetClaimIds":[]},
-            {"id":"e2", "name":"VAULT-P", "description":null,
+            {"id":"e2", "name":"VAULT-P", "aliases":[],"description":null,
              "claimIds":["c3"], "targetClaimIds":[]},
-            {"id":"e3", "name":"ＶＡＵＬＴ－Ｐ", "description":null,
+            {"id":"e3", "name":"ＶＡＵＬＴ－Ｐ", "aliases":[],"description":null,
              "claimIds":["c3"], "targetClaimIds":[]},
-            {"id":"e4", "name":"🚧", "description":null,
+            {"id":"e4", "name":"🚧", "aliases":[],"description":null,
              "claimIds":["c1"], "targetClaimIds":[]},
-            {"id":"e5", "name":"２", "description":null,
+            {"id":"e5", "name":"２", "aliases":[],"description":null,
              "claimIds":["c2"], "targetClaimIds":[]},
         ],
     })
@@ -2200,7 +2215,7 @@ fn contents_adds_targets_missing_from_claim_ids_and_merges_repeated_targets() {
     let response = |targets: Value| {
         json!({
             "topics": [],
-            "entities": [{"id":"e1", "name":"VAULT-P", "description":null,
+            "entities": [{"id":"e1", "name":"VAULT-P", "aliases":[],"description":null,
                           "claimIds":["c1"], "targetClaimIds":targets}],
         })
         .to_string()
@@ -2455,12 +2470,24 @@ fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
     let erased_claim = db.claim(scope, "erased claim", &[erased]);
     let kept_claim = db.claim(scope, "kept claim", &[kept]);
     let other_claim = db.claim(scope, "other claim", &[other]);
-    let _ = db.entity(
+    let original = db.entity(
         scope,
         "Example",
         None,
         &[(erased_claim, true), (kept_claim, false)],
     );
+    let old_alias = db.entity_alias(original, "erased");
+    db.vector(
+        &target(1),
+        VectorSubjectId::EntityAlias(old_alias),
+        &[1.0, 0.0],
+    );
+    db.mark_vector_failed(
+        &target(2),
+        VectorSubjectId::EntityAlias(old_alias),
+        &Cancel::new(),
+    )
+    .unwrap();
     let _ = db.entity(scope, "  EXAMPLE ", None, &[(other_claim, true)]);
     db.mark_judgment_vectors_failed(&target(1), scope);
     let work = list(&db, Stage::Entity, &[scope], 10);
@@ -2476,10 +2503,20 @@ fn rebuilding_a_section_publishes_new_name_pairs_after_forgetting_old_ones() {
     let rebuild = list(&db, Stage::Contents, &[scope], 10);
     assert_eq!(rebuild.len(), 1);
     let contents = prepare(&db, Stage::Contents, scope, rebuild[0].target_key, LIMIT);
-    assert_eq!(
-        save(&db, &contents.ticket, organized("c1", "Rebuilt topic")),
-        Published
-    );
+    for table in [
+        "entity_alias",
+        "entity_alias_vector",
+        "entity_alias_vector_failure",
+    ] {
+        assert_eq!(db.count(table), 0, "{table}");
+    }
+    let mut reply: Value = serde_json::from_str(&organized("c1", "Rebuilt topic")).unwrap();
+    reply["entities"][0]["aliases"] = json!(["kept"]);
+    assert_eq!(save(&db, &contents.ticket, reply.to_string()), Published);
+    assert_eq!(db.query_i64(
+        "SELECT count(*) FROM entity_alias a JOIN knowledge_text k ON k.record_row_id = a.row_id
+         WHERE k.kind = 'entity_alias' AND a.name = 'kept'"
+    ), 1);
     db.mark_judgment_vectors_failed(&target(1), scope);
     let next = list(&db, Stage::Entity, &[scope], 10);
     assert_eq!(next.len(), 1);

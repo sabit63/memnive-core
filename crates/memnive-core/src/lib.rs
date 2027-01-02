@@ -102,8 +102,8 @@ pub use delete::RebuiltConversations;
 pub use environment::{Environment, EnvironmentInfo, EnvironmentInfoRecord};
 pub use error::{Error, Invalid, InvalidReason, Result, SqliteError};
 pub use ids::{
-    CallId, ClaimId, ConversationId, EntityId, EnvironmentId, GeneratorId, GroupId, InputId,
-    InvalidId, RequestId, ScopeId, SubmissionId, TargetId, TargetKey, TopicId,
+    CallId, ClaimId, ConversationId, EntityAliasId, EntityId, EnvironmentId, GeneratorId, GroupId,
+    InputId, InvalidId, RequestId, ScopeId, SubmissionId, TargetId, TargetKey, TopicId,
 };
 // Used by the fixture builders in `testing`.
 #[cfg(any(test, feature = "testing"))]

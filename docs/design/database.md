@@ -51,8 +51,8 @@
 既存 DB のオープン時と復元時は、次の順に検査します。
 
 1. `PRAGMA application_id` で `core` の DB か確かめます。違えば `NotCoreDatabase` で拒みます。
-2. `PRAGMA user_version` のスキーマ版を、このビルドの `SCHEMA_VERSION`（[schema.rs](../../crates/memnive-core/src/schema.rs)）と比べます。大きければ `NewerDatabase`、小さければ `SchemaMismatch` で拒みます。大きいかどうかは、接続の設定（`synchronous` など）と復元の整合性検査より前に確かめます。
-3. 表・索引・仮想表などの定義を、このビルドの `schema.sql` から作った定義と照合します。不一致なら `SchemaMismatch` で拒みます（`sqlite_` 内部オブジェクトは対象外）。
+2. `PRAGMA user_version` のスキーマ版を、このビルドの `SCHEMA_VERSION`（[schema.rs](../../crates/memnive-core/src/schema.rs)）と比べます。現行版は 2 です。版 1 は検査後に移行し、2 より大きければ `NewerDatabase`、1 未満なら `SchemaMismatch` で拒みます。大きいかどうかは、接続の設定（`synchronous` など）と復元の整合性検査より前に確かめます。
+3. 表・索引・仮想表などの定義を、そのスキーマ版の定義と一字ずつ照合します。不一致なら `SchemaMismatch` で拒みます（`sqlite_` 内部オブジェクトは対象外）。
 4. `core_state.rules_version` の字句索引の規則版を、このビルドの `RULES_VERSION`（[text/index.rs](../../crates/memnive-core/src/text/index.rs)）と比べます。大きければ `NewerDatabase`、小さければ `SchemaMismatch` で拒みます。`core_state` の行がなければ `Corrupt` で拒みます。
 5. FTS5 の `secure-delete` を確かめます。無効なら `Corrupt` で拒みます。
 
@@ -66,25 +66,26 @@
 
 ### スキーマ版と互換性
 
-互換性を保つ対象は、初回の公開版以降に作った DB とバックアップです。移行の処理は、公開後に初めて保存形式を変えるリリースで実装します。現行の互換性判定にはスキーマ版・字句索引の規則版・DDL の一致を使います。クレートの版は直接比較しません。
+互換性を保つ対象は、初回の公開版以降に作った DB とバックアップです。現行の互換性判定にはスキーマ版・字句索引の規則版・DDL の一致を使います。クレートの版は直接比較しません。
 
-- **初回の公開版の DB がスキーマ版 1 です。** 公開までは `schema.sql` を直接書き換え、版は 1 のままにします。公開前に作った DB とバックアップの互換性は保証しません。中身を移すときは JSONL で書き出して取り込み直します。
+- **初回の公開版の DB がスキーマ版 1 です。** 公開前に作った DB とバックアップの互換性は保証しません。中身を移すときは JSONL で書き出して取り込み直します。
 - **保存形式を変える公開版で、スキーマ版を 1 上げます。** 対象は DDL の変更だけではありません。`name_key` の正規化規則、BLOB の形式、列の値の意味のように、保存したデータの読み方が変わる変更も含みます。保存形式が同じリリースでは版を据え置きます。字句索引の規則は、スキーマ版と別に規則版が持ちます。
 - **古い `core` は新しい DB を開きません。** スキーマ版か規則版がこのビルドより大きい DB とバックアップは、`NewerDatabase` で拒みます。呼び出し側は、DB を作り直すのではなく `core` を更新するよう案内できます。
 - **古い `core` は新しい DB を復元で上書きしません。** 置き換え先の DB のスキーマ版か規則版がこのビルドより大きければ、`Core::restore` は `NewerDatabase` で拒み、何も変えません。古い `core` に戻して写しを復元するときは、新しい版の DB と隣接ファイルを退避してから復元します。
 - **移行は `Core::open` が自動で行い、元に戻しません。** 排他ロックを取った後、読取り接続と Sweeper を始める前に、DB をその場で書き換えます。`Core::restore` は、写しの一時コピーに同じ移行を当ててから DB と入れ替えます。
-- **移行前の写しの取り方は、移行を実装するリリースで決めます。** `Core::backup` は開いた DB にしか使えません。そのため、新しい `core` は移行の後でしか写しを取れず、移行前の写しにはなりません。`Core::open` が移行の前に写しを自動で残すか、呼び出し側が写しの宛先を渡して移行させるかを、そのときに決めます。
+- **版 1 から版 2 への移行**では、[open.rs](../../crates/memnive-core/src/db/open.rs) が 1 トランザクションで版 1 の定義・規則版・FTS5 設定を検査し、別名用の 3 表と索引を作ります。`knowledge_text` は `kind` に `entity_alias` を加えた定義で作り直し、FTS5 と対応する `row_id` と採番上限を保ちます。版 2 の新規 DB と定義が一致したことを確認してから確定します。旧 Entity の別名は空で、既存の `entity_vector` に変更はありません。説明からの別名抽出や再抽出の予約は行いません。
+- **移行前の写し**が必要な場合は、版 1 を開ける旧 `core` で先に `Core::backup` を実行します。移行処理は自動で写しを残しません。
 - **古い版からは 1 版ずつ順に移行します。** v1 → v2 → v3 のように、版ごとの移行を順に当てます。v1 以降のどの公開版の DB とバックアップも、今の版まで移行できます。古い版の対応を打ち切るときは、打ち切る版と理由をこの節に書きます。
 - **字句索引の規則が変わったら、索引を作り直して移行します。** スキーマ版の移行を終えた後、規則版が古ければ、今の規則で字句索引を作り直します。規則が何度変わっても作り直しは 1 回で済むため、規則版はスキーマ版と別に持ちます。作り直しは、公開後に初めて規則を変えるリリースで実装します。公開前は作り直しを持たず、規則版の古い DB を `SchemaMismatch` で拒みます（[過剰実装と判断した指摘一覧](../decisions/over-engineering.md#4-検索findテキスト処理)）。
-- **公開版ごとにテスト用 DB を残します。** [tests/fixtures/v1.db](../../crates/memnive-core/tests/fixtures/v1.db) は、すべての表に行を入れたスキーマ版 1 の DB です。`Core::backup` の写しと同じく、WAL を伴わない単一ファイルです。[v1.txt](../../crates/memnive-core/tests/fixtures/v1.txt) は全行の書き出しで、移行の後にデータが残っているかを確かめる期待値です。通常のテストが、期待値との一致、`Core::open` と `Core::restore` が通ること、新しく足した表にも行があることを確かめます。公開までに `schema.sql` を変えたら、`regenerate_v1_fixture` で作り直します（手順は [db/fixture_tests.rs](../../crates/memnive-core/src/db/fixture_tests.rs) の先頭）。公開後は v1 を作り直さず、版を上げるたびにその版のテスト用 DB を足します。
+- **公開版ごとにテスト用 DB を残します。** [tests/fixtures/v1.db](../../crates/memnive-core/tests/fixtures/v1.db) は、すべての表に行を入れたスキーマ版 1 の DB です。`Core::backup` の写しと同じく、WAL を伴わない単一ファイルです。[v1.txt](../../crates/memnive-core/tests/fixtures/v1.txt) は全行の書き出しで、移行の後にデータが残っているかを確かめる期待値です。通常のテストが、期待値との一致、`Core::open` と `Core::restore` が通ること、新しく足した表にも行があることを確かめます。版 1 のファイルは固定し、[v2.db](../../crates/memnive-core/tests/fixtures/v2.db) と [v2.txt](../../crates/memnive-core/tests/fixtures/v2.txt) を版 2 の全表の検査に使います。版 2 の公開前に定義を変える場合の再生成手順は [db/fixture_tests.rs](../../crates/memnive-core/src/db/fixture_tests.rs) の先頭にあります。
 
 版と定義の検査が返すエラーは次のとおりです。
 
 | DB の状態 | エラー |
 | --- | --- |
 | スキーマ版か規則版が、このビルドより大きい（復元の置き換え先も含む） | `NewerDatabase` |
-| スキーマ版か規則版が、このビルドより小さい（移行を実装するまで） | `SchemaMismatch` |
-| 版は同じだが、定義が `schema.sql` と違う（外部ツールで書き換えた DB など） | `SchemaMismatch` |
+| スキーマ版が 1 未満、または規則版がこのビルドより小さい | `SchemaMismatch` |
+| 定義がそのスキーマ版と違う（外部ツールで書き換えた DB など） | `SchemaMismatch` |
 | `core_state` の行がない、または FTS5 の `secure-delete` が無効 | `Corrupt` |
 
 ---
@@ -154,8 +155,9 @@
 
 ## 字句索引
 
-`memory_fts`（原文）と `knowledge_fts`（Claim 本文・Topic 見出し・Entity 呼称と説明・共通プロフィール名）は、抽出した語の写し（`terms`）を持つ通常の FTS5 表です（[text/index.rs](../../crates/memnive-core/src/text/index.rs)）。語の抽出規則の正本はここに集約します。
+`memory_fts`（原文）と `knowledge_fts`（Claim 本文・Topic 見出し・Entity の主名・別名・説明・共通プロフィール名）は、抽出した語の写し（`terms`）を持つ通常の FTS5 表です（[text/index.rs](../../crates/memnive-core/src/text/index.rs)）。語の抽出規則の正本はここに集約します。
 
+- `entity_alias` は別名ごとに 16 バイトの `alias_id` を持ちます。`UNIQUE (entity_row_id, name_key)` の索引で親 Entity から別名を引きます。Scope と公開時刻は親から読みます。公開時に `knowledge_text.kind = 'entity_alias'` の `record_row_id` に別名の行番号を記録します。
 - **語の写しを持つ理由**: 行削除時に FTS5 がその行の語を即座に索引から取り除くためです（`contentless_delete = 1` では検索に出なくても語が内部に残ります）。
 - **英小文字と数字だけの符号化**: FTS5 の `unicode61` が記号で再分割（`can't` → `can` + `t`）したりアクセントを落としたり（`café` → `cafe`）しないよう、抽出語を英小文字・数字のみの符号へ変換して格納します。一致は常に抽出語の完全一致です（[text/words.rs](../../crates/memnive-core/src/text/words.rs)）。
 - **Unicode の語境界（UAX #29）**:
@@ -181,7 +183,7 @@
 
 - SQLite 拡張は読み込まず、float32 の BLOB として保存し、検索時は候補の Vector を読んで Rust 側で cosine を計算します。
 - 各 Vector 行は片の文字範囲（`start_char`・`end_char`）を保持し、将来の本文分割規則変更でも保存済み Vector と片がずれないようにします。
-- 知識の Vector は `claim_vector` と `entity_vector` に表を分け、外部キーで元記録を参照します（元記録のみ消えて孤立 Vector が残る誤りを DB が拒否します）。
+- 知識の Vector は `claim_vector`・`entity_vector`・`entity_alias_vector` に表を分け、外部キーで元記録を参照します（元記録のみ消えて孤立 Vector が残る誤りを DB が拒否します）。
 
 Vector の接続先登録・分割・実行・候補組生成の仕様は [知識グラフ構築パイプラインとAPI部品](knowledge-pipeline.md#vectorと候補の組) を参照してください。
 

@@ -132,6 +132,7 @@ fn stored_chunks(
     let table = match subject {
         VectorSubject::Memory => "memory_vector WHERE target_id = ?",
         VectorSubject::Claim => "claim_vector WHERE target_id = ?",
+        VectorSubject::EntityAlias => "entity_alias_vector WHERE target_id = ?",
         VectorSubject::EntityName => "entity_vector WHERE target_id = ? AND field = 'name'",
         VectorSubject::EntityDescription => {
             "entity_vector WHERE target_id = ? AND field = 'description'"
@@ -248,6 +249,10 @@ fn missing_limits_subjects_in_row_order_across_scopes_and_skips_saved_or_failed(
             VectorSubjectId::Claim(_) => {
                 "INSERT INTO claim_vector(target_id, claim_row_id, chunk_index, start_char, end_char, embedding)
                  SELECT ?1, row_id, 0, 0, 4, ?2 FROM claim WHERE claim_id = ?3"
+            }
+            VectorSubjectId::EntityAlias(_) => {
+                "INSERT INTO entity_alias_vector(target_id, alias_row_id, chunk_index, start_char, end_char, embedding)
+                 SELECT ?1, row_id, 0, 0, 4, ?2 FROM entity_alias WHERE alias_id = ?3"
             }
             VectorSubjectId::EntityName(_) => {
                 "INSERT INTO entity_vector(target_id, entity_row_id, field, chunk_index, start_char, end_char, embedding)
@@ -643,6 +648,102 @@ fn first_failure_registers_target_and_all_uses_detect_parameter_mismatches() {
             ));
         }
     }
+}
+
+#[test]
+fn alias_steps_embed_independent_subjects_without_creating_identity_candidates() {
+    let db = TestDb::new();
+    let scope = db.scope("aliases");
+    let cancel = Cancel::new();
+    let t = target(1);
+    let [memory, claim, name, description] = subjects(&db, scope, ["a", "b", "c", "d"]);
+    let VectorSubjectId::EntityName(owner) = name else {
+        unreachable!()
+    };
+    let VectorSubjectId::Claim(id) = claim else {
+        unreachable!()
+    };
+    let peer = db.entity(scope, "peer", None, &[(id, true)]);
+    for subject in [
+        memory,
+        claim,
+        name,
+        description,
+        VectorSubjectId::EntityName(peer),
+    ] {
+        db.mark_vector_failed(&t, subject, &cancel).unwrap();
+    }
+    let first = db.entity_alias(owner, "echo");
+    let second = db.entity_alias(owner, "bell");
+    let third = db.entity_alias(peer, "echo");
+    let aliases = [first, second, third].map(VectorSubjectId::EntityAlias);
+    assert_eq!(pending(&db, &t, aliases[0], &[scope], 10), aliases);
+    let embed = embedder(|texts, cancel| {
+        assert_eq!(texts, ["echo", "bell", "echo"]);
+        good(texts, cancel)
+    });
+    let step = db
+        .run_vector_step(
+            &[scope],
+            &embed,
+            &|_, _| true,
+            &VectorPolicy::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        step,
+        VectorStep::Ran(VectorStepReport {
+            scope_id: scope,
+            subject: VectorSubject::EntityAlias,
+            calls: 1,
+            outcome: VectorStepOutcome::Saved {
+                saved: 3,
+                marked: vec![]
+            }
+        })
+    );
+    assert_eq!(
+        stored_chunks(&db, t.id, VectorSubject::EntityAlias).len(),
+        3
+    );
+    assert!(entity_peers(&db, owner).is_empty());
+    assert_eq!(db.count("entity_candidate"), 0);
+}
+
+#[test]
+fn alias_failures_and_vectors_are_scoped_to_one_alias_and_target() {
+    let db = TestDb::new();
+    let scope = db.scope("aliases");
+    let cancel = Cancel::new();
+    let claim = db.claim(scope, "a", &[db.memory(scope, "a")]);
+    let owner = db.entity(scope, "a", None, &[(claim, true)]);
+    let [saved, failed] =
+        ["echo", "bell"].map(|name| VectorSubjectId::EntityAlias(db.entity_alias(owner, name)));
+    let [a, b] = [target(1), target(2)];
+    let summary = |id| {
+        db.vector_failure_summary(id, VectorSubject::EntityAlias, scope, &cancel)
+            .unwrap()
+            .count
+    };
+    for t in [&a, &b] {
+        db.mark_vector_failed(t, saved, &cancel).unwrap();
+        db.mark_vector_failed(t, failed, &cancel).unwrap();
+        assert_eq!(summary(t.id), 2);
+        db.vector(t, saved, &[1.0, 0.0]);
+        assert_eq!(summary(t.id), 1);
+        assert!(pending(&db, t, failed, &[scope], 10).is_empty());
+    }
+    assert_eq!(db.delete_vectors(a.id, &cancel).unwrap(), 1);
+    assert_eq!(summary(a.id), 0);
+    assert_eq!(summary(b.id), 1);
+    assert_eq!(pending(&db, &a, saved, &[scope], 10), [saved, failed]);
+    assert_eq!(db.clear_vector_failures(b.id, &cancel).unwrap(), 1);
+    assert_eq!(pending(&db, &b, saved, &[scope], 10), [failed]);
+    assert_eq!(db.delete_vectors_except(None, &cancel).unwrap(), 1);
+    assert_eq!(db.count("entity_alias_vector"), 0);
+    assert_eq!(db.count("entity_alias_vector_failure"), 0);
+    assert_eq!(db.count("entity_alias"), 2);
 }
 
 #[test]

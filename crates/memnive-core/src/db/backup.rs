@@ -4,8 +4,8 @@
 mod windows;
 
 use super::open::{
-    LockFile, beside, is_new, not_a_database, refuse_newer_schema, refuse_symbolic_link,
-    require_application_id, require_schema, require_sqlite_features, temporary_beside,
+    LockFile, beside, ensure_schema, is_new, not_a_database, refuse_newer_schema,
+    refuse_symbolic_link, require_application_id, require_sqlite_features, temporary_beside,
 };
 use super::{Core, core_state, truncate_wal};
 use crate::cancel::Cancel;
@@ -216,9 +216,9 @@ impl Core {
     /// Replaces the closed database at `db_path` with the backup at
     /// `backup_path`. Open it with [`Core::open`] afterwards.
     ///
-    /// The backup is prepared and checked in a temporary file beside the
-    /// database and swapped in last, so a failure before the swap leaves the
-    /// old database. A new random restore ID expires every `find` cursor
+    /// The backup is checked in a temporary file beside the database.
+    /// Version 1 backups are upgraded there. A failure before the final
+    /// swap leaves the old database in place. A new random restore ID expires every `find` cursor
     /// issued before, even when the old database has been moved aside.
     /// The restored database keeps the backup's last write time unless the
     /// old database has a later one.
@@ -235,7 +235,7 @@ impl Core {
     ///   is missing its core state row or has FTS5 secure-delete turned off.
     /// - [`Error::NewerDatabase`] if the backup or the database it would replace
     ///   was created by a newer core.
-    /// - [`Error::SchemaMismatch`] if either version is older or the DDL differs.
+    /// - [`Error::SchemaMismatch`] if a version is unsupported or the DDL differs.
     /// - If the old database is damaged and cannot be read, restore fails.
     ///   Move it and any `-wal`, `-shm`, or `-journal` files aside before
     ///   restoring.
@@ -296,13 +296,13 @@ fn old_database_error(error: Error) -> Error {
 }
 
 /// Refuses to replace a database a newer core wrote: a newer schema, or the
-/// same schema with newer lexical rules.
+/// supported schema with newer lexical rules.
 fn refuse_newer_destination(db: &Connection) -> Result<()> {
     refuse_newer_schema(db)?;
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| not_a_database(error.into()))?;
-    if version == SCHEMA_VERSION {
+    if (1..=SCHEMA_VERSION).contains(&version) {
         let rules: Option<i64> = db
             .query_row(
                 "SELECT rules_version FROM core_state WHERE id = 1",
@@ -349,11 +349,11 @@ fn restore_through(
     copy.sync_all()?;
     drop(copy);
 
-    let copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut copy = Connection::open_with_flags(temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     require_application_id(&copy)?;
     refuse_newer_schema(&copy)?;
     require_integrity(&copy)?;
-    require_schema(&copy)?;
+    ensure_schema(&mut copy)?;
     leave_wal(&copy)?;
     let backup_last_write_at = core_state(&copy)?.last_write_at;
 

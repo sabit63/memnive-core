@@ -34,6 +34,7 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
         Some(label),
         &[(claim, true)],
     );
+    let alias = db.entity_alias(entity, &format!("{label} alias"));
     let peer = db.entity(scope, &format!("{label} ENTITY"), None, &[(claim, false)]);
     db.rename_profile(entity, &format!("{label} profile"));
     db.join_profile(peer, entity);
@@ -53,6 +54,7 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
             VectorSubjectId::Claim(claim),
             VectorSubjectId::EntityName(entity),
             VectorSubjectId::EntityDescription(entity),
+            VectorSubjectId::EntityAlias(alias),
         ] {
             db.vector(&target, subject, &[1.0, 0.0]);
         }
@@ -69,6 +71,10 @@ fn graph(db: &TestDb, scope: ScopeId, memory: InputId, label: &str) -> Graph {
             w.execute(
                 "INSERT INTO claim_vector_failure SELECT ?1, row_id, 'VECTOR_REJECTED' FROM claim WHERE claim_id = ?2",
                 params![target_id, claim],
+            )?;
+            w.execute(
+                "INSERT INTO entity_alias_vector_failure SELECT ?1, row_id, 'VECTOR_REJECTED' FROM entity_alias WHERE alias_id = ?2",
+                params![target_id, alias],
             )?;
             for field in ["name", "description"] {
                 w.execute(
@@ -279,6 +285,9 @@ const SCOPED: &[(&str, &str)] = &[
     ("topic_member", "topic_row_id IN topics"),
     ("entity", "scope_id = ?1"),
     ("entity_claim", "entity_row_id IN entities"),
+    ("entity_alias", "entity_row_id IN entities"),
+    ("entity_alias_vector", "alias_row_id IN aliases"),
+    ("entity_alias_vector_failure", "alias_row_id IN aliases"),
     ("entity_vector", "entity_row_id IN entities"),
     ("entity_vector_failure", "entity_row_id IN entities"),
     ("entity_candidate", "left_entity_row_id IN entities"),
@@ -295,6 +304,7 @@ const SCOPE_ROWS: &str = "WITH
     claims AS (SELECT row_id FROM claim WHERE scope_id = ?1),
     topics AS (SELECT row_id FROM topic WHERE scope_id = ?1),
     entities AS (SELECT row_id FROM entity WHERE scope_id = ?1),
+    aliases AS (SELECT row_id FROM entity_alias WHERE entity_row_id IN entities),
     profiles AS (SELECT row_id FROM entity_profile WHERE scope_id = ?1),
     profile_names AS (SELECT row_id FROM entity_profile_name WHERE profile_row_id IN profiles)";
 
@@ -303,6 +313,7 @@ const KNOWLEDGE_ROWS: &str = ",
         (kind = ?2 AND record_row_id IN claims) OR
         (kind = ?3 AND record_row_id IN topics) OR
         (kind IN (?4, ?5) AND record_row_id IN entities) OR
+        (kind = ?7 AND record_row_id IN aliases) OR
         (kind = ?6 AND record_row_id IN profile_names))";
 
 fn snapshot(db: &TestDb, scope: Option<ScopeId>) -> Snapshot {
@@ -332,6 +343,7 @@ fn snapshot(db: &TestDb, scope: Option<ScopeId>) -> Snapshot {
                     KnowledgeText::EntityName.as_str(),
                     KnowledgeText::EntityDescription.as_str(),
                     KnowledgeText::ProfileName.as_str(),
+                    KnowledgeText::EntityAlias.as_str(),
                 ];
                 let (knowledge, args) = if table.starts_with("knowledge_") {
                     (KNOWLEDGE_ROWS, args)
@@ -409,10 +421,12 @@ fn assert_integrity(db: &TestDb) {
           WHEN kind = ?2 THEN record_row_id IN (SELECT row_id FROM topic WHERE known_from IS NOT NULL)
           WHEN kind IN (?3, ?4) THEN record_row_id IN (SELECT row_id FROM entity WHERE known_from IS NOT NULL)
           WHEN kind = ?5 THEN record_row_id IN (SELECT row_id FROM entity_profile_name)
+          WHEN kind = ?6 THEN record_row_id IN (SELECT a.row_id FROM entity_alias a
+              JOIN entity e ON e.row_id = a.entity_row_id WHERE e.known_from IS NOT NULL)
           ELSE 0 END",
         params![KnowledgeText::Claim.as_str(), KnowledgeText::TopicTitle.as_str(),
             KnowledgeText::EntityName.as_str(), KnowledgeText::EntityDescription.as_str(),
-            KnowledgeText::ProfileName.as_str()],
+            KnowledgeText::ProfileName.as_str(), KnowledgeText::EntityAlias.as_str()],
     );
     assert_eq!(found, db.count("knowledge_text"));
 }
@@ -490,6 +504,9 @@ fn forget_removes_evidence_and_discards_the_whole_draft() {
         ("entity_profile", 3),
         ("entity_profile_member", 4),
         ("entity_profile_name", 5),
+        ("entity_alias", 1),
+        ("entity_alias_vector", 2),
+        ("entity_alias_vector_failure", 2),
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
         // The draft under way is gone; an empty one with a new ID replaces it.
@@ -728,6 +745,7 @@ fn a_deleted_scope_is_unknown_even_while_its_records_still_exist() {
         VectorSubjectId::Claim(published.claim),
         VectorSubjectId::EntityName(published.entity),
         VectorSubjectId::EntityDescription(published.entity),
+        VectorSubjectId::EntityAlias(db.entity_alias(published.entity, "harbor")),
     ] {
         vectors.push(SubjectVectors {
             subject,
@@ -1039,6 +1057,9 @@ fn check_rebuild(by_topic: bool) {
         ("entity_profile", 3),
         ("entity_profile_member", 4),
         ("entity_profile_name", 5),
+        ("entity_alias", 1),
+        ("entity_alias_vector", 2),
+        ("entity_alias_vector_failure", 2),
         ("entity_vector", 4),
         ("entity_vector_failure", 4),
         // The rebuild leaves one empty draft with a new ID in place of the old one.

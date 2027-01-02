@@ -82,14 +82,14 @@ flowchart TB
     M --> L["LLM段階<br/>plan・contents"]
     L --> K["Claim・Topic・Entity"]
     K --> KF["knowledge_fts（知識の字句索引）"]
-    K --> KV["claim_vector・entity_vector"]
+    K --> KV["claim_vector・entity_vector・entity_alias_vector"]
     K --> C["候補の組"]
-    KV -->|Entity の Vector| C
+    KV -->|Entity 主名・説明の Vector| C
     C --> J["LLM段階<br/>entity"]
     J --> G["共通プロフィールへの所属"]
     G --> KF
     F --> FI["find"]
-    KF --> FI
+    KF -->|別名・共通プロフィール名を除く| FI
     F --> S["search"]
     V --> S
     KF --> S
@@ -101,7 +101,7 @@ flowchart TB
 ```
 
 - **同一性判断と Vector**: Entity の公開時に、Vector がなくても正規化名の一致による候補組を書き込みます。ただし `entity` の貸出しは、指定した Vector 接続先について、その Scope の公開済み Entity の呼称・説明にそれぞれ Vector または失敗印が揃うまで待ちます。判定対象がある待機中の Scope は `llm_work_status` の `waiting_for_vectors` で確認できます。
-- **字句検索の照合方針**: 原文は `memory_fts`、知識（Claim 本文・Topic 見出し・Entity 呼称と説明・共通プロフィール名）は `knowledge_fts` を使います。一致は常に語の単位（UAX #29・IPADIC・NFKC_Casefold・ストップワード除外後の完全一致）です。`.`・`_`・`:` でつながる識別子（`words.rs`・`github.com` 等、数字間 `3.14`・`192.168.0.1`・`v1.2` は除く）は**索引側のみ**部分語も登録し、検索語は全体のまま照合します（検索語を割ると `rs`・`com` で大量ヒットするため）。それ以外の部分一致（`猫` で `子猫`）はありません。詳細な抽出・正規化規則は [DBの設計の字句索引](database.md#字句索引) を参照してください。
+- **字句検索の照合方針**: 原文は `memory_fts`、知識（Claim 本文・Topic 見出し・Entity 主名・別名・説明・共通プロフィール名）は `knowledge_fts` を使います。一致は常に語の単位（UAX #29・IPADIC・NFKC_Casefold・ストップワード除外後の完全一致）です。`.`・`_`・`:` でつながる識別子（`words.rs`・`github.com` 等、数字間 `3.14`・`192.168.0.1`・`v1.2` は除く）は**索引側のみ**部分語も登録し、検索語は全体のまま照合します（検索語を割ると `rs`・`com` で大量ヒットするため）。それ以外の部分一致（`猫` で `子猫`）はありません。詳細な抽出・正規化規則は [DBの設計の字句索引](database.md#字句索引) を参照してください。
 - **Vector と解釈の役割**: Vector の近さは候補を広げるだけで、Entity の同一性（共通プロフィール所属）や主張の真偽は確定しません。Claim の新旧関係は記録期間・適用期間・位置付け・根拠の発言日時から読む側が判断します。Claim の `at` は根拠 Memory の最新発言日時（なければ保存時刻）なので、後から同じ主張に触れた発言があると新しくなります（個別の発言日時は根拠 Memory を `get` で確認）。
 
 ### VectorやLLMを使わない場合
@@ -129,7 +129,7 @@ flowchart TB
 - **語**: 抽出語をすべて含む記録（AND）。抽出後に語が 0 件なら一致なし、空文字列・NUL は `Invalid`。
 - **期間**: 並べる順に使う時刻（下表）の半開区間 `[from, to)`。`from >= to` は拒否。
 - **Source タグ（`source_tag`）**: 1〜500 字の完全一致（NUL 拒否、省略時は不問）。`search` と共通の判定表を使います。
-- **対象（`FindTargets`）**: 原文・Claim 本文・Topic 見出し・Entity 呼称＋説明から選択（既定は原文のみ、知識代表済みも対象）。Entity は呼称と説明を合わせて全語一致で 1 件。共通プロフィール名・説明は対象外。
+- **対象（`FindTargets`）**: 原文・Claim 本文・Topic 見出し・Entity 呼称＋説明から選択（既定は原文のみ、知識代表済みも対象）。Entity は呼称と説明を合わせて全語一致で 1 件。別名と共通プロフィール名・説明は対象外。
 - **Environment（`environment_ids`）**: 指定した Environment の記録に絞ります。続きの要求では同じ集合を渡します（順序と重複は不問、集合が変わると `InvalidCursor`）。
 - **件数**: 1〜100（既定 20、ページごとに変更可）。
 
@@ -173,9 +173,11 @@ cursor は DB 非保存の文字列です（[find/cursor.rs](../../crates/memniv
 
 | 経路 | 対象（[search/candidates.rs](../../crates/memnive-core/src/search/candidates.rs)） |
 | --- | --- |
-| 字句で直接 | 検索語のいずれかを含む記録（OR）。原文は `memory_fts`、Claim 本文・Topic 見出し・Entity 呼称/説明は `knowledge_fts`。開いている共通プロフィール名に一致すると記録時点で所属する Entity が候補 |
+| 字句で直接 | 検索語のいずれかを含む記録（OR）。原文は `memory_fts`、Claim 本文・Topic 見出し・Entity 主名・別名・説明は `knowledge_fts`。開いている共通プロフィール名に一致すると記録時点で所属する Entity が候補 |
 | 意味で直接 | 検索語 Embedding 成功時、同接続先 Vector を持つ原文・Claim・Entity。片ごとの `(cos + 1) / 2` の最大値が下限（既定 `0.78`）以上 |
-| 関係をたどって | `SearchScope::kinds` に Claim を含むとき、直接ヒットした Topic・Entity を入口に関連 Claim を追加。Entity は呼称または共通プロフィール名に一致した入口なら記録時点で同じプロフィールの全メンバーの Claim まで展開し、説明文だけに一致した入口ならその Entity の Claim のみ追加 |
+| 関係をたどって | `SearchScope::kinds` に Claim を含むとき、直接ヒットした Topic・Entity を入口に関連 Claim を追加。Entity は主名・別名・共通プロフィール名のいずれかに一致した入口なら記録時点で同じプロフィールの全メンバーの Claim まで展開し、説明文だけに一致した入口ならその Entity の Claim のみ追加 |
+
+別名の字句一致と Vector 一致は、親の Entity に集約します。別名ごとに独立して照合し、意味スコアは主名・別名・説明の全片の最大値です。別名の意味スコアが下限に達した場合も、主名と同じくプロフィール全体へ展開します。複数の別名で同じ Claim に到達しても関係順位の加点は 1 回です。別名は `EntityView`・`ProfileView` には含めません。
 
 Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含まれれば入口として探索します（既定の出力種類は原文と Claim）。候補から除外されるのは次の 6 つです。
 
@@ -186,7 +188,7 @@ Topic・Entity は `SearchScope::kinds` に含まれなくても Claim が含ま
 5. **知識の条件で除外**: [知識の条件](#知識の条件) で不一致と確定した記録。
 6. **Environment（`environment_ids`）外**: 指定した Environment に属さない記録。入口の Topic・Entity にはかけない（別の Environment の Entity を入口に、同じ共通プロフィールの Claim へ届くため）。
 
-- **字句スコア（IDF 重み付き被覆率）**: 本文を文（改行、`。`、直後が空白か文末の `.`）で区切り、最大重み文の検索語重み割合（`0..=1`）を使います（[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs)）。2 語以上では `ln((N_matched + 1) / (df(t) + 1)) + 1`（`N_matched`＝字句一致した固有記録数、`df(t)`＝走査種類全体での `Key` 単位出現数、Entity は呼称・説明・プロフィール名を `Key` 単位で 1 文書として数え最高文値を採用）、1 語クエリの重みは常に 1 です。字句一致候補は下限未満でも計測した `similarity` を返します（意味順位は付かない）。
+- **字句スコア（IDF 重み付き被覆率）**: 本文を文（改行、`。`、直後が空白か文末の `.`）で区切り、最大重み文の検索語重み割合（`0..=1`）を使います（[text/lexical.rs](../../crates/memnive-core/src/text/lexical.rs)）。2 語以上では `ln((N_matched + 1) / (df(t) + 1)) + 1`（`N_matched`＝字句一致した固有記録数、`df(t)`＝走査種類全体での `Key` 単位出現数、Entity は主名・全別名・説明・プロフィール名を `Key` 単位で 1 文書として数え最高文値を採用）、1 語クエリの重みは常に 1 です。字句一致候補は下限未満でも計測した `similarity` を返します（意味順位は付かない）。
 
 ### 並べ方
 
@@ -377,7 +379,7 @@ let page = core.related(
 
 指定 Scope 内で記録時点に所属があるプロフィールを 1 件ずつ返します（[profiles.rs](../../crates/memnive-core/src/profiles.rs)）。
 
-- `words` 指定時は、1 Entity の呼称・説明またはその時点のプロフィール名に全語が含まれるものに絞ります（`find` 共通規則。空・NUL は `Invalid`、抽出後 0 語は空ページ）。
+- `words` 指定時は、1 Entity の呼称・説明またはその時点のプロフィール名に全語が含まれるものに絞り、別名は照合しません（`find` 共通規則。空・NUL は `Invalid`、抽出後 0 語は空ページ）。
 - 各ヒットはメンバー数・名前（忘却時は `None`）・履歴を開くための代表 Entity を持ち、最新所属開始時刻→Entity 行番号降順で並びます（語一致時は一致メンバー先頭、名前のみ一致・語省略時は並び決定 Entity）。
 
 ```rust

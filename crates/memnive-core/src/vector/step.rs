@@ -175,6 +175,7 @@ fn select(
         VectorSubject::Claim,
         VectorSubject::EntityName,
         VectorSubject::EntityDescription,
+        VectorSubject::EntityAlias,
     ] {
         for &scope_id in scope_ids {
             reader.check()?;

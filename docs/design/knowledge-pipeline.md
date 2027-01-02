@@ -138,7 +138,7 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 | `llm_judgment_round` | `entity` 段階の Scope ごとの判断の回 | Scope 削除時 |
 | `extraction_origin` | 会話ごとの抽出に使った段階・プロンプト指紋・`GeneratorId` の組（`llm_origin` 行） | 忘却によるドラフト破棄（該当ドラフト分のみ）、会話作り直し、全 Memory 忘却、`clear_scope`、Scope 削除 |
 | `llm_failure` | 段階・Scope・対象鍵ごとの失敗の印と停止理由コード | 保存成功、`entity` 比較元への新規候補組追加、`clear_llm_failures`、`reopen_entity_judgments(..., FailedTargets::Retry)`、忘却（まとまりの `plan`/`contents` と影響組の `contents`）、Scope 削除 |
-| `vector_failure`・`claim_vector_failure`・`entity_vector_failure` | 接続先・記録ごとの Vector 失敗印と理由コード（Entity は名前と説明を分離） | Vector 保存、`clear_vector_failures`、接続先削除（`delete_vectors`） |
+| `vector_failure`・`claim_vector_failure`・`entity_vector_failure`・`entity_alias_vector_failure` | 接続先・記録ごとの Vector 失敗印と理由コード（Entity は主名・説明・各別名を分離） | Vector 保存、`clear_vector_failures`、接続先削除（`delete_vectors`） |
 
 ### 準備の札と指紋
 
@@ -188,7 +188,7 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 | `NoInput`（`NO_INPUT`） | 入力が上限を超えて要求を作らなかったリース | 同じ | 同じ |
 | `JsonInvalid`（`JSON_INVALID`） | JSON でない、または応答 Schema 違反（過不足、型違い、安全整数外の `offsetDays` 含む） | 同じ | 同じ |
 | `IdInvalid`（`ID_INVALID`） | `cN` 形式違反または重複 ID | `dN`・`eN` 形式違反または重複 ID | なし |
-| `TextInvalid`（`TEXT_INVALID`） | 16KiB 超・空・NUL を含む本文 | 512 字超・空・NUL の見出し／呼称、空白のみの呼称、不正な説明 | 空白のみ・NUL・512 字超の新名前 |
+| `TextInvalid`（`TEXT_INVALID`） | 16KiB 超・空・NUL を含む本文 | 512 字超・空・NUL の見出し／主名／別名、空白のみの主名／別名、不正な説明 | 空白のみ・NUL・512 字超の新名前 |
 | `UnlistedValue`（`UNLISTED_VALUE`） | 列挙外の `position` | 列挙外の `category` | なし |
 | `TimeInvalid`（`TIME_INVALID`） | 不正または実在しない日時（時差・`Z` 付き含む）、範囲外の日数差・日付、解決不能または開始≧終わりの発生時刻 | なし | なし |
 | `ChoiceInvalid`（`CHOICE_INVALID`） | なし | なし | `profileId` と `name` の両方あり、または両方 `null` |
@@ -196,8 +196,8 @@ Worker は複数スレッドから同時に `Core::run_llm_step` を呼べます
 | `UnknownReference`（`UNKNOWN_REFERENCE`） | 入力にない `mN`（`memoryIds`・`basisMemoryId`） | 入力にない `cN` | 入力にない `profileId` |
 | `DuplicateReference`（`DUPLICATE_REFERENCE`） | 同一 Claim 内の重複 `mN` | 同一 Topic／Entity の `claimIds` 内の重複 `cN`（`targetClaimIds` の重複は統合） | なし |
 | `UnrelatedReference`（`UNRELATED_REFERENCE`） | 入力にはあるが該当 Claim の `memoryIds` にない `basisMemoryId` | なし | なし |
-| `NameNotGrounded`（`NAME_NOT_GROUNDED`） | なし | 英数字（`char::is_alphanumeric`）を含むのに `targetClaimIds` 追加後の `claimIds` の Claim 本文と 1 字も共有しない呼称 | 比較元の名前・説明・Claim 本文のいずれにも現れない新名前 |
-| `InputHandleInText`（`INPUT_HANDLE_IN_TEXT`） | Claim 本文に、全 Memory 本文にない `mN`／`cN` 形式の語 | Topic 題、Entity 名・説明に、全 Claim 本文にない同形式の語 | なし |
+| `NameNotGrounded`（`NAME_NOT_GROUNDED`） | なし | 英数字（`char::is_alphanumeric`）を含むのに `targetClaimIds` 追加後の `claimIds` の Claim 本文と 1 字も共有しない呼称、または同じ参照先のどの本文にもそのまま現れない別名 | 比較元の名前・説明・Claim 本文のいずれにも現れない新名前 |
+| `InputHandleInText`（`INPUT_HANDLE_IN_TEXT`） | Claim 本文に、全 Memory 本文にない `mN`／`cN` 形式の語 | Topic 題、Entity 名・別名・説明に、全 Claim 本文にない同形式の語 | なし |
 
 ### 使用量の記録
 
@@ -361,7 +361,7 @@ LLM には永続 ID を見せず呼出しごとの簡易 ID を使い、保存�
 | 出力 | フィールド | Claim 参照の意味 |
 | --- | --- | --- |
 | `topics[]` | `id`・`title`・`category`・`claimIds` | Topic を構成する Claim |
-| `entities[]` | `id`・`name`・`description`・`claimIds`・`targetClaimIds` | `claimIds`＝関連する Claim、`targetClaimIds`＝状態や期間が当てはまる適用対象 Claim |
+| `entities[]` | `id`・`name`・`aliases`・`description`・`claimIds`・`targetClaimIds` | `claimIds`＝関連する Claim、`targetClaimIds`＝状態や期間が当てはまる適用対象 Claim |
 
 #### 入力例（`contents`）
 
@@ -410,6 +410,7 @@ LLM には永続 ID を見せず呼出しごとの簡易 ID を使い、保存�
     {
       "id": "e1",
       "name": "B",
+      "aliases": [],
       "description": "資産番号MON-042の監視ツール。",
       "claimIds": ["c1", "c2"],
       "targetClaimIds": ["c1", "c2"]
@@ -417,6 +418,7 @@ LLM には永続 ID を見せず呼出しごとの簡易 ID を使い、保存�
     {
       "id": "e2",
       "name": "田中",
+      "aliases": [],
       "description": null,
       "claimIds": ["c1"],
       "targetClaimIds": []
@@ -430,12 +432,14 @@ Topic の所属 Claim は [Claim 行番号順](architecture.md) に読みます�
 #### 検証と保存（`contents`）
 
 1. **検証**（[contents.rs](../../crates/memnive-core/src/llm/contents.rs) `Accepted::validate`）:
-   - [断った理由](#失敗の印と断った理由) の表に従い検証します（説明は `null` または非空・NUL なし・16KiB 以内）。Topic 題と Entity の名前・説明にある `m`／`c` + 数字の語は、その要求に載せた Claim 本文のどこにも同じ語がなければ拒否します。
+   - [断った理由](#失敗の印と断った理由) の表に従い検証します（説明は `null` または非空・NUL なし・16KiB 以内）。Topic 題と Entity の主名・別名・説明にある `m`／`c` + 数字の語は、その要求に載せた Claim 本文のどこにも同じ語がなければ拒否します。
    - `targetClaimIds` にあり `claimIds` にない `cN` は断らず `claimIds` 末尾へ自動追加し、`targetClaimIds` 内の重複は 1 つに統合します（スキーマで部分集合制約を表せず、Claim 数が多い入力でモデルが外しやすいため）。
    - 空白のみの Entity 呼称は `TextInvalid` です。`char::is_alphanumeric` 文字を含むのに追加後 `claimIds` の Claim 本文と 1 文字も共有しない呼称（英数字の大小・全半角差は無視、記号のみ呼称は許容）は `NameNotGrounded` です（`claude-haiku-5-5` が稀に返す呼称「x」の 1 行応答を抑止するため）。
+   - `aliases` は必須で、件数上限はありません。同じ対象の現行の通称・愛称・略称・別表記として明示されたものだけを原文どおりに列挙し、該当しなければ `[]` を返します。指示文で旧称・改称前の名前、説明句、種類、会話の役割語、他の対象名、明示されない部分名、推測・否定された呼称、翻訳、入力ハンドルを除きます。
+   - 別名が空、空白のみ、512 Unicode スカラー超、NUL を含む場合は `TextInvalid` です。補正後の参照先のいずれか 1 件に `str::contains` で一致することを確認します。各別名を検証した後、主名か先行する別名と `name_key` が同じものを除きます。別の Entity との重複は許します。
    - 無所属 Claim、複数 Topic 所属 Claim、Entity 非参照 Claim、Topic 0 件・Entity 0 件の応答はすべて許容します。
-2. **非公開保存**: 送った Claim を新しい組に入れ、Topic・Entity を新永続 ID で非公開保存します。
-3. **一括公開**: 途中チャンクは `Saved`、最終チャンクは `Published` を返し、会話の Claim・Topic・Entity を一括公開して `knowledge_fts` と `extraction_done` を更新し途中状態を消します。公開時 Entity の行番号は `contents` チャンク番号順→応答 `entities` 配列順に揃うため、応答到着順が変わっても比較元・候補組は決定的です。
+2. **非公開保存**: 送った Claim を新しい組に入れ、Topic・Entity と別名を新永続 ID で非公開保存します。別名は公開まで索引登録も埋め込みもしません。
+3. **一括公開**: 途中チャンクは `Saved`、最終チャンクは `Published` を返し、会話の Claim・Topic・Entity を一括公開して `knowledge_fts` と `extraction_done` を更新し途中状態を消します。公開時 Entity の行番号は `contents` チャンク番号順→応答 `entities` 配列順に揃うため、応答到着順が変わっても比較元・候補組は決定的です。別名も親の行番号の交換に追従し、同じトランザクションで索引に入ります。組の再構築時は旧 Entity とともに別名・索引・Vector・失敗印を消します。
 4. **単独プロフィールと同名候補作成**: 公開した各 Entity の単独プロフィール（名前＝Entity 名）を作り、同一 Scope で空白整理＋小文字化（`name_key`）が一致する先行公開 Entity および開いている同名プロフィールを新しい順に見て、プロフィールが異なるものを最大 5 つまで `entity_candidate` に書きます（[candidates.rs](../../crates/memnive-core/src/llm/entity/candidates.rs)）。
 
 ---
@@ -612,7 +616,7 @@ LLM への入力形式はどの作り直しでも通常と同一で、作り直�
 
 ### 対象・接続先・片・保存と削除
 
-Vector は **Memory 本文・Claim 本文・Entity 名前・Entity 説明** の 4 種から作ります（[vector.rs](../../crates/memnive-core/src/vector.rs)）。Topic にはなく、知識 Vector は公開済みのみ対象、説明のない Entity には説明 Vector はありません。物理格納形式は [DBの設計](database.md#vector) を参照してください。
+Vector は **Memory 本文・Claim 本文・Entity 主名・Entity 説明・Entity 別名** の 5 種から作ります（[vector.rs](../../crates/memnive-core/src/vector.rs)）。Topic にはなく、知識 Vector は公開済みのみ対象、説明のない Entity には説明 Vector はありません。物理格納形式は [DBの設計](database.md#vector) を参照してください。
 
 - **接続先の登録**: 32 バイト識別子・次元・最大字数で表し、初回 Vector 保存または初回失敗印で次元と最大字数を固定登録します。登録と異なる値で渡すと `VectorTargetMismatch` です。`core` は「今の接続先」を持たず操作ごとに明示渡しし、接続先変更後も前の Vector は残ります（`run_vector_step` は未登録接続先でも開始可能）。
 - **片の分割と一括保存**: 本文を最大字数（1 以上）で分割し、1 記録の全片をまとめて保存します（途中保存状態なし、書記素 1 つが超過しても文字境界で割れるため分割不能記録なし）。番号抜け・重複・次元不一致・非有限値・ノルム 0 は保存しません。保存済み Vector は書き換えず、並行処理で先に保存された記録は保存件数から除きます。
@@ -622,7 +626,7 @@ Vector は **Memory 本文・Claim 本文・Entity 名前・Entity 説明** の 
 
 Worker は `Embedder`・対象 Scope・`admit`・`VectorPolicy` を `Core::run_vector_step` に渡します（[vector/step.rs](../../crates/memnive-core/src/vector/step.rs)）。
 
-1. **選択順とバッチサイズ**: Memory → Claim → Entity 名前 → Entity 説明の順、種類ごとに渡された Scope 順で探索し、最初に見つかった種類・Scope から `texts_per_call`（1〜64、Worker 既定 8）に収まる範囲で記録を選びます。先頭記録だけで上限を超える場合は呼出しを分け、全片取得後に記録全体を保存します。呼出し直前に `admit(scope, VectorSubject)` を呼びます。
+1. **選択順とバッチサイズ**: Memory → Claim → Entity 主名 → Entity 説明 → Entity 別名の順、種類ごとに渡された Scope 順で探索し、最初に見つかった種類・Scope から `texts_per_call`（1〜64、Worker 既定 8）に収まる範囲で記録を選びます。先頭記録だけで上限を超える場合は呼出しを分け、全片取得後に記録全体を保存します。呼出し直前に `admit(scope, VectorSubject)` を呼びます。
 2. **戻り値**: 仕事なしは `Idle`、実行時は `Ran`（Scope・種類・呼出し回数・結果）、許可なしは保存せず `NotAdmitted`、選択〜保存間に `delete_vectors` が走れば保存せず `Stale` です。応答の本数・次元不一致や通信失敗は保存も印付けもせず `ApiFailed` を返します。
 3. **入力拒否（HTTP 400・413・422）の二分切り分け**:
    - 複数片のまとめ要求が 400・413・422 で拒まれた場合、`core` は要求を二分して再送します（成功片の応答は保持）。
@@ -632,6 +636,8 @@ Worker は `Embedder`・対象 Scope・`admit`・`VectorPolicy` を `Core::run_v
 4. **比較不能 Vector**: 本数・次元が一致しつつ非有限値またはノルム 0 を含む記録には `NotComparable`（理由コード `VECTOR_REJECTED`）の印を付け、`Saved` の `marked` で ID と理由を返します。
 
 ### 候補の組と固定する理由
+
+`VectorSubject::EntityAlias` は `VectorSubjectId::EntityAlias(EntityAliasId)` で別名を 1 件ずつ識別し、接続先ごとに埋め込みと失敗印を管理します。別名は検索専用で、同一性判断の候補生成・Vector の準備待ち・`entity` の入力には使いません。
 
 Entity の名前・説明の Vector を保存する際、同 Scope・同接続先・同項目の公開済み Entity と比べ、近いプロフィールと `entity_candidate` の組を書きます（[vector/storage.rs](../../crates/memnive-core/src/vector/storage.rs)）。
 

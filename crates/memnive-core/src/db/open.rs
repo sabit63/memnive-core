@@ -145,6 +145,79 @@ pub(super) fn refuse_newer_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Both open and restore validate the old database before changing it.
+pub(super) fn ensure_schema(db: &mut Connection) -> Result<()> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != 1 {
+        return require_schema(db);
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_application_id(&tx)?;
+    require_version(
+        tx.pragma_query_value(None, "user_version", |row| row.get(0))?,
+        1,
+    )?;
+    let expected = current_schema()?;
+    migrate_v1(&tx, &expected)?;
+    require_schema_rows(&tx, &expected)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn current_schema() -> Result<Vec<SchemaRow>> {
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(SCHEMA)?;
+    Ok(schema_rows(&expected)?)
+}
+
+fn migrate_v1(db: &Connection, current: &[SchemaRow]) -> Result<()> {
+    // When adding v3, freeze the v2 DDL here instead of using the current schema.
+    const V1_KNOWLEDGE: &str = "CREATE TABLE knowledge_text (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('claim', 'topic_title', 'entity_name',
+        'entity_description', 'profile_name')),
+    record_row_id INTEGER NOT NULL,
+    UNIQUE (kind, record_row_id)
+) STRICT";
+    let mut old = Vec::new();
+    let mut definitions = Vec::new();
+    for row @ (_, name, table, _) in current {
+        match table.as_str() {
+            "entity_alias" | "entity_alias_vector" | "entity_alias_vector_failure" => {
+                definitions.push(row);
+            }
+            "knowledge_text" if name == table => {
+                definitions.push(row);
+                let mut prior = row.clone();
+                prior.3 = V1_KNOWLEDGE.to_owned();
+                old.push(prior);
+            }
+            _ => old.push(row.clone()),
+        }
+    }
+    require_schema_rows(db, &old)?;
+
+    // Reuse the new database's DDL verbatim. Renaming the new table would
+    // leave a quoted identifier in sqlite_schema and fail the next open.
+    db.execute_batch("ALTER TABLE knowledge_text RENAME TO knowledge_text_v1")?;
+    definitions.sort_by_key(|(kind, ..)| kind != "table");
+    for (_, _, _, sql) in definitions {
+        db.execute_batch(sql)?;
+    }
+    // FTS rowids refer to these keys. Keep the high-water mark even when
+    // the last indexed record has already been forgotten.
+    db.execute_batch(
+        "INSERT INTO knowledge_text(row_id, kind, record_row_id)
+         SELECT row_id, kind, record_row_id FROM knowledge_text_v1;
+         UPDATE sqlite_sequence SET seq = max(seq, coalesce(
+             (SELECT seq FROM sqlite_sequence WHERE name = 'knowledge_text_v1'), 0))
+         WHERE name = 'knowledge_text';
+         DROP TABLE knowledge_text_v1;",
+    )?;
+    db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
 /// Checks the schema version, stored definitions, lexical rules and FTS5 secure-delete.
 pub(super) fn require_schema(db: &Connection) -> Result<()> {
     let version: i64 = db
@@ -152,10 +225,12 @@ pub(super) fn require_schema(db: &Connection) -> Result<()> {
         .map_err(|error| not_a_database(error.into()))?;
     require_version(version, SCHEMA_VERSION)?;
 
-    let expected = Connection::open_in_memory()?;
-    expected.execute_batch(SCHEMA)?;
+    require_schema_rows(db, &current_schema()?)
+}
+
+fn require_schema_rows(db: &Connection, expected: &[SchemaRow]) -> Result<()> {
     let rows = schema_rows(db).map_err(|error| not_a_database(error.into()))?;
-    if rows != schema_rows(&expected)? {
+    if rows != expected {
         return Err(Error::SchemaMismatch);
     }
     let rules: i64 = db
@@ -245,7 +320,7 @@ fn create_schema(db: &Connection) -> Result<()> {
 
 impl Core {
     /// Opens the database at `db_path`, creating it when the file is missing
-    /// or empty.
+    /// or empty. Upgrades a version 1 database in place.
     ///
     /// # Errors
     /// - [`Error::InUse`] if another process has the database open.
@@ -254,7 +329,7 @@ impl Core {
     ///   or empty database.
     /// - [`Error::NotCoreDatabase`] if the file is not a core database.
     /// - [`Error::NewerDatabase`] if the schema or lexical rules version is newer.
-    /// - [`Error::SchemaMismatch`] if either version is older or the DDL differs.
+    /// - [`Error::SchemaMismatch`] if a version is unsupported or the DDL differs.
     /// - [`Error::Corrupt`] if the core state row is missing or FTS5 secure-delete is off.
     /// - [`Error::SqliteUnsupported`] if SQLite lacks FTS5 `secure-delete`.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
@@ -290,7 +365,7 @@ impl Core {
             )?;
             refuse_newer_schema(&db)?;
         }
-        let writer = Conn::writer(path).map_err(not_a_database)?;
+        let mut writer = Conn::writer(path).map_err(not_a_database)?;
         if !new {
             // A creation that stopped inside its commit leaves a journal.
             // SQLite rolls it back on the first read, and the file is empty
@@ -310,7 +385,7 @@ impl Core {
             create_schema(&writer.db)?;
         } else {
             require_application_id(&writer.db)?;
-            require_schema(&writer.db)?;
+            ensure_schema(&mut writer.db)?;
         }
         let mode: String =
             writer

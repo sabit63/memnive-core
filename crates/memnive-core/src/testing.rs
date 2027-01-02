@@ -9,7 +9,8 @@
 use crate::cancel::Cancel;
 use crate::db::{Core, Writer};
 use crate::ids::{
-    ClaimId, ConversationId, EntityId, EnvironmentId, GroupId, InputId, ScopeId, TopicId,
+    ClaimId, ConversationId, EntityAliasId, EntityId, EnvironmentId, GroupId, InputId, ScopeId,
+    TopicId,
 };
 use crate::llm::write_name_candidates;
 use crate::model::{Position, TimeAxis, TimeBound, TopicCategory};
@@ -657,6 +658,27 @@ impl TestDb {
         })
         .expect("write the Entity fixture");
         entity_id
+    }
+
+    /// Adds a searchable alias to a published Entity.
+    ///
+    /// # Panics
+    /// Panics if the Entity is missing, unpublished or the alias cannot be stored.
+    #[must_use]
+    pub fn entity_alias(&self, entity: EntityId, name: &str) -> EntityAliasId {
+        let id = EntityAliasId::random();
+        self.write(&Cancel::new(), |w| {
+            let row = w.query_row(
+                "INSERT INTO entity_alias(alias_id, entity_row_id, name, name_key)
+                 SELECT ?, row_id, ?, ? FROM entity WHERE entity_id = ? AND known_from IS NOT NULL
+                 RETURNING row_id",
+                params![id, name, crate::llm::name_key(name), entity],
+                |row| row.get(0),
+            )?;
+            index_knowledge(w, KnowledgeText::EntityAlias, row, name)
+        })
+        .expect("write the Entity alias fixture");
+        id
     }
 
     fn section_of(&self, db: &Connection, claims: &[ClaimId]) -> i64 {

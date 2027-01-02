@@ -267,6 +267,27 @@ fn contents_checks(expected: &Value, response: &Value, checks: &mut Vec<ExpectCh
                     if let Some(ids) = requirement.get("claimIds") {
                         differences.extend(missing_ids("claimIds", ids, &entity["claimIds"]));
                     }
+                    let aliases = array(&entity["aliases"]);
+                    for field in ["aliasesInclude", "aliasesExclude", "nameOrAliasesInclude"] {
+                        if let Some(values) = requirement.get(field) {
+                            for value in array(values) {
+                                let present = aliases.contains(value)
+                                    || (field == "nameOrAliasesInclude"
+                                        && entity["name"] == *value);
+                                if present == (field == "aliasesExclude") {
+                                    let issue = if present { "forbidden" } else { "missing" };
+                                    differences.push(format!("{field}: {issue} {value}"));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(empty) = requirement.get("aliasesEmpty") {
+                        differences.extend(mismatch(
+                            "aliasesEmpty",
+                            empty,
+                            &json!(aliases.is_empty()),
+                        ));
+                    }
                     let targets = &entity["targetClaimIds"];
                     if let Some(ids) = requirement["targetClaimIds"].get("include") {
                         differences.extend(missing_ids("targetClaimIds.include", ids, targets));
@@ -289,6 +310,27 @@ fn contents_checks(expected: &Value, response: &Value, checks: &mut Vec<ExpectCh
             checks.push(ExpectCheck::new(
                 format!("entities[{index}]"),
                 requirement,
+                reason,
+            ));
+        }
+    }
+    if let Some(count) = expected.get("aliasCount") {
+        let actual: usize = entities.iter().map(|e| array(&e["aliases"]).len()).sum();
+        checks.push(ExpectCheck::new(
+            "aliasCount",
+            count,
+            mismatch("aliasCount", count, &json!(actual)),
+        ));
+    }
+    if let Some(absent) = expected.get("absentAliases") {
+        for (index, alias) in array(absent).iter().enumerate() {
+            let reason = entities
+                .iter()
+                .find(|e| array(&e["aliases"]).contains(alias))
+                .map(|e| format!("Entity {} has forbidden alias {alias}", e["id"]));
+            checks.push(ExpectCheck::new(
+                format!("absentAliases[{index}]"),
+                alias,
                 reason,
             ));
         }
@@ -1450,8 +1492,8 @@ mod tests {
         let contents = json!({
             "topics":[{"id":"d1","title":"Beacon","category":"semantic","claimIds":["c1","c2"]}],
             "entities":[
-                {"id":"e1","name":"Beacon","description":null,"claimIds":["c1"],"targetClaimIds":[]},
-                {"id":"e2","name":"Beacon","description":"Monitoring service","claimIds":["c2"],"targetClaimIds":["c2"]}
+                {"id":"e1","name":"Beacon","aliases":[],"description":null,"claimIds":["c1"],"targetClaimIds":[]},
+                {"id":"e2","name":"Beacon","aliases":[],"description":"Monitoring service","claimIds":["c2"],"targetClaimIds":["c2"]}
             ]
         });
         let mut unknown_claim = contents.clone();
@@ -1644,8 +1686,8 @@ mod tests {
         });
         let mut response = json!({
             "entities":[
-                {"id":"e1","name":"北星K2のバックアップ","claimIds":["c9"],"targetClaimIds":["c9"]},
-                {"id":"e2","name":"北星K2","claimIds":["c7","c1","c9"],"targetClaimIds":["c1","c9"]}
+                {"id":"e1","name":"北星K2のバックアップ","aliases":[],"claimIds":["c9"],"targetClaimIds":["c9"]},
+                {"id":"e2","name":"北星K2","aliases":[],"claimIds":["c7","c1","c9"],"targetClaimIds":["c1","c9"]}
             ],
             "topics":[{"id":"d1","claimIds":["c9","c1"],"category":"episodic"}]
         });
@@ -1694,6 +1736,51 @@ mod tests {
     }
 
     #[test]
+    fn contents_alias_checks_use_exact_strings_on_one_row_and_scan_extra_entities() {
+        let expected = json!({
+            "entities":[
+                {"name":["K2"],"nameOrAliasesInclude":["北星K2","K2"]},
+                {"name":["白灯"],"aliasesInclude":["カモメ"],"aliasesExclude":["海鳥"]},
+                {"name":["船"],"aliasesEmpty":true}
+            ],
+            "aliasCount":2, "absentAliases":["旧称"]
+        });
+        let check = |response: &Value| {
+            check_expectations(Stage::Contents, &expected, response, &Value::Null)
+        };
+        let mut response = json!({"entities":[
+            {"id":"e1","name":"北星K2","aliases":["K2"]},
+            {"id":"e2","name":"白灯","aliases":["カモメ"]},
+            {"id":"e3","name":"船","aliases":[]},
+            {"id":"e4","name":"港","aliases":[]}
+        ],"topics":[]});
+        assert_reasons(&check(&response), &[]);
+        response["entities"][0] = json!({"id":"e1","name":"K2","aliases":["北星K2"]});
+        assert_reasons(&check(&response), &[]);
+        response["entities"][0] = json!({"id":"e1","name":"北星K2","aliases":[]});
+        response["entities"][1]["aliases"] = json!(["海鳥", "カモメ号"]);
+        response["entities"][2]["aliases"] = json!(["カモメ"]);
+        response["entities"][3]["aliases"] = json!(["旧称", "K2"]);
+        assert_reasons(
+            &check(&response),
+            &[
+                ("entities[0]", "nameOrAliasesInclude: missing"),
+                ("entities[1]", "aliasesInclude: missing"),
+                ("entities[2]", "aliasesEmpty: expected true"),
+                ("aliasCount", "expected 2, got 5"),
+                ("absentAliases[0]", "has forbidden alias"),
+            ],
+        );
+        assert!(
+            check(&response)[1]
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains("aliasesExclude: forbidden")
+        );
+    }
+
+    #[test]
     fn contents_expectations_reject_forbidden_entity_names() {
         let expected = json!({"absentEntities":[["855組","検証"]]});
         let check = |response: &Value| {
@@ -1719,8 +1806,8 @@ mod tests {
         });
         let mut response = json!({
             "entities":[
-                {"id":"e1","name":"薄凪の状態表示","claimIds":["c1"],"targetClaimIds":["c1"]},
-                {"id":"e2","name":" 薄凪 ","claimIds":["c1"],"targetClaimIds":["c1"]}
+                {"id":"e1","name":"薄凪の状態表示","aliases":[],"claimIds":["c1"],"targetClaimIds":["c1"]},
+                {"id":"e2","name":" 薄凪 ","aliases":[],"claimIds":["c1"],"targetClaimIds":["c1"]}
             ],
             "topics":[]
         });

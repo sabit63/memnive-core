@@ -236,6 +236,15 @@ CREATE TABLE entity (
     CHECK ((known_from IS NULL) = (environment_id IS NULL))
 ) STRICT;
 
+CREATE TABLE entity_alias (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias_id BLOB NOT NULL UNIQUE CHECK (length(alias_id) = 16),
+    entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512 AND instr(name, char(0)) = 0),
+    name_key TEXT NOT NULL CHECK (instr(name_key, char(0)) = 0),
+    UNIQUE (entity_row_id, name_key)
+) STRICT;
+
 CREATE TABLE entity_claim (
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
     claim_row_id INTEGER NOT NULL REFERENCES claim(row_id),
@@ -479,6 +488,16 @@ CREATE TABLE claim_vector (
     PRIMARY KEY (target_id, claim_row_id, chunk_index)
 ) STRICT;
 
+CREATE TABLE entity_alias_vector (
+    target_id BLOB NOT NULL REFERENCES vector_target(target_id),
+    alias_row_id INTEGER NOT NULL REFERENCES entity_alias(row_id),
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    start_char INTEGER NOT NULL CHECK (start_char >= 0),
+    end_char INTEGER NOT NULL CHECK (end_char > start_char),
+    embedding BLOB NOT NULL CHECK (length(embedding) > 0 AND length(embedding) % 4 = 0),
+    PRIMARY KEY (target_id, alias_row_id, chunk_index)
+) STRICT;
+
 CREATE TABLE entity_vector (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
@@ -497,6 +516,13 @@ CREATE TABLE claim_vector_failure (
     PRIMARY KEY (target_id, claim_row_id)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE entity_alias_vector_failure (
+    target_id BLOB NOT NULL REFERENCES vector_target(target_id),
+    alias_row_id INTEGER NOT NULL REFERENCES entity_alias(row_id),
+    reason TEXT NOT NULL CHECK (reason IN ('VECTOR_REJECTED', 'VECTOR_INPUT_REJECTED')),
+    PRIMARY KEY (target_id, alias_row_id)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE entity_vector_failure (
     target_id BLOB NOT NULL REFERENCES vector_target(target_id),
     entity_row_id INTEGER NOT NULL REFERENCES entity(row_id),
@@ -510,11 +536,13 @@ CREATE INDEX claim_vector_by_claim ON claim_vector(claim_row_id);
 CREATE INDEX entity_vector_by_entity ON entity_vector(entity_row_id);
 CREATE INDEX claim_vector_failure_by_claim ON claim_vector_failure(claim_row_id);
 CREATE INDEX entity_vector_failure_by_entity ON entity_vector_failure(entity_row_id);
+CREATE INDEX entity_alias_vector_by_alias ON entity_alias_vector(alias_row_id);
+CREATE INDEX entity_alias_vector_failure_by_alias ON entity_alias_vector_failure(alias_row_id);
 
 CREATE TABLE knowledge_text (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL CHECK (kind IN ('claim', 'topic_title', 'entity_name',
-        'entity_description', 'profile_name')),
+        'entity_description', 'entity_alias', 'profile_name')),
     record_row_id INTEGER NOT NULL,
     UNIQUE (kind, record_row_id)
 ) STRICT;

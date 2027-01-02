@@ -170,6 +170,10 @@ uuid_id!(
     EntityId
 );
 uuid_id!(
+    /// One explicit alias of an Entity.
+    EntityAliasId
+);
+uuid_id!(
     /// One LLM call, issued by the caller so a resend is recorded once.
     CallId
 );

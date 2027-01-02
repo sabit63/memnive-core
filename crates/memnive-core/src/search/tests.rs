@@ -974,6 +974,162 @@ fn sorted(claims: &[ClaimId]) -> Vec<SearchRef> {
 }
 
 #[test]
+fn aliases_reach_the_whole_profile_without_merging_namesakes_or_changing_find() {
+    for (primary, alias, namesake) in [
+        ("白灯", "カモメ", "巡視艇カモメ"),
+        ("声の庭", "こだま", "冊子こだま"),
+    ] {
+        let db = TestDb::new();
+        let scope = db.global_scope();
+        let claim = |text| db.claim(scope, text, &[db.memory(scope, "evidence")]);
+        let own = claim("first");
+        let related = claim("second");
+        let separate = claim("third");
+        let owner = db.entity(scope, primary, None, &[(own, true)]);
+        let peer = db.entity(scope, "neighbor", None, &[(related, true)]);
+        db.join_profile(peer, owner);
+        let other = db.entity(scope, namesake, None, &[(separate, true)]);
+        let mut request = input(scope, alias);
+        request.scope.kinds = vec![RecordKind::Entity, RecordKind::Claim];
+        let cancel = Cancel::new();
+        let find = || {
+            db.find(
+                &crate::FindInput {
+                    scope_ids: vec![scope],
+                    words: Some(alias.into()),
+                    targets: crate::FindTargets {
+                        entity: true,
+                        memory: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .unwrap()
+            .hits
+        };
+        let profiles = || {
+            db.profiles(
+                &crate::ProfilesInput {
+                    scope_ids: vec![scope],
+                    words: Some(alias.into()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .unwrap()
+            .hits
+        };
+        let before = (find(), profiles());
+        let id = db.entity_alias(owner, alias);
+        assert_eq!((find(), profiles()), before);
+        let lexical = run(&db, &request);
+        assert_eq!(claim_hits(&lexical), sorted(&[own, related, separate]));
+        assert!(records(&lexical).contains(&SearchRef::Entity(owner)));
+        assert!(records(&lexical).contains(&SearchRef::Entity(other)));
+        assert_eq!(
+            claim_hits(&run(&db, &input(scope, primary))),
+            sorted(&[own, related])
+        );
+        db.vector(&target(), VectorSubjectId::EntityAlias(id), &[1.0, 0.0]);
+        let semantic = run_with(&db, &input(scope, "unrelated"), &fixed(target()));
+        assert_eq!(claim_hits(&semantic), sorted(&[own, related]));
+        let both = run_with(&db, &request, &fixed(target()));
+        assert_eq!(claim_hits(&both), sorted(&[own, related, separate]));
+        assert_eq!(db.count("entity_candidate"), 0);
+    }
+}
+
+#[test]
+fn alias_matches_respect_scope_and_entity_publication_time() {
+    let db = TestDb::new();
+    let scope = db.scope("owner");
+    let claim = db.claim(scope, "report", &[db.memory(scope, "evidence")]);
+    let before_publication = last_write(&db);
+    let owner = db.entity(scope, "Beacon", None, &[(claim, true)]);
+    let alias = db.entity_alias(owner, "Lighthouse");
+    db.vector(&target(), VectorSubjectId::EntityAlias(alias), &[1.0, 0.0]);
+
+    let search = |scope, known_at| {
+        let mut request = input(scope, "Lighthouse");
+        request.scope.kinds = vec![RecordKind::Entity];
+        request.known_at = known_at;
+        let lexical = run(&db, &request);
+        request.query = "unrelated".into();
+        let semantic = run_with(&db, &request, &fixed(target()));
+        [lexical, semantic]
+    };
+    for output in search(scope, None) {
+        assert_eq!(records(&output), [SearchRef::Entity(owner)]);
+    }
+    for (scope, at) in [(db.global_scope(), None), (scope, Some(before_publication))] {
+        let [lexical, semantic] = search(scope, at);
+        assert_eq!(lexical.candidates, 0, "lexical search at {at:?}");
+        assert_eq!(semantic.candidates, 0, "Vector search at {at:?}");
+    }
+}
+
+#[test]
+fn matching_aliases_share_entity_idf_best_similarity_and_one_relation_rank() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let ([owner, _, _], claims) = profile_of_three(&db, scope);
+    let mut request = input(scope, "signal resonance");
+    request.scope.kinds = vec![RecordKind::Entity, RecordKind::Claim];
+    let first = db.entity_alias(owner, "signal");
+    db.vector(&target(), VectorSubjectId::EntityAlias(first), &[1.0, 0.0]);
+    let search = || {
+        db.search_explain(
+            &request,
+            Some(&fixed(target())),
+            SearchEvalOptions::default(),
+            &Cancel::new(),
+        )
+        .unwrap()
+        .hits
+    };
+    let before = search();
+    assert_eq!(before.len(), claims.len() + 2);
+    let owner_hit = before
+        .iter()
+        .find(|h| record(&h.hit) == SearchRef::Entity(owner))
+        .unwrap();
+    assert_eq!(owner_hit.hit.similarity, Some(1.0));
+    assert_eq!(owner_hit.hit.lexical, 0.5);
+    for name in ["signal one", "signal two"] {
+        let alias = db.entity_alias(owner, name);
+        db.vector(&target(), VectorSubjectId::EntityAlias(alias), &[0.8, 0.6]);
+    }
+    assert_eq!(search(), before);
+}
+
+#[test]
+fn a_weak_alias_vector_does_not_expand_a_description_match() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let ([_, speaker, _], claims) = profile_of_three(&db, scope);
+    let weak = db.entity_alias(speaker, "host");
+    db.vector(&target(), VectorSubjectId::EntityAlias(weak), &[0.0, 1.0]);
+    db.vector(
+        &target(),
+        VectorSubjectId::EntityDescription(speaker),
+        &[1.0, 0.0],
+    );
+    let mut request = input(scope, "resonance");
+    request.min_similarity = Some(0.8);
+    assert_eq!(
+        claim_hits(&run_with(&db, &request, &fixed(target()))),
+        sorted(&claims[1..2])
+    );
+    request.min_similarity = Some(0.5);
+    assert_eq!(
+        claim_hits(&run_with(&db, &request, &fixed(target()))),
+        sorted(&claims)
+    );
+}
+
+#[test]
 fn entity_description_entry_reaches_only_its_own_claims() {
     let db = TestDb::new();
     let scope = db.global_scope();
