@@ -404,7 +404,7 @@ pub(super) fn fuse_and_sort(
     candidates.sort_unstable_by(|a, b| {
         b.fused
             .total_cmp(&a.fused)
-            .then_with(|| a.tie_key().cmp(&b.tie_key()))
+            .then_with(|| a.final_tie_key().cmp(&b.final_tie_key()))
     });
     Ok(())
 }
@@ -479,5 +479,17 @@ impl Candidate {
 
     pub(super) fn tie_key(&self) -> (Reverse<i64>, crate::types::RecordKind, Reverse<i64>) {
         (Reverse(self.at), self.key.kind, Reverse(self.key.row))
+    }
+
+    fn final_tie_key(&self) -> (Reverse<i64>, RecordKind, Reverse<i64>, i64) {
+        match self.key.kind {
+            RecordKind::Claim => (
+                Reverse(self.at),
+                self.key.kind,
+                Reverse(self.known_from),
+                self.key.row,
+            ),
+            _ => (Reverse(self.at), self.key.kind, Reverse(self.key.row), 0),
+        }
     }
 }

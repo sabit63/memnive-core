@@ -1633,6 +1633,84 @@ fn equal_fused_scores_use_newest_evidence_then_kind_and_row_id() {
 }
 
 #[test]
+fn tied_claims_in_one_batch_keep_row_order() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory(scope, "evidence");
+    let first = db.claim(scope, "needle", &[evidence]);
+    let second = db.claim(scope, "needle", &[evidence]);
+    db.write(&Cancel::new(), |writer| {
+        let updated = writer.execute("UPDATE claim SET known_from = ?", [writer.now()])?;
+        assert_eq!(updated, 2);
+        Ok(())
+    })
+    .expect("publish both Claims in one batch");
+
+    assert_tied_claim_order(&db, scope, [first, second]);
+}
+
+#[test]
+fn tied_claims_prefer_the_later_publication() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let evidence = db.memory(scope, "evidence");
+    let first = db.claim(scope, "needle", &[evidence]);
+    let second = db.claim(scope, "needle", &[evidence]);
+    assert_tied_claim_order(&db, scope, [second, first]);
+
+    db.write(&Cancel::new(), |writer| {
+        let updated = writer.execute(
+            "UPDATE claim SET known_from = (SELECT min(known_from) FROM claim) - 1 WHERE claim_id = ?",
+            [second],
+        )?;
+        assert_eq!(updated, 1);
+        Ok(())
+    })
+    .expect("make the higher row_id older");
+
+    assert_tied_claim_order(&db, scope, [first, second]);
+}
+
+#[test]
+fn tied_claims_keep_evidence_time_above_publication_time() {
+    let db = TestDb::new();
+    let scope = db.global_scope();
+    let earlier = db.memory_with(&TestMemory {
+        occurred_at: Some(10),
+        ..TestMemory::new(scope, "earlier")
+    });
+    let later = db.memory_with(&TestMemory {
+        occurred_at: Some(20),
+        ..TestMemory::new(scope, "later")
+    });
+    let newer_at = db.claim(scope, "needle", &[later]);
+    let older_at = db.claim(scope, "needle", &[earlier]);
+    let output = explain(&db, &input(scope, "needle"));
+    let [a, b] = output.hits.as_slice() else {
+        panic!("expected two Claims");
+    };
+    assert_eq!(a.fused.to_bits(), b.fused.to_bits());
+    assert!(a.hit.at > b.hit.at);
+    assert_eq!(
+        [record(&a.hit), record(&b.hit)],
+        [SearchRef::Claim(newer_at), SearchRef::Claim(older_at)]
+    );
+}
+
+fn assert_tied_claim_order(db: &TestDb, scope: ScopeId, expected: [ClaimId; 2]) {
+    let output = explain(db, &input(scope, "needle"));
+    let [a, b] = output.hits.as_slice() else {
+        panic!("expected two Claims");
+    };
+    assert_eq!(a.hit.at, b.hit.at);
+    assert_eq!(a.fused.to_bits(), b.fused.to_bits());
+    assert_eq!(
+        [record(&a.hit), record(&b.hit)],
+        expected.map(SearchRef::Claim)
+    );
+}
+
+#[test]
 fn counts_all_candidates_with_default_and_maximum_limits() {
     let db = TestDb::new();
     let scope = db.global_scope();
